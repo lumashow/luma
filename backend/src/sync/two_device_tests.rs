@@ -393,6 +393,59 @@ async fn admin(containers: &Containers) -> sqlx::PgPool {
         .expect("postgres")
 }
 
+/// The onboarding demo must reach the server whole, including the fixtures
+/// restored before their structural parents in the local transaction.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the PowerSync test containers; see deploy/test-stack/run.py"]
+async fn the_demo_upload_preserves_the_whole_venue_transaction() {
+    use luma_sync::powersync::sdk::BackendConnector;
+
+    let containers = Containers::from_env().expect("test stack environment");
+    let directory = tempfile::tempdir().expect("temp dir");
+    let a = offline_device(directory.path(), USER).await;
+    let template = crate::services::venue_template::demo().expect("demo");
+    let expected_nodes = template.rows.nodes.len() as i64;
+    let expected_params = template
+        .rows
+        .params
+        .values()
+        .map(|p| p.len())
+        .sum::<usize>() as i64;
+    let venue = crate::services::venue_template::create(&a.sql, template)
+        .await
+        .expect("create demo");
+    let connector = Connector::with_token(
+        a.sync.clone(),
+        a.sql.clone(),
+        mint_jwt(&containers.secret, USER),
+        containers.postgrest.clone(),
+        containers.powersync.clone(),
+    );
+    connector.upload_data().await.expect("upload demo");
+    let refusals = not_saved(&a.sql).await;
+    assert!(
+        refusals.is_empty(),
+        "demo upload refused {} rows: {:?}",
+        refusals.len(),
+        refusals.first()
+    );
+    let server = admin(&containers).await;
+    for (table, expected) in [
+        ("venue_nodes", expected_nodes),
+        ("venue_node_params", expected_params),
+    ] {
+        let actual: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT count(*) FROM public.{table} WHERE venue_id = $1 AND deleted_at IS NULL"
+        )))
+        .bind(&venue.id)
+        .fetch_one(&server)
+        .await
+        .expect("server rows");
+        assert_eq!(actual, expected, "all {table} reached the server");
+    }
+    a.close().await;
+}
+
 /// Whether the server's row is flagged, and by whom. Panics if the server
 /// does not have the row: a source row is never removed.
 async fn flag(admin: &sqlx::PgPool, table: &str, id: &str) -> (bool, Option<String>) {
