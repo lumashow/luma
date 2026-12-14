@@ -45,7 +45,7 @@ profiling = "1"
 luma-patterns = { path = "crates/patterns" }
 # PowerSync SDK glue: the SQLx pool and the SDK pool over one SQLite file.
 luma-sync = { path = "crates/sync" }
-sqlx = { version = "0.9.0-alpha.1", features = ["runtime-tokio", "sqlite"] }
+sqlx = { version = "0.9.0", features = ["runtime-tokio", "sqlite"] }
 serde = { version = "1", features = ["derive"] }
 # `preserve_order` so the app and a headless build order every JSON object the
 # same way: otherwise the IPC manifest test rewrites the whole file.
@@ -116,7 +116,7 @@ midir = "0.9"
 [dev-dependencies]
 # `src/sync/two_device_tests.rs` acts on the test stack's Postgres as an admin
 # would, which no client path can.
-sqlx = { version = "0.9.0-alpha.1", features = ["runtime-tokio", "sqlite", "postgres"] }
+sqlx = { version = "0.9.0", features = ["runtime-tokio", "sqlite", "postgres"] }
 # Paused time, for tests of what a timer does without waiting it out.
 tokio = { version = "1", features = ["test-util"] }
 
