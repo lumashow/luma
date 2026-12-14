@@ -21,7 +21,7 @@ required-features = ["perf"]
 
 [dependencies]
 rune.workspace = true
-rfd = { version = "0.17", default-features = false }
+rfd = { version = "0.17", default-features = false, features = ["xdg-portal"] }
 luma-ui.workspace = true
 luma-core.workspace = true
 luma-settings.workspace = true
