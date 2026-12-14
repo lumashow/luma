@@ -64,7 +64,7 @@ pub(crate) fn selection_controls(s: &Luma, build: &Build) -> Option<El> {
         )
         .child(
             float::btn("Remove", "selection-remove")
-                .on_press_tx(super::edit::delete)
+                .on_press(super::edit::delete)
                 .agent_node(Role::Button, "Remove element"),
         );
     // A fixture clicked out of a row selected the row, and the row is what

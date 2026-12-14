@@ -383,7 +383,7 @@ commands! {
         params: BTreeMap<String, f64>,
         label: Option<String>,
     ) -> PlacementReport;
-    stage::delete_subtree(venue_id: String, node_id: String) -> ResolvedVenue;
+    stage::delete_subtrees(venue_id: String, node_ids: Vec<String>) -> ResolvedVenue;
 
     settings::get_settings() -> AppSettings;
     settings::set_setting(key: String, value: String) -> ();

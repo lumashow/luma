@@ -175,7 +175,7 @@ pub async fn restore(
 }
 
 /// The dual of [`create`], and the only door out. Every caller — the patch
-/// page's `remove_patched_fixture`, `delete_subtree`, a re-distribution and an
+/// page's `remove_patched_fixture`, `delete_subtrees`, a re-distribution and an
 /// undo — comes through here, which is what makes "the row is gone but the
 /// resolver still poses it" unrepresentable rather than merely unlikely. The
 /// node's params and any constraint naming it go with it.

@@ -181,8 +181,8 @@ async fn a_member_edits_the_room_its_rig_and_its_set() {
     .await;
     run(
         &services,
-        "delete_subtree",
-        json!({ "venueId": venue, "nodeId": piece }),
+        "delete_subtrees",
+        json!({ "venueId": venue, "nodeIds": [piece] }),
     )
     .await;
 

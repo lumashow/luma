@@ -864,7 +864,10 @@ async fn deleting_a_truss_deletes_its_lights_and_undo_restores_them() {
     let snapshot = stage.rows().await.unwrap();
     let patch = patched(&pool).await;
 
-    stage.delete_subtree("run-downstage").await.unwrap();
+    stage
+        .delete_subtrees(&["run-downstage".to_string()])
+        .await
+        .unwrap();
     let after = stage.rows().await.unwrap();
     let left = patched(&pool).await;
     for mover in MOVERS {

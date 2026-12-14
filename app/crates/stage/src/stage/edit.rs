@@ -6,7 +6,7 @@ use luma_render::frame::EditorObject;
 use luma_scene::venue::NodeSockets as _;
 use rune::Tx;
 
-use super::build::{Build, ParamScrub, Snapshot};
+use super::build::{Build, ParamScrub};
 use super::page::{build_mut, build_state};
 
 /// Every mutating command returns the whole solved venue, so there is exactly
@@ -366,7 +366,7 @@ pub(crate) fn time_travel(s: &mut Luma, forward: bool, _tx: &mut Tx) {
 }
 
 /// Scene removal is undoable: a deleted light's patch row comes back with it.
-pub(crate) fn delete(s: &mut Luma, tx: &mut Tx) {
+pub(crate) fn delete(s: &mut Luma) {
     let Some(build) = build_state(s) else {
         return;
     };
@@ -389,22 +389,7 @@ pub(crate) fn delete(s: &mut Luma, tx: &mut Tx) {
     if nodes.is_empty() {
         nodes.extend(build.selected.clone());
     }
-    let has_selected_ancestor = |node: &str| {
-        let mut at = node;
-        while let Some(edge) = build.graph.edge(at) {
-            if nodes.iter().any(|n| *n == edge.parent) {
-                return true;
-            }
-            at = &edge.parent;
-        }
-        false
-    };
-    let jobs: Vec<String> = nodes
-        .iter()
-        .filter(|node| !has_selected_ancestor(node) && build.graph.node(node).is_some())
-        .cloned()
-        .collect();
-    if jobs.is_empty() {
+    if nodes.is_empty() {
         return;
     }
     let venue = build.venue_id.clone();
@@ -416,44 +401,20 @@ pub(crate) fn delete(s: &mut Luma, tx: &mut Tx) {
     if let Some(state) = crate::visualizer_mut(s) {
         state.clear_selection();
     }
-    run_deletes(
-        s,
-        venue,
-        jobs.into_iter().rev().collect(),
-        snapshot,
-        Vec::new(),
-        tx,
-    );
-}
-
-/// One at a time, so each delete sees the graph the last one left.
-fn run_deletes(
-    s: &mut Luma,
-    venue: String,
-    mut jobs: Vec<String>,
-    snapshot: Snapshot,
-    mut errors: Vec<String>,
-    tx: &mut Tx,
-) {
-    let Some(node) = jobs.pop() else {
+    // The whole selection in one write, so it goes at once or not at all.
+    let pending = s.library.delete_subtrees(&venue, &nodes);
+    s.spawn(pending, move |s, result, tx| {
+        let deleted = result.is_ok();
         if let Some(build) = build_mut(s) {
             build.committing = false;
             build.select(None);
-            // A partial batch still changed the graph; one snapshot restores
-            // all of it.
-            build.remember(snapshot);
+            if deleted {
+                build.remember(snapshot);
+            }
         }
-        if !errors.is_empty() {
-            s.report_failure("Some pieces were not removed", errors.join("; "));
+        if let Err(error) = result {
+            s.report_failure("The pieces were not removed", error.to_string());
         }
         reload_stage(s, tx);
-        return;
-    };
-    let pending = s.library.delete_subtree(&venue, &node);
-    s.spawn(pending, move |s, result, tx| {
-        if let Err(error) = result {
-            errors.push(error.to_string());
-        }
-        run_deletes(s, venue, jobs, snapshot, errors, tx);
     });
 }

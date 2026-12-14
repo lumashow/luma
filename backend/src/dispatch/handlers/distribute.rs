@@ -1017,8 +1017,8 @@ mod tests {
 
         dispatch(
             &services,
-            "delete_subtree",
-            &json!({ "venueId": venue, "nodeId": run }),
+            "delete_subtrees",
+            &json!({ "venueId": venue, "nodeIds": [run] }),
         )
         .await
         .expect("the truss would not come down");
@@ -1034,7 +1034,7 @@ mod tests {
         }
     }
 
-    /// `delete_subtree` aimed straight at a fixture deletes it — that is the
+    /// `delete_subtrees` aimed straight at a fixture deletes it — that is the
     /// builder saying "this light, gone", and it goes through the same one door
     /// the patch page uses.
     #[tokio::test]
@@ -1048,14 +1048,94 @@ mod tests {
 
         dispatch(
             &services,
-            "delete_subtree",
-            &json!({ "venueId": venue, "nodeId": victim }),
+            "delete_subtrees",
+            &json!({ "venueId": venue, "nodeIds": [victim] }),
         )
         .await
         .unwrap();
 
         assert_eq!(patch(&services, &venue).await.len(), 2);
         assert!(!graph_nodes(&services, &venue).await.contains(&victim));
+    }
+
+    /// A selection goes in one call: two trusses, a light already under the
+    /// first and an id that is gone all name nodes that end up deleted, and
+    /// the truss nobody picked keeps its lights and their patch rows.
+    #[tokio::test]
+    async fn deleting_a_selection_takes_every_subtree_in_one_call() {
+        let (_dir, services, venue) = room().await;
+        let deck = place_deck(&services, &venue).await;
+        let mut runs = Vec::new();
+        for corner in ["corner_fl", "corner_fr", "corner_bl"] {
+            let run = dispatch(
+                &services,
+                "attach",
+                &json!({
+                    "venueId": venue, "kind": "run", "catalogRef": TRUSS, "label": null,
+                    "parentId": deck, "mySocket": "end_a", "theirSocket": corner,
+                    "yaw": null, "params": { "span": 4.0 },
+                }),
+            )
+            .await
+            .expect("the truss was refused")["nodeId"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            runs.push(run);
+        }
+        let [first, second, kept] = <[String; 3]>::try_from(runs).unwrap();
+        let doomed = spread(&services, &venue, &first, "face_-y", 3, even())
+            .await
+            .unwrap();
+        spread(&services, &venue, &kept, "face_-y", 2, even())
+            .await
+            .unwrap();
+        let light = doomed["fixtures"][0]["id"].as_str().unwrap().to_string();
+
+        dispatch(
+            &services,
+            "delete_subtrees",
+            &json!({ "venueId": venue, "nodeIds": [light, first, second, "gone"] }),
+        )
+        .await
+        .expect("the selection would not come down");
+
+        let nodes = graph_nodes(&services, &venue).await;
+        for id in [&first, &second, &light] {
+            assert!(!nodes.contains(id), "{id} outlived the delete");
+        }
+        assert!(nodes.contains(&kept), "the unpicked truss went too");
+        assert_eq!(patch(&services, &venue).await.len(), 2);
+    }
+
+    /// The room cannot be deleted, and a selection that names it is refused
+    /// whole: nothing else in it goes either.
+    #[tokio::test]
+    async fn a_selection_naming_the_room_deletes_nothing() {
+        let (_dir, services, venue) = room().await;
+        let run = truss(&services, &venue, 4.0).await;
+        let graph = dispatch(&services, "get_venue_graph", &json!({ "venueId": venue }))
+            .await
+            .unwrap();
+        let root = graph["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|n| n["kind"] == "venue")
+            .and_then(|n| n["id"].as_str())
+            .unwrap()
+            .to_string();
+        let before = graph_nodes(&services, &venue).await;
+
+        dispatch(
+            &services,
+            "delete_subtrees",
+            &json!({ "venueId": venue, "nodeIds": [run, root] }),
+        )
+        .await
+        .expect_err("the room came down");
+
+        assert_eq!(graph_nodes(&services, &venue).await, before);
     }
 
     /// A light node never exists without its patch row: duplicating a truss
@@ -1180,8 +1260,8 @@ mod tests {
 
         dispatch(
             &services,
-            "delete_subtree",
-            &json!({ "venueId": venue, "nodeId": lights[0] }),
+            "delete_subtrees",
+            &json!({ "venueId": venue, "nodeIds": [lights[0]] }),
         )
         .await
         .unwrap();
