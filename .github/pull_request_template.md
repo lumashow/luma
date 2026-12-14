@@ -47,7 +47,7 @@ none.
 <!--
 New migrations (`backend/migrations` and `supabase/migrations`), whether they
 carry a `-- contract:` marker, and any PowerSync sync-rule change. Merging to
-`dev` ships a nightly, which applies them to production. "None" when there are
+`main` ships a nightly, which applies them to production. "None" when there are
 none.
 -->
 

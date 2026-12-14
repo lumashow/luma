@@ -1,19 +1,19 @@
 name: CI
 
 # A change that touches only the website builds on Cloudflare, not here. A
-# push to dev that CI skips publishes no nightly either, since the release
+# push to main that CI skips publishes no nightly either, since the release
 # waits on this workflow.
 on:
   pull_request:
-    branches: [main, dev]
+    branches: [main]
     paths-ignore: ["www/**"]
   push:
-    branches: [main, dev]
+    branches: [main]
     paths-ignore: ["www/**"]
   workflow_dispatch:
 
 # A newer push to a pull request supersedes the run still going on it. Branch
-# pushes get a group of their own, so every commit on main and dev keeps its
+# pushes get a group of their own, so every commit on main keeps its
 # full run.
 concurrency:
   group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
@@ -24,7 +24,7 @@ permissions:
 
 # Every job runs on GitHub's runners. The Rust jobs do their work in the build
 # box (scripts/runners/box), whose cargo registry and target directory
-# each job restores from the Actions cache. Only pushes to main and dev save
+# each job restores from the Actions cache. Only pushes to main save
 # one, once per job and lockfile: a pull request restores its base branch's,
 # and an entry per pull request would crowd the 10 GB cache. Checkout gives
 # the workspace's own files a new mtime, so its crates rebuild every run and

@@ -131,7 +131,7 @@ Always use Nucleo icons for new or replaced icons. Copy the chosen SVGs into `ap
 
 ## Releases
 
-A `v*` tag matching `backend/Cargo.toml`'s version builds a draft release; every push to `dev` that passes CI builds the `nightly` prerelease, so keep `dev` shippable. Installed apps update themselves from those releases (`app/crates/update`). An installed build reads its runtimes, workers and fixtures from a bundled resource directory (`backend/src/resources.rs`); a new runtime file needs a line in `scripts/release/stage-resources`. The release workflow (`.github/workflows/release.yml`) says the rest, its secrets included.
+A `v*` tag matching `backend/Cargo.toml`'s version builds a draft release; every push to `main` that passes CI builds the `nightly` prerelease, so keep `main` shippable. Installed apps update themselves from those releases (`app/crates/update`). An installed build reads its runtimes, workers and fixtures from a bundled resource directory (`backend/src/resources.rs`); a new runtime file needs a line in `scripts/release/stage-resources`. The release workflow (`.github/workflows/release.yml`) says the rest, its secrets included.
 
 ## Commit & Pull Request Guidelines
 

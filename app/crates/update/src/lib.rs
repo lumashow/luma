@@ -19,7 +19,7 @@ pub const POLL_INTERVAL: Duration = Duration::from_secs(60 * 60);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Channel {
     Dev,
-    /// The rolling `nightly` prerelease, built from `dev`.
+    /// The rolling `nightly` prerelease, built from `main`.
     Nightly,
     /// Tagged `v*` releases.
     Stable,
