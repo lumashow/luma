@@ -292,14 +292,14 @@ impl Library {
         })
     }
 
-    pub fn delete_subtree(
+    pub fn delete_subtrees(
         &self,
         venue_id: &str,
-        node_id: &str,
+        node_ids: &[String],
     ) -> impl Future<Output = Result<ResolvedVenue, LibraryError>> + use<> {
-        let (venue_id, node_id) = (venue_id.to_owned(), node_id.to_owned());
-        self.call("delete_subtree", |services| async move {
-            handlers::stage::delete_subtree(&services, venue_id, node_id).await
+        let (venue_id, node_ids) = (venue_id.to_owned(), node_ids.to_vec());
+        self.call("delete_subtrees", |services| async move {
+            handlers::stage::delete_subtrees(&services, venue_id, node_ids).await
         })
     }
 

@@ -841,21 +841,14 @@ impl VenueHost {
     }
 
     /// Delete nodes and everything under them, lights and their patch rows
-    /// included — the same rule the page's context menu follows.
+    /// included, in one write — the same call the page's delete makes.
     ///
     /// A node that is not there is **satisfied**: removing a subtree removes
     /// everything under it, so a caller holding a list of ids from before is
     /// naming nodes that have already reached the state it asked for. Erroring
     /// on those would make "delete these six" a call nobody can write.
     async fn remove(&self, request: RemoveRequest) -> Result<Value, HostCallError> {
-        for node_id in &request.node_ids {
-            match self.stage().delete_subtree(node_id).await {
-                Ok(_) => {}
-                Err(StageError::Refused(message)) if message.contains("not in this venue") => {}
-                Err(StageError::NotFound(_)) => {}
-                Err(error) => return Err(error.into()),
-            }
-        }
+        self.stage().delete_subtrees(&request.node_ids).await?;
         Ok(json!({ "describe": self.stage().summary().await? }))
     }
 

@@ -260,8 +260,8 @@ fn node_menu(menu_at: &NodeMenuAt) -> El {
     })
     .item("Flip", |s: &mut Luma, _tx: &mut Tx| super::placing::flip(s))
     .separator()
-    .destructive("Delete", |s: &mut Luma, tx: &mut Tx| {
-        super::edit::delete(s, tx)
+    .destructive("Delete", |s: &mut Luma, _tx: &mut Tx| {
+        super::edit::delete(s)
     })
     .render(|s: &mut Luma, _tx: &mut Tx| close_menu(s))
 }
@@ -369,7 +369,7 @@ pub(crate) fn on_action(s: &mut Luma, action: Action, tx: &mut Tx) -> bool {
             true
         }
         Action::DeleteStageElement => {
-            super::edit::delete(s, tx);
+            super::edit::delete(s);
             true
         }
         Action::CancelBuild => {

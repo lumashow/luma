@@ -9,7 +9,7 @@
 //! # What is a verb and what is a composition
 //!
 //! `attach`, `place_free`, `constrain`, `set_params` and
-//! `delete_subtree` each write one relation and re-solve. [`Stage::extend`] and
+//! `delete_subtrees` each write one relation and re-solve. [`Stage::extend`] and
 //! [`Stage::duplicate`] are **compositions** of those — an extend is an attach
 //! plus, when the run bridges a measured gap, the far-end check that says so;
 //! a duplicate is one attach per node of a subtree, parents rewritten to the
@@ -24,7 +24,7 @@
 //! the operation's diagnostic so the same refusal has the same remedy in
 //! Python and the native editor.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 
 use glam::{DMat4, DVec3};
@@ -478,22 +478,37 @@ impl<'a> Stage<'a> {
         Ok(())
     }
 
+    /// Delete a selection of nodes and everything under them as one write: one
+    /// solve, one commit, so a viewer sees the whole selection go at once.
+    ///
     /// A light never exists without a place, so pulling a truss down takes its
-    /// lights with it: every fixture in the subtree goes through
+    /// lights with it: every fixture in the subtrees goes through
     /// [`fixture_create::delete`], the one door that takes the patch row with
     /// the node. Undo is [`Self::restore`], which brings both back.
-    pub async fn delete_subtree(&self, node_id: &str) -> Result<ResolvedVenue> {
+    ///
+    /// An id this venue does not hold is satisfied rather than refused: a list
+    /// taken before a delete names nodes that went with their parent, and
+    /// passing over another venue's node deletes nothing of it.
+    pub async fn delete_subtrees(&self, node_ids: &[String]) -> Result<ResolvedVenue> {
         let mut access = self.write().await?;
-        require_in_venue(&mut access, &[node_id]).await?;
+        let present = venue_graph_db::nodes_in_venue(&mut access, node_ids).await?;
         let graph = venue_graph::graph(&mut access).await?;
-        if node_id == graph.root() {
+        if present.iter().any(|id| id == graph.root()) {
             return Err(StageError::Refused(
                 "the venue root is the room itself and cannot be deleted".into(),
             ));
         }
+        let doomed: BTreeSet<String> = present.iter().flat_map(|id| graph.subtree(id)).collect();
+        if doomed.is_empty() {
+            let solved = venue_graph::resolved(&mut access, self.resources_root).await?;
+            return Ok(ResolvedVenue::from(&solved));
+        }
+        // In the root's walk order, parents before children, as one subtree's
+        // walk is: `delete_nodes` takes the rows out leaves first.
         let (fixtures, structure): (Vec<String>, Vec<String>) = graph
-            .subtree(node_id)
+            .subtree(graph.root())
             .into_iter()
+            .filter(|id| doomed.contains(id))
             .partition(|id| graph.node(id).is_some_and(|n| n.kind == NodeKind::Fixture));
         drop(graph);
         for fixture in &fixtures {

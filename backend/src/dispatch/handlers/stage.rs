@@ -216,15 +216,17 @@ pub async fn duplicate(
         .await?)
 }
 
-/// Delete a node and everything hanging off it. A light never exists without
-/// a place, so the lights under it go too, patch rows included; undo is
-/// [`restore_graph`].
-pub async fn delete_subtree(
+/// Delete a selection of nodes and everything hanging off them, in one write.
+/// A light never exists without a place, so the lights under them go too,
+/// patch rows included; undo is [`restore_graph`].
+pub async fn delete_subtrees(
     services: &AppServices,
     venue_id: String,
-    node_id: String,
+    node_ids: Vec<String>,
 ) -> Result<ResolvedVenue, CommandError> {
-    Ok(stage(services, &venue_id).delete_subtree(&node_id).await?)
+    Ok(stage(services, &venue_id)
+        .delete_subtrees(&node_ids)
+        .await?)
 }
 
 /// The one lowering of a stage refusal into the wire's vocabulary.
