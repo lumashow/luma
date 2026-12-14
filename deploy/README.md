@@ -223,6 +223,12 @@ after it. A new migration adds its line here.
   the library only, where that row would be a fixture with no definition.
   Server only; a device gets the row through sync
 
+- `20261214220000_sync_upload_transaction.sql` — deploy before shipping the
+  transaction uploader. Adds an authenticated, RLS-enforced RPC so dependent
+  writes arrive atomically. Older clients continue using the table routes;
+  a new client leaves uploads queued until the RPC is available. Server only;
+  the local-only rejection archive has its own SQLite migration
+
 `row_model.sql` drops the old sync schema first and builds the row model, so
 the folder starts there and runs on a project that has been reset. On an
 empty project run the first push by hand: the release would refuse the

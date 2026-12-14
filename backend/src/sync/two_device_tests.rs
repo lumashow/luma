@@ -393,6 +393,419 @@ async fn admin(containers: &Containers) -> sqlx::PgPool {
         .expect("postgres")
 }
 
+/// The onboarding demo must reach the server whole, including the fixtures
+/// restored before their structural parents in the local transaction.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the PowerSync test containers; see deploy/test-stack/run.py"]
+async fn the_demo_upload_preserves_the_whole_venue_transaction() {
+    use luma_sync::powersync::sdk::BackendConnector;
+
+    let containers = Containers::from_env().expect("test stack environment");
+    let directory = tempfile::tempdir().expect("temp dir");
+    let a = offline_device(directory.path(), USER).await;
+    let template = crate::services::venue_template::demo().expect("demo");
+    let expected_nodes = template.rows.nodes.len() as i64;
+    let expected_params = template
+        .rows
+        .params
+        .values()
+        .map(|p| p.len())
+        .sum::<usize>() as i64;
+    let venue = crate::services::venue_template::create(&a.sql, template)
+        .await
+        .expect("create demo");
+    let connector = Connector::with_token(
+        a.sync.clone(),
+        a.sql.clone(),
+        mint_jwt(&containers.secret, USER),
+        containers.postgrest.clone(),
+        containers.powersync.clone(),
+    );
+    connector.upload_data().await.expect("upload demo");
+    let refusals = not_saved(&a.sql).await;
+    assert!(
+        refusals.is_empty(),
+        "demo upload refused {} rows: {:?}",
+        refusals.len(),
+        refusals.first()
+    );
+    let server = admin(&containers).await;
+    for (table, expected) in [
+        ("venue_nodes", expected_nodes),
+        ("venue_node_params", expected_params),
+    ] {
+        let actual: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT count(*) FROM public.{table} WHERE venue_id = $1 AND deleted_at IS NULL"
+        )))
+        .bind(&venue.id)
+        .fetch_one(&server)
+        .await
+        .expect("server rows");
+        assert_eq!(actual, expected, "all {table} reached the server");
+    }
+    let local: Vec<(String, Option<String>)> =
+        sqlx::query_as("SELECT id, parent_id FROM venue_nodes WHERE venue_id = ? ORDER BY id")
+            .bind(&venue.id)
+            .fetch_all(&a.sql)
+            .await
+            .expect("local placements");
+    let remote: Vec<(String, Option<String>)> = sqlx::query_as(
+        "SELECT id, parent_id FROM public.venue_nodes WHERE venue_id = $1 AND deleted_at IS NULL ORDER BY id"
+    ).bind(&venue.id).fetch_all(&server).await.expect("server placements");
+    assert_eq!(local, remote, "every demo node keeps its parent");
+    a.close().await;
+}
+
+/// Like the demo import, this writes a child before its structural parent,
+/// with another table between them. A valid local transaction must arrive whole.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the PowerSync test containers; see deploy/test-stack/run.py"]
+async fn a_child_before_its_parent_uploads_as_one_transaction() {
+    use luma_sync::powersync::sdk::BackendConnector;
+
+    let containers = Containers::from_env().expect("test stack environment");
+    let directory = tempfile::tempdir().expect("temp dir");
+    let a = offline_device(directory.path(), USER).await;
+    let (venue, root, child, parent, parameter) = (id(), id(), id(), id(), id());
+    let mut tx = a.sql.begin().await.expect("transaction");
+    for statement in [
+        format!("INSERT INTO venues (id, uid, name) VALUES ('{venue}', '{USER}', 'Demo ordering')"),
+        format!("INSERT INTO venue_nodes (id, uid, venue_id, kind) VALUES ('{root}', '{USER}', '{venue}', 'venue')"),
+        format!("INSERT INTO venue_nodes (id, uid, venue_id, kind, parent_id, my_socket, their_socket, roll)
+                 VALUES ('{child}', '{USER}', '{venue}', 'run', '{parent}', 'base', 'top', 0)"),
+        format!("INSERT INTO venue_node_params (id, uid, venue_id, node_id, key, value)
+                 VALUES ('{parameter}', '{USER}', '{venue}', '{child}', 'length', 3)"),
+        format!("INSERT INTO venue_nodes (id, uid, venue_id, kind, parent_id, my_socket, their_socket, roll)
+                 VALUES ('{parent}', '{USER}', '{venue}', 'run', '{root}', 'base', 'top', 0)"),
+    ] {
+        sqlx::query(sqlx::AssertSqlSafe(statement)).execute(&mut *tx).await.expect("local write");
+    }
+    tx.commit().await.expect("valid local transaction");
+    let unavailable = Connector::with_token(
+        a.sync.clone(),
+        a.sql.clone(),
+        mint_jwt(&containers.secret, USER),
+        format!("{}/not_deployed", containers.postgrest),
+        containers.powersync.clone(),
+    );
+    assert!(unavailable.upload_data().await.is_err());
+    assert!(
+        not_saved(&a.sql).await.is_empty(),
+        "an undeployed RPC is not a refusal"
+    );
+    let queued: i64 = sqlx::query_scalar("SELECT count(*) FROM ps_crud")
+        .fetch_one(&a.sql)
+        .await
+        .expect("queue");
+    assert!(queued > 0, "keep uploads until the server is deployed");
+    let connector = Connector::with_token(
+        a.sync.clone(),
+        a.sql.clone(),
+        mint_jwt(&containers.secret, USER),
+        containers.postgrest.clone(),
+        containers.powersync.clone(),
+    );
+    connector.upload_data().await.expect("upload transaction");
+    let refusals = not_saved(&a.sql).await;
+    assert!(
+        refusals.is_empty(),
+        "valid transaction was refused: {refusals:?}"
+    );
+    let server = admin(&containers).await;
+    let placement: (String, String, f64) = sqlx::query_as(
+        "SELECT child.parent_id, parent.parent_id, param.value
+         FROM public.venue_nodes child
+         JOIN public.venue_nodes parent ON parent.id = child.parent_id
+         JOIN public.venue_node_params param ON param.node_id = child.id
+         WHERE child.id = $1 AND param.id = $2",
+    )
+    .bind(&child)
+    .bind(&parameter)
+    .fetch_one(&server)
+    .await
+    .expect("whole graph on server");
+    assert_eq!(placement, (parent, root, 3.0));
+    a.close().await;
+}
+
+/// A valid local transaction can lose its parent remotely while offline. A
+/// refusal must roll back even its unrelated writes and retain the full input.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the PowerSync test containers; see deploy/test-stack/run.py"]
+async fn a_refused_transaction_rolls_back_and_keeps_its_recovery_payload() {
+    use super::triggers::{AttributedWrite, Attribution};
+    use luma_sync::powersync::sdk::BackendConnector;
+
+    let containers = Containers::from_env().expect("test stack environment");
+    let directory = tempfile::tempdir().expect("temp dir");
+    let a = offline_device(directory.path(), USER).await;
+    let (venue, root, child) = (id(), id(), id());
+    let connector = Connector::with_token(
+        a.sync.clone(),
+        a.sql.clone(),
+        mint_jwt(&containers.secret, USER),
+        containers.postgrest.clone(),
+        containers.powersync.clone(),
+    );
+    sqlx::query("INSERT INTO venues (id, uid, name) VALUES (?, ?, 'Before')")
+        .bind(&venue)
+        .bind(USER)
+        .execute(&a.sql)
+        .await
+        .expect("venue");
+    sqlx::query("INSERT INTO venue_nodes (id, uid, venue_id, kind) VALUES (?, ?, ?, 'venue')")
+        .bind(&root)
+        .bind(USER)
+        .bind(&venue)
+        .execute(&a.sql)
+        .await
+        .expect("root");
+    connector.upload_data().await.expect("initial upload");
+    let server = admin(&containers).await;
+    // Remove the server copy only: the offline device still has its parent.
+    sqlx::query("DELETE FROM public.venue_nodes WHERE id = $1")
+        .bind(&root)
+        .execute(&server)
+        .await
+        .expect("remote deletion");
+    let mut tx = AttributedWrite::begin(&a.sql, Attribution::actor("app:import"))
+        .await
+        .expect("attributed transaction");
+    sqlx::query("UPDATE venues SET name = 'After' WHERE id = ?")
+        .bind(&venue)
+        .execute(tx.connection())
+        .await
+        .expect("rename");
+    sqlx::query("INSERT INTO venue_nodes (id, uid, venue_id, kind, parent_id, my_socket, their_socket, roll)
+                 VALUES (?, ?, ?, 'run', ?, 'base', 'top', 0)")
+        .bind(&child).bind(USER).bind(&venue).bind(&root)
+        .execute(tx.connection()).await.expect("child");
+    tx.commit().await.expect("valid offline transaction");
+    let queued: i64 = sqlx::query_scalar("SELECT count(*) FROM ps_crud")
+        .fetch_one(&a.sql)
+        .await
+        .expect("queue");
+    sqlx::query("ALTER TABLE sync_rejected_transactions RENAME TO unavailable_archive")
+        .execute(&a.sql)
+        .await
+        .expect("simulate unavailable recovery storage");
+    assert!(
+        connector.upload_data().await.is_err(),
+        "a refusal cannot be discarded if archiving fails"
+    );
+    let retained: i64 = sqlx::query_scalar("SELECT count(*) FROM ps_crud")
+        .fetch_one(&a.sql)
+        .await
+        .expect("retained queue");
+    assert_eq!(
+        retained, queued,
+        "a failed archive must keep the whole upload queued"
+    );
+    assert!(
+        not_saved(&a.sql).await.is_empty(),
+        "archive and notices are atomic"
+    );
+    sqlx::query("ALTER TABLE unavailable_archive RENAME TO sync_rejected_transactions")
+        .execute(&a.sql)
+        .await
+        .expect("restore recovery storage");
+    connector.upload_data().await.expect("record refusal");
+    let name: String = sqlx::query_scalar("SELECT name FROM public.venues WHERE id = $1")
+        .bind(&venue)
+        .fetch_one(&server)
+        .await
+        .expect("server venue");
+    assert_eq!(name, "Before", "the earlier rename must roll back too");
+    let history: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM public.history WHERE row_id = $1 AND \"after\" ->> 'name' = 'After'",
+    )
+    .bind(&venue)
+    .fetch_one(&server)
+    .await
+    .expect("history");
+    assert_eq!(history, 0, "rolled-back work leaves no history");
+    let (payload, status, body): (String, i64, String) =
+        sqlx::query_as("SELECT operations_json, status, body FROM sync_rejected_transactions")
+            .fetch_one(&a.sql)
+            .await
+            .expect("recovery payload");
+    assert_eq!(status, 409);
+    assert!(
+        body.contains("23503"),
+        "keep the original server error: {body}"
+    );
+    let payload: serde_json::Value = serde_json::from_str(&payload).expect("ordered operations");
+    let operations = payload.as_array().expect("operations");
+    assert_eq!(
+        operations.len() as i64,
+        queued,
+        "archive every original operation"
+    );
+    assert_eq!(operations[0]["id"], venue);
+    assert_eq!(operations[0]["data"]["name"], "After");
+    assert!(operations
+        .iter()
+        .all(|operation| operation["metadata"]["actor"] == "app:import"));
+    assert!(operations.iter().any(|operation| operation["id"] == child));
+    assert_eq!(not_saved(&a.sql).await.len() as i64, queued);
+    let remaining: i64 = sqlx::query_scalar("SELECT count(*) FROM ps_crud")
+        .fetch_one(&a.sql)
+        .await
+        .expect("remaining queue");
+    assert_eq!(
+        remaining, 0,
+        "a recorded refusal does not stall future work"
+    );
+    a.close().await;
+}
+
+/// The RPC is an invoker, including zero-row RLS refusals. Mixing one allowed
+/// write with one forbidden write must not let the allowed half commit.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the PowerSync test containers; see deploy/test-stack/run.py"]
+async fn transaction_upload_obeys_rls_and_rejects_non_sync_tables_and_columns() {
+    use serde_json::json;
+    let containers = Containers::from_env().expect("test stack environment");
+    let (own, other) = (id(), id());
+    for (user, venue) in [(USER, &own), (OTHER, &other)] {
+        rest(
+            &containers,
+            user,
+            reqwest::Method::POST,
+            "/venues",
+            Some(&json!({
+                "id": venue, "uid": user, "name": "Before"
+            })),
+        )
+        .await;
+    }
+    for bad in [
+        json!({"table": "venues", "id": other, "op": "PATCH", "data": {"name": "Intrusion"}}),
+        json!({"table": "venues", "id": other, "op": "PUT", "data": {"uid": OTHER, "name": "Intrusion"}}),
+        json!({"table": "profiles", "id": USER, "op": "PATCH", "data": {"name": "Intrusion"}}),
+        json!({"table": "venues", "id": own, "op": "PATCH", "data": {"missing_column": 1}}),
+        json!({"table": "venues", "id": own, "op": "PATCH", "data": {"id": other}}),
+        json!({"table": "venues; delete from venues", "id": own, "op": "DELETE"}),
+    ] {
+        let (status, body) = try_rest(
+            &containers,
+            USER,
+            reqwest::Method::POST,
+            "/rpc/upload_transaction",
+            Some(&json!({"operations": [
+                {"table": "venues", "id": own, "op": "PATCH", "data": {"name": "After"}}, bad
+            ]})),
+        )
+        .await;
+        assert!(
+            status.is_client_error(),
+            "invalid transaction accepted: {status} {body}"
+        );
+        let rows = get(
+            &containers,
+            USER,
+            &format!("/venues?id=eq.{own}&select=name"),
+        )
+        .await;
+        assert_eq!(
+            rows[0]["name"], "Before",
+            "a refused transaction committed its first operation"
+        );
+    }
+    let rows = get(
+        &containers,
+        OTHER,
+        &format!("/venues?id=eq.{other}&select=name"),
+    )
+    .await;
+    assert_eq!(rows[0]["name"], "Before", "the RPC bypassed RLS");
+}
+
+/// Replaying an acknowledged request must leave the same rows. Within each
+/// request, mixed operations stay ordered and attribution belongs to each row.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the PowerSync test containers; see deploy/test-stack/run.py"]
+async fn transaction_upload_preserves_order_attribution_and_replay_results() {
+    use serde_json::json;
+    let containers = Containers::from_env().expect("test stack environment");
+    let (venue, track, genres) = (id(), id(), id());
+    let payload = json!({"operations": [
+        {"table": "venues", "id": venue, "op": "PUT", "data": {"uid": USER, "name": "First"},
+         "metadata": {"actor": "app:import", "thread": "test-thread", "message": "test-message", "group": "test-group"}},
+        {"table": "venues", "id": venue, "op": "PATCH", "data": {"name": "Second"}},
+        {"table": "venues", "id": venue, "op": "DELETE"},
+        {"table": "venues", "id": venue, "op": "PUT", "data": {"uid": USER, "name": "Final"}},
+        {"table": "tracks", "id": track, "op": "PUT", "data": {"uid": USER, "track_hash": track, "title": "Song"}},
+        {"table": "track_genres", "id": genres, "op": "PUT",
+         "data": {"uid": USER, "track_id": track, "genres_json": "[]", "labels_json": "[]"}},
+        {"table": "track_genres", "id": genres, "op": "DELETE"},
+        {"table": "track_genres", "id": genres, "op": "DELETE"}
+    ]});
+    for _ in 0..2 {
+        rest(
+            &containers,
+            USER,
+            reqwest::Method::POST,
+            "/rpc/upload_transaction",
+            Some(&payload),
+        )
+        .await;
+        let rows = get(
+            &containers,
+            USER,
+            &format!("/venues?id=eq.{venue}&select=name,deleted_at"),
+        )
+        .await;
+        assert_eq!(rows.as_array().expect("venues").len(), 1);
+        assert_eq!(
+            rows[0]["name"], "Final",
+            "preserve the order of mixed operations"
+        );
+        assert!(
+            rows[0]["deleted_at"].is_null(),
+            "an upsert restores a source row"
+        );
+        let rows = get(&containers, USER, &format!("/track_genres?id=eq.{genres}")).await;
+        assert!(
+            rows.as_array().expect("genres").is_empty(),
+            "derived rows are deleted for real"
+        );
+    }
+    let server = admin(&containers).await;
+    use sqlx::Row;
+    let history = sqlx::query(
+        "SELECT actor, thread_id, message_id, change_group_id, actor_type FROM public.history
+         WHERE table_name = 'venues' AND row_id = $1 ORDER BY seq",
+    )
+    .bind(&venue)
+    .fetch_all(&server)
+    .await
+    .expect("attributed history");
+    assert_eq!(history[0].get::<String, _>("actor"), "app:import");
+    assert_eq!(history[0].get::<String, _>("thread_id"), "test-thread");
+    assert_eq!(history[0].get::<String, _>("message_id"), "test-message");
+    assert_eq!(history[0].get::<String, _>("change_group_id"), "test-group");
+    assert_eq!(history[0].get::<String, _>("actor_type"), "app");
+    assert_eq!(history[1].get::<String, _>("actor"), format!("user:{USER}"));
+    assert_eq!(
+        history[1].get::<Option<String>, _>("thread_id"),
+        None,
+        "the next operation does not inherit the thread"
+    );
+    assert_eq!(
+        history[1].get::<Option<String>, _>("message_id"),
+        None,
+        "the next operation does not inherit the message"
+    );
+    assert_ne!(
+        history[1]
+            .get::<Option<String>, _>("change_group_id")
+            .as_deref(),
+        Some("test-group")
+    );
+    assert_eq!(history[1].get::<String, _>("actor_type"), "person");
+}
+
 /// Whether the server's row is flagged, and by whom. Panics if the server
 /// does not have the row: a source row is never removed.
 async fn flag(admin: &sqlx::PgPool, table: &str, id: &str) -> (bool, Option<String>) {
