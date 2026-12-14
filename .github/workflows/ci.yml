@@ -1,10 +1,15 @@
 name: CI
 
+# A change that touches only the website builds on Cloudflare, not here. A
+# push to dev that CI skips publishes no nightly either, since the release
+# waits on this workflow.
 on:
   pull_request:
     branches: [main, dev]
+    paths-ignore: ["www/**"]
   push:
     branches: [main, dev]
+    paths-ignore: ["www/**"]
   workflow_dispatch:
 
 # A newer push to a pull request supersedes the run still going on it. Branch
