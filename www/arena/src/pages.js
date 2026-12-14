@@ -112,6 +112,8 @@ ${index ? `<link rel="canonical" href="${SITE}${path}">` : `<meta name="robots" 
 <meta property="og:title" content="${esc(title)}">
 <meta property="og:description" content="${esc(description)}">
 <meta property="og:image" content="${SITE}/og.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
 <meta name="twitter:card" content="summary_large_image">
 <link rel="icon" type="image/png" href="/arena/icon.png">
 <link rel="apple-touch-icon" href="/arena/icon.png">
@@ -456,12 +458,12 @@ function suiteBar(board) {
   const voting = suites.find(s => s.voting);
   const defaultId = (voting && voting.votes >= (board.minSuiteVotes || 15)) ? voting.id : cur;
   const links = suites.map(s => {
-    const label = `${suiteLabel(s.id)} · ${num(s.votes)} ${s.votes === 1 ? "vote" : "votes"}`;
+    const label = suiteLabel(s.id);
     const active = s.id === cur;
     return `<a class="suite-tab" data-suite="${esc(s.id)}"${s.id === defaultId ? ' data-default="1"' : ""}${active ? ' aria-current="true"' : ""} href="/arena?suite=${encodeURIComponent(s.id)}">${esc(label)}</a>`;
   }).join(`<span class="suite-sep" aria-hidden="true">/</span>`);
   const fallbackNote = (voting && cur !== voting.id && voting.votes < (board.minSuiteVotes || 15))
-    ? `<p class="suite-note" data-for-suite="${esc(cur)}">Voting is now live on ${esc(suiteLabel(voting.id))} (${num(voting.votes)} of ${num(board.minSuiteVotes || 15)} verified votes needed to publish). Showing ${esc(suiteLabel(cur))} standings until ${esc(suiteLabel(voting.id))} is ready.</p>`
+    ? `<p class="suite-note" data-for-suite="${esc(cur)}">Voting is now live on ${esc(suiteLabel(voting.id))}. Showing ${esc(suiteLabel(cur))} standings until ${esc(suiteLabel(voting.id))} is ready.</p>`
     : "";
   return `<div class="suite-bar"><nav class="suite-nav" aria-label="Arena generation">${links}</nav>${fallbackNote}</div>`;
 }
@@ -481,11 +483,9 @@ export function home(env, board, notFound = false) {
   const f = facts(board);
   const voting = (board.suites || []).find(s => s.voting);
   const onFallback = voting && board.suite && board.suite !== voting.id;
-  const line = f.votes
-    ? (onFallback
-      ? `${num(f.votes)} verified votes (${esc(suiteLabel(board.suite))}) · voting now on ${esc(suiteLabel(voting.id))}`
-      : `${num(f.votes)} verified votes${f.day ? ` · updated ${esc(f.day)}` : ""}`)
-    : "No votes have been counted yet.";
+  const line = onFallback
+    ? `Showing ${esc(suiteLabel(board.suite))} · voting now on ${esc(suiteLabel(voting.id))}`
+    : (f.day ? `Updated ${esc(f.day)}` : "");
   const body = `<main class="hero" id="top">
     <div class="sky" aria-hidden="true"></div>
     ${bar("")}
@@ -498,7 +498,7 @@ export function home(env, board, notFound = false) {
         <a class="go" href="/arena/vote">Start voting</a>
         <a class="quiet" href="/arena/methodology">Methodology</a>
       </div>
-      <p class="fineprint">${line}</p>
+      ${line ? `<p class="fineprint">${line}</p>` : ""}
     </div>
     ${stageWindow(board)}
   </main>

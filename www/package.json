@@ -11,6 +11,7 @@
     "arena:deploy": "wrangler deploy --config arena/wrangler.jsonc"
   },
   "dependencies": {
+    "@resvg/resvg-wasm": "^2.6.2",
     "next": "16.4.5",
     "react": "19.2.4",
     "react-dom": "19.2.4"

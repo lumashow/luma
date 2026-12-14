@@ -1,11 +1,11 @@
 // Luma Arena Worker: open public voting (no invite gate), silent anti-troll telemetry,
 // sentinel/check/repeat injection, R2 byte-range clip serving, and effort-tracked leaderboard.
 import votePage from "./vote.html";
-import ogImage from "./og.png";
 import icon from "./icon.png";
 import dusk from "./dusk.png";
 import { home, methodology, publicBoard, CSS, CSS_VERSION } from "./pages.js";
 import { recomputeAll } from "./recompute.js";
+import { ogPng } from "./og.js";
 
 const BASE = "/arena";
 const CLIP = /^\/arena\/clip\/([0-9a-f]{20})\.mp4$/;
@@ -41,10 +41,11 @@ export default {
           ? new Response(dusk, { headers: { "Content-Type": "image/png", "Cache-Control": "public, max-age=604800", "X-Content-Type-Options": "nosniff" } })
           : text(405, "");
       }
-      if (path === BASE + "/og.png" || path === BASE + "/icon.png") {
-        return reading
-          ? new Response(path.endsWith("og.png") ? ogImage : icon, { headers: { "Content-Type": "image/png", "Cache-Control": "public, max-age=86400" } })
-          : text(405, "");
+      if (path === BASE + "/icon.png") {
+        return reading ? new Response(icon, { headers: { "Content-Type": "image/png", "Cache-Control": "public, max-age=86400" } }) : text(405, "");
+      }
+      if (path === BASE + "/og.png") {
+        return reading ? new Response(await preview(env), { headers: { "Content-Type": "image/png", "Cache-Control": "public, max-age=600" } }) : text(405, "");
       }
       if ((path === BASE + "/api/standings" || path === BASE + "/standings.json") && reading) return json(200, publicBoard(await board(env, url.searchParams.get("suite"))), "public, max-age=15, stale-while-revalidate=60");
       const clip = CLIP.exec(path);
@@ -157,6 +158,15 @@ async function createSession(request, env) {
     "INSERT INTO voters_v2 (token, kind, name, ip_hash, asn, country, ua_hash, created, last_seen) VALUES (?, 'public', '', ?, ?, ?, ?, ?, ?)"
   ).bind(token, tel.ipHash, tel.asn, tel.country, tel.uaHash, now, now).run();
   return json(200, { token });
+}
+
+// The preview image is redrawn only when the published standings change.
+let drawn = null;
+async function preview(env) {
+  const pub = publicBoard(await board(env));
+  const key = JSON.stringify([pub.suite, pub.updated, pub.models.map(m => [m.model, m.rating, m.low, m.high])]);
+  if (drawn?.key !== key) drawn = { key, png: await ogPng(pub) };
+  return drawn.png;
 }
 
 // --- Public board cache ----------------------------------------------------------------------------------------------
