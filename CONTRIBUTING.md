@@ -29,13 +29,13 @@ security problem privately: see [SECURITY.md](SECURITY.md).
 
 ## Opening a pull request
 
-1. Fork the repository and branch from `dev`.
+1. Fork the repository and branch from `main`.
 2. Run `scripts/setup` once, then make your change. [AGENTS.md](AGENTS.md)
    has the conventions: where files go, what gets a test, how commits are
    written.
 3. Run `cargo check --manifest-path app/Cargo.toml --workspace --all-targets`
    and the tests you changed.
-4. Open the pull request against `dev` with the template filled in.
+4. Open the pull request against `main` with the template filled in.
 
 ## Commits and titles
 

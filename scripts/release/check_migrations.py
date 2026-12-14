@@ -23,8 +23,8 @@ marker its release is not past yet. The release is backend/Cargo.toml's
 version, the one the release workflow ships; a nightly counts as that
 version's release.
 
-Nightlies build from `dev` and migrate the production database stable
-installs use, and `dev`'s version can run ahead of the latest stable: bumped
+Nightlies build from `main` and migrate the production database stable
+installs use, and `main`'s version can run ahead of the latest stable: bumped
 right after a tag, while the release is still a draft. The version alone
 would then let a nightly drop what the published stable still uses; the
 published bound is what stops it. See deploy/README.md.

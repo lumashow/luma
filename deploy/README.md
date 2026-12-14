@@ -3,7 +3,7 @@
 ## Releases deploy the server
 
 The release workflow's `migrate` job (`.github/workflows/release.yml`) runs
-before anything is built, on every nightly from `dev` and every `v*` tag:
+before anything is built, on every nightly from `main` and every `v*` tag:
 
 1. `supabase db push --include-all` against project `smuuycypmsutwrkpctws`
    applies each file in `../supabase/migrations/` that
@@ -51,10 +51,10 @@ ones. A destructive file without the marker, or with a version the release
 is not past, stops both. The marker is also the go-ahead: nothing that
 deletes data runs until someone has written one.
 
-Nightlies build from `dev` and migrate the same production database, and a
-nightly counts as its crate version's release. While `dev`'s version equals
+Nightlies build from `main` and migrate the same production database, and a
+nightly counts as its crate version's release. While `main`'s version equals
 the latest stable's, that is safe: a nightly may run only what that stable's
-own release could. But `dev` is bumped right after a tag, while the release
+own release could. But `main` is bumped right after a tag, while the release
 is still a draft, and its version alone would then let a nightly drop what
 the published stable still uses. So the release also passes the latest
 *published* stable version (`--published`): a contract runs only once the

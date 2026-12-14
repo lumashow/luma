@@ -5,10 +5,10 @@ name: Release
 # which makes it `download.luma.show/stable/latest.json`: the URL every stable
 # install polls.
 #
-# Every green CI run on a push to `dev` builds that commit into the rolling
+# Every green CI run on a push to `main` builds that commit into the rolling
 # `nightly` prerelease, which installs following the nightly channel poll; so
-# does a manual run, from the commit it is run on. A push to `main` builds
-# nothing: stable releases come from the `v*` tags cut from it.
+# does a manual run, from the commit it is run on. Stable releases come from
+# the `v*` tags cut on `main`.
 #
 # To cut a stable release, set the version in `backend/Cargo.toml`, push a
 # matching `v*` tag, try the draft's files, then publish the draft.
@@ -30,7 +30,7 @@ on:
   workflow_run:
     workflows: [CI]
     types: [completed]
-    branches: [dev]
+    branches: [main]
   workflow_dispatch:
 
 # Every run but a tag's publishes the one `nightly` prerelease, so a newer one
@@ -49,9 +49,9 @@ env:
   # The commit to build: the one CI passed, not the default branch's tip (a
   # `workflow_run` runs in the default branch's context).
   SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
-  # Whether this run may change production: a nightly from `dev` (CI's run,
+  # Whether this run may change production: a nightly from `main` (CI's run,
   # or a manual one there) or a tag. Any other branch's manual run checks.
-  APPLY: ${{ github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/dev' }}
+  APPLY: ${{ github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main' }}
   # Where installs find builds: the R2 bucket `luma-releases`, served at our
   # own domain so an install's update URL outlives where the files are kept.
   # GitHub releases are the record; no install reads them.
@@ -61,7 +61,7 @@ env:
 jobs:
   prepare:
     # A CI run's branch filter matches a pull request *from* a branch named
-    # `dev`, a fork's too; only CI's run on a push to `dev` builds a nightly.
+    # `main`, a fork's too; only CI's run on a push to `main` builds a nightly.
     if: >-
       github.event_name != 'workflow_run' ||
       (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push')
@@ -99,7 +99,7 @@ jobs:
   # The server side of the release, before any of it is built: the pending
   # Supabase migrations, then the PowerSync sync rules if they changed. A
   # failure here ships nothing, so no install meets a server older than the
-  # one it was built for. A nightly from dev or a tag changes production; a
+  # one it was built for. A nightly from main or a tag changes production; a
   # manual run from another branch only checks that production already
   # matches. Stable installs share that production with nightly ones, which
   # the contract rule makes safe. See deploy/README.md.
@@ -147,7 +147,7 @@ jobs:
         run: |
           # The latest *published* stable: a draft is not promoted to
           # stable/latest.json until it is published. A contract waits for the
-          # release it names to be out, as dev's version may already be past
+          # release it names to be out, as main's version may already be past
           # a stable still in draft. Unreadable fails: an empty bound checks
           # nothing.
           published=$(curl -fsSL --retry 3 "$DOWNLOADS/stable/latest.json" | jq -er .version)
@@ -159,7 +159,7 @@ jobs:
           if [[ ! -s pending.txt ]]; then
             echo "Production has every migration."
           elif [[ $APPLY != true ]]; then
-            echo "::error::Production lacks the migrations above. Only a nightly from dev or a tag applies them."
+            echo "::error::Production lacks the migrations above. Only a nightly from main or a tag applies them."
             exit 1
           else
             supabase db push --include-all --yes --db-url "$SUPABASE_DB_URL"
@@ -181,7 +181,7 @@ jobs:
           fi
           diff -u deployed-sync-config.yaml deploy/powersync/sync-config.yaml || true
           if [[ $APPLY != true ]]; then
-            echo "::error::The deployed sync rules differ. Only a nightly from dev or a tag deploys them."
+            echo "::error::The deployed sync rules differ. Only a nightly from main or a tag deploys them."
             exit 1
           fi
           powersync deploy sync-config --directory=deploy/powersync
@@ -427,7 +427,7 @@ jobs:
         if: env.CHANNEL == 'nightly'
         run: |
           {
-            echo "Built from $SHA on dev. Installs following the nightly channel update to each newer nightly."
+            echo "Built from $SHA on main. Installs following the nightly channel update to each newer nightly."
             if [[ -s dist/changelog.md ]]; then
               echo
               cat dist/changelog.md
