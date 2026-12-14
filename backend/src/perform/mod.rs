@@ -767,12 +767,12 @@ impl Shared {
             };
             let started = Instant::now();
             let rebuilt = async {
-                let mut access =
+                let access =
                     VenueAccess::<Read>::read(&shared.pool, VenueResource::Venue(&venue_id))
                         .await
                         .map_err(|error| error.to_string())?;
                 build
-                    .rebuild(&mut access, &shared.resources_root, &shared.storage)
+                    .rebuild(access, &shared.resources_root, &shared.storage)
                     .await
             }
             .await;
@@ -806,7 +806,7 @@ impl Shared {
             .unwrap_or_default();
         live::compile(
             id,
-            &mut access,
+            access,
             &shared.resources_root,
             &shared.storage,
             shared.controls.venue(venue_id),

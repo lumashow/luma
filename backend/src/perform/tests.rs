@@ -922,13 +922,13 @@ async fn a_speed_fader_changes_a_chases_rate_on_the_bar() {
         ..wash("chase")
     };
     let controls = services.controls.venue(&venue);
-    let mut access = VenueAccess::<Read>::read(&services.db.0, VenueResource::Venue(&venue))
+    let access = VenueAccess::<Read>::read(&services.db.0, VenueResource::Venue(&venue))
         .await
         .unwrap();
     let (wants, _wanted) = tokio::sync::mpsc::unbounded_channel();
     let (_, compiled) = super::live::compile(
         0,
-        &mut access,
+        access,
         &services.resources_root,
         &services.storage,
         controls.clone(),

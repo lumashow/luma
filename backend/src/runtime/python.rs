@@ -655,13 +655,6 @@ fn resolve_torch_install() -> TorchInstall {
 }
 
 fn query_nvidia_gpu_info() -> Option<((u32, u32), u32)> {
-    let header = command("nvidia-smi").output().ok()?;
-    if !header.status.success() {
-        return None;
-    }
-    let header_text = String::from_utf8_lossy(&header.stdout);
-    let driver_cuda = parse_nvidia_smi_cuda_version(&header_text)?;
-
     let query = command("nvidia-smi")
         .args(["--query-gpu=compute_cap", "--format=csv,noheader"])
         .output()
@@ -669,19 +662,79 @@ fn query_nvidia_gpu_info() -> Option<((u32, u32), u32)> {
     if !query.status.success() {
         return None;
     }
-    let cc_text = String::from_utf8_lossy(&query.stdout);
-    let sm = parse_compute_capability(cc_text.trim())?;
-
+    // One line per GPU: the oldest decides, so the wheels run on every one.
+    let sm = String::from_utf8_lossy(&query.stdout)
+        .lines()
+        .filter_map(|line| parse_compute_capability(line.trim()))
+        .min()?;
+    let driver_cuda = driver_cuda_version().or_else(nvidia_smi_cuda_version)?;
     Some((driver_cuda, sm))
 }
 
-fn parse_nvidia_smi_cuda_version(text: &str) -> Option<(u32, u32)> {
-    let rest = text.split("CUDA Version:").nth(1)?;
-    let version_str = rest.trim().split_whitespace().next()?;
-    let mut parts = version_str.split('.');
-    let major = parts.next()?.parse::<u32>().ok()?;
-    let minor = parts.next()?.parse::<u32>().ok()?;
-    Some((major, minor))
+/// The newest CUDA the installed driver supports, from the driver itself:
+/// `cuDriverGetVersion`, which needs no `cuInit` and is what a CUDA wheel is
+/// checked against. `None` when there is no driver library to ask.
+#[cfg(target_os = "linux")]
+fn driver_cuda_version() -> Option<(u32, u32)> {
+    // SAFETY: `cuDriverGetVersion` has had this signature since CUDA 2.2; it
+    // writes one int through the pointer and touches nothing else. The
+    // library is closed only after the call returns.
+    unsafe {
+        let library = libc::dlopen(c"libcuda.so.1".as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL);
+        if library.is_null() {
+            return None;
+        }
+        let symbol = libc::dlsym(library, c"cuDriverGetVersion".as_ptr());
+        let version = if symbol.is_null() {
+            None
+        } else {
+            let get: unsafe extern "C" fn(*mut libc::c_int) -> libc::c_int =
+                std::mem::transmute(symbol);
+            let mut version: libc::c_int = 0;
+            (get(&mut version) == 0)
+                .then(|| cuda_version_from_int(version))
+                .flatten()
+        };
+        libc::dlclose(library);
+        version
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn driver_cuda_version() -> Option<(u32, u32)> {
+    None
+}
+
+/// `cuDriverGetVersion`'s encoding: 1000 × major + 10 × minor.
+fn cuda_version_from_int(version: i32) -> Option<(u32, u32)> {
+    let version = u32::try_from(version).ok().filter(|v| *v > 0)?;
+    Some((version / 1000, version % 1000 / 10))
+}
+
+/// The driver's CUDA version from `nvidia-smi -q -x`, for where the driver
+/// library cannot be loaded. Its human-readable header is no interface: the
+/// 620 drivers print "CUDA UMD Version" where earlier ones printed "CUDA
+/// Version", which once sent every such machine to CPU-only wheels.
+fn nvidia_smi_cuda_version() -> Option<(u32, u32)> {
+    let output = command("nvidia-smi").args(["-q", "-x"]).output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    parse_nvidia_smi_xml_cuda_version(&String::from_utf8_lossy(&output.stdout))
+}
+
+/// `cuda_umd_version` where the driver has it, else the older (and, from
+/// the 620 drivers, deprecated) `cuda_version`.
+fn parse_nvidia_smi_xml_cuda_version(xml: &str) -> Option<(u32, u32)> {
+    ["cuda_umd_version", "cuda_version"].iter().find_map(|tag| {
+        let open = format!("<{tag}>");
+        let start = xml.find(&open)? + open.len();
+        let text = &xml[start..start + xml[start..].find('<')?];
+        let mut parts = text.trim().split('.');
+        let major = parts.next()?.parse().ok()?;
+        let minor = parts.next()?.parse().ok()?;
+        Some((major, minor))
+    })
 }
 
 fn parse_compute_capability(text: &str) -> Option<u32> {
@@ -899,6 +952,29 @@ fn version_in_supported_range(version: (u32, u32)) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn driver_version_ints_decode() {
+        assert_eq!(cuda_version_from_int(13050), Some((13, 5)));
+        assert_eq!(cuda_version_from_int(12080), Some((12, 8)));
+        assert_eq!(cuda_version_from_int(11080), Some((11, 8)));
+        assert_eq!(cuda_version_from_int(0), None);
+        assert_eq!(cuda_version_from_int(-1), None);
+    }
+
+    #[test]
+    fn nvidia_smi_xml_versions_parse() {
+        // Driver 620: both tags, the old one deprecated.
+        let new = "<driver_version>620.73.04</driver_version>\n\t<cuda_version>13.5</cuda_version>\n\t<!-- cuda_version is deprecated -->\n\t<cuda_umd_version>13.5</cuda_umd_version>";
+        assert_eq!(parse_nvidia_smi_xml_cuda_version(new), Some((13, 5)));
+        // Older drivers: only `cuda_version`.
+        let old = "<driver_version>570.86.10</driver_version>\n\t<cuda_version>12.8</cuda_version>";
+        assert_eq!(parse_nvidia_smi_xml_cuda_version(old), Some((12, 8)));
+        // A later driver that drops `cuda_version`.
+        let later = "<cuda_umd_version>14.0</cuda_umd_version>";
+        assert_eq!(parse_nvidia_smi_xml_cuda_version(later), Some((14, 0)));
+        assert_eq!(parse_nvidia_smi_xml_cuda_version("<nvidia_smi_log/>"), None);
+    }
 
     /// A vendored package in the resource dir `root`: some code, and a
     /// checkpoint big enough that copying it takes a while.

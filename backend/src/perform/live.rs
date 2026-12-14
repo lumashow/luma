@@ -130,7 +130,8 @@ impl Layers {
         layers.sort_by_key(|(annotation, _)| annotation.z_index);
         let (annotations, switches) = layers.into_iter().unzip();
         Ok(Self {
-            scene: Scene::new(annotations).with_rig(rig)?,
+            // A live set samples nothing ahead: see `LookAhead::Never`.
+            scene: Scene::new(annotations).aim(rig, crate::eval::aim::LookAhead::Never)?,
             switches,
         })
     }
@@ -362,11 +363,13 @@ impl Build {
         Ok(changed)
     }
 
-    async fn layers(
+    /// The compiled layers and the rig they aim, read under `access`: what
+    /// [`build_layers`] builds the set's layers from once it is closed.
+    async fn layer_inputs(
         &self,
         access: &mut impl AuthorizedVenue,
         resources_root: &std::path::Path,
-    ) -> Result<Layers, String> {
+    ) -> Result<(Vec<(CompiledAnnotation, Switch)>, Rig), String> {
         let layers: Vec<(CompiledAnnotation, Switch)> = self
             .patterns
             .iter()
@@ -377,23 +380,41 @@ impl Build {
             })
             .collect();
         let rig = aimed(access, resources_root, &layers).await?;
-        Layers::new(layers, rig)
+        Ok((layers, rig))
     }
 
     /// Compile again what the bank moved, and answer the set anew; `None`
     /// when nothing moved.
+    ///
+    /// `access` is closed before the layers are built: see [`build_layers`].
     pub(crate) async fn rebuild(
         &mut self,
-        access: &mut impl AuthorizedVenue,
+        mut access: impl AuthorizedVenue,
         resources_root: &std::path::Path,
         storage: &StorageRoot,
     ) -> Result<Option<Arc<Layers>>, String> {
-        if !self.refresh(access, resources_root, storage).await? {
+        if !self.refresh(&mut access, resources_root, storage).await? {
             return Ok(None);
         }
-        self.layers = Arc::new(self.layers(access, resources_root).await?);
+        let (layers, rig) = self.layer_inputs(&mut access, resources_root).await?;
+        drop(access);
+        self.layers = Arc::new(build_layers(layers, rig).await?);
         Ok(Some(self.layers.clone()))
     }
+}
+
+/// Build the set's layers on a blocking thread, with no database connection
+/// held: aiming moving heads is CPU work that can take a while, and a set
+/// compiles again on every change, every master deck change and every move
+/// of the bank. Done inline under the read it once held a runtime worker and
+/// a pooled connection for minutes per compile, until the pool ran dry.
+async fn build_layers(
+    layers: Vec<(CompiledAnnotation, Switch)>,
+    rig: Rig,
+) -> Result<Layers, String> {
+    tokio::task::spawn_blocking(move || Layers::new(layers, rig))
+        .await
+        .map_err(|error| format!("building the Perform layers stopped: {error}"))?
 }
 
 async fn aimed(
@@ -462,7 +483,7 @@ async fn group_lights(
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn compile(
     id: u64,
-    access: &mut impl AuthorizedVenue,
+    mut access: impl AuthorizedVenue,
     resources_root: &std::path::Path,
     storage: &StorageRoot,
     controls: Arc<VenueControls>,
@@ -497,7 +518,7 @@ pub(crate) async fn compile(
         .map(|grid| f64::from(grid.beats_per_bar))
         .filter(|beats| *beats > 0.)
         .unwrap_or(controls::TAPPED_BEATS_PER_BAR);
-    let lights = group_lights(access, resources_root, layout).await;
+    let lights = group_lights(&mut access, resources_root, layout).await;
     controls.install(patterns, layout, lights);
     let mut build = Build {
         id,
@@ -511,8 +532,10 @@ pub(crate) async fn compile(
         layers: Arc::default(),
     };
     let changed = controls.changed();
-    build.refresh(access, resources_root, storage).await?;
-    build.layers = Arc::new(build.layers(access, resources_root).await?);
+    build.refresh(&mut access, resources_root, storage).await?;
+    let (layers, rig) = build.layer_inputs(&mut access, resources_root).await?;
+    drop(access);
+    build.layers = Arc::new(build_layers(layers, rig).await?);
     let set = LiveSet {
         id,
         levels: vec![0.; build.layers.switches.len()],

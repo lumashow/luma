@@ -240,6 +240,11 @@ pub enum LookAhead {
     ///
     /// [`Scene::look_ahead`]: crate::eval::Scene::look_ahead
     Deferred,
+    /// Never: nothing is sampled, so a head dark anywhere holds the aim its
+    /// clips give it. For a live Perform set, whose light ahead of now is
+    /// whatever gets played and so is not known; its clips run for hours, and
+    /// sampling them all ahead took minutes of every core on each compile.
+    Never,
 }
 
 #[derive(Debug)]
