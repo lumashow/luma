@@ -27,6 +27,11 @@ fn main() {
         Ok(library) => library,
         Err(error) => {
             eprintln!("[luma] could not open the library: {error}");
+            rfd::MessageDialog::new()
+                .set_level(rfd::MessageLevel::Error)
+                .set_title("Luma could not open the library")
+                .set_description(error)
+                .show();
             std::process::exit(1);
         }
     };

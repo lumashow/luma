@@ -156,6 +156,7 @@ pub struct Updater {
 impl Updater {
     pub fn new(version: &str) -> Arc<Self> {
         let build = Current {
+            build_number: option_env!("LUMA_BUILD_NUMBER").and_then(|n| n.parse().ok()),
             channel: Channel::CURRENT,
             version: version.to_string(),
             commit: COMMIT.map(str::to_string),
@@ -334,6 +335,7 @@ impl Updater {
         });
         let restart = target.install.replace(archive.path())?;
         *lock(&self.installed) = Current {
+            build_number: manifest.build_number,
             channel,
             version: version.clone(),
             commit: manifest.commit.clone(),
@@ -415,6 +417,7 @@ pub(crate) mod tests {
             std::fs::read(install::tests::archive(dir.path(), "luma.app", "new")).unwrap();
         let (key, signature) = signature_of(&archive);
         let manifest = serde_json::json!({
+            "build_number": 2,
             "version": "1.0.0",
             "commit": "c1",
             "changes": [
@@ -436,6 +439,7 @@ pub(crate) mod tests {
         );
         let updater = Updater::with(
             Current {
+                build_number: Some(1),
                 channel: Channel::Stable,
                 version: "0.9.0".into(),
                 commit: None,

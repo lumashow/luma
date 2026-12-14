@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Write the updater manifest, latest.json, for one release.
 
-    manifest.py --version 0.6.0 --commit <sha> --base-url <release download url> \
+    manifest.py --build-number 42 --version 0.6.0 --commit <sha> --base-url <release download url> \
         --changes changelog.txt --previous previous.json \
         aarch64-apple-darwin=dist/Luma-aarch64.app.tar.gz \
         x86_64-unknown-linux-gnu=dist/luma-linux-x86_64.tar.gz > latest.json
@@ -58,6 +58,7 @@ def read_previous(path):
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--build-number", required=True, type=int)
     parser.add_argument("--version", required=True)
     parser.add_argument("--commit", required=True)
     parser.add_argument("--base-url", required=True, help="where the archives are downloaded from")
@@ -88,6 +89,7 @@ def main() -> int:
     entry = {"version": args.version, "commit": args.commit, "lines": lines}
 
     manifest = {
+        "build_number": args.build_number,
         "version": args.version,
         "notes": "\n".join(f"- {line}" for line in lines),
         "changes": merge_changes(entry, read_previous(args.previous)),
