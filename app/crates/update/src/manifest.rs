@@ -1,5 +1,4 @@
-//! A nightly has no version worth comparing, so it is the commit that says
-//! whether it moved. Platforms are keyed by target triple, which the retired
+//! Platforms are keyed by target triple, which the retired
 //! Tauri build (0.5.19 and older), polling the same URL for `darwin-aarch64`,
 //! never finds: the native app cannot open its library.
 //!
@@ -14,6 +13,7 @@ use crate::Channel;
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct Manifest {
+    pub build_number: Option<u64>,
     pub version: String,
     #[serde(default)]
     pub changes: Vec<Change>,
@@ -46,6 +46,7 @@ pub struct Asset {
 
 #[derive(Debug, Clone)]
 pub struct Current {
+    pub build_number: Option<u64>,
     pub channel: Channel,
     pub version: String,
     pub commit: Option<String>,
@@ -60,28 +61,31 @@ impl Manifest {
         self.platforms.get(platform)
     }
 
-    /// Stable compares versions, so a manifest that lags (a CDN serving the previous
-    /// file) never downgrades anyone. Any commit other than the build's is the newer
-    /// one, because the rolling release only ever moves forward.
-    ///
-    /// A channel is compiled into its builds, so no build of one channel is the build
-    /// of another.
+    /// Both channels follow main's first-parent history. A rerun or stale
+    /// manifest cannot move an install backwards, even within one nightly date.
     pub fn offers(&self, channel: Channel, current: &Current) -> Result<bool, String> {
-        match (channel, current.channel) {
-            (Channel::Dev, _) | (_, Channel::Dev) => Ok(false),
-            (published, running) if published != running => Ok(true),
-            (Channel::Nightly, _) => Ok(match (&self.commit, &current.commit) {
-                (Some(published), Some(running)) => published != running,
-                // A nightly manifest without a commit is malformed; a nightly
-                // build without one cannot tell, and must not loop on updates.
-                _ => false,
-            }),
-            (Channel::Stable, _) => {
-                let published = parse_version(&self.version)?;
-                let running = parse_version(&current.version)?;
-                Ok(published > running)
-            }
+        if channel == Channel::Dev || current.channel == Channel::Dev {
+            return Ok(false);
         }
+        let published = parse_version(&self.version)?;
+        let running = parse_version(&current.version)?;
+        let base = |v: &semver::Version| (v.major, v.minor, v.patch);
+        if base(&published) < base(&running) {
+            return Ok(false);
+        }
+        if channel == Channel::Stable && current.channel == Channel::Stable && published <= running
+        {
+            return Ok(false);
+        }
+        let (Some(next), Some(installed)) = (self.build_number, current.build_number) else {
+            // Old manifests and locally built binaries have no reliable order.
+            return Ok(false);
+        };
+        Ok(next > installed
+            || (next == installed
+                && channel != current.channel
+                && self.commit.is_some()
+                && self.commit == current.commit))
     }
 }
 
@@ -168,6 +172,7 @@ mod tests {
     use super::*;
 
     const MANIFEST: &str = r#"{
+        "build_number": 20,
         "version": "0.6.0",
         "notes": "Native app.",
         "pub_date": "2026-10-23T12:00:00Z",
@@ -180,6 +185,7 @@ mod tests {
 
     fn current(channel: Channel, version: &str, commit: Option<&str>) -> Current {
         Current {
+            build_number: Some(19),
             channel,
             version: version.into(),
             commit: commit.map(Into::into),
@@ -221,34 +227,34 @@ mod tests {
     fn stable_tolerates_a_tag_spelling() {
         let mut manifest = Manifest::parse(MANIFEST).unwrap();
         manifest.version = "v0.6.0".into();
-        assert!(manifest
-            .offers(Channel::Stable, &current(Channel::Stable, "0.5.19", None))
-            .unwrap());
+        assert!(
+            manifest
+                .offers(Channel::Stable, &current(Channel::Stable, "0.5.19", None))
+                .unwrap()
+        );
     }
 
     #[test]
     fn stable_refuses_a_version_it_cannot_read() {
         let mut manifest = Manifest::parse(MANIFEST).unwrap();
         manifest.version = "latest".into();
-        assert!(manifest
-            .offers(Channel::Stable, &current(Channel::Stable, "0.5.19", None))
-            .is_err());
+        assert!(
+            manifest
+                .offers(Channel::Stable, &current(Channel::Stable, "0.5.19", None))
+                .is_err()
+        );
     }
 
     #[test]
-    fn nightly_moves_when_the_commit_does() {
-        let manifest = Manifest::parse(MANIFEST).unwrap();
-        let newer = |commit| {
-            manifest
-                .offers(
-                    Channel::Nightly,
-                    &current(Channel::Nightly, "0.9.0", commit),
-                )
-                .unwrap()
-        };
-        assert!(newer(Some("aaaa")));
-        assert!(!newer(Some("bbbb")));
-        assert!(!newer(None));
+    fn nightly_uses_source_order_even_on_the_same_day() {
+        let mut manifest = Manifest::parse(MANIFEST).unwrap();
+        manifest.version = "0.6.0-nightly.20261214+bbbb".into();
+        let running = current(Channel::Nightly, "0.6.0", Some("aaaa"));
+        assert!(manifest.offers(Channel::Nightly, &running).unwrap());
+        for number in [None, Some(18), Some(19)] {
+            manifest.build_number = number;
+            assert!(!manifest.offers(Channel::Nightly, &running).unwrap());
+        }
     }
 
     /// What every release before `changes` published: `notes` a URL.
@@ -265,9 +271,11 @@ mod tests {
         )
         .unwrap();
         assert!(manifest.changes.is_empty());
-        assert!(manifest
-            .changes_since(Channel::Stable, &current(Channel::Stable, "0.6.0", None))
-            .is_empty());
+        assert!(
+            manifest
+                .changes_since(Channel::Stable, &current(Channel::Stable, "0.6.0", None))
+                .is_empty()
+        );
     }
 
     fn with_changes() -> Manifest {
@@ -363,35 +371,56 @@ mod tests {
 
     #[test]
     fn dev_gains_no_changes() {
-        assert!(with_changes()
-            .changes_since(Channel::Dev, &current(Channel::Dev, "0.0.1", None))
-            .is_empty());
+        assert!(
+            with_changes()
+                .changes_since(Channel::Dev, &current(Channel::Dev, "0.0.1", None))
+                .is_empty()
+        );
     }
 
     #[test]
-    fn stable_build_switched_to_nightly_takes_any_nightly() {
-        let mut manifest = Manifest::parse(MANIFEST).unwrap();
-        manifest.version = "0.5.0-nightly.20261101+bbbb".into();
-        let running = current(Channel::Stable, "0.6.0", Some("bbbb"));
-        assert!(manifest.offers(Channel::Nightly, &running).unwrap());
-        let running = current(Channel::Stable, "0.6.0", None);
-        assert!(manifest.offers(Channel::Nightly, &running).unwrap());
-    }
-
-    #[test]
-    fn nightly_build_switched_to_stable_goes_back_to_the_latest_stable() {
-        let manifest = Manifest::parse(MANIFEST).unwrap();
-        let running = current(Channel::Nightly, "0.7.0", Some("bbbb"));
-        assert!(manifest.offers(Channel::Stable, &running).unwrap());
+    fn switching_channels_waits_for_the_target_to_catch_up() {
+        for (from, to) in [
+            (Channel::Nightly, Channel::Stable),
+            (Channel::Stable, Channel::Nightly),
+        ] {
+            let mut manifest = Manifest::parse(MANIFEST).unwrap();
+            let mut running = current(from, "0.6.0", Some("aaaa"));
+            for number in [None, Some(18), Some(19)] {
+                manifest.build_number = number;
+                assert!(!manifest.offers(to, &running).unwrap());
+            }
+            manifest.commit = running.commit.clone();
+            assert!(
+                manifest.offers(to, &running).unwrap(),
+                "same source on another channel"
+            );
+            manifest.commit = Some("bbbb".into());
+            manifest.build_number = Some(20);
+            assert!(manifest.offers(to, &running).unwrap());
+            running.version = "0.7.0".into();
+            assert!(
+                !manifest.offers(to, &running).unwrap(),
+                "lower release version"
+            );
+            running.version = "0.5.0".into();
+            running.build_number = None;
+            assert!(
+                !manifest.offers(to, &running).unwrap(),
+                "unknown installed order"
+            );
+        }
     }
 
     #[test]
     fn a_dev_build_is_offered_no_channel() {
         let manifest = Manifest::parse(MANIFEST).unwrap();
         for channel in [Channel::Stable, Channel::Nightly] {
-            assert!(!manifest
-                .offers(channel, &current(Channel::Dev, "0.0.1", Some("aaaa")))
-                .unwrap());
+            assert!(
+                !manifest
+                    .offers(channel, &current(Channel::Dev, "0.0.1", Some("aaaa")))
+                    .unwrap()
+            );
         }
     }
 

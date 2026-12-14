@@ -8,7 +8,7 @@ use std::path::Path;
 /// The format of the synced tables' local copy.
 ///
 /// Bump it when a client can no longer read rows an older one downloaded. A
-/// library whose `user_version` differs clears its synced tables at startup
+/// library whose `user_version` is older clears its synced tables at startup
 /// and PowerSync downloads them again — so no code ever converts a local row.
 /// Edits still waiting to upload were written in the old format and cannot be
 /// sent, so they are listed as not saved first: see
@@ -19,6 +19,15 @@ pub const PROJECTION_VERSION: i64 = 6;
 /// reference to the same pool, never a second pool.
 #[derive(Clone)]
 pub struct Db(pub SqlitePool);
+
+const NEWER_LIBRARY: &str = "A newer version of Luma opened this library. Update Luma to the same or a newer build to open it safely.";
+
+fn check_projection(version: i64) -> Result<(), String> {
+    if version > PROJECTION_VERSION {
+        return Err(NEWER_LIBRARY.to_owned());
+    }
+    Ok(())
+}
 
 /// Create the directory and run every migration.
 ///
@@ -52,12 +61,20 @@ async fn migrate_app_db_at(app_dir: &Path) -> Result<(std::path::PathBuf, Sqlite
             )
         })?;
 
+    let version: i64 = sqlx::query_scalar("PRAGMA user_version")
+        .fetch_one(&migrate_pool)
+        .await
+        .map_err(|error| format!("Failed to read the projection version: {error}"))?;
+    check_projection(version)?;
     let migrator = sqlx::migrate!("./migrations");
     adopt_baseline(&migrate_pool, &migrator, &db_path).await?;
     migrator
         .run(&migrate_pool)
         .await
-        .map_err(|error| format!("Failed to run app migrations: {error}"))?;
+        .map_err(|error| match error {
+            sqlx::migrate::MigrateError::VersionMissing(_) => NEWER_LIBRARY.to_owned(),
+            _ => format!("Failed to run app migrations: {error}"),
+        })?;
     Ok((db_path, migrate_pool))
 }
 
@@ -440,6 +457,7 @@ pub(crate) async fn reset_stale_projection(pool: &SqlitePool) -> Result<(), Stri
         .fetch_one(&mut *transaction)
         .await
         .map_err(|error| format!("Failed to read the projection version: {error}"))?;
+    check_projection(version)?;
     if version == PROJECTION_VERSION {
         return Ok(());
     }
@@ -468,6 +486,86 @@ pub(crate) async fn reset_stale_projection(pool: &SqlitePool) -> Result<(), Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_newer_library_keeps_its_rows_and_pending_uploads() {
+        let directory = tempfile::tempdir().unwrap();
+        let (_db, connections) = open_app_db_at(directory.path()).await.unwrap();
+        crate::database::local::auth::arm_write_admission(connections.sql(), Some("user-1"))
+            .await
+            .unwrap();
+        let library = connections
+            .start(
+                crate::sync::schema::schema(),
+                luma_sync::powersync::HttpClient::new(),
+            )
+            .await
+            .unwrap();
+        let pool = &library.sql;
+        sqlx::query("INSERT INTO venues (id, uid, name) VALUES ('v', 'user-1', 'Unsent')")
+            .execute(pool)
+            .await
+            .unwrap();
+        let future = PROJECTION_VERSION + 1;
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "PRAGMA user_version = {future}"
+        )))
+        .execute(pool)
+        .await
+        .unwrap();
+        assert!(reset_stale_projection(pool)
+            .await
+            .unwrap_err()
+            .contains("Update Luma"));
+        assert!(open_app_db_at(directory.path())
+            .await
+            .err()
+            .unwrap()
+            .contains("Update Luma"));
+        assert!(init_app_db_at(directory.path())
+            .await
+            .err()
+            .unwrap()
+            .contains("Update Luma"));
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("PRAGMA user_version")
+                .fetch_one(pool)
+                .await
+                .unwrap(),
+            future
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, String>("SELECT name FROM venues WHERE id = 'v'")
+                .fetch_one(pool)
+                .await
+                .unwrap(),
+            "Unsent"
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM ps_crud")
+                .fetch_one(pool)
+                .await
+                .unwrap(),
+            1
+        );
+        library.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_newer_migration_requires_an_update_even_at_the_same_projection() {
+        let directory = tempfile::tempdir().unwrap();
+        let db = init_app_db_at(directory.path()).await.unwrap();
+        sqlx::query(
+            "INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time)
+                     VALUES (99999999999999, 'future', 1, X'00', 0)",
+        )
+        .execute(&db.0)
+        .await
+        .unwrap();
+        db.0.close().await;
+        let error = init_app_db_at(directory.path()).await.err().unwrap();
+        assert!(error.contains("Update Luma"), "{error}");
+    }
 
     /// A build at a new projection cannot send what an older one queued, and
     /// must not keep the old copy waiting for it: at the version change every

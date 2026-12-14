@@ -7,7 +7,7 @@ name: Release
 #
 # Every green CI run on a push to `main` builds that commit into the rolling
 # `nightly` prerelease, which installs following the nightly channel poll; so
-# does a manual run, from the commit it is run on. Stable releases come from
+# does a manual run on main. Other branches only build. Stable releases come from
 # the `v*` tags cut on `main`.
 #
 # To cut a stable release, set the version in `backend/Cargo.toml`, push a
@@ -67,6 +67,7 @@ jobs:
       (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push')
     runs-on: ubuntu-latest
     outputs:
+      build_number: ${{ steps.meta.outputs.build_number }}
       channel: ${{ steps.meta.outputs.channel }}
       version: ${{ steps.meta.outputs.version }}
       tag: ${{ steps.meta.outputs.tag }}
@@ -74,9 +75,17 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ env.SHA }}
+          fetch-depth: 0
       - id: meta
         name: Resolve channel and version
         run: |
+          # Order by source, not workflow start time. A late tag or a rerun
+          # of an old commit must not outrank a newer nightly.
+          if [[ "$APPLY" == true ]] && ! git rev-list --first-parent origin/main | grep -Fx "$SHA" >/dev/null; then
+            echo "::error::Published builds must come from main's first-parent history"
+            exit 1
+          fi
+          echo "build_number=$(git rev-list --first-parent --count HEAD)" >> "$GITHUB_OUTPUT"
           crate_version=$(sed -n 's/^version = "\(.*\)"/\1/p' backend/Cargo.toml | head -1)
           if [[ "$GITHUB_REF_TYPE" == tag ]]; then
             if [[ "$GITHUB_REF_NAME" != "v$crate_version" ]]; then
@@ -193,6 +202,7 @@ jobs:
     runs-on: macos-latest
     timeout-minutes: 120
     env:
+      LUMA_BUILD_NUMBER: ${{ needs.prepare.outputs.build_number }}
       LUMA_RELEASE_CHANNEL: ${{ needs.prepare.outputs.channel }}
       LUMA_COMMIT_SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
     steps:
@@ -242,6 +252,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 120
     env:
+      LUMA_BUILD_NUMBER: ${{ needs.prepare.outputs.build_number }}
       LUMA_RELEASE_CHANNEL: ${{ needs.prepare.outputs.channel }}
       LUMA_COMMIT_SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
     steps:
@@ -263,6 +274,7 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 120
     env:
+      LUMA_BUILD_NUMBER: ${{ needs.prepare.outputs.build_number }}
       LUMA_RELEASE_CHANNEL: ${{ needs.prepare.outputs.channel }}
       LUMA_COMMIT_SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
     steps:
@@ -319,6 +331,8 @@ jobs:
   # The only job that sees the update-signing key, and the only one that can
   # write to the repository.
   publish:
+    # A branch build has no position in main's ordered release history.
+    if: github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main'
     needs: [prepare, bundle-mac, bundle-linux, bundle-windows]
     runs-on: ubuntu-latest
     permissions:
@@ -401,6 +415,7 @@ jobs:
             old_keys=(darwin-aarch64=dist/Luma-aarch64.app.tar.gz linux-x86_64=dist/luma-linux-x86_64.tar.gz)
           fi
           python3 scripts/release/manifest.py \
+            --build-number "${{ needs.prepare.outputs.build_number }}" \
             --version "$VERSION" \
             --commit "$SHA" \
             --base-url "$DOWNLOADS/$DIR" \

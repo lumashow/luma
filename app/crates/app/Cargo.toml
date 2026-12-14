@@ -21,6 +21,7 @@ required-features = ["perf"]
 
 [dependencies]
 rune.workspace = true
+rfd = { version = "0.17", default-features = false }
 luma-ui.workspace = true
 luma-core.workspace = true
 luma-settings.workspace = true
