@@ -1,0 +1,44 @@
+//! `luma-perf`: play a real score in the real window and say where each frame
+//! went.
+//!
+//! ```sh
+//! LUMA_CONFIG_DIR=/path/to/a/library/copy \
+//!     luma-perf --venue mainstage --track Nexum --from 60 --seconds 20
+//! ```
+//!
+//! It opens the window `Luma` opens, walks to the venue and the track's
+//! newest score by pressing what a person presses, moves the playhead to
+//! `--from`, plays, and records every frame for `--seconds`. The report is
+//! the frame rate the window drew, what the UI thread spent on each frame,
+//! and what the GPU spent on the stage.
+//!
+//! `--attach 'perf record -g -p {pid} -o perf.data'` runs a profiler over
+//! exactly the recorded seconds: the command starts when recording does, with
+//! `{pid}` replaced by this process's id, and is interrupted when it stops.
+//!
+//! `LUMA_CONFIG_DIR` must be a copy of a library (`scripts/perf/copy_library.py`):
+//! opening one runs migrations and stores session state. It never syncs.
+//!
+//! Build it into a target directory of its own, so the app's is left alone:
+//! `CARGO_TARGET_DIR=$PWD/app/target-perf cargo build --release -p luma-app
+//! --features perf --bin luma-perf`.
+
+#[cfg(unix)]
+mod drive;
+#[cfg(unix)]
+mod frames;
+#[cfg(unix)]
+mod gpu;
+#[cfg(unix)]
+mod unix;
+
+#[cfg(unix)]
+fn main() {
+    unix::main();
+}
+
+#[cfg(not(unix))]
+fn main() {
+    eprintln!("luma-perf requires Unix inspect sockets and is not supported on this platform.");
+    std::process::exit(2);
+}

@@ -1,0 +1,404 @@
+{
+  "schema": "luma.renderer-frame/1",
+  "viewport": {
+    "width": 800,
+    "height": 500
+  },
+  "deviceScaleFactor": 1.0,
+  "outputSize": [
+    800,
+    500
+  ],
+  "subframes": 16,
+  "timeSeconds": 1.37,
+  "scene": {
+    "id": "overlapping-beams",
+    "times": [
+      1.37
+    ],
+    "camera": {
+      "position": [
+        0.0,
+        3.4,
+        13.0
+      ],
+      "target": [
+        0.0,
+        1.6,
+        0.0
+      ]
+    },
+    "editing": false,
+    "aimArrows": false,
+    "render": {
+      "environment": {
+        "background": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "ambientColor": [
+          1.0,
+          1.0,
+          1.0
+        ],
+        "ambientIntensity": 0.0
+      },
+      "haze": {
+        "enabled": true,
+        "steps": 8,
+        "resolution": 1.0,
+        "density": 0.8,
+        "appearance": {
+          "cloudiness": 0.35,
+          "cloudSize": 4.0,
+          "turbulence": 0.3,
+          "windSpeed": 0.15,
+          "windDirection": 30.0
+        }
+      },
+      "sun": null,
+      "showGrid": false,
+      "showFloor": true,
+      "showCables": false,
+      "showGizmos": false,
+      "house": null,
+      "sky": null,
+      "debugView": "pbr",
+      "look": {
+        "tone": "agx",
+        "exposure": {
+          "metering": "manual",
+          "compensation": 0.0,
+          "ev100": 6.321928
+        },
+        "glare": null
+      },
+      "fixtureSurfaceLighting": false,
+      "fixtureShadows": false,
+      "geometryShadows": false,
+      "clusterDebug": false,
+      "fov": 50.0
+    },
+    "selectedFixtureIds": [],
+    "fixtures": [
+      {
+        "id": "mover-0",
+        "fixturePath": "golden/moving-head",
+        "modeName": "Default",
+        "pos": [
+          -3.5,
+          0.0,
+          4.0
+        ],
+        "rot": [
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      {
+        "id": "mover-1",
+        "fixturePath": "golden/moving-head",
+        "modeName": "Default",
+        "pos": [
+          -2.5,
+          0.0,
+          4.0
+        ],
+        "rot": [
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      {
+        "id": "mover-2",
+        "fixturePath": "golden/moving-head",
+        "modeName": "Default",
+        "pos": [
+          -1.5,
+          0.0,
+          4.0
+        ],
+        "rot": [
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      {
+        "id": "mover-3",
+        "fixturePath": "golden/moving-head",
+        "modeName": "Default",
+        "pos": [
+          -0.5,
+          0.0,
+          4.0
+        ],
+        "rot": [
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      {
+        "id": "mover-4",
+        "fixturePath": "golden/moving-head",
+        "modeName": "Default",
+        "pos": [
+          0.5,
+          0.0,
+          4.0
+        ],
+        "rot": [
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      {
+        "id": "mover-5",
+        "fixturePath": "golden/moving-head",
+        "modeName": "Default",
+        "pos": [
+          1.5,
+          0.0,
+          4.0
+        ],
+        "rot": [
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      {
+        "id": "mover-6",
+        "fixturePath": "golden/moving-head",
+        "modeName": "Default",
+        "pos": [
+          2.5,
+          0.0,
+          4.0
+        ],
+        "rot": [
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      {
+        "id": "mover-7",
+        "fixturePath": "golden/moving-head",
+        "modeName": "Default",
+        "pos": [
+          3.5,
+          0.0,
+          4.0
+        ],
+        "rot": [
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      {
+        "id": "hazer",
+        "fixturePath": "golden/hazer",
+        "modeName": "Default",
+        "pos": [
+          0.0,
+          8.0,
+          0.4
+        ],
+        "rot": [
+          0.0,
+          0.0,
+          0.0
+        ]
+      }
+    ],
+    "pieces": [],
+    "state": {
+      "hazer:0": {
+        "dimmer": 1.0,
+        "color": [
+          1.0,
+          1.0,
+          1.0
+        ],
+        "strobe": 0.0,
+        "position": [
+          0.0,
+          0.0
+        ],
+        "gobo": 0,
+        "gobo_rotation": 0.0
+      },
+      "mover-0:0": {
+        "dimmer": 1.0,
+        "color": [
+          1.0,
+          0.05,
+          0.05
+        ],
+        "strobe": 0.0,
+        "position": [
+          -42.0,
+          28.0
+        ],
+        "gobo": 0,
+        "gobo_rotation": 0.0
+      },
+      "mover-1:0": {
+        "dimmer": 1.0,
+        "color": [
+          0.05,
+          1.0,
+          0.05
+        ],
+        "strobe": 0.0,
+        "position": [
+          -30.0,
+          44.0
+        ],
+        "gobo": 0,
+        "gobo_rotation": 0.0
+      },
+      "mover-2:0": {
+        "dimmer": 1.0,
+        "color": [
+          0.1,
+          0.2,
+          1.0
+        ],
+        "strobe": 0.0,
+        "position": [
+          -18.0,
+          28.0
+        ],
+        "gobo": 0,
+        "gobo_rotation": 0.0
+      },
+      "mover-3:0": {
+        "dimmer": 1.0,
+        "color": [
+          1.0,
+          0.1,
+          0.8
+        ],
+        "strobe": 0.0,
+        "position": [
+          -6.0,
+          44.0
+        ],
+        "gobo": 0,
+        "gobo_rotation": 0.0
+      },
+      "mover-4:0": {
+        "dimmer": 1.0,
+        "color": [
+          1.0,
+          0.05,
+          0.05
+        ],
+        "strobe": 0.0,
+        "position": [
+          6.0,
+          28.0
+        ],
+        "gobo": 0,
+        "gobo_rotation": 0.0
+      },
+      "mover-5:0": {
+        "dimmer": 1.0,
+        "color": [
+          0.05,
+          1.0,
+          0.05
+        ],
+        "strobe": 0.0,
+        "position": [
+          18.0,
+          44.0
+        ],
+        "gobo": 0,
+        "gobo_rotation": 0.0
+      },
+      "mover-6:0": {
+        "dimmer": 1.0,
+        "color": [
+          0.1,
+          0.2,
+          1.0
+        ],
+        "strobe": 0.0,
+        "position": [
+          30.0,
+          28.0
+        ],
+        "gobo": 0,
+        "gobo_rotation": 0.0
+      },
+      "mover-7:0": {
+        "dimmer": 1.0,
+        "color": [
+          1.0,
+          0.1,
+          0.8
+        ],
+        "strobe": 0.0,
+        "position": [
+          42.0,
+          44.0
+        ],
+        "gobo": 0,
+        "gobo_rotation": 0.0
+      }
+    }
+  },
+  "definitions": {
+    "golden/hazer": {
+      "kind": "Smoke",
+      "modes": [
+        {
+          "name": "Default",
+          "heads": []
+        }
+      ],
+      "physical": {
+        "dimensions": {
+          "width": 246.0,
+          "height": 350.0,
+          "depth": 419.0
+        },
+        "layout": null,
+        "lens": {
+          "degrees_min": 0.0,
+          "degrees_max": 0.0
+        }
+      }
+    },
+    "golden/moving-head": {
+      "kind": "Moving Head",
+      "modes": [
+        {
+          "name": "Default",
+          "heads": []
+        }
+      ],
+      "physical": {
+        "dimensions": {
+          "width": 302.0,
+          "height": 302.0,
+          "depth": 361.0
+        },
+        "layout": null,
+        "lens": {
+          "degrees_min": 11.0,
+          "degrees_max": 58.0
+        }
+      }
+    }
+  }
+}

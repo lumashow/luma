@@ -1,0 +1,37 @@
+use crate::compositor;
+use crate::dispatch::AppServices;
+use crate::error::CommandError;
+
+/// Compile **one score** into a scene and install it as the render engine's
+/// active scene.
+///
+/// Addressed by score, like [`leave_track`]: a `(track, venue)` pair carries
+/// as many scores as there are people who annotated it, and the rig shows the
+/// one that is open, not a blend of all of them.
+///
+/// `graph_score` is the editor's working copy when it has one; omitted means
+/// "use the score's own rows".
+pub async fn composite_track(
+    services: &AppServices,
+    score_id: String,
+    graph_score: Option<luma_patterns::Score>,
+) -> Result<(), CommandError> {
+    compositor::install_score_scene(
+        &services.db.0,
+        &services.storage,
+        &services.resources_root,
+        &services.controls,
+        &services.render_engine,
+        &score_id,
+        graph_score,
+    )
+    .await?;
+    Ok(())
+}
+
+/// Close a score: abort any in-flight composite of it and drop its scene from
+/// the render engine. Does nothing when another score is the one showing.
+pub async fn leave_track(services: &AppServices, score_id: String) -> Result<(), CommandError> {
+    compositor::leave_track(&services.render_engine, &score_id);
+    Ok(())
+}

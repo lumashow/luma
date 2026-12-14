@@ -1,0 +1,11 @@
+[package]
+name = "luma-ui"
+version = "0.0.0"
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+luma-ui-base = { workspace = true }
+luma-ui-text = { workspace = true }
+luma-ui-float = { workspace = true }
+luma-ui-arg = { workspace = true }

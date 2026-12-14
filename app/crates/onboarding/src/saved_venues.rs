@@ -1,0 +1,215 @@
+//! A venue not yet restored waits in [`SavedVenues::unopened`] and is written
+//! back unchanged, so visiting one venue does not forget another's.
+
+use std::collections::BTreeMap;
+use std::future::Future;
+
+use luma_core::session::Stored;
+use luma_core::workspace::{Mode, Target};
+use luma_core::{Event, LibraryError, Luma};
+use rune::Tx;
+use serde::{Deserialize, Serialize};
+
+use crate::{me, me_mut};
+
+const KEY: &str = "venue-modes";
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+pub(crate) struct Snapshot {
+    venues: BTreeMap<String, SavedVenue>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+struct SavedVenue {
+    mode: Mode,
+    /// Arrange's scores in their tabs' order, among the rest.
+    bodies: Vec<SavedBody>,
+    /// The tab Arrange showed; none for the song list.
+    #[serde(default)]
+    front: Option<Target>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+struct SavedBody {
+    target: Target,
+    thread: Option<String>,
+}
+
+pub(crate) struct SavedVenues {
+    stored: Stored<Snapshot>,
+    unopened: BTreeMap<String, SavedVenue>,
+}
+
+impl Default for SavedVenues {
+    fn default() -> Self {
+        Self {
+            stored: Stored::new(KEY).per_account(),
+            unopened: BTreeMap::new(),
+        }
+    }
+}
+
+impl SavedVenues {
+    pub(crate) fn read(stored: Option<&str>) -> Self {
+        let stored = Stored::<Snapshot>::read(KEY, stored).per_account();
+        Self {
+            unopened: stored.value().venues.clone(),
+            stored,
+        }
+    }
+
+    #[cfg(test)]
+    fn restoring(&self, venue_id: &str) -> bool {
+        self.unopened.contains_key(venue_id)
+    }
+}
+
+// Half-restored venues are skipped: what was saved stays the truth until
+// their score is back.
+fn snapshot(s: &Luma) -> Snapshot {
+    let unopened = &me(s).saved.unopened;
+    let thread = s.agent.thread;
+    let mut venues = unopened.clone();
+    for (venue, modes) in s.venues.sets(&s.workspace) {
+        if unopened.contains_key(venue) {
+            continue;
+        }
+        let bodies = modes
+            .iter()
+            .map(|slot| SavedBody {
+                target: slot.target.clone(),
+                thread: thread.and_then(|thread| thread(s, &slot.target)),
+            })
+            .collect();
+        venues.insert(
+            venue.to_string(),
+            SavedVenue {
+                mode: modes.mode(),
+                bodies,
+                front: modes.of_mode(Mode::Arrange).map(|slot| slot.target.clone()),
+            },
+        );
+    }
+    Snapshot { venues }
+}
+
+pub(crate) fn save(s: &mut Luma) {
+    let snapshot = snapshot(s);
+    s.store_session(|s| &mut me_mut(s).saved.stored, snapshot);
+}
+
+pub(crate) fn read(
+    s: &Luma,
+) -> impl Future<Output = Result<Option<String>, LibraryError>> + Send + use<> {
+    s.library.get_session_item(&s.account_key(KEY))
+}
+
+pub(crate) fn restore_modes(s: &mut Luma, venue_id: &str, tx: &mut Tx) {
+    let Some(saved) = me(s).saved.unopened.get(venue_id).cloned() else {
+        return;
+    };
+    for body in &saved.bodies {
+        if !matches!(body.target, Target::Score { .. }) {
+            s.emit(
+                Event::Open {
+                    target: body.target.clone(),
+                    thread: body.thread.clone(),
+                },
+                tx,
+            );
+        }
+    }
+    s.workspace.set_mode(saved.mode);
+}
+
+pub(crate) fn catalogue_loaded(
+    s: &mut Luma,
+    venue_id: &str,
+    tracks: &[String],
+    restore_score: bool,
+    tx: &mut Tx,
+) {
+    let Some(saved) = me_mut(s).saved.unopened.remove(venue_id) else {
+        return;
+    };
+    if !restore_score {
+        return;
+    }
+    // Each tab opens in its place, then the front one comes forward again.
+    // Opening a score shows Arrange; the mode on screen wins.
+    let mode = s.workspace.mode();
+    let here =
+        |target: &Target| matches!(target, Target::Score { track, .. } if tracks.contains(track));
+    for body in saved.bodies.into_iter().filter(|body| here(&body.target)) {
+        s.emit(
+            Event::Open {
+                target: body.target,
+                thread: body.thread,
+            },
+            tx,
+        );
+    }
+    match saved.front.filter(here) {
+        Some(front) => s.emit(
+            Event::Open {
+                target: front,
+                thread: None,
+            },
+            tx,
+        ),
+        None => s.workspace.show_songs(),
+    }
+    s.workspace.set_mode(mode);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_snapshot_round_trips_through_its_stored_form() {
+        let mut venues = BTreeMap::new();
+        venues.insert(
+            "club".to_string(),
+            SavedVenue {
+                mode: Mode::Live,
+                bodies: vec![
+                    SavedBody {
+                        target: Target::Score {
+                            venue: "club".into(),
+                            track: "song".into(),
+                            score: "main".into(),
+                        },
+                        thread: Some("thread".into()),
+                    },
+                    SavedBody {
+                        target: Target::Perform {
+                            venue: "club".into(),
+                        },
+                        thread: None,
+                    },
+                ],
+                front: Some(Target::Score {
+                    venue: "club".into(),
+                    track: "song".into(),
+                    score: "main".into(),
+                }),
+            },
+        );
+        let snapshot = Snapshot { venues };
+        let json = serde_json::to_string(&snapshot).unwrap();
+        let read = SavedVenues::read(Some(&json));
+        assert_eq!(read.stored.value(), &snapshot);
+        assert_eq!(read.unopened, snapshot.venues);
+        assert!(read.restoring("club"));
+        assert!(!read.restoring("hall"));
+    }
+
+    #[test]
+    fn a_snapshot_saved_before_tabs_still_reads() {
+        let json = r#"{"venues":{"club":{"mode":"arrange","bodies":[]}}}"#;
+        let read = SavedVenues::read(Some(json));
+        assert_eq!(read.unopened["club"].front, None);
+        assert!(read.restoring("club"));
+    }
+}

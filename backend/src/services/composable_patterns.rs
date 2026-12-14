@@ -1,0 +1,191 @@
+use crate::database::local::venue_access::{AuthorizedVenue, Read, VenueAccess, VenueResource};
+use crate::models::composable_patterns::{ComposablePreview, ComposablePreviewRequest};
+use crate::models::selection::Selection;
+use crate::models::universe::{PrimitiveState, UniverseState};
+use luma_patterns::{standard_library, Cell, Frame, PreparedGraph};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+};
+
+pub(crate) async fn preview(
+    pool: &sqlx::SqlitePool,
+    resources_root: &Path,
+    storage: &crate::storage::StorageRoot,
+    request: ComposablePreviewRequest,
+) -> Result<ComposablePreview, String> {
+    if request.times.is_empty()
+        || request.times.len() > 256
+        || request.times.iter().any(|t| !t.is_finite())
+        || !request.clip_start.is_finite()
+        || !request.clip_end.is_finite()
+        || request.clip_end <= request.clip_start
+    {
+        return Err("preview requires 1–256 finite sample times and a finite clip start".into());
+    }
+    if request.targets.is_empty() {
+        return Err("choose at least one target group".into());
+    }
+    let mut access =
+        VenueAccess::<Read>::read(pool, VenueResource::Venue(&request.venue_id)).await?;
+    let principal = access.principal().to_owned();
+    let beat_grid = crate::database::local::tracks::get_track_beats_for_connection(
+        access.connection(),
+        crate::database::local::tracks::Grid::in_scope(
+            &request.track_id,
+            request.score_id.as_deref(),
+        ),
+    )
+    .await?
+    .ok_or_else(|| {
+        "track has no available beat grid; analyze the track before previewing a musical pattern"
+            .to_string()
+    })?;
+    let clock = beat_grid.timeline().map_err(|error| error.to_string())?;
+    let projectors = crate::eval::context::ProjectorMode::for_graph(&request.graph);
+    let cells = resolve_cells(&mut access, resources_root, &request.targets, projectors).await?;
+    if cells.is_empty() {
+        return Err("the targets contain no placed, controllable cells".into());
+    }
+    if cells.len().saturating_mul(request.times.len()) > 1_000_000 {
+        return Err("preview exceeds one million cell samples; request fewer times".into());
+    }
+    let library = standard_library();
+    let start = clock
+        .beat_at(request.clip_start)
+        .map_err(|e| e.to_string())?;
+    let prepared = PreparedGraph::new(
+        &library,
+        &request.graph,
+        Frame {
+            features: None,
+            beat: start,
+            clip_start: start,
+            clip_duration: clock.beat_at(request.clip_end).map_err(|e| e.to_string())? - start,
+            seed: request.seed,
+            cells: &cells,
+        },
+    )
+    .map_err(|e| e.to_string())?;
+    let prepared = if prepared.feature_requests().is_empty() {
+        prepared
+    } else {
+        let features = crate::eval::track_features::prepare(
+            &mut access,
+            storage,
+            &request.track_id,
+            &beat_grid,
+            prepared.feature_requests(),
+        )
+        .await?;
+        prepared
+            .with_features(features)
+            .map_err(|e| e.to_string())?
+    };
+    // Geometry and track data now belong to one authorized snapshot. Frame
+    // evaluation holds no SQLite transaction and cannot change live playback.
+    drop(access);
+    let beats = request
+        .times
+        .iter()
+        .map(|time| clock.beat_at(*time))
+        .collect::<luma_patterns::Result<Vec<_>>>()
+        .map_err(|e| e.to_string())?;
+    let output = prepared.evaluate_batch(&beats).map_err(|e| e.to_string())?;
+    let light = output
+        .get(luma_patterns::clip_graph::OUTPUT)
+        .and_then(|v| v.lighting())
+        .ok_or("pattern did not produce fixture output")?;
+    let writes = light.writes();
+    let frames = (0..beats.len())
+        .map(|time| light.sample(time).map(universe).map_err(|e| e.to_string()))
+        .collect::<Result<Vec<_>, String>>()?;
+    // A sign-out during preparation must not publish data under a new identity.
+    let final_access =
+        VenueAccess::<Read>::read(pool, VenueResource::Venue(&request.venue_id)).await?;
+    if final_access.principal() != principal {
+        return Err("authenticated identity changed during pattern preview".into());
+    }
+    Ok(ComposablePreview {
+        cells,
+        beats,
+        frames,
+        writes: ["color", "dimmer", "position", "strobe", "speed", "aim"]
+            .into_iter()
+            .zip(writes)
+            .map(|(name, written)| (name.to_string(), written))
+            .collect(),
+    })
+}
+/// `elements` is a laser clip's elements per projector: it draws
+/// only on projectors, with that many heads each.
+pub async fn resolve_cells(
+    access: &mut impl AuthorizedVenue,
+    resources_root: &Path,
+    targets: &[Selection],
+    projectors: crate::eval::context::ProjectorMode,
+) -> Result<Vec<Cell>, String> {
+    let mut cells = Vec::new();
+    let mut seen = BTreeSet::new();
+    for target in targets {
+        let primitives = crate::eval::context::resolve_selection_primitives_with_access(
+            access,
+            resources_root,
+            target,
+            projectors,
+        )
+        .await?;
+        for primitive in primitives {
+            let id = primitive.id;
+            if !seen.insert(id.clone()) {
+                return Err(format!(
+                    "target groups overlap at cell {id}; choose disjoint mapping groups"
+                ));
+            }
+            cells.push(Cell {
+                id,
+                group: target.key(),
+                world: primitive.position.map(f64::from),
+                uvz: luma_patterns::Cell::stage_coordinates(primitive.position.map(f64::from)),
+                home: luma_patterns::Cell::stage_coordinates(primitive.home.map(f64::from)),
+            });
+        }
+    }
+    Ok(cells)
+}
+
+fn universe(lighting: BTreeMap<String, luma_patterns::FixtureOutput>) -> UniverseState {
+    UniverseState {
+        primitives: lighting
+            .into_iter()
+            .map(|(id, value)| {
+                (
+                    id,
+                    PrimitiveState {
+                        dimmer: value.dimmer.unwrap_or(0.0).clamp(0.0, 1.0) as f32,
+                        color: value.color.unwrap_or([1.0; 3]).map(|v| v as f32),
+                        position: value.position.unwrap_or([0.0; 2]).map(|v| v as f32),
+                        strobe: value.strobe.unwrap_or(0.0) as f32,
+                        speed: value.speed.unwrap_or(1.0) as f32,
+                        aim: value.aim.map(crate::models::universe::HeadAim::from_aim),
+                    },
+                )
+            })
+            .collect(),
+        lasers: Vec::new(),
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn color_and_dimmer_do_not_apply_coverage_twice() {
+        let state = universe(BTreeMap::from([(
+            "cell".into(),
+            luma_patterns::FixtureOutput::from_rgb([0.1, 0.2, 0.4]),
+        )]));
+        let head = &state.primitives["cell"];
+        assert_eq!(head.dimmer, 0.4);
+        assert_eq!(head.color, [0.25, 0.5, 1.0]);
+    }
+}

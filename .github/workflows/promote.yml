@@ -1,0 +1,37 @@
+name: Promote
+
+# Publishing a stable draft on GitHub is what releases it: this makes it
+# download.luma.show/stable/, which every stable install polls. The release
+# workflow uploaded its files to stable/<tag>/ when it built the draft.
+#
+# The nightly needs none of this; the release workflow makes each one the
+# channel's as it publishes it.
+on:
+  release:
+    types: [published]
+
+permissions: {}
+
+jobs:
+  promote:
+    if: ${{ !github.event.release.prerelease }}
+    runs-on: ubuntu-latest
+    env:
+      TAG: ${{ github.event.release.tag_name }}
+      R2_ENDPOINT: https://fdcb9cfa645f67879b0ba616e3130e66.r2.cloudflarestorage.com
+      AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+      AWS_DEFAULT_REGION: auto
+      AWS_REQUEST_CHECKSUM_CALCULATION: WHEN_REQUIRED
+      AWS_RESPONSE_CHECKSUM_VALIDATION: WHEN_REQUIRED
+    steps:
+      - name: Make the release the stable channel's
+        run: |
+          s3() { aws s3 --endpoint-url "$R2_ENDPOINT" --no-progress "$@"; }
+          # The manifest last, so no install reads it before its files move.
+          for file in Luma-aarch64.dmg luma-linux-x86_64.tar.gz luma-windows-x86_64.zip latest.json; do
+            s3 cp "s3://luma-releases/stable/$TAG/$file" "s3://luma-releases/stable/$file" \
+              --cache-control no-cache --metadata-directive REPLACE
+          done
+          s3 cp "s3://luma-releases/stable/$TAG/install.sh" "s3://luma-releases/install.sh" \
+            --cache-control no-cache --metadata-directive REPLACE

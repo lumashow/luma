@@ -1,0 +1,15 @@
+[package]
+name = "luma-library"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+rune.workspace = true
+luma-core.workspace = true
+luma-ui.workspace = true
+luma_lib.workspace = true
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+log = "0.4"
+tokio = { version = "1", features = ["sync", "rt"] }
+chrono = "0.4"

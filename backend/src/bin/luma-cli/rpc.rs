@@ -1,0 +1,115 @@
+//! The app and local programs share `luma_lib::dispatch`. This binary makes that
+//! command surface available without a window: one JSON request per line on
+//! stdin, one JSON response per line on stdout. Calling inspection, editing or
+//! rendering commands does not start a model turn.
+//!
+//! ```text
+//! ->  {"id": 1, "cmd": "list_venues", "args": {}}
+//! <-  {"id": 1, "ok": [ ... ]}
+//! <-  {"id": 1, "err": "message"}
+//! ```
+//!
+//! Every command uses the same handler and argument schema as the native app.
+//!
+//! Deliberately absent: physical DMX output, audio
+//! devices, and the loops — nothing spawns a render loop or a sync loop here,
+//! so a `RenderEngine` exists but drives nothing. Emitted events go to stderr.
+
+use serde_json::{json, Value};
+use std::io::{BufRead, Write};
+
+use luma_lib::dispatch;
+use luma_lib::headless_host::{boot, HostConfig};
+
+pub async fn run(args: super::Args) -> Result<(), String> {
+    let config = HostConfig::parse_args(args)?;
+    let services = boot(&config).await?;
+
+    eprintln!(
+        "[luma-cli rpc] ready: config={} fixtures={}",
+        services.storage().path().display(),
+        services.resources_root().display()
+    );
+
+    // Requests are dispatched concurrently, one task each, because some pairs
+    // of commands only make sense that way:
+    // `cancel_python_cell` exists precisely to interrupt a `run_python_cell`
+    // that is still in flight, and a strictly serial loop could never deliver
+    // it. Responses are matched by `id`, so completion order is free.
+    let services = services.into_shared();
+    let stdout = std::sync::Arc::new(tokio::sync::Mutex::new(std::io::stdout()));
+
+    // stdin is blocking; read it on its own thread and feed the runtime.
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    std::thread::spawn(move || {
+        let stdin = std::io::stdin();
+        for line in stdin.lock().lines() {
+            match line {
+                Ok(line) => {
+                    if tx.send(line).is_err() {
+                        return;
+                    }
+                }
+                Err(e) => {
+                    eprintln!("[luma-cli rpc] stdin read failed: {e}");
+                    return;
+                }
+            }
+        }
+    });
+
+    let mut calls = tokio::task::JoinSet::new();
+    while let Some(line) = rx.recv().await {
+        if line.trim().is_empty() {
+            continue;
+        }
+        // A client keeps one process for hours: let go of the calls that
+        // have answered.
+        while calls.try_join_next().is_some() {}
+        let services = services.clone();
+        let stdout = std::sync::Arc::clone(&stdout);
+        // A malformed frame must never take the process down: a client keeps
+        // one long-lived process and would lose every in-flight call.
+        calls.spawn(async move {
+            let response = match serde_json::from_str::<Value>(&line) {
+                Err(e) => {
+                    // A null id is unattributable by construction, so say what
+                    // arrived: the only lead a client can hand a human is the
+                    // bytes that were actually read off the pipe.
+                    let sample: String = line.chars().take(200).collect();
+                    json!({
+                        "id": Value::Null,
+                        "err": format!("malformed request JSON: {e}; line was {sample:?}"),
+                    })
+                }
+                Ok(req) => {
+                    let id = req.get("id").cloned().unwrap_or(Value::Null);
+                    match req.get("cmd").and_then(|c| c.as_str()) {
+                        None => json!({ "id": id, "err": "request is missing `cmd`" }),
+                        Some(cmd) => {
+                            let args = req.get("args").cloned().unwrap_or_else(|| json!({}));
+                            match dispatch::dispatch(&services, cmd, &args).await {
+                                Ok(v) => json!({ "id": id, "ok": v }),
+                                Err(e) => json!({ "id": id, "err": String::from(e) }),
+                            }
+                        }
+                    }
+                }
+            };
+            let Ok(mut buf) = serde_json::to_vec(&response) else {
+                eprintln!("[luma-cli rpc] response was not serializable");
+                return;
+            };
+            buf.push(b'\n');
+            let mut out = stdout.lock().await;
+            if let Err(e) = out.write_all(&buf).and_then(|()| out.flush()) {
+                eprintln!("[luma-cli rpc] stdout write failed: {e}");
+            }
+        });
+    }
+    // stdin closed: what was asked before it did is still answered, so one
+    // request piped in gets its reply.
+    while calls.join_next().await.is_some() {}
+
+    Ok(())
+}

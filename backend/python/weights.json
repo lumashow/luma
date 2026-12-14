@@ -1,0 +1,14 @@
+[
+  {
+    "path": "backend/python/n2n/weights.pt",
+    "url": "https://download.luma.show/models/n2n-860189d03cea.pt",
+    "sha256": "860189d03cea8737bc3d2b7a1904db259b7257902142118aa2797b704332e761",
+    "bytes": 96694731
+  },
+  {
+    "path": "backend/python/classifier/bar_window_classifier.pt",
+    "url": "https://download.luma.show/models/bar-window-classifier-0d8f929c5c19.pt",
+    "sha256": "0d8f929c5c19e6702684117788f6aacc9c68322364ba9cf8a947c2a9322e47e8",
+    "bytes": 13489369
+  }
+]

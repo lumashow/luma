@@ -1,0 +1,67 @@
+use luma_core::{Action, Area, Event, Luma};
+use rune::Tx;
+
+mod export;
+mod page;
+mod shortcuts;
+mod update;
+
+pub use page::{back, view};
+pub use update::{check_for_updates, fetch_required_update, required, update_item, update_put_off};
+
+pub const AREA: Area = Area::new("settings")
+    .install(install)
+    .on_action(on_action)
+    .on_event(on_event)
+    .on_frame(|s, _, tx| page::on_frame(s, tx) | update::on_frame(s));
+
+#[derive(Default)]
+struct Settings {
+    page: page::Page,
+    update: update::AutoUpdate,
+    ready: Option<update::Ready>,
+    export: Option<export::ExportDialog>,
+}
+
+fn me(s: &Luma) -> &Settings {
+    s.area::<Settings>()
+}
+
+fn me_mut(s: &mut Luma) -> &mut Settings {
+    s.area_mut::<Settings>()
+}
+
+fn install(s: &mut Luma) {
+    s.insert_area(Settings::default());
+    page::load_display_settings(s);
+    update::watch_updates(s);
+}
+
+fn on_action(s: &mut Luma, action: Action, tx: &mut Tx) -> bool {
+    match action {
+        Action::OpenSettings => {
+            page::open(s);
+            true
+        }
+        Action::About => {
+            page::open_about(s, tx);
+            true
+        }
+        Action::CheckForUpdates => {
+            check_for_updates(s, tx);
+            true
+        }
+        Action::DismissOverlay if s.shell.overlay.is_none() => page::dismiss(s),
+        _ => false,
+    }
+}
+
+fn on_event(s: &mut Luma, event: &Event, _: &mut Tx) {
+    match event {
+        Event::ExportShow(source) => export::open(s, source.clone()),
+        Event::SignedOut => {
+            page::close(s);
+        }
+        _ => {}
+    }
+}

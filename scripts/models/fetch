@@ -1,0 +1,57 @@
+#!/usr/bin/env python3
+"""Download the model weights Luma runs but does not keep in git.
+
+    scripts/models/fetch
+
+Reads backend/python/weights.json and, for each file that is missing or is
+not the one listed, downloads it and checks its SHA-256. The weights are
+under backend/python/MODEL-LICENSE.md, not the repository's license.
+"""
+
+import hashlib
+import json
+import pathlib
+import sys
+import urllib.request
+
+ROOT = pathlib.Path(__file__).resolve().parents[2]
+CHUNK = 1 << 20
+
+
+def sha256(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as file:
+        while chunk := file.read(CHUNK):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def fetch(entry):
+    path = ROOT / entry["path"]
+    if path.is_file() and path.stat().st_size == entry["bytes"] and sha256(path) == entry["sha256"]:
+        return "ok"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    partial = path.with_name(path.name + ".part")
+    request = urllib.request.Request(entry["url"], headers={"User-Agent": "luma-setup"})
+    with urllib.request.urlopen(request) as response, open(partial, "wb") as out:
+        while chunk := response.read(CHUNK):
+            out.write(chunk)
+    got = sha256(partial)
+    if got != entry["sha256"]:
+        partial.unlink()
+        raise SystemExit(f"{entry['url']}: sha256 is {got}, expected {entry['sha256']}")
+    partial.replace(path)
+    return "downloaded"
+
+
+def main():
+    entries = json.loads((ROOT / "backend/python/weights.json").read_text())
+    for entry in entries:
+        try:
+            print(f"{entry['path']}: {fetch(entry)}")
+        except OSError as error:
+            raise SystemExit(f"{entry['url']}: {error}") from error
+
+
+if __name__ == "__main__":
+    sys.exit(main())

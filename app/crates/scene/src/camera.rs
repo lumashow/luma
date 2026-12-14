@@ -1,0 +1,1119 @@
+//! Spherical because that is what the orbit controller manipulates and what
+//! gets persisted per venue — storing `position + target` and deriving the
+//! angles back is how a camera drifts.
+
+use crate::bvh::Ray;
+use crate::framing::{Framing, Viewfinder};
+use glam::{Mat4, Vec2, Vec3};
+
+/// Keeps the view direction off the poles, where `look_at` has no up vector.
+const POLAR_LIMIT: f32 = 1e-3;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Camera {
+    pub target: Vec3,
+    pub radius: f32,
+    /// Rotation about +Z, measured from +X.
+    pub azimuth: f32,
+    /// Angle from +Z. Clamped away from the poles.
+    pub polar: f32,
+    pub fov_y_deg: f32,
+    pub znear: f32,
+}
+
+impl Default for Camera {
+    fn default() -> Self {
+        Self {
+            target: Vec3::ZERO,
+            radius: 8.0,
+            azimuth: std::f32::consts::FRAC_PI_4,
+            polar: std::f32::consts::FRAC_PI_3,
+            fov_y_deg: 50.0,
+            znear: 0.1,
+        }
+    }
+}
+
+impl Camera {
+    /// Smallest radius a derived camera may have — four near planes, so a booth
+    /// standing on the framing target still has a frustum in front of it.
+    pub const MIN_RADIUS: f32 = 4.0 * DEFAULT_ZNEAR;
+
+    pub fn position(&self) -> Vec3 {
+        let (sp, cp) = self.clamped_polar().sin_cos();
+        let (sa, ca) = self.azimuth.sin_cos();
+        self.target + self.radius * Vec3::new(sp * ca, sp * sa, cp)
+    }
+
+    fn clamped_polar(&self) -> f32 {
+        self.polar
+            .clamp(POLAR_LIMIT, std::f32::consts::PI - POLAR_LIMIT)
+    }
+
+    pub fn view(&self) -> Mat4 {
+        Mat4::look_at_rh(self.position(), self.target, Vec3::Z)
+    }
+
+    /// Reverse-Z, infinite far: clip `z ∈ [1, 0]`, compared with
+    /// `CompareFunction::Greater`. Removes every depth-precision question over
+    /// the 0.1 m – 50 m stage for the price of one matrix constant.
+    pub fn projection(&self, aspect: f32) -> Mat4 {
+        Mat4::perspective_infinite_reverse_rh(self.fov_y_deg.to_radians(), aspect, self.znear)
+    }
+
+    pub fn view_projection(&self, aspect: f32) -> Mat4 {
+        self.projection(aspect) * self.view()
+    }
+
+    /// Picking ray through a normalized device coordinate (`-1..1`, +Y up).
+    pub fn ray(&self, ndc: Vec2, aspect: f32) -> Ray {
+        let inv = self.view_projection(aspect).inverse();
+        // Reverse-Z: the near plane is z = 1 and z = 0 is infinitely far, so
+        // the second point is taken at a finite depth (z = 0.5, i.e. twice
+        // znear) rather than on the far plane.
+        let near = inv.project_point3(Vec3::new(ndc.x, ndc.y, 1.0));
+        let ahead = inv.project_point3(Vec3::new(ndc.x, ndc.y, 0.5));
+        Ray::new(near, ahead - near)
+    }
+
+    /// Project a world point to NDC. Marquee selection is projection-based,
+    /// not raycast-based, so this is its primitive.
+    pub fn project(&self, world: Vec3, aspect: f32) -> Vec3 {
+        self.view_projection(aspect).project_point3(world)
+    }
+
+    /// The spherical parameters are *derived*, not stored alongside a pose:
+    /// holding both is how a camera drifts (see the module note). Views that
+    /// place a physical eye — a body in the audience, a body at the booth —
+    /// come through here; views that orbit at a fitted distance set the angles
+    /// directly.
+    ///
+    /// An eye on top of its target has no direction, so the radius is floored
+    /// at [`Self::MIN_RADIUS`] and the pose degenerates to looking straight
+    /// down rather than to a NaN basis.
+    #[must_use]
+    pub fn looking_from(eye: Vec3, target: Vec3, fov_y_deg: f32) -> Self {
+        let offset = eye - target;
+        let radius = offset.length().max(Self::MIN_RADIUS);
+        Self {
+            target,
+            radius,
+            azimuth: offset.y.atan2(offset.x),
+            polar: (offset.z / radius).clamp(-1.0, 1.0).acos(),
+            fov_y_deg,
+            znear: DEFAULT_ZNEAR,
+        }
+    }
+
+    /// `view_finder` carries the lens, the frame's shape, and what chrome
+    /// covers its edges — none of them optional, because fitting a box to a
+    /// 9:16 portrait, to a 16:9 pane, and to a 16:9 pane with a toolbar across
+    /// the bottom are three different distances. `booth` is the world position
+    /// of the DJ booth, which only [`View::Dj`] reads — see that variant for
+    /// what `None` falls back to.
+    ///
+    /// # Two rules, and where each applies
+    ///
+    /// The **orbit views** ([`View::Front`], [`View::Overhead`], the two
+    /// quarters, and `dj` with no booth) pick a direction and hand it to
+    /// [`Framing::fit`]: the eye is free in space, so the closed-form distance
+    /// applies directly. Under an open-air [`Viewfinder`] every one of them but
+    /// the overhead first comes down to the frame's sky line
+    /// ([`Viewfinder::under_sky`]), because a fitted eye looking down at a rig
+    /// puts the horizon off the top edge and there is no picture of an outdoor
+    /// venue without one.
+    ///
+    /// The **standing views** ([`View::Audience`], and `dj` with a booth) pin
+    /// the eye to a *height* — [`EYE_HEIGHT_M`] above [`Framing::floor_z`] —
+    /// because they answer "what does someone in the room see", and someone in
+    /// the room does not float. That makes the direction a function of the
+    /// distance being solved for, so the closed form does not apply; the
+    /// distance along the floor is bisected against [`Framing::fits`] instead.
+    ///
+    /// A body also stands *somewhere a body can*. Neither standing view goes
+    /// behind a wall of the room ([`Framing::in_room`]), and the audience
+    /// stands on the dance floor: the first clear stretch of floor in front of
+    /// the booth, which keeps it inside a rig that surrounds the crowd — see
+    /// [`dance_floor`]. Where that is too close to see the whole rig, the lens
+    /// widens instead, up to [`STANDING_MAX_FOV_DEG`] — see [`Self::standing`].
+    ///
+    /// `dj` stands *at least* as far back as the booth, and further when the
+    /// booth is not far enough. A booth is usually a metre from the nearest
+    /// fixture and often between them, so taking it literally puts the eye
+    /// inside the light field and renders one white rectangle — which is what
+    /// both real venues did. Backing off along the booth's own bearing keeps
+    /// the operator's angle and gives the picture something to be of.
+    ///
+    /// Every returned camera has its eye above the floor.
+    #[must_use]
+    pub fn for_view(
+        view: View,
+        framing: &Framing,
+        booth: Option<Vec3>,
+        view_finder: &Viewfinder,
+    ) -> Self {
+        // Open air brings the eye down to the frame's sky line before the fit
+        // runs, so the distance is solved for the direction actually used and
+        // the rig is framed from there — see [`Viewfinder::under_sky`].
+        let orbit = |target: Vec3, direction: Vec3| {
+            framing
+                .fit(target, view_finder.under_sky(direction), view_finder)
+                .above_floor(framing.floor_z())
+        };
+        // An overhead is an overhead whatever is over it: it takes the fitted
+        // direction straight, with no sky line to come down to.
+        let plan = |target: Vec3, direction: Vec3| {
+            framing
+                .fit(target, direction, view_finder)
+                .above_floor(framing.floor_z())
+        };
+        let spherical = |azimuth: f32, polar: f32| {
+            let (sp, cp) = polar.sin_cos();
+            let (sa, ca) = azimuth.sin_cos();
+            Vec3::new(sp * ca, sp * sa, cp)
+        };
+        let target = framing.target();
+        let walk = |azimuth: f32| Walk::new(target, azimuth);
+        match view {
+            View::Front => orbit(target, FRONT_EYE.normalize()),
+            View::Overhead => plan(target, spherical(front_azimuth(), Framing::MIN_POLAR)),
+            View::QuarterLeft => orbit(target, spherical(front_azimuth() - QUARTER, QUARTER_POLAR)),
+            View::QuarterRight => {
+                orbit(target, spherical(front_azimuth() + QUARTER, QUARTER_POLAR))
+            }
+            View::Audience => {
+                let walk = walk(front_azimuth());
+                let floor = dance_floor(framing, &walk, booth);
+                Self::standing(framing, &walk, floor, view_finder)
+            }
+            View::Dj => match booth {
+                Some(booth) => {
+                    let out = (booth - target).truncate();
+                    let walk = walk(out.y.atan2(out.x));
+                    let wall = walk.wall(framing).unwrap_or(f32::INFINITY);
+                    Self::standing(framing, &walk, (out.length(), wall), view_finder)
+                }
+                None => orbit(target, reversed(FRONT_EYE).normalize()),
+            },
+        }
+    }
+
+    /// A body standing on the floor along `walk`, between `near` and `far`
+    /// metres out from the framing target.
+    ///
+    /// It stands where the whole rig fits the frame when that is within the
+    /// range, and at the nearer end of the range otherwise. Closer than the
+    /// fit, the rig no longer fits the lens it was asked for, so the lens
+    /// widens to the narrowest one that does fit, and no wider than
+    /// [`STANDING_MAX_FOV_DEG`]: someone in a small room sees it wide. The eye
+    /// then looks level at the rig's height, no nearer than the rig's own
+    /// radius, so a body standing under the rig does not look straight up.
+    ///
+    /// `near` wins over `far`: a booth outside its own room is still where
+    /// the DJ stands.
+    fn standing(
+        framing: &Framing,
+        walk: &Walk,
+        (near, far): (f32, f32),
+        view: &Viewfinder,
+    ) -> Self {
+        let target = walk.origin;
+        let eye_z = framing.floor_z() + EYE_HEIGHT_M;
+        let fit = standing_standoff(framing, target, walk.azimuth(), eye_z, view);
+        let standoff = fit.min(far).max(near);
+        let eye = walk.at(standoff, eye_z);
+        if standoff >= fit {
+            return Self::aimed_from(framing, eye, target, view);
+        }
+        let ahead = walk.at(standoff - standoff.max(framing.radius()), target.z);
+        let lens = |fov_y_deg: f32| Viewfinder { fov_y_deg, ..*view };
+        let mut narrow = view.fov_y_deg;
+        let mut wide = STANDING_MAX_FOV_DEG.max(narrow);
+        if framing.fits(eye, ahead, &lens(wide)) {
+            for _ in 0..16 {
+                let mid = 0.5 * (narrow + wide);
+                if framing.fits(eye, ahead, &lens(mid)) {
+                    wide = mid;
+                } else {
+                    narrow = mid;
+                }
+            }
+        }
+        // Nudged out for the same reason the standoff is: see
+        // [`standing_standoff`].
+        Self::aimed_from(framing, eye, ahead, &lens(wide * (1.0 + BISECTION_SLACK)))
+    }
+
+    /// [`Camera::looking_from`], with the aim shifted so the chrome-free part
+    /// of the frame is what the rig is centred in.
+    ///
+    /// The shift is what the two standing views need and [`Framing::fit`] does
+    /// for itself: their eye is already placed, so only the aim is left to
+    /// choose.
+    fn aimed_from(framing: &Framing, eye: Vec3, target: Vec3, view: &Viewfinder) -> Self {
+        let offset = eye - target;
+        let distance = offset.length().max(Self::MIN_RADIUS);
+        let aim = framing.aim(target, offset / distance, view, distance);
+        Self::looking_from(eye, aim, view.fov_y_deg)
+    }
+
+    /// Only bites on a rig whose framed target is itself near the floor and
+    /// whose fitted direction is shallow; the ordinary case is metres clear.
+    pub(crate) fn above_floor(mut self, floor_z: f32) -> Self {
+        let lowest = (floor_z + MIN_EYE_Z - self.target.z) / self.radius;
+        if lowest < 1.0 {
+            self.polar = self.polar.min(lowest.max(-1.0).acos());
+        }
+        self
+    }
+}
+
+/// Bisection rather than a formula because the eye is pinned to a plane: moving
+/// it back also tilts it up, so the direction the closed form needs is itself a
+/// function of the answer. [`Framing::fits`] is monotone in standoff — an eye
+/// that has stepped back never loses a corner it had — which is the whole of
+/// what a bisection needs. Twenty-four halvings take a bracket of hundreds of
+/// metres below a millimetre, and the answer is nudged out by one part in ten
+/// thousand: the eye is handed back through [`Camera::looking_from`]'s
+/// spherical round-trip, which loses a few ulps, and a standoff solved to the
+/// exact boundary would come back a hair inside it.
+fn standing_standoff(
+    framing: &Framing,
+    target: Vec3,
+    azimuth: f32,
+    eye_z: f32,
+    view: &Viewfinder,
+) -> f32 {
+    let (sa, ca) = azimuth.sin_cos();
+    let fits = |s: f32| {
+        framing.fits(
+            Vec3::new(target.x + s * ca, target.y + s * sa, eye_z),
+            target,
+            view,
+        )
+    };
+    // A body is at least outside the rig's own footprint.
+    let mut lo = framing.radius();
+    let mut hi = lo * 2.0;
+    for _ in 0..24 {
+        if fits(hi) {
+            break;
+        }
+        hi *= 2.0;
+    }
+    for _ in 0..24 {
+        let mid = 0.5 * (lo + hi);
+        if fits(mid) {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    hi * (1.0 + BISECTION_SLACK)
+}
+
+const BISECTION_SLACK: f32 = 1e-4;
+
+/// A point is `along` metres out from the origin and `across` metres to the
+/// side, which is all the standing views need to know about the plan.
+struct Walk {
+    origin: Vec3,
+    out: Vec2,
+}
+
+impl Walk {
+    fn new(origin: Vec3, azimuth: f32) -> Self {
+        let (sin, cos) = azimuth.sin_cos();
+        Self {
+            origin,
+            out: Vec2::new(cos, sin),
+        }
+    }
+
+    fn azimuth(&self) -> f32 {
+        self.out.y.atan2(self.out.x)
+    }
+
+    /// The point `along` metres out, at height `z`.
+    fn at(&self, along: f32, z: f32) -> Vec3 {
+        (self.origin.truncate() + self.out * along).extend(z)
+    }
+
+    fn along(&self, point: Vec3) -> f32 {
+        (point - self.origin).truncate().dot(self.out)
+    }
+
+    fn across(&self, point: Vec3) -> f32 {
+        (point - self.origin).truncate().perp_dot(self.out)
+    }
+
+    /// How far out a body can stand before its back is against the room's
+    /// wall. [`None`] in open air, and when the walk does not start inside
+    /// the room.
+    fn wall(&self, framing: &Framing) -> Option<f32> {
+        let [width, depth, _] = framing.room()?;
+        let half = Vec2::new(width, depth) * 0.5;
+        let start = self.origin.truncate();
+        if start.abs().cmpgt(half).any() {
+            return None;
+        }
+        let exit = |start: f32, out: f32, half: f32| {
+            if out.abs() < 1e-6 {
+                f32::INFINITY
+            } else {
+                (half * out.signum() - start) / out
+            }
+        };
+        let reach = exit(start.x, self.out.x, half.x).min(exit(start.y, self.out.y, half.y));
+        Some((reach - WALL_CLEARANCE_M).max(0.0))
+    }
+}
+
+/// The stretch of floor the audience stands on, as the nearest and furthest a
+/// body may be from the framing target along `walk`.
+///
+/// Walk out from the booth — or from the middle of the rig when there is no
+/// booth — along the line the audience faces down. Whatever stands in the way
+/// at body height ends a stretch of floor: a deck, a tower, a speaker stack, a
+/// light on a floor stand. A truss overhead does not. The room's wall ends the
+/// last one. The dance floor is the first stretch at least
+/// [`DANCE_FLOOR_M`] long, or the longest there is when none is.
+///
+/// That one rule covers the three rooms that differ. A stage in a hall: the
+/// floor runs from the stage to the back wall, and the audience may back up to
+/// the wall and no further. A stage in a field: the floor has no far end, and
+/// the audience backs up until the rig fits. A rig that surrounds the crowd:
+/// the floor ends at the lights behind the crowd, so the audience stands
+/// inside the ring and not out in the field looking through it.
+///
+/// Only what is near the line counts ([`corridor`]), so the legs of a stage
+/// roof either side of the stage do not fence the crowd onto the stage.
+fn dance_floor(framing: &Framing, walk: &Walk, booth: Option<Vec3>) -> (f32, f32) {
+    let low = framing.floor_z() + STEP_M;
+    let high = framing.floor_z() + EYE_HEIGHT_M + HEADROOM_M;
+    let half_width = corridor(framing, walk);
+    let mut blocks: Vec<(f32, f32)> = framing
+        .solids()
+        .filter(|solid| solid.max.z > low && solid.min.z < high)
+        .filter_map(|solid| {
+            let corners = solid.corners();
+            let span = |of: &dyn Fn(Vec3) -> f32| {
+                corners
+                    .iter()
+                    .map(|&corner| of(corner))
+                    .fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), v| {
+                        (lo.min(v), hi.max(v))
+                    })
+            };
+            let (left, right) = span(&|p| walk.across(p));
+            let (near, far) = span(&|p| walk.along(p));
+            (left <= half_width && right >= -half_width).then_some((near - BODY_M, far + BODY_M))
+        })
+        .collect();
+    blocks.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+    let wall = walk.wall(framing).unwrap_or(f32::INFINITY);
+    let mut from = booth.map_or(0.0, |booth| walk.along(booth));
+    let mut longest = (from, from);
+    for (near, far) in blocks {
+        if far <= from {
+            continue;
+        }
+        let stretch = (from, near.min(wall));
+        if stretch.1 - stretch.0 >= DANCE_FLOOR_M {
+            return stretch;
+        }
+        if stretch.1 - stretch.0 > longest.1 - longest.0 {
+            longest = stretch;
+        }
+        from = far;
+    }
+    let last = (from, wall);
+    if last.1 - last.0 >= DANCE_FLOOR_M || last.1 - last.0 > longest.1 - longest.0 {
+        last
+    } else {
+        longest
+    }
+}
+
+/// Half the width of the strip of floor [`dance_floor`] reads, in metres: a
+/// share of the rig's width across the walk, and never narrower than a few
+/// people.
+fn corridor(framing: &Framing, walk: &Walk) -> f32 {
+    let size = framing.bounds().size().truncate();
+    let across = (size.x * walk.out.y).abs() + (size.y * walk.out.x).abs();
+    (across * CORRIDOR_SHARE).max(CORRIDOR_MIN_M)
+}
+
+/// Shortest stretch of clear floor that is a dance floor rather than a gap
+/// between two pieces of the stage, in metres.
+const DANCE_FLOOR_M: f32 = 4.0;
+
+/// Share of the rig's width, either side of the centre line, that has to be
+/// clear for the floor to count as clear. See [`corridor`].
+const CORRIDOR_SHARE: f32 = 0.15;
+
+/// …and the least that share may come to, in metres.
+const CORRIDOR_MIN_M: f32 = 1.0;
+
+/// How far a standing body keeps from a wall behind it and from whatever
+/// stands on the floor, in metres.
+const WALL_CLEARANCE_M: f32 = 0.5;
+const BODY_M: f32 = 0.4;
+
+/// What a body steps over rather than walks round, in metres: a cable ramp, a
+/// rug, a floor plate.
+const STEP_M: f32 = 0.3;
+
+/// Clearance over a standing eye, in metres. Anything hung lower is in the way.
+const HEADROOM_M: f32 = 0.2;
+
+/// Widest vertical lens a standing view opens to when it cannot back off far
+/// enough to see the rig, in degrees.
+pub const STANDING_MAX_FOV_DEG: f32 = 75.0;
+
+/// Near plane for every derived camera. The stage is 0.1 m – 50 m and the
+/// projection is reverse-Z, so this is a constant rather than a dial.
+const DEFAULT_ZNEAR: f32 = 0.1;
+
+/// How high off the floor a standing eye is, in metres.
+pub const EYE_HEIGHT_M: f32 = 1.7;
+
+/// Lowest an eye may sit, in metres. Not zero: a camera exactly on the floor
+/// plane renders it edge-on as a single row of pixels.
+pub(crate) const MIN_EYE_Z: f32 = 0.25;
+
+const QUARTER: f32 = std::f32::consts::FRAC_PI_4;
+
+/// …and look down from this far off vertical: high enough to read the plan of
+/// the rig, low enough to keep the beams as beams rather than as pools.
+const QUARTER_POLAR: f32 = 55.0 * std::f32::consts::PI / 180.0;
+
+/// Where the audience is, as a world-space offset from the framing target.
+///
+/// This is the one place the "front" of a stage is defined. The crowd is at
+/// facade `+v`, which the data mirror (`coords::world_from_data`, `(x, -y, z)`)
+/// puts at world `+y` — so the eye offset must be `+y`, or every "audience"
+/// picture is shot from behind the stage. The magnitude is meaningless (a
+/// fitted distance replaces it); only the direction and the resulting
+/// azimuth/polar carry.
+const FRONT_EYE: Vec3 = Vec3::new(0.0, 3.0, 1.0);
+
+/// The same elevation, half a turn round: what [`View::Dj`] falls back to.
+fn reversed(direction: Vec3) -> Vec3 {
+    Vec3::new(-direction.x, -direction.y, direction.z)
+}
+
+fn front_azimuth() -> f32 {
+    FRONT_EYE.y.atan2(FRONT_EYE.x)
+}
+
+/// Every variant is defined against a [`Framing`], so "front" means the same
+/// distance-to-fit whatever the venue's size. The snake_case names are the
+/// public API (`luma.venue.render(view="quarter_left")`), so they are stable:
+/// [`View::name`] and the [`FromStr`](std::str::FromStr) impl are inverses over [`View::ALL`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum View {
+    /// The rig from the audience side, fitted — how a venue opens.
+    Front,
+    /// Eye height on the floor at the back of the framed region, looking at the
+    /// rig: what someone standing in the room sees, beams overhead included.
+    Audience,
+    /// Plan view from just off vertical, fitted. Reads positions, not beams.
+    Overhead,
+    /// Front azimuth swung a quarter turn towards the audience's left.
+    QuarterLeft,
+    /// Front azimuth swung a quarter turn towards the audience's right.
+    QuarterRight,
+    /// Eye height on the booth's bearing, looking at the rig — the operator's
+    /// own view, backed off to the booth's own distance or further if that is
+    /// inside the light. With no booth position supplied this is the reverse
+    /// of [`View::Front`] (the rig seen from behind), because a booth is
+    /// behind the rig far more often than it is in front of it.
+    Dj,
+}
+
+impl View {
+    pub const ALL: [View; 6] = [
+        View::Front,
+        View::Audience,
+        View::Overhead,
+        View::QuarterLeft,
+        View::QuarterRight,
+        View::Dj,
+    ];
+
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            View::Front => "front",
+            View::Audience => "audience",
+            View::Overhead => "overhead",
+            View::QuarterLeft => "quarter_left",
+            View::QuarterRight => "quarter_right",
+            View::Dj => "dj",
+        }
+    }
+}
+
+impl std::fmt::Display for View {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+/// Carries the list, because the caller
+/// is nearly always about to tell a human what they could have said.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnknownView(pub String);
+
+impl std::fmt::Display for UnknownView {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "unknown view {:?}; expected one of ", self.0)?;
+        for (i, view) in View::ALL.iter().enumerate() {
+            if i > 0 {
+                f.write_str(", ")?;
+            }
+            f.write_str(view.name())?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for UnknownView {}
+
+impl std::str::FromStr for View {
+    type Err = UnknownView;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        View::ALL
+            .into_iter()
+            .find(|view| view.name() == s)
+            .ok_or_else(|| UnknownView(s.to_string()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::aabb::Aabb;
+    use crate::framing::{Beam, Insets};
+
+    #[test]
+    fn spherical_position_is_z_up() {
+        let c = Camera {
+            target: Vec3::ZERO,
+            radius: 2.0,
+            azimuth: 0.0,
+            polar: 0.0,
+            ..Default::default()
+        };
+        // Straight overhead, clamped just off the pole.
+        assert!(c.position().abs_diff_eq(Vec3::new(0.002, 0.0, 2.0), 1e-3));
+    }
+
+    #[test]
+    fn reverse_z_maps_near_to_one_and_far_to_zero() {
+        let c = Camera::default();
+        let p = c.projection(16.0 / 9.0);
+        let near = p.project_point3(Vec3::new(0.0, 0.0, -c.znear));
+        let far = p.project_point3(Vec3::new(0.0, 0.0, -1.0e7));
+        assert!((near.z - 1.0).abs() < 1e-5, "near z = {}", near.z);
+        assert!(far.z.abs() < 1e-5, "far z = {}", far.z);
+    }
+
+    #[test]
+    fn centre_ray_points_at_the_target() {
+        let c = Camera::default();
+        let ray = c.ray(Vec2::ZERO, 1.5);
+        let to_target = (c.target - c.position()).normalize();
+        assert!(ray.dir.abs_diff_eq(to_target, 1e-4));
+        assert!((ray.origin.distance(c.position()) - c.znear).abs() < 1e-3);
+    }
+
+    /// A rig that is not centred on the origin and not symmetric, so a view
+    /// that quietly assumed either would show up. It has a deck, so its box
+    /// reaches the floor.
+    fn rig() -> Framing {
+        let down = |p| Beam {
+            origin: p,
+            direction: Vec3::NEG_Z,
+        };
+        Framing::of(
+            [
+                down(Vec3::new(-3.0, 6.0, 5.5)),
+                down(Vec3::new(1.0, 6.0, 5.5)),
+                down(Vec3::new(4.0, 7.5, 5.5)),
+                down(Vec3::new(0.5, 9.0, 2.0)),
+            ],
+            [Aabb::new(
+                Vec3::new(-2.0, 8.0, 0.0),
+                Vec3::new(2.0, 9.5, 1.2),
+            )],
+        )
+    }
+
+    fn finders() -> [Viewfinder; 5] {
+        [
+            Viewfinder::new(50.0, 1.0),
+            Viewfinder::new(50.0, 16.0 / 9.0),
+            Viewfinder::new(50.0, 9.0 / 16.0),
+            Viewfinder::new(50.0, 16.0 / 9.0).inset(Insets::vertical(0.14, 0.10)),
+            Viewfinder::new(50.0, 16.0 / 9.0).open_air(true),
+        ]
+    }
+
+    fn usable(view: &Viewfinder) -> (f32, f32, f32, f32) {
+        let keep = 1.0 - Framing::MARGIN;
+        let (i, hx) = (
+            view.insets,
+            (1.0 - view.insets.left - view.insets.right) * keep,
+        );
+        let hy = (1.0 - i.top - i.bottom) * keep;
+        (
+            i.left - i.right - hx,
+            i.left - i.right + hx,
+            i.bottom - i.top - hy,
+            i.bottom - i.top + hy,
+        )
+    }
+
+    /// The standing views are exempt by construction and say so in
+    /// [`Camera::for_view`]: an eye pinned to head height inside the room
+    /// frames what is in front of it. `audience` is checked separately below
+    /// for the weaker property it does promise.
+    #[test]
+    fn orbit_views_fit_the_usable_frame() {
+        let framing = rig();
+        for view in finders() {
+            let (xlo, xhi, ylo, yhi) = usable(&view);
+            for name in View::ALL {
+                if matches!(name, View::Audience | View::Dj) {
+                    continue;
+                }
+                let camera = Camera::for_view(name, &framing, None, &view);
+                for point in framing.points() {
+                    let ndc = camera.project(point, view.aspect);
+                    assert!(
+                        (xlo - 1e-3..=xhi + 1e-3).contains(&ndc.x)
+                            && (ylo - 1e-3..=yhi + 1e-3).contains(&ndc.y)
+                            && (0.0..=1.0).contains(&ndc.z),
+                        "{name} in {view:?}: point {point:?} projects to {ndc:?}, \
+                         usable x {xlo}..{xhi} y {ylo}..{yhi}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The fit is *tight*: pulling the camera 10% closer pushes a framed point
+    /// out. A fit that merely satisfied the assertion above could do so from
+    /// orbit.
+    #[test]
+    fn the_fit_is_the_smallest_distance_that_works() {
+        let framing = rig();
+        for view in finders() {
+            let (xlo, xhi, ylo, yhi) = usable(&view);
+            let mut camera = Camera::for_view(View::Front, &framing, None, &view);
+            camera.radius *= 0.9;
+            let escaped = framing.points().any(|c| {
+                let ndc = camera.project(c, view.aspect);
+                !(xlo..=xhi).contains(&ndc.x) || !(ylo..=yhi).contains(&ndc.y)
+            });
+            assert!(escaped, "{view:?}: a 10% dolly in lost nothing");
+        }
+    }
+
+    #[test]
+    fn chrome_pushes_the_camera_back() {
+        let framing = rig();
+        let bare = Camera::for_view(
+            View::Front,
+            &framing,
+            None,
+            &Viewfinder::new(50.0, 16.0 / 9.0),
+        );
+        let chromed = Camera::for_view(
+            View::Front,
+            &framing,
+            None,
+            &Viewfinder::new(50.0, 16.0 / 9.0).inset(Insets::vertical(0.14, 0.10)),
+        );
+        assert!(
+            chromed.radius > bare.radius,
+            "{} vs {}",
+            chromed.radius,
+            bare.radius
+        );
+        // The visible band sits low in a top-heavy pane, so the camera aims
+        // *higher* to drop the rig into it.
+        assert!(chromed.target.z > bare.target.z - 1e-4);
+    }
+
+    #[test]
+    fn audience_stands_back_far_enough_to_see_the_rig() {
+        let framing = rig();
+        for view in finders() {
+            let camera = Camera::for_view(View::Audience, &framing, None, &view);
+            assert!(
+                framing.fits(camera.position(), framing.target(), &view),
+                "{view:?}: the audience is too close"
+            );
+        }
+    }
+
+    fn inside(room: [f32; 3], eye: Vec3) -> bool {
+        eye.x.abs() < room[0] / 2.0 && eye.y.abs() < room[1] / 2.0 && eye.z < room[2]
+    }
+
+    #[test]
+    fn a_room_big_enough_to_stand_back_in_changes_nothing() {
+        let view = Viewfinder::new(50.0, 16.0 / 9.0);
+        let open = Camera::for_view(View::Audience, &rig(), None, &view);
+        let hall = rig().in_room(Some([200.0, 200.0, 12.0]));
+        assert_eq!(Camera::for_view(View::Audience, &hall, None, &view), open);
+    }
+
+    #[test]
+    fn standing_views_stay_inside_the_room() {
+        let room = [14.0, 24.0, 7.0];
+        let framing = rig().in_room(Some(room));
+        let booth = Vec3::new(0.0, 9.0, 0.0);
+        for view in finders() {
+            let open = Camera::for_view(View::Audience, &rig(), None, &view);
+            assert!(
+                !inside(room, open.position()),
+                "the room has to be too small for this test to mean anything"
+            );
+            for name in [View::Audience, View::Dj] {
+                let camera = Camera::for_view(name, &framing, Some(booth), &view);
+                assert!(
+                    inside(room, camera.position()),
+                    "{name} eye at {:?}",
+                    camera.position()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn an_audience_that_cannot_back_off_sees_the_rig_through_a_wider_lens() {
+        let view = Viewfinder::new(50.0, 16.0 / 9.0);
+        let open = Camera::for_view(View::Audience, &rig(), None, &view);
+        let framing = rig().in_room(Some([14.0, 30.0, 7.0]));
+        let camera = Camera::for_view(View::Audience, &framing, None, &view);
+        assert!(camera.fov_y_deg > open.fov_y_deg);
+        assert!(camera.fov_y_deg < STANDING_MAX_FOV_DEG);
+        let wide = Viewfinder {
+            fov_y_deg: camera.fov_y_deg,
+            ..view
+        };
+        assert!(framing.fits(camera.position(), framing.target(), &wide));
+    }
+
+    fn ring(radius: f32) -> (Framing, Vec3) {
+        let stands = (0..20).map(|i| {
+            let angle = i as f32 / 20.0 * std::f32::consts::TAU;
+            let foot = Vec3::new(radius * angle.cos(), radius * angle.sin(), 0.0);
+            Aabb::new(
+                foot - Vec3::new(0.2, 0.2, 0.0),
+                foot + Vec3::new(0.2, 0.2, 2.0),
+            )
+        });
+        let booth = Vec3::new(0.0, 1.5 - radius, 0.0);
+        let desk = Aabb::new(
+            booth - Vec3::new(1.0, 0.4, 0.0),
+            booth + Vec3::new(1.0, 0.4, 1.0),
+        );
+        (Framing::of([], stands.chain([desk])), booth)
+    }
+
+    #[test]
+    fn the_audience_stands_inside_a_rig_that_surrounds_it() {
+        let (framing, booth) = ring(10.0);
+        for view in finders() {
+            let eye = Camera::for_view(View::Audience, &framing, Some(booth), &view).position();
+            assert!(eye.truncate().length() < 10.0, "eye at {eye:?}");
+            assert!(eye.y > booth.y, "the audience is behind the booth: {eye:?}");
+        }
+    }
+
+    #[test]
+    fn a_truss_over_the_floor_does_not_fence_the_audience_in() {
+        let view = Viewfinder::new(50.0, 16.0 / 9.0);
+        let stage = Aabb::new(Vec3::new(-4.0, -6.0, 0.0), Vec3::new(4.0, -2.0, 1.0));
+        let truss = Aabb::new(Vec3::new(-6.0, 2.0, 5.0), Vec3::new(6.0, 2.3, 5.3));
+        let framing = Framing::of([], [stage, truss]);
+        let camera = Camera::for_view(View::Audience, &framing, None, &view);
+        assert!(camera.position().y > truss.max.y);
+        assert!(framing.fits(camera.position(), framing.target(), &view));
+    }
+
+    #[test]
+    fn every_view_keeps_its_eye_above_the_floor() {
+        let framing = rig();
+        for view in finders() {
+            for name in View::ALL {
+                let camera =
+                    Camera::for_view(name, &framing, Some(Vec3::new(0.0, -4.0, 0.0)), &view);
+                assert!(
+                    camera.position().z > framing.floor_z(),
+                    "{name} eye at {:?}",
+                    camera.position()
+                );
+                assert!(camera.radius >= Camera::MIN_RADIUS, "{name} radius");
+            }
+        }
+    }
+
+    #[test]
+    fn every_view_targets_a_point_in_the_bounds() {
+        let framing = rig();
+        let view = Viewfinder::new(50.0, 16.0 / 9.0);
+        let (min, max) = (framing.bounds().min, framing.bounds().max);
+        for name in View::ALL {
+            let t = Camera::for_view(name, &framing, None, &view).target;
+            assert!(
+                t.cmpge(min - 1e-4).all() && t.cmple(max + 1e-4).all(),
+                "{name} target {t:?} outside [{min:?}, {max:?}]"
+            );
+        }
+    }
+
+    #[test]
+    fn quarter_views_straddle_the_front() {
+        let framing = rig();
+        let view = Viewfinder::new(50.0, 16.0 / 9.0);
+        let at = |name| Camera::for_view(name, &framing, None, &view).azimuth;
+        let (front, left, right) = (
+            at(View::Front),
+            at(View::QuarterLeft),
+            at(View::QuarterRight),
+        );
+        assert!((front - left - std::f32::consts::FRAC_PI_4).abs() < 1e-4);
+        assert!((right - front - std::f32::consts::FRAC_PI_4).abs() < 1e-4);
+    }
+
+    #[test]
+    fn dj_without_a_booth_is_the_reverse_of_front() {
+        let framing = rig();
+        let view = Viewfinder::new(50.0, 1.0);
+        let front = Camera::for_view(View::Front, &framing, None, &view);
+        let dj = Camera::for_view(View::Dj, &framing, None, &view);
+        let turn = (dj.azimuth - front.azimuth).abs();
+        assert!((turn - std::f32::consts::PI).abs() < 1e-4, "turn {turn}");
+    }
+
+    #[test]
+    fn a_distant_booth_puts_the_eye_at_head_height_on_it() {
+        let framing = rig();
+        let view = Viewfinder::new(50.0, 1.0);
+        let booth = Vec3::new(0.5, -40.0, 0.0);
+        let dj = Camera::for_view(View::Dj, &framing, Some(booth), &view);
+        let expected = booth.with_z(framing.floor_z() + EYE_HEIGHT_M);
+        assert!(
+            dj.position().abs_diff_eq(expected, 1e-3),
+            "{:?} vs {expected:?}",
+            dj.position()
+        );
+        let audience = Camera::for_view(View::Audience, &framing, None, &view);
+        assert!((audience.position().z - framing.floor_z() - EYE_HEIGHT_M).abs() < 1e-4);
+    }
+
+    /// The regression both real venues showed: a booth a metre from the rig
+    /// puts the eye inside the beams and renders one white rectangle. The
+    /// bearing is the booth's, the distance is whatever it takes to see.
+    #[test]
+    fn a_booth_inside_the_rig_backs_off_along_its_own_bearing() {
+        let framing = rig();
+        let view = Viewfinder::new(50.0, 16.0 / 9.0);
+        let booth = Vec3::new(0.5, 7.0, 0.0);
+        let dj = Camera::for_view(View::Dj, &framing, Some(booth), &view);
+        let target = framing.target();
+        assert!(
+            framing.fits(dj.position(), target, &view),
+            "{:?}",
+            dj.position()
+        );
+        let bearing = (booth - target).truncate().normalize();
+        let eye = (dj.position() - target).truncate().normalize();
+        assert!(eye.abs_diff_eq(bearing, 1e-3), "{eye:?} vs {bearing:?}");
+        assert!((dj.position().z - framing.floor_z() - EYE_HEIGHT_M).abs() < 1e-4);
+    }
+
+    #[test]
+    fn an_open_air_view_puts_the_horizon_on_the_sky_line() {
+        let framing = rig();
+        let roofed = Viewfinder::new(50.0, 16.0 / 9.0);
+        let open = roofed.open_air(true);
+        for name in [View::Front, View::QuarterLeft, View::QuarterRight] {
+            let camera = Camera::for_view(name, &framing, None, &open);
+            // A point level with the eye and effectively at infinity: where the
+            // horizon is drawn.
+            let away = (camera.position() - camera.target).truncate().normalize();
+            let horizon = camera.position() + (away * 1.0e6).extend(0.0);
+            let ndc = camera.project(horizon, open.aspect).y;
+            assert!(
+                (ndc - (1.0 - 2.0 * Framing::SKY_SHARE)).abs() < 1e-2,
+                "{name}: horizon at {ndc}"
+            );
+            // ...and it got there by coming down, not by turning.
+            let roofed_camera = Camera::for_view(name, &framing, None, &roofed);
+            assert!(camera.polar > roofed_camera.polar, "{name}");
+            assert!(
+                (camera.azimuth - roofed_camera.azimuth).abs() < 1e-4,
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_sky_does_not_reach_the_overhead() {
+        let framing = rig();
+        let roofed = Viewfinder::new(50.0, 16.0 / 9.0);
+        assert_eq!(
+            Camera::for_view(View::Overhead, &framing, None, &roofed),
+            Camera::for_view(View::Overhead, &framing, None, &roofed.open_air(true)),
+        );
+    }
+
+    /// Indoors nothing about a named view moves: there is no sky line, so the
+    /// lowering is the identity and every tracked contract image — all of them
+    /// rendered under a roof — is the picture it was.
+    #[test]
+    fn a_roofed_frame_has_no_sky_line() {
+        let view = Viewfinder::new(50.0, 16.0 / 9.0);
+        assert!(!view.open_air);
+        assert!(view.horizon_polar().is_none());
+        let steep = Vec3::new(0.0, 1.0, 3.0).normalize();
+        assert_eq!(view.under_sky(steep), steep);
+    }
+
+    #[test]
+    fn view_names_round_trip() {
+        for view in View::ALL {
+            assert_eq!(view.name().parse::<View>(), Ok(view));
+            assert_eq!(view.name(), view.to_string());
+        }
+        assert!("sideways".parse::<View>().is_err());
+    }
+
+    #[test]
+    fn project_round_trips_through_ray() {
+        let c = Camera::default();
+        let aspect = 1.777;
+        let world = Vec3::new(1.0, -2.0, 0.5);
+        let ndc = c.project(world, aspect);
+        let ray = c.ray(ndc.truncate(), aspect);
+        let t = ray.t_of(world);
+        assert!(ray.at(t).abs_diff_eq(world, 1e-3));
+    }
+}
+
+impl Camera {
+    #[must_use]
+    pub fn describe(&self) -> String {
+        let eye = self.position();
+        let offset = eye - self.target;
+        let bearing = offset.x.atan2(offset.y).to_degrees();
+        let side = if bearing > 0.0 {
+            "stage right"
+        } else {
+            "stage left"
+        };
+        let from = match bearing.abs() {
+            b if b < 22.5 => "from the audience".to_string(),
+            b if b < 67.5 => format!("from the audience, {side} side"),
+            b if b < 112.5 => format!("from {side}"),
+            b if b < 157.5 => format!("from upstage, {side} side"),
+            _ => "from upstage, behind the stage".to_string(),
+        };
+        let flat = offset.truncate().length();
+        let down = offset.z.atan2(flat).to_degrees();
+        let pitch = if down > 80.0 {
+            "looking straight down".to_string()
+        } else if down.abs() < 3.0 {
+            "looking level".to_string()
+        } else if down > 0.0 {
+            format!("looking down {down:.0}°")
+        } else {
+            format!("looking up {:.0}°", -down)
+        };
+        let forward = (self.target - eye).normalize_or(Vec3::NEG_Y);
+        let right = forward.cross(Vec3::Z).normalize_or(Vec3::X);
+        let up = right.cross(forward);
+        let from = if down > 80.0 {
+            "from overhead".to_string()
+        } else {
+            from
+        };
+        format!(
+            "{from}, {pitch}; image right is {}, image up is {}",
+            facade_word(right),
+            facade_word(up)
+        )
+    }
+}
+
+fn facade_word(v: Vec3) -> &'static str {
+    let a = v.abs();
+    if a.z >= a.x && a.z >= a.y {
+        if v.z > 0.0 {
+            "up"
+        } else {
+            "down"
+        }
+    } else if a.x >= a.y {
+        if v.x > 0.0 {
+            "stage right (+u)"
+        } else {
+            "stage left (-u)"
+        }
+    } else if v.y > 0.0 {
+        "toward the audience (+v)"
+    } else {
+        "upstage (-v)"
+    }
+}
+
+#[cfg(test)]
+mod describe_tests {
+    use super::*;
+
+    fn from(eye: Vec3) -> String {
+        Camera::looking_from(eye, Vec3::new(0.0, 0.0, 3.0), 50.0).describe()
+    }
+
+    /// From the audience, the audience's right is stage left: the picture's
+    /// right is -u.
+    #[test]
+    fn the_front_says_where_stage_right_is() {
+        let said = from(Vec3::new(0.0, 10.0, 6.0));
+        assert!(
+            said.starts_with("from the audience, looking down"),
+            "{said}"
+        );
+        assert!(said.contains("image right is stage left (-u)"), "{said}");
+        assert!(said.contains("image up is up"), "{said}");
+    }
+
+    #[test]
+    fn every_side_is_named() {
+        assert!(from(Vec3::new(10.0, 0.0, 3.0)).starts_with("from stage right, looking level"));
+        assert!(from(Vec3::new(-10.0, 0.0, 3.0)).starts_with("from stage left"));
+        assert!(from(Vec3::new(0.0, -10.0, 3.0)).starts_with("from upstage, behind"));
+        assert!(from(Vec3::new(7.0, 7.0, 3.0)).starts_with("from the audience, stage right side"));
+        assert!(from(Vec3::new(0.0, 10.0, 1.0)).contains("looking up"));
+    }
+
+    #[test]
+    fn an_overhead_says_which_way_the_audience_is() {
+        let said = from(Vec3::new(0.0, 1.0, 20.0));
+        assert!(
+            said.starts_with("from overhead, looking straight down"),
+            "{said}"
+        );
+        assert!(said.contains("image up is upstage (-v)"), "{said}");
+    }
+}

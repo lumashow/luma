@@ -1,0 +1,43 @@
+//! Command behavior, free of any host runtime.
+//!
+//! One module per domain. A handler is a plain
+//! `async fn(&AppServices, args…) -> Result<T, CommandError>` with no elided
+//! lifetime. A native host calls them directly; a JSON host reaches these same
+//! bodies through the generated layers in the parent module, so a command has
+//! exactly one implementation.
+//!
+//! A handler whose body is a single delegating call is still a layer, not a
+//! pass-through: it is where service injection happens, and the uniform
+//! `(&AppServices, args…)` shape is what lets the command table generate both
+//! entry points without per-command special cases.
+
+pub mod agent_execution;
+pub mod agent_threads;
+pub mod auth;
+pub mod background;
+pub mod composable_patterns;
+pub mod compositor;
+pub mod controls;
+pub mod distribute;
+pub mod engine_dj;
+pub mod feedback;
+pub mod fixtures;
+pub mod folders;
+pub mod groups;
+pub mod host_audio;
+pub mod inputs;
+pub mod hue;
+pub mod lasers;
+pub mod output;
+pub mod perform;
+pub mod rekordbox;
+pub mod scores;
+pub mod settings;
+pub mod stage;
+pub mod sync;
+pub mod telemetry;
+pub mod tracks;
+pub mod venues;
+pub mod waveforms;
+
+pub mod group_references;

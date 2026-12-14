@@ -1,0 +1,11 @@
+[package]
+name = "luma-ui-base"
+version = "0.0.0"
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+rune = { workspace = true }
+rune-kit = { workspace = true }
+rune-motion = { workspace = true }
+

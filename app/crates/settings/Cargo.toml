@@ -1,0 +1,16 @@
+[package]
+name = "luma-settings"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+rune.workspace = true
+luma-core.workspace = true
+luma-ui.workspace = true
+luma_lib.workspace = true
+luma-update.workspace = true
+luma-scene.workspace = true
+luma-patterns = { path = "../../../backend/crates/patterns" }
+log = "0.4"
+tokio = { version = "1", features = ["sync"] }

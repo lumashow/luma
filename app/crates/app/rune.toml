@@ -1,0 +1,4 @@
+[dev]
+bin = "Luma"
+patch = ["src/**/*.rs"]
+features = []

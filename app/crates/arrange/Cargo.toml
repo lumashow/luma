@@ -1,0 +1,19 @@
+[package]
+name = "luma-arrange"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+rune.workspace = true
+rune-kit.workspace = true
+rune-motion.workspace = true
+luma-core.workspace = true
+luma-ui.workspace = true
+luma-arrange-doc.workspace = true
+luma-arrange-sheet.workspace = true
+luma_lib.workspace = true
+luma-patterns = { path = "../../../backend/crates/patterns" }
+log = "0.4"
+serde_json = "1"
+uuid = { version = "1", features = ["v4"] }

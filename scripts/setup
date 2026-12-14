@@ -1,0 +1,120 @@
+#!/usr/bin/env bash
+# Prepare a fresh clone for development. Safe to run again at any time.
+#
+#   scripts/setup
+#
+# Installs what it can (the Rust toolchain, submodules, LFS files, the git
+# hooks) and checks the rest (system libraries, Xcode, Python), printing the
+# command for anything missing. Exits non-zero if something still needs you.
+set -uo pipefail
+cd "$(git rev-parse --show-toplevel)" || exit 1
+
+problems=0
+ok() { printf '  ok   %s\n' "$1"; }
+todo() {
+	printf '  TODO %s\n' "$1"
+	[ $# -gt 1 ] && printf '       %s\n' "${@:2}"
+	problems=$((problems + 1))
+}
+
+echo "Rust"
+if command -v rustup >/dev/null 2>&1; then
+	# Installs the channel rust-toolchain.toml names, with its components.
+	if rustup toolchain install >/dev/null 2>&1 || rustup show active-toolchain >/dev/null 2>&1; then
+		ok "$(cargo --version)"
+	else
+		todo "rustup could not install the pinned toolchain" "rustup toolchain install $(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)"
+	fi
+else
+	todo "rustup is not installed" "https://rust-lang.org/tools/install/"
+fi
+
+echo "Git"
+if command -v git-lfs >/dev/null 2>&1; then
+	git config core.hooksPath .githooks
+	ok "hooks: .githooks (Git LFS)"
+	if git lfs pull >/dev/null 2>&1; then
+		ok "LFS files (floor textures)"
+	else
+		todo "git lfs pull failed" "git lfs pull"
+	fi
+else
+	todo "git-lfs is not installed; the hooks and the floor textures need it" "apt install git-lfs  |  brew install git-lfs"
+fi
+if git submodule update --init --recursive >/dev/null 2>&1; then
+	ok "submodules (backend/python/consonance-ACE)"
+else
+	todo "the consonance-ACE submodule did not clone; the backend does not compile without it" \
+		"check your network connection" \
+		"git submodule update --init --recursive"
+fi
+
+echo "Models"
+if python3 scripts/models/fetch >/dev/null 2>&1; then
+	ok "model weights (backend/python/weights.json)"
+else
+	todo "the model weights did not download; analysis needs them" "python3 scripts/models/fetch"
+fi
+
+echo "System"
+case "$(uname -s)" in
+Linux)
+	# The libraries CI's build box installs (scripts/runners/linux/Dockerfile),
+	# found through pkg-config because package names differ between
+	# distributions. A miss is a warning: it shows up at link time as
+	# `unable to find library`.
+	missing=""
+	for pair in alsa:libasound2-dev xkbcommon-x11:libxkbcommon-x11-dev \
+		wayland-client:libwayland-dev vulkan:libvulkan-dev \
+		fontconfig:libfontconfig1-dev openssl:libssl-dev x11-xcb:libx11-xcb-dev \
+		xcb-shape:libxcb-shape0-dev xcb-xfixes:libxcb-xfixes0-dev; do
+		pkg-config --exists "${pair%%:*}" 2>/dev/null || missing="$missing ${pair#*:}"
+	done
+	ldconfig -p 2>/dev/null | grep -q 'libclang' || missing="$missing libclang-dev"
+	if [ -z "$missing" ]; then
+		ok "system libraries"
+	else
+		echo "  ?    not found by pkg-config; if the build fails to link, install (Debian names):"
+		echo "       sudo apt-get install -y$missing"
+	fi
+	if [ -e /etc/udev/rules.d/70-luma-dmx.rules ]; then
+		ok "USB DMX udev rule"
+	else
+		echo "  -    optional, for USB DMX dongles: sudo cp resources/linux/70-luma-dmx.rules /etc/udev/rules.d/"
+	fi
+	;;
+Darwin)
+	if xcrun -f metal >/dev/null 2>&1; then
+		ok "Xcode Metal compiler"
+	else
+		todo "the Metal shader compiler is missing; install Xcode (not only the command line tools)" "xcode-select -s /Applications/Xcode.app"
+	fi
+	;;
+*)
+	echo "  ?    $(uname -s) is not a supported development platform"
+	;;
+esac
+if command -v python3 >/dev/null 2>&1; then
+	ok "$(python3 --version)"
+else
+	todo "python3 is missing"
+fi
+if command -v rune >/dev/null 2>&1; then
+	ok "rune CLI ($(command -v rune))"
+else
+	echo "  -    optional: rune CLI for watch/hot-reload dev loop: cargo install --git https://github.com/anomalyco/rune --rev 2a84313ec3bfa276f61920f66cacf3306b7e432e rune-cli"
+fi
+if command -v bun >/dev/null 2>&1; then
+	ok "bun $(bun --version) (www, scripts/headless)"
+else
+	echo "  -    optional: bun, for www/ and scripts/headless/ (https://bun.sh)"
+fi
+
+echo
+if [ "$problems" -eq 0 ]; then
+	echo "Ready. Run the app with:  rune dev --manifest-path app/crates/app/Cargo.toml"
+	echo "The first build downloads Python 3.12 and ffmpeg into backend/."
+else
+	echo "$problems thing(s) above need you; run scripts/setup again afterwards."
+	exit 1
+fi

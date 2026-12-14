@@ -1,0 +1,12 @@
+[package]
+name = "luma-ui-float"
+version = "0.0.0"
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+rune = { workspace = true }
+rune-kit = { workspace = true }
+rune-motion = { workspace = true }
+luma-ui-base = { workspace = true }
+luma-ui-text = { workspace = true }

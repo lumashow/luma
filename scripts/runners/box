@@ -1,0 +1,62 @@
+#!/usr/bin/env bash
+# Run a command in the build box: a throwaway machine that holds only what
+# the build needs. A job leaves nothing on the machine that runs it, and
+# every machine builds alike.
+#
+#   scripts/runners/box <command> [args…]
+#
+# On Linux the box is a container of scripts/runners/linux/Dockerfile, built
+# the first time it is needed and again when that folder changes. The
+# repository is mounted at its own path and the command runs in the current
+# directory. The box is gone when the command returns; what outlives it is
+# the repository and one cache folder, $LUMA_BOX_CACHE (default
+# ~/.cache/luma-box), which holds the Rust toolchain, cargo's registry and
+# the target directory of both workspaces. Deleting it costs one cold build.
+#
+# LUMA_*, CARGO_TERM_COLOR and CARGO_INCREMENTAL pass into the box; nothing
+# else of the caller's environment does.
+set -euo pipefail
+
+repo=$(cd "$(dirname "$0")/../.." && pwd)
+here="$repo/scripts/runners"
+cache=${LUMA_BOX_CACHE:-$HOME/.cache/luma-box}
+
+if [[ $# -eq 0 ]]; then
+    echo "usage: scripts/runners/box <command> [args…]" >&2
+    exit 2
+fi
+if [[ $(uname -s) != Linux ]]; then
+    echo "box: there is no build box for $(uname -s) yet" >&2
+    exit 1
+fi
+if ! engine=$(command -v podman || command -v docker); then
+    echo "box: needs podman or docker" >&2
+    exit 1
+fi
+
+image="luma-box:$(cat "$here"/linux/* | sha256sum | cut -c1-12)"
+if ! "$engine" image inspect "$image" >/dev/null 2>&1; then
+    "$engine" build --tag "$image" "$here/linux" >&2
+fi
+
+mkdir -p "$cache/home"
+options=(--rm --volume "$repo:$repo" --workdir "$PWD" --volume "$cache:/cache"
+    --env HOME=/cache/home --env CARGO_HOME=/cache/cargo
+    --env RUSTUP_HOME=/cache/rustup --env CARGO_TARGET_DIR=/cache/target)
+# Rootless podman maps the box's root to the caller, so what the box writes
+# is the caller's. Docker's root is the machine's, so the box runs as the
+# caller there.
+if [[ $engine == */docker ]]; then
+    options+=(--user "$(id -u):$(id -g)")
+fi
+if [[ -t 0 && -t 1 ]]; then
+    options+=(--interactive --tty)
+fi
+for name in $(compgen -e); do
+    case $name in
+        LUMA_BOX_CACHE) ;;
+        LUMA_* | CARGO_TERM_COLOR | CARGO_INCREMENTAL) options+=(--env "$name") ;;
+    esac
+done
+
+exec "$engine" run "${options[@]}" "$image" "$@"

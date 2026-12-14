@@ -1,0 +1,447 @@
+use sqlx::FromRow;
+use uuid::Uuid;
+
+use crate::database::local::deletes;
+use crate::database::local::venue_access::{AuthorizedVenue, VenueAccess, Write};
+use crate::models::groups::{
+    normalize_group_name, validate_group_name, FixtureGroup, MovementConfig,
+};
+
+#[derive(FromRow)]
+struct FixtureGroupRow {
+    id: String,
+    uid: Option<String>,
+    venue_id: String,
+    name: Option<String>,
+    axis_lr: Option<f64>,
+    axis_fb: Option<f64>,
+    axis_ab: Option<f64>,
+    movement_config: Option<String>,
+    display_order: i64,
+    created_at: String,
+    updated_at: String,
+}
+
+impl From<FixtureGroupRow> for FixtureGroup {
+    fn from(row: FixtureGroupRow) -> Self {
+        let movement_config: Option<MovementConfig> = row
+            .movement_config
+            .as_deref()
+            .and_then(|s| serde_json::from_str(s).ok());
+        FixtureGroup {
+            id: row.id,
+            uid: row.uid,
+            venue_id: row.venue_id,
+            name: row.name,
+            axis_lr: row.axis_lr,
+            axis_fb: row.axis_fb,
+            axis_ab: row.axis_ab,
+            movement_config,
+            display_order: row.display_order,
+            created_at: row.created_at,
+            updated_at: row.updated_at,
+        }
+    }
+}
+
+pub async fn create_group(
+    access: &mut VenueAccess<'_, Write>,
+    name: Option<&str>,
+    axis_lr: Option<f64>,
+    axis_fb: Option<f64>,
+    axis_ab: Option<f64>,
+) -> Result<FixtureGroup, String> {
+    let venue_id = access.venue_id().to_owned();
+    let uid = access.principal().to_owned();
+    // Normalize and validate the name if provided
+    let normalized_name = name.map(|n| {
+        let norm = normalize_group_name(n);
+        if norm.is_empty() {
+            n.to_string()
+        } else {
+            norm
+        }
+    });
+    if let Some(ref n) = normalized_name {
+        validate_group_name(n)?;
+    }
+
+    // Get next display order
+    let max_order: Option<i64> =
+        sqlx::query_scalar("SELECT MAX(display_order) FROM fixture_groups WHERE venue_id = ?")
+            .bind(&venue_id)
+            .fetch_one(&mut *access.connection())
+            .await
+            .map_err(|e| format!("Failed to get max display order: {}", e))?;
+
+    let display_order = max_order.unwrap_or(0) + 1;
+
+    let id = Uuid::new_v4().to_string();
+
+    sqlx::query(
+        "INSERT INTO fixture_groups (id, uid, venue_id, name, axis_lr, axis_fb, axis_ab, display_order)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(&id)
+    .bind(uid)
+    .bind(&venue_id)
+    .bind(normalized_name.as_deref())
+    .bind(axis_lr)
+    .bind(axis_fb)
+    .bind(axis_ab)
+    .bind(display_order)
+    .execute(&mut *access.connection())
+    .await
+    .map_err(|e| format!("Failed to create group: {}", e))?;
+
+    get_group(access, &id).await
+}
+
+/// Write a group row as it was read, id, order and movement config and all:
+/// a venue being filled from a template.
+pub async fn insert_group_row(
+    access: &mut VenueAccess<'_, Write>,
+    row: &FixtureGroup,
+) -> Result<(), String> {
+    if let Some(name) = &row.name {
+        validate_group_name(name)?;
+    }
+    let movement_config = row
+        .movement_config
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(|e| format!("Failed to write a group's movement config: {e}"))?;
+    sqlx::query(
+        "INSERT INTO fixture_groups
+             (id, uid, venue_id, name, axis_lr, axis_fb, axis_ab, movement_config, display_order)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(&row.id)
+    .bind(access.principal().to_owned())
+    .bind(access.venue_id().to_owned())
+    .bind(&row.name)
+    .bind(row.axis_lr)
+    .bind(row.axis_fb)
+    .bind(row.axis_ab)
+    .bind(movement_config)
+    .bind(row.display_order)
+    .execute(&mut *access.connection())
+    .await
+    .map_err(|e| format!("Failed to insert a group: {e}"))?;
+    Ok(())
+}
+
+pub async fn get_group(
+    access: &mut impl AuthorizedVenue,
+    id: &str,
+) -> Result<FixtureGroup, String> {
+    let row = sqlx::query_as::<_, FixtureGroupRow>(
+        "SELECT id, uid, venue_id, name, axis_lr, axis_fb, axis_ab, movement_config, display_order, created_at, updated_at
+         FROM fixture_groups WHERE id = ? AND venue_id = ?",
+    )
+    .bind(id)
+    .bind(access.venue_id().to_owned())
+    .fetch_one(&mut *access.connection())
+    .await
+    .map_err(|e| format!("Failed to get group: {}", e))?;
+    Ok(row.into())
+}
+
+pub async fn list_groups(access: &mut impl AuthorizedVenue) -> Result<Vec<FixtureGroup>, String> {
+    let rows = sqlx::query_as::<_, FixtureGroupRow>(
+        "SELECT id, uid, venue_id, name, axis_lr, axis_fb, axis_ab, movement_config, display_order, created_at, updated_at
+         FROM fixture_groups WHERE venue_id = ? ORDER BY display_order",
+    )
+    .bind(access.venue_id().to_owned())
+    .fetch_all(&mut *access.connection())
+    .await
+    .map_err(|e| format!("Failed to list groups: {}", e))?;
+    Ok(rows.into_iter().map(Into::into).collect())
+}
+
+pub async fn update_group(
+    access: &mut VenueAccess<'_, Write>,
+    id: &str,
+    name: Option<&str>,
+    axis_lr: Option<f64>,
+    axis_fb: Option<f64>,
+    axis_ab: Option<f64>,
+) -> Result<FixtureGroup, String> {
+    // Normalize and validate the name if provided
+    let normalized_name = name.map(|n| {
+        let norm = normalize_group_name(n);
+        if norm.is_empty() {
+            n.to_string()
+        } else {
+            norm
+        }
+    });
+    if let Some(ref n) = normalized_name {
+        validate_group_name(n)?;
+    }
+
+    sqlx::query(
+        "UPDATE fixture_groups SET name = ?, axis_lr = ?, axis_fb = ?, axis_ab = ? WHERE id = ? AND venue_id = ?",
+    )
+    .bind(normalized_name.as_deref())
+    .bind(axis_lr)
+    .bind(axis_fb)
+    .bind(axis_ab)
+    .bind(id)
+    .bind(access.venue_id().to_owned())
+    .execute(&mut *access.connection())
+    .await
+    .map_err(|e| format!("Failed to update group: {}", e))?;
+
+    get_group(access, id).await
+}
+
+/// Delete a collection and its memberships; physical fixtures remain.
+pub async fn delete_group(access: &mut VenueAccess<'_, Write>, id: &str) -> Result<u64, String> {
+    let venue_id = access.venue_id().to_owned();
+    let deleted = deletes::delete_where(
+        access.connection(),
+        "fixture_groups",
+        "id = ? AND venue_id = ?",
+        &[id, &venue_id],
+    )
+    .await
+    .map_err(|e| format!("Failed to delete group: {}", e))?;
+
+    Ok(deleted as u64)
+}
+
+//
+// A membership row covers either the whole fixture (head_index = WHOLE_FIXTURE)
+// or one head of it (head_index >= 0). A whole-fixture row subsumes any
+// per-head rows for the same (fixture, group).
+
+/// Sentinel head_index meaning "every head of the fixture".
+pub const WHOLE_FIXTURE: i64 = -1;
+
+/// Add a fixture (head_index = [`WHOLE_FIXTURE`]) or one of its heads to a group.
+pub async fn add_member_to_group(
+    access: &mut VenueAccess<'_, Write>,
+    fixture_id: &str,
+    group_id: &str,
+    head_index: i64,
+) -> Result<(), String> {
+    require_fixture_and_group(access, fixture_id, group_id).await?;
+    if head_index == WHOLE_FIXTURE {
+        // Whole-fixture membership subsumes any per-head rows.
+        deletes::delete_where(
+            access.connection(),
+            "fixture_group_members",
+            "fixture_id = ? AND group_id = ? AND head_index != ?",
+            &[fixture_id, group_id, &WHOLE_FIXTURE.to_string()],
+        )
+        .await
+        .map_err(|e| format!("Failed to clear per-head rows: {}", e))?;
+    } else {
+        // Already covered by a whole-fixture row?
+        let covered: Option<i64> = sqlx::query_scalar(
+            "SELECT 1 FROM fixture_group_members
+             WHERE fixture_id = ? AND group_id = ? AND head_index = ?",
+        )
+        .bind(fixture_id)
+        .bind(group_id)
+        .bind(WHOLE_FIXTURE)
+        .fetch_optional(&mut *access.connection())
+        .await
+        .map_err(|e| format!("Failed to check membership: {}", e))?;
+        if covered.is_some() {
+            return Ok(());
+        }
+    }
+
+    // Get next display order within group
+    let max_order: Option<i64> = sqlx::query_scalar(
+        "SELECT MAX(display_order) FROM fixture_group_members WHERE group_id = ?",
+    )
+    .bind(group_id)
+    .fetch_one(&mut *access.connection())
+    .await
+    .map_err(|e| format!("Failed to get max display order: {}", e))?;
+
+    let display_order = max_order.unwrap_or(0) + 1;
+
+    let id = Uuid::new_v4().to_string();
+
+    sqlx::query(
+        "INSERT OR IGNORE INTO fixture_group_members
+             (id, uid, venue_id, fixture_id, group_id, head_index, display_order)
+         VALUES (?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(&id)
+    .bind(access.principal().to_owned())
+    .bind(access.venue_id().to_owned())
+    .bind(fixture_id)
+    .bind(group_id)
+    .bind(head_index)
+    .bind(display_order)
+    .execute(&mut *access.connection())
+    .await
+    .map_err(|e| format!("Failed to add member to group: {}", e))?;
+
+    Ok(())
+}
+
+/// Put a membership row back as a snapshot recorded it, under its own id.
+/// A group deleted since is gone, and the row with it.
+pub async fn restore_membership(
+    access: &mut VenueAccess<'_, Write>,
+    row: &crate::models::venue_graph::VenueMembership,
+) -> Result<(), String> {
+    sqlx::query(
+        "INSERT OR IGNORE INTO fixture_group_members
+             (id, uid, venue_id, fixture_id, group_id, head_index, display_order)
+         SELECT ?, ?, ?, ?, grp.id, ?, ?
+         FROM fixture_groups grp WHERE grp.id = ? AND grp.venue_id = ?",
+    )
+    .bind(&row.id)
+    .bind(access.principal().to_owned())
+    .bind(access.venue_id().to_owned())
+    .bind(&row.fixture_id)
+    .bind(row.head_index)
+    .bind(row.display_order)
+    .bind(&row.group_id)
+    .bind(access.venue_id().to_owned())
+    .execute(&mut *access.connection())
+    .await
+    .map_err(|e| format!("Failed to restore a group membership: {e}"))?;
+    Ok(())
+}
+
+pub async fn remove_member_from_group(
+    access: &mut VenueAccess<'_, Write>,
+    fixture_id: &str,
+    group_id: &str,
+    head_index: Option<i64>,
+) -> Result<(), String> {
+    require_fixture_and_group(access, fixture_id, group_id).await?;
+    let result = match head_index {
+        None => {
+            deletes::delete_where(
+                access.connection(),
+                "fixture_group_members",
+                "fixture_id = ? AND group_id = ?",
+                &[fixture_id, group_id],
+            )
+            .await
+        }
+        Some(h) => {
+            deletes::delete_where(
+                access.connection(),
+                "fixture_group_members",
+                "fixture_id = ? AND group_id = ? AND head_index = ?",
+                &[fixture_id, group_id, &h.to_string()],
+            )
+            .await
+        }
+    };
+    result.map_err(|e| format!("Failed to remove member from group: {}", e))?;
+    Ok(())
+}
+
+async fn require_fixture_and_group(
+    access: &mut VenueAccess<'_, Write>,
+    fixture_id: &str,
+    group_id: &str,
+) -> Result<(), String> {
+    let venue_id = access.venue_id().to_owned();
+    let valid: i64 = sqlx::query_scalar(
+        "SELECT EXISTS(
+             SELECT 1
+             FROM fixture_groups groups
+             JOIN fixtures fixture ON fixture.id = ?
+             WHERE groups.id = ?
+               AND groups.venue_id = ?
+               AND fixture.venue_id = groups.venue_id
+         )",
+    )
+    .bind(fixture_id)
+    .bind(group_id)
+    .bind(venue_id)
+    .fetch_one(&mut *access.connection())
+    .await
+    .map_err(|e| format!("Failed to validate fixture group membership: {e}"))?;
+    if valid == 1 {
+        Ok(())
+    } else {
+        Err("Venue resource not found".into())
+    }
+}
+
+/// One `fixture_group_members` row, with the group it belongs to named.
+///
+/// The venue's whole authored membership in one shape, because every consumer
+/// wants a different slice of it — the selection cache wants it by name, the
+/// hierarchy wants it by group and head — and two queries over one table were
+/// two answers that could disagree.
+#[derive(Debug, Clone)]
+pub struct Membership {
+    pub group_id: String,
+    /// The `fixture_groups` row's name, as authored. `None` for a group nobody
+    /// has named.
+    pub group_name: Option<String>,
+    pub fixture_id: String,
+    /// [`WHOLE_FIXTURE`] for whole-fixture membership.
+    pub head_index: i64,
+}
+
+pub async fn venue_memberships(
+    access: &mut impl AuthorizedVenue,
+) -> Result<Vec<Membership>, String> {
+    #[derive(FromRow)]
+    struct Row {
+        group_id: String,
+        name: Option<String>,
+        fixture_id: String,
+        head_index: i64,
+    }
+    let rows = sqlx::query_as::<_, Row>(
+        "SELECT m.group_id, g.name, m.fixture_id, m.head_index
+         FROM fixture_group_members m
+         JOIN fixture_groups g ON g.id = m.group_id
+         JOIN fixtures f ON f.id = m.fixture_id
+         WHERE g.venue_id = ? AND f.venue_id = ?
+         ORDER BY m.display_order, m.head_index",
+    )
+    .bind(access.venue_id().to_owned())
+    .bind(access.venue_id().to_owned())
+    .fetch_all(&mut *access.connection())
+    .await
+    .map_err(|e| format!("Failed to read the venue's group memberships: {e}"))?;
+    Ok(rows
+        .into_iter()
+        .map(|r| Membership {
+            group_id: r.group_id,
+            group_name: r.name,
+            fixture_id: r.fixture_id,
+            head_index: r.head_index,
+        })
+        .collect())
+}
+
+/// The venue's fixture ids in creation order.
+///
+/// Derivation counts `<model> <n>` and orders its rows by when a fixture was
+/// patched, and [`crate::database::local::fixtures::get_patched_fixtures`] has
+/// no `ORDER BY` at all — it returns rowid order, which is insertion order
+/// right up until the first `VACUUM`. This is that order, said out loud.
+pub async fn fixture_creation_order(
+    access: &mut impl AuthorizedVenue,
+) -> Result<Vec<String>, String> {
+    // `rowid`, not `id`, as the tie-break: `created_at` is second-resolution,
+    // so four fixtures patched in one go all carry the same stamp and ordering
+    // them by uuid puts "creation order" in a random order that changes per
+    // run. `rowid` is the order they were inserted in.
+    sqlx::query_scalar(
+        "SELECT id FROM fixtures WHERE venue_id = ? ORDER BY created_at ASC, rowid ASC",
+    )
+    .bind(access.venue_id().to_owned())
+    .fetch_all(&mut *access.connection())
+    .await
+    .map_err(|e| format!("Failed to read the fixture creation order: {e}"))
+}

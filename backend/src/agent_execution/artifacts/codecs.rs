@@ -1,0 +1,532 @@
+//! One manifest does not mean one physical encoding. Existing
+//! caches are handed to Python as-is — `.pcm` keeps its 18-byte header (see
+//! [`crate::audio::read_pcm_header`]), MERT
+//! keeps its `.npy` — and freshly materialized Rust vectors go out as headerless
+//! little-endian blocks. Every codec here answers the same two questions: where
+//! do the numbers start, and what shape/dtype are they.
+
+use std::fs::File;
+use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
+use std::path::Path;
+
+use crate::agent_execution::bindings::manifest::DType;
+use crate::agent_execution::error::{err, Result};
+
+pub mod raw_le {
+    use super::*;
+
+    pub fn write_f32(path: &Path, data: &[f32]) -> Result<u64> {
+        let mut w = BufWriter::new(File::create(path)?);
+        for v in data {
+            w.write_all(&v.to_le_bytes())?;
+        }
+        w.flush()?;
+        Ok((data.len() * 4) as u64)
+    }
+
+    pub fn write_f64(path: &Path, data: &[f64]) -> Result<u64> {
+        let mut w = BufWriter::new(File::create(path)?);
+        for v in data {
+            w.write_all(&v.to_le_bytes())?;
+        }
+        w.flush()?;
+        Ok((data.len() * 8) as u64)
+    }
+
+    pub fn write_i64(path: &Path, data: &[i64]) -> Result<u64> {
+        let mut w = BufWriter::new(File::create(path)?);
+        for v in data {
+            w.write_all(&v.to_le_bytes())?;
+        }
+        w.flush()?;
+        Ok((data.len() * 8) as u64)
+    }
+
+    pub fn read_f32(path: &Path, byte_offset: u64, count: usize) -> Result<Vec<f32>> {
+        let mut f = File::open(path)?;
+        f.seek(SeekFrom::Start(byte_offset))?;
+        let mut buf = vec![0u8; count * 4];
+        f.read_exact(&mut buf)?;
+        Ok(buf
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect())
+    }
+}
+
+const NPY_MAGIC: &[u8; 6] = b"\x93NUMPY";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NpyHeader {
+    pub dtype: DType,
+    pub shape: Vec<usize>,
+    /// Byte offset at which the array data starts.
+    pub data_offset: u64,
+    pub major: u8,
+    pub minor: u8,
+}
+
+impl NpyHeader {
+    pub fn element_count(&self) -> u64 {
+        self.shape.iter().fold(1u64, |acc, d| acc * (*d as u64))
+    }
+
+    pub fn data_len(&self) -> u64 {
+        self.element_count() * self.dtype.size_bytes()
+    }
+}
+
+/// Parse the header of an existing `.npy` file. Fortran order is rejected —
+/// every consumer downstream assumes C-order contiguity.
+pub fn read_npy_header(path: &Path) -> Result<NpyHeader> {
+    let mut f = File::open(path)?;
+    let mut prefix = [0u8; 10];
+    read_exact_or(&mut f, &mut prefix, "npy file is shorter than its magic")?;
+    if &prefix[..6] != NPY_MAGIC {
+        return err("not an npy file: bad magic");
+    }
+    let major = prefix[6];
+    let minor = prefix[7];
+    let (header_len, len_field) = match major {
+        1 => (u16::from_le_bytes([prefix[8], prefix[9]]) as usize, 2usize),
+        2 | 3 => {
+            let mut rest = [0u8; 2];
+            read_exact_or(&mut f, &mut rest, "truncated npy header length")?;
+            (
+                u32::from_le_bytes([prefix[8], prefix[9], rest[0], rest[1]]) as usize,
+                4usize,
+            )
+        }
+        other => return err(format!("unsupported npy version {other}.{minor}")),
+    };
+    let mut dict = vec![0u8; header_len];
+    read_exact_or(&mut f, &mut dict, "truncated npy header dict")?;
+    let dict = String::from_utf8(dict).map_err(|_| {
+        crate::agent_execution::error::DataPlaneError::new("npy header is not valid utf-8")
+    })?;
+
+    let descr = extract_quoted(&dict, "'descr'").ok_or_else(|| dpe("npy header missing descr"))?;
+    let dtype = DType::from_npy_descr(&descr)?;
+
+    let fortran = extract_after(&dict, "'fortran_order'")
+        .ok_or_else(|| dpe("npy header missing fortran_order"))?;
+    if fortran.starts_with("True") {
+        return err("fortran-ordered npy files are not supported");
+    }
+
+    let shape = parse_shape(&dict).ok_or_else(|| dpe("npy header missing shape"))?;
+
+    let data_offset = (6 + 2 + len_field + header_len) as u64;
+    let header = NpyHeader {
+        dtype,
+        shape,
+        data_offset,
+        major,
+        minor,
+    };
+    let actual = f.metadata()?.len();
+    let expected = data_offset + header.data_len();
+    if actual < expected {
+        return err(format!(
+            "truncated npy file: {actual} bytes, expected at least {expected}"
+        ));
+    }
+    Ok(header)
+}
+
+pub fn write_npy_f32(path: &Path, data: &[f32], shape: &[usize]) -> Result<u64> {
+    write_npy(path, DType::F32, shape, data.len(), |w| {
+        for v in data {
+            w.write_all(&v.to_le_bytes())?;
+        }
+        Ok(())
+    })
+}
+
+fn write_npy<F>(
+    path: &Path,
+    dtype: DType,
+    shape: &[usize],
+    len: usize,
+    write_data: F,
+) -> Result<u64>
+where
+    F: FnOnce(&mut BufWriter<File>) -> std::io::Result<()>,
+{
+    let expected: usize = shape.iter().product::<usize>();
+    if expected != len {
+        return err(format!(
+            "npy shape {shape:?} implies {expected} elements but {len} were given"
+        ));
+    }
+    let shape_str = if shape.len() == 1 {
+        format!("({},)", shape[0])
+    } else {
+        format!(
+            "({})",
+            shape
+                .iter()
+                .map(|d| d.to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    };
+    let mut dict = format!(
+        "{{'descr': '{}', 'fortran_order': False, 'shape': {}, }}",
+        dtype.npy_descr(),
+        shape_str
+    );
+    // The data must start on a 64-byte boundary; pad the dict with spaces and
+    // terminate it with a newline, exactly as numpy does.
+    let unpadded = 10 + dict.len() + 1;
+    let padding = (64 - (unpadded % 64)) % 64;
+    dict.push_str(&" ".repeat(padding));
+    dict.push('\n');
+
+    let mut w = BufWriter::new(File::create(path)?);
+    w.write_all(NPY_MAGIC)?;
+    w.write_all(&[1u8, 0u8])?;
+    w.write_all(&(dict.len() as u16).to_le_bytes())?;
+    w.write_all(dict.as_bytes())?;
+    write_data(&mut w)?;
+    w.flush()?;
+    Ok((10 + dict.len()) as u64 + (len as u64) * dtype.size_bytes())
+}
+
+fn parse_shape(dict: &str) -> Option<Vec<usize>> {
+    let rest = extract_after(dict, "'shape'")?;
+    let open = rest.find('(')?;
+    let close = rest[open..].find(')')? + open;
+    let inner = &rest[open + 1..close];
+    let mut dims = Vec::new();
+    for part in inner.split(',') {
+        let p = part.trim();
+        if p.is_empty() {
+            continue;
+        }
+        dims.push(p.parse::<usize>().ok()?);
+    }
+    Some(dims)
+}
+
+fn extract_after<'a>(dict: &'a str, key: &str) -> Option<&'a str> {
+    let idx = dict.find(key)? + key.len();
+    let rest = dict[idx..].trim_start();
+    let rest = rest.strip_prefix(':')?;
+    Some(rest.trim_start())
+}
+
+fn extract_quoted(dict: &str, key: &str) -> Option<String> {
+    let rest = extract_after(dict, key)?;
+    let quote = rest.chars().next()?;
+    if quote != '\'' && quote != '"' {
+        return None;
+    }
+    let end = rest[1..].find(quote)? + 1;
+    Some(rest[1..end].to_string())
+}
+
+const PNG_MAGIC: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PngInfo {
+    pub width: u32,
+    pub height: u32,
+    pub byte_len: u64,
+}
+
+/// The pixels are never
+/// decoded — figures pass through the store untouched.
+pub fn read_png_info(path: &Path) -> Result<PngInfo> {
+    let mut f = File::open(path)?;
+    let mut head = [0u8; 24];
+    read_exact_or(&mut f, &mut head, "png file is shorter than its IHDR")?;
+    if head[..8] != PNG_MAGIC {
+        return err("not a png file: bad magic");
+    }
+    if &head[12..16] != b"IHDR" {
+        return err("png file does not start with an IHDR chunk");
+    }
+    Ok(PngInfo {
+        width: u32::from_be_bytes([head[16], head[17], head[18], head[19]]),
+        height: u32::from_be_bytes([head[20], head[21], head[22], head[23]]),
+        byte_len: f.metadata()?.len(),
+    })
+}
+
+fn dpe(msg: &str) -> crate::agent_execution::error::DataPlaneError {
+    crate::agent_execution::error::DataPlaneError::new(msg)
+}
+
+fn read_exact_or(f: &mut File, buf: &mut [u8], msg: &str) -> Result<()> {
+    f.read_exact(buf).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::UnexpectedEof {
+            dpe(msg)
+        } else {
+            e.into()
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    fn dir() -> tempfile::TempDir {
+        tempfile::tempdir().unwrap()
+    }
+
+    #[test]
+    fn raw_le_round_trips_f32() {
+        let d = dir();
+        let p = d.path().join("x.bin");
+        let data = [1.0f32, -2.5, 3.25, 0.0];
+        let len = raw_le::write_f32(&p, &data).unwrap();
+        assert_eq!(len, 16);
+        assert_eq!(fs::metadata(&p).unwrap().len(), 16);
+        assert_eq!(raw_le::read_f32(&p, 0, 4).unwrap(), data);
+        assert_eq!(raw_le::read_f32(&p, 8, 2).unwrap(), [3.25, 0.0]);
+    }
+
+    #[test]
+    fn raw_le_writes_little_endian_bytes() {
+        let d = dir();
+        let p = d.path().join("x.bin");
+        raw_le::write_f64(&p, &[1.0f64]).unwrap();
+        assert_eq!(fs::read(&p).unwrap(), vec![0, 0, 0, 0, 0, 0, 0xf0, 0x3f]);
+        let p2 = d.path().join("y.bin");
+        raw_le::write_i64(&p2, &[1i64]).unwrap();
+        assert_eq!(fs::read(&p2).unwrap(), vec![1, 0, 0, 0, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn npy_round_trips_f32_1d() {
+        let d = dir();
+        let p = d.path().join("a.npy");
+        let data = [1.0f32, 2.0, 3.0];
+        let total = write_npy_f32(&p, &data, &[3]).unwrap();
+        assert_eq!(total, fs::metadata(&p).unwrap().len());
+        let h = read_npy_header(&p).unwrap();
+        assert_eq!(h.dtype, DType::F32);
+        assert_eq!(h.shape, vec![3]);
+        assert_eq!(h.data_offset % 64, 0);
+        assert_eq!(h.data_len(), 12);
+        assert_eq!(raw_le::read_f32(&p, h.data_offset, 3).unwrap(), data);
+    }
+
+    #[test]
+    fn npy_header_reads_f64_2d() {
+        let d = dir();
+        let p = d.path().join("a.npy");
+        write_raw_npy(
+            &p,
+            "{'descr': '<f8', 'fortran_order': False, 'shape': (2, 3), }\n",
+            &[0u8; 48],
+        );
+        let h = read_npy_header(&p).unwrap();
+        assert_eq!(h.dtype, DType::F64);
+        assert_eq!(h.shape, vec![2, 3]);
+        assert_eq!(h.element_count(), 6);
+        assert_eq!(h.data_len(), 48);
+    }
+
+    #[test]
+    fn npy_shape_must_match_data_length() {
+        let d = dir();
+        let p = d.path().join("a.npy");
+        let e = write_npy_f32(&p, &[1.0, 2.0], &[3]).unwrap_err();
+        assert!(e.message().contains("implies 3 elements"), "{e}");
+    }
+
+    #[test]
+    fn npy_header_matches_numpy_layout() {
+        let d = dir();
+        let p = d.path().join("a.npy");
+        write_npy_f32(&p, &[1.0], &[1]).unwrap();
+        let bytes = fs::read(&p).unwrap();
+        assert_eq!(&bytes[..6], NPY_MAGIC);
+        assert_eq!(bytes[6], 1);
+        assert_eq!(bytes[7], 0);
+        let header_len = u16::from_le_bytes([bytes[8], bytes[9]]) as usize;
+        let dict = std::str::from_utf8(&bytes[10..10 + header_len]).unwrap();
+        assert!(dict.starts_with("{'descr': '<f4', 'fortran_order': False, 'shape': (1,), }"));
+        assert!(dict.ends_with('\n'));
+        assert_eq!((10 + header_len) % 64, 0);
+    }
+
+    fn write_raw_npy(path: &Path, dict: &str, data: &[u8]) {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(NPY_MAGIC);
+        bytes.extend_from_slice(&[1, 0]);
+        bytes.extend_from_slice(&(dict.len() as u16).to_le_bytes());
+        bytes.extend_from_slice(dict.as_bytes());
+        bytes.extend_from_slice(data);
+        fs::write(path, bytes).unwrap();
+    }
+
+    #[test]
+    fn npy_rejects_fortran_order() {
+        let d = dir();
+        let p = d.path().join("f.npy");
+        write_raw_npy(
+            &p,
+            "{'descr': '<f4', 'fortran_order': True, 'shape': (2, 2), }\n",
+            &[0u8; 16],
+        );
+        let e = read_npy_header(&p).unwrap_err();
+        assert!(e.message().contains("fortran"), "{e}");
+    }
+
+    #[test]
+    fn npy_rejects_truncated_data() {
+        let d = dir();
+        let p = d.path().join("t.npy");
+        write_raw_npy(
+            &p,
+            "{'descr': '<f4', 'fortran_order': False, 'shape': (16,), }\n",
+            &[0u8; 8],
+        );
+        let e = read_npy_header(&p).unwrap_err();
+        assert!(e.message().contains("truncated npy file"), "{e}");
+    }
+
+    #[test]
+    fn npy_rejects_truncated_header_and_bad_magic() {
+        let d = dir();
+        let p = d.path().join("short.npy");
+        fs::write(&p, b"\x93NUM").unwrap();
+        assert!(read_npy_header(&p).unwrap_err().message().contains("magic"));
+
+        let p2 = d.path().join("bad.npy");
+        fs::write(&p2, b"not an npy file at all").unwrap();
+        assert!(read_npy_header(&p2)
+            .unwrap_err()
+            .message()
+            .contains("bad magic"));
+
+        let p3 = d.path().join("cut.npy");
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(NPY_MAGIC);
+        bytes.extend_from_slice(&[1, 0]);
+        bytes.extend_from_slice(&(120u16).to_le_bytes());
+        bytes.extend_from_slice(b"{'descr'");
+        fs::write(&p3, bytes).unwrap();
+        assert!(read_npy_header(&p3)
+            .unwrap_err()
+            .message()
+            .contains("truncated npy header dict"));
+    }
+
+    #[test]
+    fn npy_rejects_unsupported_dtypes() {
+        let d = dir();
+        let p = d.path().join("u.npy");
+        write_raw_npy(
+            &p,
+            "{'descr': '<u1', 'fortran_order': False, 'shape': (4,), }\n",
+            &[0u8; 4],
+        );
+        let e = read_npy_header(&p).unwrap_err();
+        assert!(e.message().contains("unsupported npy dtype"), "{e}");
+    }
+
+    #[test]
+    fn npy_reads_fp16_mert_style_headers() {
+        let d = dir();
+        let p = d.path().join("mert.npy");
+        write_raw_npy(
+            &p,
+            "{'descr': '<f2', 'fortran_order': False, 'shape': (3, 768), }\n",
+            &vec![0u8; 3 * 768 * 2],
+        );
+        let h = read_npy_header(&p).unwrap();
+        assert_eq!(h.dtype, DType::F16);
+        assert_eq!(h.shape, vec![3, 768]);
+        assert_eq!(h.data_len(), 4608);
+    }
+
+    #[test]
+    fn npy_reads_v2_headers() {
+        let d = dir();
+        let p = d.path().join("v2.npy");
+        let dict = "{'descr': '<f4', 'fortran_order': False, 'shape': (2,), }\n";
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(NPY_MAGIC);
+        bytes.extend_from_slice(&[2, 0]);
+        bytes.extend_from_slice(&(dict.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(dict.as_bytes());
+        bytes.extend_from_slice(&[0u8; 8]);
+        fs::write(&p, bytes).unwrap();
+        let h = read_npy_header(&p).unwrap();
+        assert_eq!(h.shape, vec![2]);
+        assert_eq!(h.data_offset, (12 + dict.len()) as u64);
+    }
+
+    #[test]
+    fn npy_reads_zero_length_and_scalar_shapes() {
+        let d = dir();
+        let p = d.path().join("empty.npy");
+        write_npy_f32(&p, &[], &[0]).unwrap();
+        let h = read_npy_header(&p).unwrap();
+        assert_eq!(h.shape, vec![0]);
+        assert_eq!(h.data_len(), 0);
+
+        let p2 = d.path().join("scalar.npy");
+        write_raw_npy(
+            &p2,
+            "{'descr': '<f8', 'fortran_order': False, 'shape': (), }\n",
+            &[0u8; 8],
+        );
+        let h2 = read_npy_header(&p2).unwrap();
+        assert!(h2.shape.is_empty());
+        assert_eq!(h2.element_count(), 1);
+    }
+
+    fn png_bytes(w: u32, h: u32) -> Vec<u8> {
+        let mut b = Vec::new();
+        b.extend_from_slice(&PNG_MAGIC);
+        b.extend_from_slice(&13u32.to_be_bytes());
+        b.extend_from_slice(b"IHDR");
+        b.extend_from_slice(&w.to_be_bytes());
+        b.extend_from_slice(&h.to_be_bytes());
+        b.extend_from_slice(&[8, 6, 0, 0, 0]);
+        b.extend_from_slice(&[0u8; 4]); // crc placeholder
+        b
+    }
+
+    #[test]
+    fn png_info_reads_dimensions_without_decoding() {
+        let d = dir();
+        let p = d.path().join("fig.png");
+        fs::write(&p, png_bytes(1200, 400)).unwrap();
+        let info = read_png_info(&p).unwrap();
+        assert_eq!(info.width, 1200);
+        assert_eq!(info.height, 400);
+        assert_eq!(info.byte_len, fs::metadata(&p).unwrap().len());
+    }
+
+    #[test]
+    fn png_rejects_non_png_and_short_files() {
+        let d = dir();
+        let p = d.path().join("x.png");
+        fs::write(&p, b"definitely not a png file").unwrap();
+        assert!(read_png_info(&p)
+            .unwrap_err()
+            .message()
+            .contains("bad magic"));
+
+        let p2 = d.path().join("s.png");
+        fs::write(&p2, PNG_MAGIC).unwrap();
+        assert!(read_png_info(&p2)
+            .unwrap_err()
+            .message()
+            .contains("shorter than its IHDR"));
+
+        let p3 = d.path().join("noihdr.png");
+        let mut b = png_bytes(1, 1);
+        b[12..16].copy_from_slice(b"iTXt");
+        fs::write(&p3, b).unwrap();
+        assert!(read_png_info(&p3).unwrap_err().message().contains("IHDR"));
+    }
+}

@@ -1,0 +1,59 @@
+#!/bin/sh
+# Run a command with its windows on a private headless sway output, off the
+# desktop: for `luma-perf` on a machine somebody is using. Needs sway, and
+# grim for -s.
+#
+# usage: scripts/perf/headless [-m MODE] [-s SHOT.png -a SECONDS] COMMAND [ARG...]
+#   -m  the output's mode (default 2560x1440@144Hz)
+#   -s  write a screenshot of the output there, -a seconds after the command starts
+set -eu
+
+mode=2560x1440@144Hz
+shot=
+after=30
+while getopts m:s:a: flag; do
+    case $flag in
+        m) mode=$OPTARG ;;
+        s) shot=$OPTARG ;;
+        a) after=$OPTARG ;;
+        *) sed -n '2,9p' "$0" >&2; exit 2 ;;
+    esac
+done
+shift $((OPTIND - 1))
+[ $# -gt 0 ] || { sed -n '2,9p' "$0" >&2; exit 2; }
+
+work=$(mktemp -d)
+cat > "$work/config" <<CONFIG
+xwayland disable
+output HEADLESS-1 mode $mode
+default_border none
+exec sh -c 'echo "\$WAYLAND_DISPLAY" > "$work/display"'
+CONFIG
+# Without SWAYSOCK and WAYLAND_DISPLAY it is a compositor of its own, not a
+# client of the desktop's.
+env -u SWAYSOCK -u WAYLAND_DISPLAY -u DISPLAY \
+    WLR_BACKENDS=headless WLR_LIBINPUT_NO_DEVICES=1 \
+    sway -c "$work/config" > "$work/sway.log" 2>&1 &
+sway=$!
+shooter=
+trap 'kill "$sway" $shooter 2>/dev/null || true; rm -rf "$work"' EXIT
+
+waited=0
+until [ -s "$work/display" ]; do
+    if ! kill -0 "$sway" 2>/dev/null || [ "$waited" -ge 100 ]; then
+        echo "headless: sway did not start:" >&2
+        tail -n 5 "$work/sway.log" >&2
+        exit 1
+    fi
+    sleep 0.1
+    waited=$((waited + 1))
+done
+WAYLAND_DISPLAY=$(cat "$work/display")
+export WAYLAND_DISPLAY
+unset DISPLAY SWAYSOCK
+
+if [ -n "$shot" ]; then
+    (sleep "$after" && grim "$shot") &
+    shooter=$!
+fi
+"$@"

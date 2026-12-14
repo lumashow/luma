@@ -1,0 +1,186 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main, dev]
+  push:
+    branches: [main, dev]
+  workflow_dispatch:
+
+# A newer push to a pull request supersedes the run still going on it. Branch
+# pushes get a group of their own, so every commit on main and dev keeps its
+# full run.
+concurrency:
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+# Every job runs on GitHub's runners. The Rust jobs do their work in the build
+# box (scripts/runners/box), whose cargo registry and target directory
+# each job restores from the Actions cache. Only pushes to main and dev save
+# one, once per job and lockfile: a pull request restores its base branch's,
+# and an entry per pull request would crowd the 10 GB cache. Checkout gives
+# the workspace's own files a new mtime, so its crates rebuild every run and
+# the cache saves the dependencies' builds. Incremental output would only add
+# to the entry, so it is off.
+env:
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  # `cargo check` builds metadata and `cargo test` builds code, so the two
+  # share no artifacts. As separate jobs their builds run side by side.
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+      - name: Restore the box's cache
+        id: cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cache/luma-box/cargo/registry
+            ~/.cache/luma-box/cargo/git
+            ~/.cache/luma-box/target
+          key: box-${{ github.job }}-${{ hashFiles('rust-toolchain.toml', 'scripts/runners/linux/*', 'app/Cargo.lock', 'backend/Cargo.lock') }}
+          restore-keys: box-${{ github.job }}-
+      - name: Check native app
+        run: ../scripts/runners/box cargo check --workspace --all-targets
+        working-directory: app
+      - name: Check the developer tools
+        run: ../scripts/runners/box cargo check -p luma-app --features sample,perf --bins
+        working-directory: app
+      - name: Save the box's cache
+        if: ${{ !cancelled() && github.event_name == 'push' && steps.cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.cache/luma-box/cargo/registry
+            ~/.cache/luma-box/cargo/git
+            ~/.cache/luma-box/target
+          key: ${{ steps.cache.outputs.cache-primary-key }}
+
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+      - name: Restore the box's cache
+        id: cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cache/luma-box/cargo/registry
+            ~/.cache/luma-box/cargo/git
+            ~/.cache/luma-box/target
+          key: box-${{ github.job }}-${{ hashFiles('rust-toolchain.toml', 'scripts/runners/linux/*', 'app/Cargo.lock', 'backend/Cargo.lock') }}
+          restore-keys: box-${{ github.job }}-
+      # Every crate but the renderer, whose tests draw on a GPU, which the box
+      # does not have.
+      - name: Test native app
+        run: ../scripts/runners/box cargo test --workspace --no-fail-fast --exclude luma-render
+        working-directory: app
+      - name: Save the box's cache
+        if: ${{ !cancelled() && github.event_name == 'push' && steps.cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.cache/luma-box/cargo/registry
+            ~/.cache/luma-box/cargo/git
+            ~/.cache/luma-box/target
+          key: ${{ steps.cache.outputs.cache-primary-key }}
+
+  backend:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+      - name: Restore the box's cache
+        id: cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cache/luma-box/cargo/registry
+            ~/.cache/luma-box/cargo/git
+            ~/.cache/luma-box/target
+          key: box-${{ github.job }}-${{ hashFiles('rust-toolchain.toml', 'scripts/runners/linux/*', 'app/Cargo.lock', 'backend/Cargo.lock') }}
+          restore-keys: box-${{ github.job }}-
+      - name: Test backend
+        run: ../scripts/runners/box cargo test --workspace --no-fail-fast
+        working-directory: backend
+      - name: Save the box's cache
+        if: ${{ !cancelled() && github.event_name == 'push' && steps.cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.cache/luma-box/cargo/registry
+            ~/.cache/luma-box/cargo/git
+            ~/.cache/luma-box/target
+          key: ${{ steps.cache.outputs.cache-primary-key }}
+
+  # The release applies every pending Supabase migration, and refuses one that
+  # breaks the expand/contract rule; this catches it while it is a pull
+  # request. See deploy/README.md.
+  migrations:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Check added and changed migrations
+        run: |
+          git diff --name-only --diff-filter=AMR "origin/$GITHUB_BASE_REF...HEAD" -- 'supabase/migrations/*.sql' > changed.txt
+          cat changed.txt
+          xargs --no-run-if-empty python3 scripts/release/check_migrations.py < changed.txt
+
+  python:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install the agent executor's libraries
+        run: pip install numpy scipy librosa matplotlib
+      - name: Test the agent executor
+        run: python backend/python/luma_exec/tests/run_tests.py
+      - name: Test the analysis workers
+        run: python -m unittest discover -s backend/python/tests
+      - name: Test the release scripts
+        run: python -m unittest discover -s scripts/release
+
+  # The app installs each requirements file on its own, torch pins stripped,
+  # from wheels only (`install_requirements` and `pip_install` in
+  # backend/src/runtime/python.rs). Resolving them the same way on each
+  # platform we ship makes a dependency without a wheel fail here, not on
+  # someone's machine.
+  wheels:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - shell: bash
+        run: uv venv --seed --python 3.12 "$RUNNER_TEMP/venv"
+      - name: Resolve every requirements file from wheels
+        shell: bash
+        run: |
+          py="$RUNNER_TEMP/venv/bin/python"
+          if [ ! -x "$py" ]; then py="$RUNNER_TEMP/venv/Scripts/python.exe"; fi
+          for file in backend/python/requirements.txt backend/python/*/requirements.txt; do
+            echo "::group::$file"
+            grep -viE '^\s*(torch|torchaudio|torchvision)==' "$file" > "$RUNNER_TEMP/requirements.txt"
+            "$py" -m pip install --dry-run --quiet --disable-pip-version-check --only-binary :all: -r "$RUNNER_TEMP/requirements.txt"
+            echo "::endgroup::"
+          done

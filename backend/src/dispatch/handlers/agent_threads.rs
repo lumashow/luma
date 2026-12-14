@@ -1,0 +1,101 @@
+use crate::database::local::agent_threads as db;
+use crate::dispatch::AppServices;
+use crate::error::CommandError;
+use crate::models::actor::Actor;
+use crate::models::agent_threads::{
+    AgentThread, AgentThreadAppendOutcome, AgentThreadMessage, AppendAgentThreadMessagesInput,
+    CreateAgentThreadInput,
+};
+
+pub async fn agent_thread_create(
+    services: &AppServices,
+    input: CreateAgentThreadInput,
+) -> Result<AgentThread, CommandError> {
+    let owner_user_id = services.require_session().await?;
+    Ok(db::create_thread(&services.db.0, input, &owner_user_id).await?)
+}
+
+/// Each filter is an independent `AND`; `None` is a wildcard for that field.
+/// The remaining identity fields have no server-side filter — callers that care
+/// re-filter the result.
+pub async fn agent_thread_list(
+    services: &AppServices,
+    agent_kind: Option<String>,
+    subject_kind: Option<String>,
+    subject_id: Option<String>,
+) -> Result<Vec<AgentThread>, CommandError> {
+    let owner_user_id = services.require_session().await?;
+    Ok(db::list_threads(
+        &services.db.0,
+        agent_kind.as_deref(),
+        subject_kind.as_deref(),
+        subject_id.as_deref(),
+        &owner_user_id,
+    )
+    .await?)
+}
+
+/// Appends only if the caller's transcript head is still current. A lost race
+/// is a [`CommandError::Conflict`] carrying both revisions structurally, so a
+/// caller can branch on it without parsing the message.
+pub async fn agent_thread_append_messages(
+    services: &AppServices,
+    thread_id: String,
+    input: AppendAgentThreadMessagesInput,
+) -> Result<Vec<AgentThreadMessage>, CommandError> {
+    let owner_user_id = services.require_session().await?;
+    match db::append_messages_at_head(&services.db.0, &thread_id, input, &owner_user_id).await? {
+        AgentThreadAppendOutcome::Appended { messages, .. } => Ok(messages),
+        AgentThreadAppendOutcome::HeadMoved {
+            expected_head_message_id,
+            current_head_message_id,
+        } => Err(CommandError::Conflict {
+            message: db::transcript_head_moved_error(
+                expected_head_message_id.as_deref(),
+                current_head_message_id.as_deref(),
+            ),
+            expected: expected_head_message_id,
+            found: current_head_message_id,
+        }),
+    }
+}
+
+/// Delete the thread once its child authored workspaces and its Python
+/// workspace have been retired. Revision history remains restorable.
+pub async fn agent_thread_delete(
+    services: &AppServices,
+    thread_id: String,
+) -> Result<(), CommandError> {
+    let owner_user_id = services.require_session().await?;
+    let children = db::delete_thread(&services.db.0, &thread_id, &owner_user_id).await?;
+    for child in children {
+        services.workspaces.retire_thread(&child).await?;
+    }
+    services.workspaces.retire_thread(&thread_id).await?;
+    Ok(())
+}
+
+/// Restamp who this thread's writes are attributed to.
+///
+/// Called by the loop that just resolved a model for the turn about to run —
+/// the only place that knows which model is really answering — and once by an
+/// external MCP client naming itself.
+pub async fn agent_thread_set_actor(
+    services: &AppServices,
+    thread_id: String,
+    actor: String,
+) -> Result<(), CommandError> {
+    let owner_user_id = services.require_session().await?;
+    Actor::parse(&actor).map_err(CommandError::Invalid)?;
+    db::set_thread_actor(&services.db.0, &thread_id, &actor, &owner_user_id).await?;
+    Ok(())
+}
+
+pub async fn agent_thread_set_model(
+    services: &AppServices,
+    thread_id: String,
+    selection: crate::agent::engine::catalog::Selection,
+) -> Result<AgentThread, CommandError> {
+    let owner = services.require_session().await?;
+    Ok(db::set_thread_selection(&services.db.0, &thread_id, &selection, &owner).await?)
+}

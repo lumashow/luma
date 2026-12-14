@@ -1,0 +1,89 @@
+# Adds YAML Schema support for VSCode users with the YAML extension installed. This enables features like validation and autocompletion based on the provided schema.
+# yaml-language-server: $schema=https://unpkg.com/@powersync/service-sync-rules@latest/schema/sync_config.json
+# PowerSync sync rules for the Luma row model.
+#
+#   owned    everything private to one user, plus the tracks and analysis
+#            behind any score that user can read
+#   venue    every venue the user owns or is a member of, and its content
+#
+# A `with:` clause is a parameter query and may return at most 1000 rows
+# (PSYNC_S2305 fails the whole stream), so every clause counts venues, scores
+# or tracks — never their children.
+#
+# A device holds live rows only (docs/design/data-layer.md). The server never
+# deletes a source row, it sets `deleted_at`, so every rule on a source table
+# carries `deleted_at IS NULL`: flagging a row is what takes it off a device,
+# and clearing the flag is what brings it back. That goes for the rows a
+# parameter query reads too — a flagged membership admits nobody. The derived
+# tables (roots, stems, drum onsets, bar classifications, genres) and drafts
+# have no flag: the server deletes those for real.
+
+config:
+  edition: 3
+
+streams:
+  owned:
+    auto_subscribe: true
+    with:
+      # A user's own scores, plus every score in a venue they can reach.
+      accessible_scores: >-
+        SELECT id FROM scores
+        WHERE deleted_at IS NULL AND ((uid = auth.user_id() AND venue_id IS NULL)
+           OR venue_id IN (SELECT id FROM venues WHERE uid = auth.user_id() AND deleted_at IS NULL)
+           OR venue_id IN (SELECT venue_id FROM venue_members WHERE uid = auth.user_id() AND deleted_at IS NULL))
+      # Tracks someone else owns that a shared score plays, so a venue member
+      # gets the beat grid behind the score they are looking at.
+      shared_tracks: >-
+        SELECT track_id AS id FROM scores
+        WHERE deleted_at IS NULL AND (venue_id IN (SELECT id FROM venues WHERE uid = auth.user_id() AND deleted_at IS NULL)
+           OR venue_id IN (SELECT venue_id FROM venue_members WHERE uid = auth.user_id() AND deleted_at IS NULL))
+    queries:
+      - SELECT * FROM tracks WHERE uid = auth.user_id() AND deleted_at IS NULL
+      - SELECT * FROM tracks WHERE id IN shared_tracks AND deleted_at IS NULL
+      - SELECT * FROM track_beats WHERE uid = auth.user_id() AND deleted_at IS NULL
+      - SELECT * FROM track_beats WHERE track_id IN shared_tracks AND deleted_at IS NULL
+      - SELECT * FROM track_roots WHERE uid = auth.user_id()
+      - SELECT * FROM track_roots WHERE track_id IN shared_tracks
+      - SELECT * FROM track_stems WHERE uid = auth.user_id()
+      - SELECT * FROM track_stems WHERE track_id IN shared_tracks
+      - SELECT * FROM track_drum_onsets WHERE uid = auth.user_id()
+      - SELECT * FROM track_drum_onsets WHERE track_id IN shared_tracks
+      - SELECT * FROM track_bar_classifications WHERE uid = auth.user_id()
+      - SELECT * FROM track_bar_classifications WHERE track_id IN shared_tracks
+      - SELECT * FROM track_genres WHERE uid = auth.user_id()
+      - SELECT * FROM track_genres WHERE track_id IN shared_tracks
+      - SELECT * FROM track_beat_validations WHERE uid = auth.user_id() AND deleted_at IS NULL
+      - SELECT * FROM track_beat_validations WHERE track_id IN shared_tracks AND deleted_at IS NULL
+      - SELECT * FROM agent_threads WHERE uid = auth.user_id() AND deleted_at IS NULL
+      - SELECT * FROM agent_thread_messages WHERE uid = auth.user_id() AND deleted_at IS NULL
+      - SELECT * FROM agent_thread_transcript_heads WHERE uid = auth.user_id() AND deleted_at IS NULL
+      - SELECT * FROM agent_thread_usage WHERE uid = auth.user_id() AND deleted_at IS NULL
+      - SELECT * FROM feedback WHERE uid = auth.user_id() AND deleted_at IS NULL
+      - SELECT * FROM drafts WHERE uid = auth.user_id()
+      # A score with no venue is private authoring; it still needs its rows.
+      - SELECT * FROM scores WHERE id IN accessible_scores AND deleted_at IS NULL
+      - SELECT * FROM clips WHERE score_id IN accessible_scores AND deleted_at IS NULL
+
+  venue:
+    auto_subscribe: true
+    with:
+      accessible_venues: >-
+        SELECT id FROM venues
+        WHERE deleted_at IS NULL AND (uid = auth.user_id()
+           OR id IN (SELECT venue_id FROM venue_members WHERE uid = auth.user_id() AND deleted_at IS NULL))
+    queries:
+      - SELECT * FROM venues WHERE id IN accessible_venues AND deleted_at IS NULL
+      - SELECT * FROM venue_members WHERE venue_id IN accessible_venues AND deleted_at IS NULL
+      - SELECT * FROM fixtures WHERE venue_id IN accessible_venues AND deleted_at IS NULL
+      - SELECT * FROM fixture_groups WHERE venue_id IN accessible_venues AND deleted_at IS NULL
+      - SELECT * FROM fixture_group_members WHERE venue_id IN accessible_venues AND deleted_at IS NULL
+      - SELECT * FROM venue_nodes WHERE venue_id IN accessible_venues AND deleted_at IS NULL
+      - SELECT * FROM venue_node_params WHERE venue_id IN accessible_venues AND deleted_at IS NULL
+      - SELECT * FROM venue_constraints WHERE venue_id IN accessible_venues AND deleted_at IS NULL
+      - SELECT * FROM folders WHERE venue_id IN accessible_venues AND deleted_at IS NULL
+      - SELECT * FROM folder_tracks WHERE venue_id IN accessible_venues AND deleted_at IS NULL
+      - SELECT * FROM laser_limits WHERE venue_id IN accessible_venues AND deleted_at IS NULL
+      - SELECT * FROM perform_patterns WHERE venue_id IN accessible_venues AND deleted_at IS NULL
+      - SELECT * FROM perform_layouts WHERE venue_id IN accessible_venues AND deleted_at IS NULL
+      - SELECT * FROM perform_controllers WHERE venue_id IN accessible_venues AND deleted_at IS NULL
+      - SELECT * FROM control_bindings WHERE venue_id IN accessible_venues AND deleted_at IS NULL

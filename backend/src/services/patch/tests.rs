@@ -1,0 +1,958 @@
+//! `luma_scene::patch`'s own tests pin the rule over a stub socket table; these
+//! pin the *chain* — rows to graph to solve to allocation to rows again —
+//! because that is where the pieces are wired together and where a wrong
+//! column or a lost pin would actually show up.
+
+use std::path::PathBuf;
+
+use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
+use sqlx::SqlitePool;
+
+use super::*;
+use crate::database::local::venue_access::{Read, VenueResource};
+
+const VENUE: &str = "venue-under-test";
+
+/// The shipped fixture library; the real mesh catalog is its sibling.
+fn resources_root() -> PathBuf {
+    crate::resources::source_resources_root().expect("the shipped bundle")
+}
+
+async fn test_pool() -> (tempfile::TempDir, SqlitePool) {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let path = directory.path().join("patch.db");
+    // Migrations run with foreign keys off — `20260323000000` rebuilds tables
+    // in an order that a live FK graph would refuse — then the real pool turns
+    // them back on.
+    let migrating = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            SqliteConnectOptions::new()
+                .filename(&path)
+                .journal_mode(SqliteJournalMode::Wal)
+                .create_if_missing(true)
+                .foreign_keys(false),
+        )
+        .await
+        .expect("migration pool");
+    sqlx::migrate!("./migrations")
+        .run(&migrating)
+        .await
+        .expect("migrations");
+    migrating.close().await;
+    let pool = SqlitePoolOptions::new()
+        .max_connections(4)
+        .connect_with(
+            SqliteConnectOptions::new()
+                .filename(&path)
+                .journal_mode(SqliteJournalMode::Wal)
+                .create_if_missing(true)
+                .foreign_keys(true),
+        )
+        .await
+        .expect("pool");
+    crate::database::local::auth::arm_write_admission(&pool, Some("alice"))
+        .await
+        .expect("arm alice");
+    sqlx::query("INSERT INTO venues (id, uid, name) VALUES (?, 'alice', 'Patch test')")
+        .bind(VENUE)
+        .execute(&pool)
+        .await
+        .expect("venue");
+    (directory, pool)
+}
+
+/// The catalog's straight truss carries one host socket at its origin whose
+/// tangent runs along the span (`luma_scene::catalog::procedural_sockets`), so
+/// `u` *is* `along(t)` in metres, which is the number the rule sorts by.
+struct Hung {
+    id: &'static str,
+    run: &'static str,
+    along: f64,
+    channels: i64,
+    pinned: Option<(i64, i64)>,
+}
+
+/// Two runs, eight movers on one and six bars on the other, hung in an order
+/// that has nothing to do with where they end up — plus one bar whose address
+/// the rental company already printed.
+fn rig() -> Vec<Hung> {
+    let mut rig = Vec::new();
+    for (index, along) in [3.5, 0.5, 2.5, 1.5, 3.0, 1.0, 2.0, 0.0]
+        .into_iter()
+        .enumerate()
+    {
+        rig.push(Hung {
+            id: MOVERS[index],
+            run: "run-downstage",
+            along,
+            channels: 16,
+            pinned: None,
+        });
+    }
+    for (index, along) in [1.2, 0.0, 3.6, 2.4, 4.8, 6.0].into_iter().enumerate() {
+        rig.push(Hung {
+            id: BARS[index],
+            run: "run-upstage",
+            along,
+            channels: 9,
+            pinned: (index == 2).then_some((2, 300)),
+        });
+    }
+    rig
+}
+
+const MOVERS: [&str; 8] = [
+    "mover-0", "mover-1", "mover-2", "mover-3", "mover-4", "mover-5", "mover-6", "mover-7",
+];
+const BARS: [&str; 6] = ["bar-0", "bar-1", "bar-2", "bar-3", "bar-4", "bar-5"];
+
+async fn seed(pool: &SqlitePool) {
+    let root = uuid::Uuid::new_v4().to_string();
+    sqlx::query(
+        "INSERT INTO venue_nodes (id, uid, venue_id, kind) VALUES (?, 'alice', ?, 'venue')",
+    )
+    .bind(&root)
+    .bind(VENUE)
+    .execute(pool)
+    .await
+    .expect("root");
+
+    for run in ["run-downstage", "run-upstage"] {
+        sqlx::query(
+            "INSERT INTO venue_nodes
+                 (id, uid, venue_id, kind, catalog_ref, label,
+                  parent_id, my_socket, their_socket, roll)
+             VALUES (?, 'alice', ?, 'run', 'truss/straight', ?, ?, 'grab', 'floor', 0.0)",
+        )
+        .bind(run)
+        .bind(VENUE)
+        .bind(run)
+        .bind(&root)
+        .execute(pool)
+        .await
+        .expect("run node");
+        sqlx::query(
+            "INSERT INTO venue_node_params (id, node_id, key, value) VALUES (?, ?, 'span', 8.0)",
+        )
+        .bind(uuid::Uuid::new_v4().to_string())
+        .bind(run)
+        .execute(pool)
+        .await
+        .expect("span");
+    }
+
+    for fixture in rig() {
+        let (universe, address) = fixture.pinned.unwrap_or((1, 1));
+        sqlx::query(
+            "INSERT INTO fixtures
+                (id, uid, venue_id, universe, address, num_channels, manufacturer, model,
+                 mode_name, fixture_path, label, address_pinned)
+             VALUES (?, 'alice', ?, ?, ?, ?, 'Test', 'Fixture', 'Mode', 'lib:test/fixture', ?, ?)",
+        )
+        .bind(fixture.id)
+        .bind(VENUE)
+        .bind(universe)
+        .bind(address)
+        .bind(fixture.channels)
+        .bind(fixture.id)
+        .bind(i64::from(fixture.pinned.is_some()))
+        .execute(pool)
+        .await
+        .expect("fixture row");
+
+        sqlx::query(
+            "INSERT INTO venue_nodes
+                 (id, uid, venue_id, kind, catalog_ref, label,
+                  parent_id, my_socket, their_socket, roll)
+             VALUES (?, 'alice', ?, 'fixture', ?, ?, ?, 'clamp', 'grab', 0.0)",
+        )
+        .bind(fixture.id)
+        .bind(VENUE)
+        .bind(fixture.id)
+        .bind(fixture.id)
+        .bind(fixture.run)
+        .execute(pool)
+        .await
+        .expect("fixture node");
+        sqlx::query(
+            "INSERT INTO venue_node_params (id, node_id, key, value) VALUES (?, ?, 'u', ?)",
+        )
+        .bind(uuid::Uuid::new_v4().to_string())
+        .bind(fixture.id)
+        .bind(fixture.along)
+        .execute(pool)
+        .await
+        .expect("u");
+    }
+}
+
+async fn seeded() -> (tempfile::TempDir, SqlitePool) {
+    let (directory, pool) = test_pool().await;
+    seed(&pool).await;
+    (directory, pool)
+}
+
+async fn read(pool: &SqlitePool) -> VenueAccess<'_, Read> {
+    VenueAccess::<Read>::read(pool, VenueResource::Venue(VENUE))
+        .await
+        .expect("read scope")
+}
+
+async fn write(pool: &SqlitePool) -> VenueAccess<'_, Write> {
+    VenueAccess::<Write>::write(pool, VenueResource::Venue(VENUE))
+        .await
+        .expect("write scope")
+}
+
+/// The patch as the database holds it: `(id, universe, address, pinned)`.
+async fn stored(pool: &SqlitePool) -> Vec<(String, i64, i64, bool)> {
+    let mut access = read(pool).await;
+    let mut rows: Vec<(String, i64, i64, bool)> = fixtures_db::get_patched_fixtures(&mut access)
+        .await
+        .expect("patch")
+        .into_iter()
+        .map(|row| (row.id, row.universe, row.address, row.address_pinned))
+        .collect();
+    rows.sort();
+    rows
+}
+
+/// The whole chain on the seeded rows: every row is patched once, on the run
+/// it was hung from, as wide as its mode, pinned only if it was pinned; and
+/// each run's unpinned fixtures are one gap-free block in the order they hang.
+#[tokio::test]
+async fn the_plan_patches_every_row_on_its_run_in_hanging_order() {
+    let (_dir, pool) = seeded().await;
+    let mut access = read(&pool).await;
+    let allocation = plan(&mut access, &resources_root()).await.expect("plan");
+
+    assert!(allocation.notes.is_empty(), "{:?}", allocation.notes);
+    assert_eq!(allocation.assignments.len(), rig().len());
+    for hung in rig() {
+        let assignment = allocation
+            .get(hung.id)
+            .unwrap_or_else(|| panic!("{} has no address", hung.id));
+        assert_eq!(assignment.run.as_deref(), Some(hung.run), "{}", hung.id);
+        assert_eq!(i64::from(assignment.footprint.channels()), hung.channels);
+        assert_eq!(assignment.pinned, hung.pinned.is_some(), "{}", hung.id);
+    }
+    for (i, a) in allocation.assignments.iter().enumerate() {
+        for b in &allocation.assignments[i + 1..] {
+            assert!(
+                !a.footprint.overlaps(&b.footprint),
+                "{} overlaps {}",
+                a.fixture,
+                b.fixture
+            );
+        }
+    }
+
+    for run in ["run-downstage", "run-upstage"] {
+        let mut hung: Vec<Hung> = rig()
+            .into_iter()
+            .filter(|f| f.run == run && f.pinned.is_none())
+            .collect();
+        hung.sort_by(|a, b| a.along.partial_cmp(&b.along).expect("finite"));
+        for pair in hung.windows(2) {
+            let at = |id: &str| allocation.get(id).expect("allocated").footprint;
+            let (before, after) = (at(pair[0].id), at(pair[1].id));
+            assert_eq!(
+                (after.universe(), after.address()),
+                (before.universe(), before.last() + 1),
+                "on {run}, {} does not follow {}",
+                pair[1].id,
+                pair[0].id
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn auto_patch_writes_physical_order_through_to_the_rows() {
+    let (_dir, pool) = seeded().await;
+    let before = stored(&pool).await;
+
+    let mut access = write(&pool).await;
+    let report = auto_patch(&mut access, &resources_root())
+        .await
+        .expect("auto");
+    access.commit().await.expect("commit");
+
+    let after = stored(&pool).await;
+    assert_ne!(before, after, "auto-patch changed nothing at all");
+    assert!(report.moved > 0);
+    let pinned = |rows: &[(String, i64, i64, bool)]| -> Vec<(String, i64, i64)> {
+        rows.iter()
+            .filter(|(.., pinned)| *pinned)
+            .map(|(id, universe, address, _)| (id.clone(), *universe, *address))
+            .collect()
+    };
+    assert_eq!(pinned(&before).len(), 1);
+    assert_eq!(
+        pinned(&before),
+        pinned(&after),
+        "auto-patch moved or unpinned a hand-set address"
+    );
+
+    let hung: Vec<&'static str> = {
+        let mut downstage: Vec<Hung> = rig()
+            .into_iter()
+            .filter(|f| f.run == "run-downstage")
+            .collect();
+        downstage.sort_by(|a, b| a.along.partial_cmp(&b.along).expect("finite"));
+        downstage.iter().map(|f| f.id).collect()
+    };
+    let mut addressed: Vec<(i64, &str)> = after
+        .iter()
+        .filter(|(id, ..)| hung.contains(&id.as_str()))
+        .map(|(id, universe, address, _)| (*universe * 1024 + *address, id.as_str()))
+        .collect();
+    addressed.sort();
+    let by_address: Vec<&str> = addressed.iter().map(|(_, id)| *id).collect();
+    assert_eq!(by_address, hung);
+}
+
+#[tokio::test]
+async fn a_pinned_address_survives_an_allocation_and_the_rest_flow_around_it() {
+    let (_dir, pool) = seeded().await;
+    let mut access = read(&pool).await;
+    let allocation = plan(&mut access, &resources_root()).await.expect("plan");
+
+    let pinned = allocation.get("bar-2").expect("bar-2 allocated");
+    assert!(pinned.pinned);
+    assert_eq!(
+        (pinned.footprint.universe(), pinned.footprint.address()),
+        (2, 300),
+        "the printed address moved"
+    );
+    for other in &allocation.assignments {
+        if other.fixture != "bar-2" {
+            assert!(!other.footprint.overlaps(&pinned.footprint));
+        }
+    }
+}
+
+#[tokio::test]
+async fn each_run_is_one_block_and_the_rig_packs_into_one_universe() {
+    let (_dir, pool) = seeded().await;
+    let mut access = read(&pool).await;
+    let allocation = plan(&mut access, &resources_root()).await.expect("plan");
+
+    let universe_of = |fixture: &str| {
+        allocation
+            .get(fixture)
+            .expect("allocated")
+            .footprint
+            .universe()
+    };
+    let movers: std::collections::BTreeSet<u16> = MOVERS.iter().map(|id| universe_of(id)).collect();
+    let bars: std::collections::BTreeSet<u16> = BARS
+        .iter()
+        .filter(|id| **id != "bar-2")
+        .map(|id| universe_of(id))
+        .collect();
+    assert_eq!(movers.len(), 1);
+    assert_eq!(bars.len(), 1);
+    assert_eq!(movers, bars, "a rig that fits in one universe uses one");
+}
+
+#[tokio::test]
+async fn a_colliding_address_is_refused_and_the_row_does_not_move() {
+    let (_dir, pool) = seeded().await;
+    {
+        let mut access = write(&pool).await;
+        auto_patch(&mut access, &resources_root())
+            .await
+            .expect("auto");
+        access.commit().await.expect("commit");
+    }
+    let before = stored(&pool).await;
+    let victim = before
+        .iter()
+        .find(|(id, ..)| id == "mover-0")
+        .cloned()
+        .expect("mover-0");
+    let onto = before
+        .iter()
+        .find(|(id, universe, ..)| id != "mover-0" && *universe == victim.1)
+        .cloned()
+        .expect("a neighbour in the same universe");
+
+    // A name that is not the id, because the whole claim below is that the
+    // sentence carries the one and not the other. The seed labels every row
+    // with its own id, which would make the two indistinguishable.
+    sqlx::query("UPDATE fixtures SET label = 'Downstage Wash' WHERE id = ?")
+        .bind(&onto.0)
+        .execute(&pool)
+        .await
+        .expect("rename the neighbour");
+
+    let mut access = write(&pool).await;
+    let refused = set_address(
+        &mut access,
+        "mover-0",
+        u16::try_from(onto.1).expect("universe"),
+        u16::try_from(onto.2).expect("address"),
+    )
+    .await;
+    access.commit().await.expect("commit");
+
+    match refused {
+        Err(error @ PatchError::Collision { .. }) => {
+            let PatchError::Collision {
+                conflict_id,
+                conflict_label,
+                ..
+            } = &error
+            else {
+                unreachable!()
+            };
+            assert_eq!(conflict_id, &onto.0);
+            assert_eq!(conflict_label, "Downstage Wash");
+            // What a person reads names the fixture; the id is carried for the
+            // page to select by, and never shown.
+            let sentence = error.to_string();
+            assert!(
+                sentence.contains("Downstage Wash"),
+                "the refusal did not name the fixture in the way: {sentence}"
+            );
+            assert!(
+                !sentence.contains(&onto.0),
+                "the refusal put a uuid in front of a person: {sentence}"
+            );
+        }
+        other => panic!("expected a named collision, got {other:?}"),
+    }
+    assert_eq!(
+        stored(&pool).await,
+        before,
+        "a refused edit wrote something"
+    );
+}
+
+#[tokio::test]
+async fn an_address_whose_footprint_leaves_the_universe_is_refused() {
+    let (_dir, pool) = seeded().await;
+    let before = stored(&pool).await;
+
+    let mut access = write(&pool).await;
+    // mover-0 is 16 channels wide, so it cannot start on the last channel.
+    let refused = set_address(&mut access, "mover-0", 1, luma_scene::patch::UNIVERSE_SIZE).await;
+    access.commit().await.expect("commit");
+
+    assert!(
+        matches!(refused, Err(PatchError::OutOfRange { .. })),
+        "expected a range refusal, got {refused:?}"
+    );
+    assert_eq!(stored(&pool).await, before);
+}
+
+#[tokio::test]
+async fn the_database_refuses_an_out_of_range_footprint_even_without_the_service() {
+    // The invariant is the table's, not the service's: this is what makes the
+    // DMX engine's truncation branch unreachable rather than merely unused.
+    let (_dir, pool) = seeded().await;
+    // A legal move first, so the refusal below is the range check answering and
+    // not write admission refusing every raw statement.
+    sqlx::query("UPDATE fixtures SET address = 400 WHERE id = 'mover-0'")
+        .execute(&pool)
+        .await
+        .expect("400 + 16 - 1 = 415 fits");
+    let refused = sqlx::query("UPDATE fixtures SET address = 500 WHERE id = 'mover-0'")
+        .execute(&pool)
+        .await;
+    assert!(
+        refused.is_err(),
+        "500 + 16 - 1 = 515 was written to the patch"
+    );
+}
+
+#[tokio::test]
+async fn setting_an_address_by_hand_pins_it() {
+    let (_dir, pool) = seeded().await;
+    {
+        let mut access = write(&pool).await;
+        auto_patch(&mut access, &resources_root())
+            .await
+            .expect("auto");
+        access.commit().await.expect("commit");
+    }
+    let mut access = write(&pool).await;
+    set_address(&mut access, "mover-0", 9, 100)
+        .await
+        .expect("a free address in an empty universe");
+    access.commit().await.expect("commit");
+
+    let row = stored(&pool)
+        .await
+        .into_iter()
+        .find(|(id, ..)| id == "mover-0")
+        .expect("mover-0");
+    assert_eq!((row.1, row.2, row.3), (9, 100, true));
+
+    let mut access = read(&pool).await;
+    let allocation = plan(&mut access, &resources_root()).await.expect("plan");
+    let assignment = allocation.get("mover-0").expect("allocated");
+    assert!(assignment.pinned);
+    assert_eq!(
+        (
+            assignment.footprint.universe(),
+            assignment.footprint.address()
+        ),
+        (9, 100)
+    );
+}
+
+#[tokio::test]
+async fn universe_occupancy_is_the_footprint_of_what_is_stored() {
+    let (_dir, pool) = seeded().await;
+    {
+        let mut access = write(&pool).await;
+        auto_patch(&mut access, &resources_root())
+            .await
+            .expect("auto");
+        access.commit().await.expect("commit");
+    }
+    let stored = stored(&pool).await;
+    let (id, universe, address, _) = stored
+        .iter()
+        .find(|(id, ..)| id == "mover-0")
+        .cloned()
+        .expect("mover-0");
+
+    let mut access = read(&pool).await;
+    let cells = universe_occupancy(&mut access, u16::try_from(universe).expect("universe"))
+        .await
+        .expect("cells");
+
+    assert_eq!(cells.len(), usize::from(luma_scene::patch::UNIVERSE_SIZE));
+    let first = &cells[usize::try_from(address).expect("address") - 1];
+    assert_eq!(first.fixture_id.as_deref(), Some(id.as_str()));
+    assert_eq!(first.channel, 0);
+    assert_eq!(first.label.as_deref(), Some("mover-0"));
+    assert!(!first.collision);
+    let occupied = cells
+        .iter()
+        .filter(|cell| cell.fixture_id.as_deref() == Some(id.as_str()))
+        .count();
+    assert_eq!(occupied, 16);
+    assert!(cells.iter().all(|cell| !cell.collision));
+}
+
+#[tokio::test]
+async fn universes_in_use_names_every_universe_the_patch_touches() {
+    let (_dir, pool) = seeded().await;
+    let mut access = read(&pool).await;
+    let universes = universes_in_use(&mut access).await.expect("universes");
+    let stored: std::collections::BTreeSet<u16> = stored(&pool)
+        .await
+        .iter()
+        .map(|(_, universe, ..)| u16::try_from(*universe).expect("universe"))
+        .collect();
+    assert_eq!(universes, stored.into_iter().collect::<Vec<_>>());
+}
+
+#[tokio::test]
+async fn distributions_and_rebuilds_preserve_other_runs_stored_patch() {
+    use crate::services::distribute::{distribute, Request};
+    use luma_scene::distribute::Layout;
+
+    for order in [
+        ["run-downstage", "run-upstage"],
+        ["run-upstage", "run-downstage"],
+    ] {
+        let (_dir, pool) = seeded().await;
+        // A valid stored patch that differs from a full auto-patch, as happens
+        // after removing and rebuilding a row in the live venue builder.
+        let mut access = write(&pool).await;
+        let mut address = 1;
+        for row in fixtures_db::get_patched_fixtures(&mut access)
+            .await
+            .unwrap()
+        {
+            if !row.address_pinned {
+                fixtures_db::update_fixture_address(&mut access, &row.id, 1, address, false)
+                    .await
+                    .unwrap();
+                address += row.num_channels;
+            }
+        }
+        access.commit().await.unwrap();
+
+        for (step, run) in order.into_iter().cycle().take(4).enumerate() {
+            let mut access = write(&pool).await;
+            let before = fixtures_db::get_patched_fixtures(&mut access)
+                .await
+                .unwrap();
+            let solved = crate::venue_graph::resolved(&mut access, &resources_root())
+                .await
+                .unwrap();
+            let membership = luma_scene::patch::allocate(&solved, &inputs(&before));
+            let request = Request {
+                host_node: Some(run),
+                host_socket: Some("face_-y"),
+                fixture_path: "lib:chauvet/rogue-r2-spot",
+                mode_name: "18ch",
+                count: 2,
+                layout: Layout::At(if step < 2 { -2.0 } else { -3.0 }),
+                across_m: 0.0,
+                trim_m: 0.0,
+                label_prefix: None,
+                relay: &[],
+            };
+            let report = distribute(&mut access, &resources_root(), request.clone())
+                .await
+                .unwrap();
+            assert!(report.refusal.is_none(), "{report:?}");
+            assert_eq!(report.fixtures.len(), 2);
+            let after = fixtures_db::get_patched_fixtures(&mut access)
+                .await
+                .unwrap();
+            for row in &before {
+                if row.address_pinned
+                    || membership.get(&row.id).unwrap().run.as_deref() != Some(run)
+                {
+                    let preserved = after.iter().find(|other| other.id == row.id).unwrap();
+                    assert_eq!(
+                        (
+                            preserved.universe,
+                            preserved.address,
+                            preserved.address_pinned
+                        ),
+                        (row.universe, row.address, row.address_pinned),
+                        "untouched fixture {} moved",
+                        row.id
+                    );
+                }
+            }
+            for (index, row) in after.iter().enumerate() {
+                for other in &after[index + 1..] {
+                    assert!(
+                        !footprint_of(row)
+                            .unwrap()
+                            .overlaps(&footprint_of(other).unwrap()),
+                        "{} overlaps {} after step {step} on {run}",
+                        row.id,
+                        other.id
+                    );
+                }
+            }
+            if step >= 2 {
+                let new_last = report
+                    .fixtures
+                    .iter()
+                    .map(|f| f.address.expect("a DMX fixture is patched"))
+                    .max()
+                    .unwrap();
+                let old_first = before
+                    .iter()
+                    .filter(|f| {
+                        f.fixture_path == request.fixture_path
+                            && membership.get(&f.id).unwrap().run.as_deref() == Some(run)
+                    })
+                    .map(|f| after.iter().find(|row| row.id == f.id).unwrap().address)
+                    .min()
+                    .unwrap();
+                assert!(i64::from(new_last) < old_first);
+            }
+            let refused = distribute(&mut access, &resources_root(), request.clone())
+                .await
+                .unwrap();
+            assert!(refused.refusal.is_some());
+            assert_eq!(
+                serde_json::to_value(&after).unwrap(),
+                serde_json::to_value(
+                    fixtures_db::get_patched_fixtures(&mut access)
+                        .await
+                        .unwrap()
+                )
+                .unwrap()
+            );
+            let ids: Vec<String> = report.fixtures.iter().map(|f| f.id.clone()).collect();
+            for id in &ids {
+                fixtures_db::delete_fixture(&mut access, id).await.unwrap();
+            }
+            crate::database::local::venue_graph::delete_nodes(&mut access, &ids)
+                .await
+                .unwrap();
+            let rebuilt = distribute(&mut access, &resources_root(), request)
+                .await
+                .unwrap();
+            assert!(rebuilt.refusal.is_none());
+            let rebuilt_rows = fixtures_db::get_patched_fixtures(&mut access)
+                .await
+                .unwrap();
+            for row in after.iter().filter(|row| !ids.contains(&row.id)) {
+                let preserved = rebuilt_rows
+                    .iter()
+                    .find(|other| other.id == row.id)
+                    .unwrap();
+                assert_eq!(
+                    (
+                        preserved.universe,
+                        preserved.address,
+                        preserved.address_pinned
+                    ),
+                    (row.universe, row.address, row.address_pinned)
+                );
+            }
+            access.commit().await.unwrap();
+        }
+    }
+}
+
+/// The rig here is packed sequentially into universe 1 in the reverse of
+/// creation order — a venue nobody has pressed Auto Patch on — so the stored
+/// patch and the derived one genuinely disagree. An offer computed against
+/// the derivation alone lands on a channel a row is sitting in, and [`admit`]
+/// refuses it.
+#[tokio::test]
+async fn every_offered_slot_is_one_admit_accepts_even_before_an_auto_patch() {
+    let (_dir, pool) = seeded().await;
+    {
+        let mut address = 1i64;
+        let mut access = write(&pool).await;
+        for row in fixtures_db::get_patched_fixtures(&mut access)
+            .await
+            .expect("patch")
+            .into_iter()
+            .rev()
+        {
+            fixtures_db::update_fixture_address(&mut access, &row.id, 1, address, false)
+                .await
+                .expect("repack");
+            address += row.num_channels;
+        }
+        access.commit().await.expect("commit");
+    }
+
+    let mut access = read(&pool).await;
+    let occupancy = occupancy(&mut access).await.expect("occupancy");
+    // The rule and the rows disagree, or this would prove nothing.
+    let derived = plan(&mut access, &resources_root()).await.expect("plan");
+    let stored = fixtures_db::get_patched_fixtures(&mut access)
+        .await
+        .expect("patch");
+    assert!(
+        derived.assignments.iter().any(|a| {
+            stored
+                .iter()
+                .any(|row| row.id == a.fixture && row.address != i64::from(a.footprint.address()))
+        }),
+        "the rule orders the rig by where it hangs; the rows do not"
+    );
+
+    for run in [None, Some("run-downstage"), Some("run-upstage")] {
+        let slots = next_addresses(&mut access, &resources_root(), run, 16, 3)
+            .await
+            .expect("slots");
+        assert_eq!(slots.len(), 3);
+        for slot in &slots {
+            occupancy
+                .admit(None, slot.universe(), slot.address(), slot.channels())
+                .unwrap_or_else(|error| {
+                    panic!("{run:?} was offered {slot:?}, which is refused: {error}")
+                });
+        }
+    }
+}
+
+#[tokio::test]
+async fn next_addresses_hands_out_slots_nothing_else_holds() {
+    let (_dir, pool) = seeded().await;
+    {
+        let mut access = write(&pool).await;
+        auto_patch(&mut access, &resources_root())
+            .await
+            .expect("auto");
+        access.commit().await.expect("commit");
+    }
+    let mut access = read(&pool).await;
+    let slots = next_addresses(&mut access, &resources_root(), Some("run-downstage"), 12, 4)
+        .await
+        .expect("slots");
+    assert_eq!(slots.len(), 4);
+
+    let occupancy = occupancy(&mut access).await.expect("occupancy");
+    for slot in &slots {
+        assert_eq!(occupancy.conflict(slot), None, "{slot:?} is already taken");
+    }
+    for pair in slots.windows(2) {
+        assert!(!pair[0].overlaps(&pair[1]));
+    }
+}
+
+#[tokio::test]
+async fn stage_restore_only_changes_different_rows() {
+    let (_directory, pool) = seeded().await;
+    let fixtures = resources_root();
+    let stage = crate::services::stage_ops::Stage::new(&pool, &fixtures, VENUE);
+    let original = stage.rows().await.unwrap();
+    let patch = patched(&pool).await;
+    // `updated_at` is what a write moves now; an untouched row keeps its own.
+    let versions = |pool: SqlitePool| async move {
+        sqlx::query_as::<_, (String, String)>(
+            "SELECT 'node:' || id, updated_at FROM venue_nodes
+             UNION ALL SELECT 'param:' || node_id || ':' || key, updated_at FROM venue_node_params
+             ORDER BY 1",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap()
+    };
+    let before = versions(pool.clone()).await;
+    stage.restore(&original, &patch).await.unwrap();
+    assert_eq!(
+        versions(pool.clone()).await,
+        before,
+        "no-op undo must not rewrite rows"
+    );
+
+    let mut edited = original.clone();
+    edited
+        .params
+        .get_mut("run-downstage")
+        .unwrap()
+        .insert("span".into(), 6.0);
+    stage.restore(&edited, &patch).await.unwrap();
+    let after = versions(pool.clone()).await;
+    let changed: Vec<_> = before.iter().zip(&after).filter(|(a, b)| a != b).collect();
+    assert_eq!(changed.len(), 1);
+    assert_eq!(changed[0].1 .0, "param:run-downstage:span");
+    stage.restore(&original, &patch).await.unwrap();
+    assert_eq!(stage.rows().await.unwrap().params, original.params);
+    // A snapshot that drops a parent and keeps its children reparents them
+    // before the parent goes, so the delete takes nothing the snapshot keeps.
+    let mut reduced = original.clone();
+    reduced.nodes.retain(|node| node.id != "run-downstage");
+    reduced.params.remove("run-downstage");
+    for node in &mut reduced.nodes {
+        if let Some(placement) = node.placement.as_mut() {
+            if placement.parent == "run-downstage" {
+                placement.parent = "run-upstage".into();
+            }
+        }
+    }
+    stage.restore(&reduced, &patch).await.unwrap();
+    let restored = stage.rows().await.unwrap();
+    assert_eq!(restored.nodes, reduced.nodes);
+    assert_eq!(restored.params, reduced.params);
+    assert_eq!(
+        paperwork(&patched(&pool).await),
+        paperwork(&patch),
+        "every light kept its patch row"
+    );
+    stage.restore(&original, &patch).await.unwrap();
+    let restored = stage.rows().await.unwrap();
+    assert_eq!(restored.nodes, original.nodes);
+    assert_eq!(restored.params, original.params);
+}
+
+#[tokio::test]
+async fn deleting_a_truss_deletes_its_lights_and_undo_restores_them() {
+    let (_directory, pool) = seeded().await;
+    // The seed stacks every light on 1/1; a real patch never overlaps, and
+    // undo checks the address it brings a light back to.
+    let mut access = write(&pool).await;
+    auto_patch(&mut access, &resources_root())
+        .await
+        .expect("auto");
+    access.commit().await.expect("commit");
+    let fixtures = resources_root();
+    let stage = crate::services::stage_ops::Stage::new(&pool, &fixtures, VENUE);
+    let snapshot = stage.rows().await.unwrap();
+    let patch = patched(&pool).await;
+
+    stage.delete_subtree("run-downstage").await.unwrap();
+    let after = stage.rows().await.unwrap();
+    let left = patched(&pool).await;
+    for mover in MOVERS {
+        assert!(
+            !after.nodes.iter().any(|node| node.id == mover),
+            "{mover} left with its truss"
+        );
+        assert!(
+            !left.iter().any(|row| row.id == mover),
+            "{mover}'s patch row left with it"
+        );
+    }
+    assert!(
+        left.iter()
+            .all(|row| after.nodes.iter().any(|node| node.id == row.id)),
+        "no patch row is left without a node"
+    );
+
+    stage.restore(&snapshot, &patch).await.unwrap();
+    assert_eq!(stage.rows().await.unwrap().nodes, snapshot.nodes);
+    assert_eq!(
+        paperwork(&patched(&pool).await),
+        paperwork(&patch),
+        "the lights came back where they were patched"
+    );
+}
+
+async fn patched(pool: &SqlitePool) -> Vec<crate::models::fixtures::PatchedFixture> {
+    let mut access = read(pool).await;
+    let mut rows = crate::database::local::fixtures::get_patched_fixtures(&mut access)
+        .await
+        .unwrap();
+    rows.sort_by(|a, b| a.id.cmp(&b.id));
+    rows
+}
+
+fn paperwork(
+    rows: &[crate::models::fixtures::PatchedFixture],
+) -> Vec<(String, i64, i64, i64, String, Option<String>, bool)> {
+    rows.iter()
+        .map(|row| {
+            (
+                row.id.clone(),
+                row.universe,
+                row.address,
+                row.num_channels,
+                row.mode_name.clone(),
+                row.label.clone(),
+                row.address_pinned,
+            )
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn lights_on_the_floor_land_where_asked_and_only_collide_in_place() {
+    use crate::services::distribute::{distribute, Request};
+    use luma_scene::distribute::Layout;
+
+    let (_dir, pool) = seeded().await;
+    let mut access = write(&pool).await;
+    let at = |across_m: f64| Request {
+        host_node: None,
+        host_socket: None,
+        fixture_path: "lib:chauvet/rogue-r2-spot",
+        mode_name: "18ch",
+        count: 1,
+        layout: Layout::At(1.5),
+        across_m,
+        trim_m: 0.0,
+        label_prefix: None,
+        relay: &[],
+    };
+    let mut placed = Vec::new();
+    for across in [2.0, -3.0] {
+        let report = distribute(&mut access, &resources_root(), at(across))
+            .await
+            .unwrap();
+        assert!(report.refusal.is_none(), "{report:?}");
+        placed.push((report.fixtures[0].id.clone(), across));
+    }
+    let graph = crate::venue_graph::graph(&mut access).await.unwrap();
+    for (id, across) in &placed {
+        let params = &graph.node(id).unwrap().params;
+        assert_eq!((params.get("u", 0.0), params.get("v", 0.0)), (1.5, *across));
+    }
+    let again = distribute(&mut access, &resources_root(), at(2.0))
+        .await
+        .unwrap();
+    assert!(again.refusal.is_some(), "{again:?}");
+}

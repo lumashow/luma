@@ -1,0 +1,569 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0e0e0e">
+<meta name="referrer" content="no-referrer">
+<title>Vote · Luma Arena</title>
+<meta name="description" content="Watch two AI-lit clips of the same bars on the same 3D stage, without names, and pick the better light show.">
+<link rel="icon" type="image/png" href="/arena/icon.png">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500&family=Newsreader:ital,opsz,wght@0,6..72,400..500;1,6..72,400&display=swap">
+<link rel="preload" as="image" href="/arena/dusk.png">
+<style>
+/* The booth. Same hand as luma.show and /arena: the app's black, Newsreader
+   for the voice, Inter for controls, hairlines where other sites put boxes.
+   The two shows are the only bright things on the screen. */
+:root {
+  color-scheme: dark;
+  --ink: #0e0e0e;
+  --paper: #fbfaf7;
+  --text: #e8e6e1;
+  --muted: #8c8c8c;
+  --rule: #272727;
+  --wash: #161616;
+  --ember: #e3a076;
+  --serif: "Newsreader", "Iowan Old Style", "Palatino", Georgia, serif;
+  --sans: "Inter", "Helvetica Neue", Arial, sans-serif;
+  --mono: "JetBrains Mono", ui-monospace, "SF Mono", Menlo, monospace;
+  --gutter: clamp(16px, 3vw, 32px);
+  --ease: cubic-bezier(0.2, 0.7, 0.2, 1);
+  --warm: 2800ms;
+}
+*, *::before, *::after { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+html, body {
+  margin: 0; height: 100%; background: var(--ink); color: var(--paper);
+  overflow: hidden; overscroll-behavior: none;
+  font: 400 15px/1.4 var(--sans); -webkit-font-smoothing: antialiased; -moz-osx-font-smoothing: grayscale;
+}
+h1, p { margin: 0; }
+button { font: inherit; color: inherit; background: none; border: 0; padding: 0; cursor: pointer; touch-action: manipulation; }
+a { color: inherit; text-decoration: none; }
+[hidden] { display: none !important; }
+:focus-visible { outline: 2px solid var(--paper); outline-offset: 3px; border-radius: 4px; }
+kbd { font: 400 11px/1 var(--mono); }
+
+.wordmark { font-family: var(--serif); font-size: 1.375rem; letter-spacing: -0.01em; white-space: nowrap; color: var(--paper); }
+.wordmark span { color: rgb(251 250 247 / 0.62); font-style: italic; }
+
+#app {
+  height: 100dvh;
+  display: grid; grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr) auto;
+  padding: env(safe-area-inset-top) env(safe-area-inset-right) 0 env(safe-area-inset-left);
+}
+
+/* ---------- the bar ---------- */
+#bar {
+  display: flex; align-items: center; gap: clamp(14px, 2vw, 24px);
+  height: 60px; padding: 0 var(--gutter);
+  font-size: 0.8125rem;
+}
+#where {
+  flex: 1; min-width: 0; text-align: center; color: var(--muted);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+#where b { color: var(--text); font-weight: 500; }
+#count-pill { color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.pill-btn { color: var(--paper); opacity: 0.78; white-space: nowrap; transition: opacity 0.15s, color 0.15s; }
+.pill-btn:hover, .pill-btn[aria-pressed="true"] { opacity: 1; }
+.pill-btn.nudge { color: var(--ember); opacity: 1; }
+
+/* ---------- the two shows ---------- */
+#stage {
+  min-height: 0; display: grid; grid-template-rows: 1fr 1fr; gap: 10px;
+  padding: 4px var(--gutter) 12px; transition: opacity 0.18s var(--ease);
+}
+#stage.dark { opacity: 0; transition-duration: 0.1s; }
+.side {
+  position: relative; min-height: 0; min-width: 0;
+  display: grid; place-items: center; width: 100%; height: 100%;
+  overflow: hidden; container-type: size; transition: opacity 0.25s var(--ease);
+}
+.frame {
+  position: relative; display: block; background: #000;
+  border-radius: 10px; width: min(100cqw, 100cqh * 16 / 9); aspect-ratio: 16 / 9; overflow: hidden;
+  box-shadow: 0 0 0 1px rgb(0 0 0 / 0.55), 0 12px 28px rgb(0 0 0 / 0.35);
+}
+.frame::after {
+  content: ""; position: absolute; inset: 0; border-radius: inherit; pointer-events: none;
+  box-shadow: inset 0 0 0 1px rgb(255 255 255 / 0.1);
+  transition: box-shadow 0.15s var(--ease);
+}
+.side video { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; pointer-events: none; }
+.side i {
+  position: absolute; z-index: 2; left: 16px; top: 10px;
+  font: italic 400 1.25rem/1.2 var(--serif); color: var(--gel);
+  text-shadow: 0 1px 8px rgb(0 0 0 / 0.7);
+}
+#sa { --gel: var(--ember); }
+#sb { --gel: var(--paper); }
+@media (hover: hover) and (pointer: fine) {
+  .frame:hover::after { box-shadow: inset 0 0 0 1px rgb(255 255 255 / 0.22); }
+}
+.side.picked .frame::after { box-shadow: inset 0 0 0 1px var(--gel); }
+.side.passed { opacity: 0.25; }
+@media (orientation: portrait) { #sa { place-items: end center; } #sb { place-items: start center; } }
+
+/* ---------- the calls ---------- */
+#dock {
+  padding: 0 max(var(--gutter), env(safe-area-inset-right)) max(16px, env(safe-area-inset-bottom)) max(var(--gutter), env(safe-area-inset-left));
+}
+/* One hairline: it fills in ember while the calls warm up, then shows how far
+   the clip has played. */
+#loop { position: relative; height: 1px; background: var(--rule); margin: 0 auto 14px; max-width: 920px; }
+#loop span { position: absolute; inset: 0 auto 0 0; width: 0; background: rgb(251 250 247 / 0.45); }
+#loop b { position: absolute; inset: 0; background: var(--ember); transform: scaleX(0); transform-origin: left; opacity: 0; }
+#dock.charge #loop b { animation: charge var(--warm) linear both; }
+@keyframes charge { 0% { opacity: 0.9; transform: scaleX(0); } 92% { opacity: 0.9; transform: scaleX(1); } 100% { opacity: 0; transform: scaleX(1); } }
+
+#calls {
+  max-width: 920px; margin: 0 auto;
+  display: grid; grid-template-columns: 1fr 1fr; grid-template-areas: "a b" "tie bad"; gap: 8px;
+}
+#calls button {
+  height: 46px; border-radius: 999px;
+  display: inline-flex; align-items: center; justify-content: center; gap: 10px;
+  font-size: 0.9375rem; font-weight: 500; color: var(--text);
+  box-shadow: inset 0 0 0 1px var(--rule);
+  transition: background-color 0.15s var(--ease), box-shadow 0.15s var(--ease), opacity 0.3s var(--ease), color 0.15s var(--ease), transform 0.1s var(--ease);
+}
+#calls button:active { transform: scale(0.985); }
+#calls .pa, #calls .pb { background: var(--wash); color: var(--paper); }
+#calls em { font: italic 400 1.1875rem/1 var(--serif); color: var(--gel); margin-right: -4px; }
+#calls .pa { grid-area: a; --gel: var(--ember); }
+#calls .pb { grid-area: b; --gel: var(--paper); }
+#calls [data-c="tie"] { grid-area: tie; color: var(--muted); }
+#calls [data-c="bad"] { grid-area: bad; color: var(--muted); }
+#calls kbd { display: none; color: var(--muted); opacity: 0.8; }
+#calls button.warming { opacity: 0.4; }
+
+#meta {
+  max-width: 920px; margin: 12px auto 0;
+  display: flex; justify-content: space-between; align-items: center; gap: 12px;
+  font-size: 0.8125rem; color: var(--muted); min-height: 24px;
+}
+#said { flex: none; color: var(--text); display: flex; align-items: center; gap: 14px; }
+#said .a { color: var(--ember); }
+#said .b { color: var(--paper); }
+#said button {
+  color: var(--paper); text-decoration: underline; text-decoration-color: rgb(251 250 247 / 0.4);
+  text-underline-offset: 4px; transition: text-decoration-color 0.15s;
+}
+#said button:hover { text-decoration-color: currentColor; }
+#song { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: right; }
+#keys { display: none; flex: 1; justify-content: flex-end; gap: 20px; white-space: nowrap; }
+#keys span { display: inline-flex; align-items: center; gap: 7px; }
+#keys kbd { color: var(--text); }
+
+@media (orientation: landscape) {
+  #stage { grid-template-rows: none; grid-template-columns: 1fr 1fr; gap: 14px; }
+  #calls { grid-template-columns: minmax(0, 1fr) repeat(2, minmax(0, 132px)) minmax(0, 1fr); grid-template-areas: "a tie bad b"; }
+}
+@media (hover: hover) and (pointer: fine) {
+  #calls kbd { display: inline; }
+  #calls button:hover:not(.warming) { background: #1c1c1c; box-shadow: inset 0 0 0 1px #3a3a3a; color: var(--paper); }
+  #keys { display: flex; }
+}
+@media (max-width: 719px) {
+  #where { display: none; }
+  #bar { justify-content: flex-end; }
+  #bar .wordmark { margin-right: auto; }
+}
+@media (min-width: 720px) { #song.desk-hide { display: none; } }
+@media (max-width: 479px) {
+  #bar { gap: 14px; }
+  #bar .wordmark span, #bar .std { display: none; }
+}
+
+/* ---------- start and end ---------- */
+.sheet {
+  position: fixed; inset: 0; z-index: 20; background: var(--ink);
+  display: flex; flex-direction: column; overflow-y: auto; isolation: isolate;
+}
+.sky {
+  --cell: 2;
+  position: absolute; z-index: -1; inset: 0 0 auto 0;
+  height: calc(500px * var(--cell));
+  background: url("/arena/dusk.png") center top / calc(800px * var(--cell)) calc(500px * var(--cell)) no-repeat;
+  image-rendering: pixelated; pointer-events: none;
+}
+@media (max-width: 700px) { .sky { background-position: 84% top; } }
+@media (min-width: 1601px), (min-height: 1101px) { .sky { --cell: 3; } }
+@media (min-width: 2401px), (min-height: 1651px) { .sky { --cell: 4; } }
+.sheet-bar {
+  display: flex; align-items: center; justify-content: space-between; gap: 24px;
+  flex: none; height: 72px; padding: max(0px, env(safe-area-inset-top)) clamp(20px, 4vw, 48px) 0;
+  font-size: 0.875rem;
+}
+.sheet-bar .wordmark { font-size: 1.5rem; }
+.sheet-bar nav { display: flex; gap: clamp(18px, 3vw, 32px); }
+.sheet-bar nav a { opacity: 0.78; transition: opacity 0.15s; }
+.sheet-bar nav a:hover { opacity: 1; }
+.pitch {
+  flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center;
+  padding: 24px clamp(20px, 4vw, 48px) 14vh; text-align: center;
+}
+.pitch h1 {
+  font: 400 clamp(2.75rem, 6.2vw, 6.25rem)/1.02 var(--serif);
+  letter-spacing: -0.025em; text-wrap: balance; max-width: 13em;
+}
+.pitch .lead {
+  max-width: 30em; margin-top: 1.1em;
+  font: 400 clamp(1.0625rem, 1.5vw, 1.3125rem)/1.45 var(--serif);
+  text-wrap: balance; text-shadow: 0 1px 14px rgb(14 14 14 / 0.55);
+}
+.row { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 12px 24px; margin-top: 1.75rem; font-size: 0.9375rem; }
+.go {
+  display: inline-flex; align-items: center; height: 44px; padding-inline: 22px; border-radius: 999px;
+  background: var(--paper); color: var(--ink); font-weight: 500; transition: background-color 0.15s;
+}
+.go:hover { background: #fff; }
+.quiet {
+  color: var(--paper); text-decoration: underline; text-decoration-color: rgb(251 250 247 / 0.4);
+  text-underline-offset: 5px; transition: text-decoration-color 0.15s;
+}
+.quiet:hover { text-decoration-color: currentColor; }
+.fineprint {
+  margin-top: 14px; font-size: 0.8125rem; color: rgb(251 250 247 / 0.75);
+  text-shadow: 0 1px 10px rgb(14 14 14 / 0.6);
+}
+.fineprint kbd { color: var(--paper); }
+.fineprint .desk { display: none; }
+@media (hover: hover) and (pointer: fine) { .fineprint .desk { display: inline; } }
+@media (prefers-reduced-motion: no-preference) {
+  .pitch > * { animation: enter 0.8s var(--ease) both; }
+  .pitch > :nth-child(2) { animation-delay: 80ms; }
+  .pitch > :nth-child(3) { animation-delay: 160ms; }
+  .pitch > :nth-child(4) { animation-delay: 240ms; }
+}
+@keyframes enter { from { opacity: 0; transform: translateY(14px); } }
+</style>
+</head>
+<body>
+<div id="app">
+  <header id="bar">
+    <a class="wordmark" href="/arena" aria-label="Luma Arena standings">Luma <span>Arena</span></a>
+    <span id="where" aria-live="off"></span>
+    <span id="count-pill">0 votes</span>
+    <button id="sound" class="pill-btn" type="button" aria-pressed="false">Sound off</button>
+    <button id="pause" class="pill-btn" type="button">Pause</button>
+    <a class="pill-btn std" href="/arena">Standings</a>
+  </header>
+
+  <main id="stage" class="dark">
+    <div class="side" id="sa"><button class="frame" id="fa" type="button" aria-label="Pick show A"><video id="va" autoplay playsinline muted loop preload="auto"></video><i>A</i></button></div>
+    <div class="side" id="sb"><button class="frame" id="fb" type="button" aria-label="Pick show B"><video id="vb" autoplay playsinline muted loop preload="auto"></video><i>B</i></button></div>
+  </main>
+
+  <div id="dock">
+    <div id="loop" aria-hidden="true"><span></span><b></b></div>
+    <div id="calls">
+      <button class="pa" type="button" data-c="left"><em>A</em> is better<kbd>A</kbd></button>
+      <button type="button" data-c="tie">Tie<kbd>T</kbd></button>
+      <button type="button" data-c="bad">Both weak<kbd>X</kbd></button>
+      <button class="pb" type="button" data-c="right"><em>B</em> is better<kbd>B</kbd></button>
+    </div>
+    <div id="meta">
+      <span id="said" aria-live="polite"></span>
+      <span id="song" class="desk-hide"></span>
+      <span id="keys" aria-hidden="true"><span><kbd>Space</kbd>Pause</span><span><kbd>M</kbd>Sound</span><span><kbd>Z</kbd>Undo</span></span>
+    </div>
+  </div>
+</div>
+
+<div id="end" class="sheet" hidden>
+  <div class="sky" aria-hidden="true"></div>
+  <header class="sheet-bar">
+    <a class="wordmark" href="/arena">Luma <span>Arena</span></a>
+    <nav aria-label="Arena"><a href="/arena#standings">Standings</a><a href="/arena/methodology">Methodology</a></nav>
+  </header>
+  <div class="pitch">
+    <h1 id="endh">You have judged every open pair.</h1>
+    <p class="lead" id="endp">New pairs open as models are added. Until then, see where they stand.</p>
+    <div class="row"><a class="go" href="/arena#standings">See the standings</a></div>
+  </div>
+</div>
+
+<script>
+const $ = id => document.getElementById(id);
+const va = $("va"), vb = $("vb"), stage = $("stage"), said = $("said"), bar = document.querySelector("#loop span");
+const calls = $("calls");
+const callBtns = [...document.querySelectorAll("#calls button")];
+const MIN_WATCH_MS = 2800;
+const INVITE_KEY = /^inv_[0-9a-f]{32}$/;
+
+let token = "";
+let now = null, sending = false, sound = false, paused = false;
+let shownAt = 0, votesDone = 0, lastVote = null, warmTimer = null, pairGen = 0, began = false, pendingUnmuted = false;
+
+async function ensureSession() {
+  const qsKey = new URLSearchParams(location.search).get("k");
+  if (qsKey && INVITE_KEY.test(qsKey)) {
+    try { localStorage.setItem("arena-v2-key", qsKey); history.replaceState(null, "", location.pathname); } catch {}
+    token = qsKey;
+    return token;
+  }
+  try { token = localStorage.getItem("arena-v2-key") || ""; } catch {}
+  if (token) return token;
+  const res = await fetch("/arena/api/session", { method: "POST" });
+  if (!res.ok) throw new Error("session failed");
+  const d = await res.json();
+  token = d.token || "";
+  try { if (token) localStorage.setItem("arena-v2-key", token); } catch {}
+  return token;
+}
+
+async function api(path, body) {
+  await ensureSession();
+  const res = await fetch("/arena/api/" + path, {
+    method: body ? "POST" : "GET",
+    headers: {
+      Authorization: "Bearer " + token,
+      ...(body ? { "Content-Type": "application/json" } : {}),
+    },
+    ...(body ? { body: JSON.stringify(body) } : {}),
+  });
+  if (res.status === 401) {
+    try { localStorage.removeItem("arena-v2-key"); } catch {}
+    token = "";
+    await ensureSession();
+    return api(path, body);
+  }
+  return res.json();
+}
+
+function setWarming(on) {
+  callBtns.forEach(b => b.classList.toggle("warming", on));
+  const dock = $("dock");
+  if (on) { dock.classList.remove("charge"); void dock.offsetWidth; dock.classList.add("charge"); }
+}
+
+function setCount() {
+  $("count-pill").textContent = votesDone === 1 ? "1 vote" : `${votesDone} votes`;
+}
+
+function setSound(on, nudged = false) {
+  sound = !!on;
+  va.muted = !sound;
+  const btn = $("sound");
+  btn.setAttribute("aria-pressed", sound ? "true" : "false");
+  btn.textContent = sound ? "Sound on" : (nudged ? "Turn sound on" : "Sound off");
+  btn.classList.toggle("nudge", !sound && nudged);
+}
+
+function playPair(tryUnmuted = false) {
+  if (paused || !now) return;
+  vb.muted = true;
+  vb.playbackRate = 1;
+  if (vb.readyState >= 2 && vb.paused) vb.play().catch(() => {});
+  if (tryUnmuted) {
+    va.muted = false;
+    const pr = va.play();
+    if (pr && pr.then) {
+      pr.then(() => setSound(true, false)).catch(() => {
+        setSound(false, true);
+        va.play().catch(() => {});
+      });
+    }
+  } else {
+    va.muted = !sound;
+    if (va.readyState >= 2 && va.paused) {
+      va.play().catch(() => {
+        if (!va.muted) { setSound(false, true); va.play().catch(() => {}); }
+      });
+    }
+  }
+}
+
+function setPaused(on) {
+  paused = !!on;
+  $("pause").textContent = paused ? "Play" : "Pause";
+  if (paused) { va.pause(); vb.pause(); }
+  else if (now) {
+    if (Math.abs(va.currentTime - vb.currentTime) > 0.15 && vb.readyState >= 2) {
+      try { vb.currentTime = va.currentTime; } catch {}
+    }
+    playPair(false);
+  }
+}
+
+function startCurrentPair(force = false, g = pairGen) {
+  if (began || g !== pairGen || paused || !now) return;
+  if (!force && (va.readyState < 3 || vb.readyState < 3)) return;
+  began = true;
+  shownAt = performance.now();
+  setWarming(true);
+  clearTimeout(warmTimer);
+  warmTimer = setTimeout(() => setWarming(false), MIN_WATCH_MS);
+  try { va.currentTime = 0; vb.currentTime = 0; } catch {}
+  stage.classList.remove("dark");
+  playPair(pendingUnmuted);
+  pendingUnmuted = false;
+}
+
+function showPair(p, tryUnmuted = false) {
+  if (p && p.done) {
+    now = null;
+    $("end").hidden = false;
+    va.pause(); vb.pause();
+    return;
+  }
+  now = p && p.left && p.right ? p : null;
+  if (!now) {
+    said.textContent = "Loading next pair…";
+    setTimeout(() => api("pair").then(np => showPair(np, false)).catch(() => {}), 800);
+    return;
+  }
+  const g = ++pairGen;
+  began = false;
+  pendingUnmuted = tryUnmuted;
+  $("sa").classList.remove("picked", "passed");
+  $("sb").classList.remove("picked", "passed");
+  stage.classList.add("dark");
+  va.pause(); vb.pause();
+  const urlA = "/arena/clip/" + now.left + ".mp4?v=3";
+  const urlB = "/arena/clip/" + now.right + ".mp4?v=3";
+  va.src = urlA; va.load();
+  vb.src = urlB; vb.load();
+  va.muted = !sound;
+  vb.muted = true;
+  vb.playbackRate = 1;
+  try { va.currentTime = 0; vb.currentTime = 0; } catch {}
+  bar.style.width = "0%";
+  const where = [String(now.title || ""), now.venue].filter(Boolean);
+  $("song").textContent = where.join(" · ");
+  $("where").innerHTML = "";
+  if (where[0]) { const b = document.createElement("b"); b.textContent = where[0]; $("where").append(b); }
+  if (where[1]) $("where").append(document.createTextNode(" · " + where[1]));
+  paused = false;
+  $("pause").textContent = "Pause";
+
+  setTimeout(() => startCurrentPair(true, g), 1200);
+  startCurrentPair(false, g);
+}
+
+for (const ev of ["loadeddata", "canplay", "canplaythrough"]) {
+  const onReady = () => {
+    if (!now) return;
+    if (!began) startCurrentPair(false, pairGen);
+    else if (!paused && (va.paused || vb.paused)) playPair(false);
+  };
+  va.addEventListener(ev, onReady);
+  vb.addEventListener(ev, onReady);
+}
+
+async function pick(choice) {
+  if (!now || sending) return;
+  const watchMs = Math.round(performance.now() - shownAt);
+  if (watchMs < 1800) { said.textContent = "Keep watching a moment longer."; return; }
+  sending = true;
+  if (choice === "left") { $("sa").classList.add("picked"); $("sb").classList.add("passed"); }
+  if (choice === "right") { $("sb").classList.add("picked"); $("sa").classList.add("passed"); }
+
+  const payload = {
+    qid: now.qid || "",
+    left: now.left,
+    right: now.right,
+    choice,
+    watch_ms: watchMs,
+    sound_on: sound ? 1 : 0,
+  };
+  try {
+    const res = await api("vote", payload);
+    if (res && res.error === "slow down") {
+      said.textContent = "Slow down: watch a few seconds first.";
+      $("sa").classList.remove("picked", "passed");
+      $("sb").classList.remove("picked", "passed");
+      sending = false;
+      return;
+    }
+    if (res && res.error) {
+      said.textContent = "Session refreshed. Loading next pair.";
+      const fresh = await api("pair");
+      showPair(fresh, false);
+      sending = false;
+      return;
+    }
+    votesDone++;
+    setCount();
+    lastVote = { id: res.id };
+    const lbl = choice === "left" ? '<span class="a">Picked A</span>'
+      : choice === "right" ? '<span class="b">Picked B</span>'
+      : choice === "tie" ? "Tie" : "Both weak";
+    said.innerHTML = `${lbl} <button id="undoBtn" type="button">Undo</button>`;
+    $("undoBtn").onclick = undoLast;
+    setTimeout(() => { showPair(res.next, false); sending = false; }, 190);
+  } catch {
+    said.textContent = "Network hiccup. Try again.";
+    $("sa").classList.remove("picked", "passed");
+    $("sb").classList.remove("picked", "passed");
+    sending = false;
+  }
+}
+
+async function undoLast() {
+  if (!lastVote || sending) return;
+  const prev = lastVote;
+  lastVote = null;
+  sending = true;
+  try {
+    const res = await api("undo", { id: prev.id });
+    if (res && res.ok) {
+      votesDone = Math.max(0, votesDone - 1);
+      setCount();
+      said.textContent = "Vote undone";
+      if (res.reask) showPair(res.reask, false);
+    }
+  } finally {
+    sending = false;
+  }
+}
+
+va.addEventListener("timeupdate", () => {
+  if (va.duration) bar.style.width = `${Math.min(100, (va.currentTime / va.duration) * 100).toFixed(1)}%`;
+  if (paused || vb.seeking || vb.readyState < 2) return;
+  if (began && vb.paused && vb.readyState >= 3) vb.play().catch(() => {});
+  const drift = va.currentTime - vb.currentTime;
+  const ad = Math.abs(drift);
+  if (ad > 0.65) { vb.playbackRate = 1; try { vb.currentTime = va.currentTime; } catch {} }
+  else if (ad > 0.06) { vb.playbackRate = drift > 0 ? 1.04 : 0.96; }
+  else if (vb.playbackRate !== 1) { vb.playbackRate = 1; }
+});
+// Watchdog: never let transient buffering leave either video frozen.
+setInterval(() => { if (began && !paused && now && (va.paused || vb.paused)) playPair(false); }, 1000);
+
+$("sound").onclick = () => { setSound(!sound, false); if (sound && va.paused && !paused) playPair(false); };
+$("pause").onclick = () => setPaused(!paused);
+$("fa").onclick = () => pick("left");
+$("fb").onclick = () => pick("right");
+callBtns.forEach(b => b.onclick = () => pick(b.dataset.c));
+
+// Jump straight into the first live pair, no second start screen.
+api("pair").then(p => showPair(p, true)).catch(() => {
+  said.textContent = "Could not load a pair. Reload to try again.";
+});
+
+window.addEventListener("keydown", (e) => {
+  if (e.metaKey || e.ctrlKey || e.altKey) return;
+  const k = e.key.toLowerCase();
+  if (k === " " || k === "spacebar") {
+    const f = document.activeElement;
+    if (f && f.closest && f.closest("#bar, #said")) return;
+    e.preventDefault();
+    if (f && f !== document.body && f.blur) f.blur();
+    setPaused(!paused);
+    return;
+  }
+  if (e.repeat) return;
+  if (k === "a" || k === "arrowleft") pick("left");
+  else if (k === "b" || k === "arrowright") pick("right");
+  else if (k === "t" || k === "s") pick("tie");
+  else if (k === "x") pick("bad");
+  else if (k === "m") setSound(!sound, false);
+  else if (k === "z" && lastVote) undoLast();
+});
+</script>
+</body>
+</html>

@@ -1,0 +1,976 @@
+{
+  "version": 1,
+  "exported_at": "20260924T165218Z",
+  "scene": {
+    "venue_id": "346ce3ae-84e9-4c4f-916b-03bf4d115365",
+    "venue_name": "Gasworks Park",
+    "score_id": "e773b7ec-59ca-80d3-82ea-964518c9fd39",
+    "playhead_s": 25.686813
+  },
+  "viewport": {
+    "width": 1663,
+    "height": 973,
+    "scale_factor": 1.0
+  },
+  "camera": {
+    "eye": [
+      -12.0723505,
+      7.741998,
+      9.67594
+    ],
+    "target": [
+      -2.0289843,
+      -2.2616878,
+      1.0668972
+    ],
+    "up": [
+      0.0,
+      0.0,
+      1.0
+    ],
+    "fov_y_deg": 50.0,
+    "near": 0.1,
+    "far": 100000.0,
+    "projection_kind": "perspective-reverse-z",
+    "orbit": {
+      "target": [
+        -2.0289843,
+        -2.2616878,
+        1.0668972
+      ],
+      "radius": 16.584888,
+      "azimuth": 2.3581738,
+      "polar": 1.025011
+    },
+    "view": [
+      -0.7057058,
+      0.36777753,
+      -0.60557336,
+      0.0,
+      -0.70850503,
+      -0.36632448,
+      0.60318077,
+      0.0,
+      0.0,
+      0.85471994,
+      0.5190895,
+      0.0,
+      -3.0342836,
+      -0.9941964,
+      -17.003197,
+      1.0
+    ],
+    "projection": [
+      1.2547234,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      2.1445067,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.000001000001,
+      -1.0,
+      0.0,
+      0.0,
+      0.1000001,
+      0.0
+    ],
+    "view_projection": [
+      -0.8854656,
+      0.78870136,
+      -6.05574e-7,
+      0.60557336,
+      -0.8889779,
+      -0.7855853,
+      6.031814e-7,
+      -0.60318077,
+      0.0,
+      1.8329526,
+      5.1909007e-7,
+      -0.5190895,
+      -3.8071868,
+      -2.1320608,
+      0.099983096,
+      17.003197
+    ]
+  },
+  "sun": {
+    "direction": [
+      -0.71431965,
+      -0.37981042,
+      0.58778524
+    ],
+    "azimuth_deg": -152.0,
+    "elevation_deg": 36.0,
+    "radiance": [
+      3.6704826,
+      3.2028713,
+      2.571845
+    ],
+    "shadow_eye": [
+      -11.15803,
+      -5.9328284,
+      9.1814995
+    ],
+    "shadows": true,
+    "shadow_softness": 1.0
+  },
+  "sky": {
+    "sun_direction": [
+      -0.71431965,
+      -0.37981042,
+      0.58778524
+    ],
+    "sun_radiance": [
+      3.6704826,
+      3.2028713,
+      2.571845
+    ],
+    "exposure": 4.1016927,
+    "ground_albedo": 0.1
+  },
+  "shadow": {
+    "map_size": 2048,
+    "near": 0.1,
+    "splits": [
+      12.0,
+      45.0,
+      180.0
+    ],
+    "blend": 0.1,
+    "cascades": [
+      {
+        "slice": [
+          0.1,
+          12.0
+        ],
+        "centre": [
+          -7.5577393,
+          2.0466309
+        ],
+        "radius": 12.625,
+        "slice_depth": [
+          -13.78178,
+          5.247182
+        ],
+        "caster_depth": -18.549656,
+        "planes": [
+          30.24718,
+          -19.549656
+        ],
+        "light_view": [
+          0.4694715,
+          0.5189836,
+          -0.71431965,
+          0.0,
+          -0.8829477,
+          0.27594844,
+          -0.37981042,
+          0.0,
+          0.0,
+          0.80901706,
+          0.58778524,
+          0.0,
+          -0.0,
+          -2.9802322e-8,
+          -1.0,
+          1.0
+        ],
+        "view_projection": [
+          0.037185863,
+          0.04110761,
+          -0.014344679,
+          0.0,
+          -0.06993645,
+          0.0218573,
+          -0.0076271994,
+          0.0,
+          0.0,
+          0.06408056,
+          0.011803666,
+          0.0,
+          0.5986328,
+          -0.16210938,
+          0.5873301,
+          1.0
+        ]
+      },
+      {
+        "slice": [
+          12.0,
+          45.0
+        ],
+        "centre": [
+          10.794189,
+          -4.064209
+        ],
+        "radius": 44.75,
+        "slice_depth": [
+          -23.163074,
+          48.19553
+        ],
+        "caster_depth": -23.163074,
+        "planes": [
+          73.195526,
+          -24.163074
+        ],
+        "light_view": [
+          0.4694715,
+          0.5189836,
+          -0.71431965,
+          0.0,
+          -0.8829477,
+          0.27594844,
+          -0.37981042,
+          0.0,
+          0.0,
+          0.80901706,
+          0.58778524,
+          0.0,
+          -0.0,
+          -2.9802322e-8,
+          -1.0,
+          1.0
+        ],
+        "view_projection": [
+          0.010490983,
+          0.011597399,
+          -0.0073369965,
+          0.0,
+          -0.019730674,
+          0.006166445,
+          -0.0039011494,
+          0.0,
+          0.0,
+          0.018078594,
+          0.006037323,
+          0.0,
+          -0.24121094,
+          0.09082031,
+          0.7415424,
+          1.0
+        ]
+      },
+      {
+        "slice": [
+          45.0,
+          180.0
+        ],
+        "centre": [
+          79.380066,
+          -26.985718
+        ],
+        "radius": 179.4375,
+        "slice_depth": [
+          -61.541103,
+          223.89331
+        ],
+        "caster_depth": -61.541103,
+        "planes": [
+          248.89331,
+          -62.541103
+        ],
+        "light_view": [
+          0.4694715,
+          0.5189836,
+          -0.71431965,
+          0.0,
+          -0.8829477,
+          0.27594844,
+          -0.37981042,
+          0.0,
+          0.0,
+          0.80901706,
+          0.58778524,
+          0.0,
+          -0.0,
+          -2.9802322e-8,
+          -1.0,
+          1.0
+        ],
+        "view_projection": [
+          0.002616351,
+          0.0028922805,
+          -0.002293644,
+          0.0,
+          -0.004920642,
+          0.0015378526,
+          -0.0012195519,
+          0.0,
+          0.0,
+          0.0045086285,
+          0.0018873485,
+          0.0,
+          -0.4423828,
+          0.15039062,
+          0.79597276,
+          1.0
+        ]
+      }
+    ]
+  },
+  "haze": {
+    "density": 0.015,
+    "appearance": {
+      "cloudiness": 0.53,
+      "cloudSize": 3.32,
+      "turbulence": 0.35,
+      "windSpeed": 0.15,
+      "windDirection": 71.03
+    },
+    "bounds": {
+      "min": [
+        -19.669151,
+        -21.584576,
+        -8.0
+      ],
+      "max": [
+        19.669151,
+        10.415424,
+        24.0
+      ]
+    },
+    "steps": 8,
+    "resolution": 1.0
+  },
+  "caster_bounds": {
+    "min": [
+      -16.012032,
+      -16.010084,
+      -4.8317685
+    ],
+    "max": [
+      16.012032,
+      7.010251,
+      16.010084
+    ]
+  },
+  "casters": [
+    {
+      "mesh": "stage_lab/stage_praticavel_2x1x1.glb#0",
+      "centre": [
+        2.0,
+        -4.5,
+        0.51
+      ],
+      "radius": 1.2247449
+    },
+    {
+      "mesh": "stage_lab/stage_praticavel_2x1x1.glb#0",
+      "centre": [
+        -6.0,
+        -2.5,
+        0.51
+      ],
+      "radius": 1.2247449
+    },
+    {
+      "mesh": "stage_lab/stage_praticavel_2x1x1.glb#0",
+      "centre": [
+        -6.0,
+        -4.5,
+        0.51
+      ],
+      "radius": 1.2247449
+    },
+    {
+      "mesh": "stage_lab/stage_praticavel_2x1x1.glb#0",
+      "centre": [
+        -2.0,
+        -5.5,
+        0.51
+      ],
+      "radius": 1.2247449
+    },
+    {
+      "mesh": "stage_lab/guardrail.glb#0",
+      "centre": [
+        6.9999995,
+        3.0,
+        0.49998632
+      ],
+      "radius": 1.1432666
+    },
+    {
+      "mesh": "stage_lab/stage_praticavel_2x1x1.glb#0",
+      "centre": [
+        6.0,
+        -1.5,
+        0.51
+      ],
+      "radius": 1.2247449
+    },
+    {
+      "mesh": "stage_lab/speaker_dual18sub.glb#0",
+      "centre": [
+        1.5000001,
+        1.5000001,
+        0.28025
+      ],
+      "radius": 0.78943187
+    },
+    {
+      "mesh": "stage_lab/speaker_dual18sub.glb#0",
+      "centre": [
+        6.0,
+        1.5000001,
+        0.28025
+      ],
+      "radius": 0.78943187
+    },
+    {
+      "mesh": "stage_lab/speaker_dual18sub.glb#0",
+      "centre": [
+        -6.0,
+        1.5000001,
+        0.28025
+      ],
+      "radius": 0.78943187
+    },
+    {
+      "mesh": "stage_lab/stage_praticavel_2x1x1.glb#0",
+      "centre": [
+        2.0,
+        -3.5,
+        0.51
+      ],
+      "radius": 1.2247449
+    },
+    {
+      "mesh": "stage_lab/stage_praticavel_2x1x1.glb#0",
+      "centre": [
+        2.0,
+        -3.5,
+        1.52
+      ],
+      "radius": 1.2247449
+    },
+    {
+      "mesh": "stage_lab/speaker_dual18sub.glb#0",
+      "centre": [
+        0.0,
+        1.5000001,
+        0.28025
+      ],
+      "radius": 0.78943187
+    },
+    {
+      "mesh": "stage_lab/stage_praticavel_2x1x1.glb#0",
+      "centre": [
+        -2.0,
+        -1.5,
+        0.51
+      ],
+      "radius": 1.2247449
+    },
+    {
+      "mesh": "stage_lab/stage_praticavel_2x1x1.glb#0",
+      "centre": [
+        4.0,
+        -1.5,
+        0.51
+      ],
+      "radius": 1.2247449
+    },
+    {
+      "mesh": "stage_lab/stage_praticavel_2x1x1.glb#0",
+      "centre": [
+        6.0,
+        -3.5,
+        0.51
+      ],
+      "radius": 1.2247449
+    },
+    {
+      "mesh": "stage_lab/stage_praticavel_2x1x1.glb#0",
+      "centre": [
+        6.0,
+        -4.5,
+        0.51
+      ],
+      "radius": 1.2247449
+    },
+    {
+      "mesh": "stage_lab/stage_praticavel_2x1x1.glb#0",
+      "centre": [
+        6.0,
+        -0.49999994,
+        0.51
+      ],
+      "radius": 1.2247449
+    },
+    {
+      "mesh": "stage_lab/stage_praticavel_2x1x1.glb#0",
+      "centre": [
+        2.0,
+        -5.5,
+        0.51
+      ],
+      "radius": 1.2247449
+    },
+    {
+      "mesh": "stage_lab/stage_praticavel_2x1x1.glb#0",
+      "centre": [
+        -4.0,
+        -4.5,
+        0.51
+      ],
+      "radius": 1.2247449
+    },
+    {
+      "mesh": "stage_lab/guardrail.glb#0",
+      "centre": [
+        -9.0,
+        3.0,
+        0.49998632
+      ],
+      "radius": 1.1432666
+    },
+    {
+      "mesh": "stage_lab/stage_praticavel_2x1x1.glb#0",
+      "centre": [
+        4.0,
+        -2.5,
+        0.51
+      ],
+      "radius": 1.2247449
+    },
+    {
+      "mesh": "stage_lab/stage_praticavel_2x1x1.glb#0",
+      "centre": [
+        -6.0,
+        -0.49999994,
+        0.51
+      ],
+      "radius": 1.2247449
+    },
+    {
+      "mesh": "stage_lab/stage_praticavel_2x1x1.glb#0",
+      "centre": [
+        6.0,
+        -2.5,
+        0.51
+      ],
+      "radius": 1.2247449
+    },
+    {
+      "mesh": "stage_lab/stage_praticavel_2x1x1.glb#0",
+      "centre": [
+        4.0,
+        -4.5,
+        0.51
+      ],
+      "radius": 1.2247449
+    },
+    {
+      "mesh": "stage_lab/stage_praticavel_2x1x1.glb#0",
+      "centre": [
+        6.0,
+        -5.5,
+        0.51
+      ],
+      "radius": 1.2247449
+    },
+    {
+      "mesh": "stage_lab/speaker_dual18sub.glb#0",
+      "centre": [
+        -1.5,
+        1.5000001,
+        0.28025
+      ],
+      "radius": 0.78943187
+    },
+    {
+      "mesh": "stage_lab/speaker_dual18sub.glb#0",
+      "centre": [
+        3.0,
+        1.5000001,
+        0.28025
+      ],
+      "radius": 0.78943187
+    },
+    {
+      "mesh": "stage_lab/guardrail.glb#0",
+      "centre": [
+        9.0,
+        3.0,
+        0.49998632
+      ],
+      "radius": 1.1432666
+    },
+    {
+      "mesh": "stage_lab/stage_praticavel_2x1x1.glb#0",
+      "centre": [
+        -4.0,
+        -0.49999994,
+        0.51
+      ],
+      "radius": 1.2247449
+    },
+    {
+      "mesh": "stage_lab/stage_praticavel_2x1x1.glb#0",
+      "centre": [
+        -6.0,
+        -1.5,
+        0.51
+      ],
+      "radius": 1.2247449
+    },
+    {
+      "mesh": "stage_lab/stage_praticavel_2x1x1.glb#0",
+      "centre": [
+        4.0,
+        -0.49999994,
+        0.51
+      ],
+      "radius": 1.2247449
+    },
+    {
+      "mesh": "stage_lab/guardrail.glb#0",
+      "centre": [
+        11.0,
+        3.0,
+        0.49998632
+      ],
+      "radius": 1.1432666
+    },
+    {
+      "mesh": "stage_lab/guardrail.glb#0",
+      "centre": [
+        1.0000001,
+        3.0,
+        0.49998632
+      ],
+      "radius": 1.1432666
+    },
+    {
+      "mesh": "stage_lab/guardrail.glb#0",
+      "centre": [
+        -13.0,
+        3.0,
+        0.49998632
+      ],
+      "radius": 1.1432666
+    },
+    {
+      "mesh": "stage_lab/stage_praticavel_2x1x1.glb#0",
+      "centre": [
+        5.9604645e-8,
+        -1.5,
+        0.51
+      ],
+      "radius": 1.2247449
+    },
+    {
+      "mesh": "stage_lab/stage_praticavel_2x1x1.glb#0",
+      "centre": [
+        5.9604645e-8,
+        -0.49999994,
+        0.51
+      ],
+      "radius": 1.2247449
+    },
+    {
+      "mesh": "stage_lab/speaker_dual18sub.glb#0",
+      "centre": [
+        -4.5,
+        1.5000001,
+        0.28025
+      ],
+      "radius": 0.78943187
+    },
+    {
+      "mesh": "stage_lab/stage_praticavel_2x1x1.glb#0",
+      "centre": [
+        4.0,
+        -5.5,
+        0.51
+      ],
+      "radius": 1.2247449
+    },
+    {
+      "mesh": "stage_lab/stage_praticavel_2x1x1.glb#0",
+      "centre": [
+        5.9604645e-8,
+        -5.5,
+        0.51
+      ],
+      "radius": 1.2247449
+    },
+    {
+      "mesh": "stage_lab/speaker_dual18sub.glb#0",
+      "centre": [
+        7.4999995,
+        1.5000001,
+        0.28025
+      ],
+      "radius": 0.78943187
+    },
+    {
+      "mesh": "stage_lab/stage_praticavel_2x1x1.glb#0",
+      "centre": [
+        -6.0,
+        -3.5,
+        0.51
+      ],
+      "radius": 1.2247449
+    },
+    {
+      "mesh": "stage_lab/stage_praticavel_2x1x1.glb#0",
+      "centre": [
+        -2.0,
+        -2.5,
+        0.51
+      ],
+      "radius": 1.2247449
+    },
+    {
+      "mesh": "stage_lab/stage_praticavel_2x1x1.glb#0",
+      "centre": [
+        2.0,
+        -1.5,
+        0.51
+      ],
+      "radius": 1.2247449
+    },
+    {
+      "mesh": "stage_lab/stage_praticavel_2x1x1.glb#0",
+      "centre": [
+        -2.0,
+        -0.49999994,
+        0.51
+      ],
+      "radius": 1.2247449
+    },
+    {
+      "mesh": "stage_lab/stage_praticavel_2x1x1.glb#0",
+      "centre": [
+        -4.0,
+        -3.5,
+        0.51
+      ],
+      "radius": 1.2247449
+    },
+    {
+      "mesh": "stage_lab/stage_praticavel_2x1x1.glb#0",
+      "centre": [
+        2.0,
+        -0.49999994,
+        0.51
+      ],
+      "radius": 1.2247449
+    },
+    {
+      "mesh": "stage_lab/guardrail.glb#0",
+      "centre": [
+        -3.0,
+        3.0,
+        0.49998632
+      ],
+      "radius": 1.1432666
+    },
+    {
+      "mesh": "stage_lab/guardrail.glb#0",
+      "centre": [
+        -5.0,
+        3.0,
+        0.49998632
+      ],
+      "radius": 1.1432666
+    },
+    {
+      "mesh": "stage_lab/stage_praticavel_2x1x1.glb#0",
+      "centre": [
+        5.9604645e-8,
+        -3.5,
+        0.51
+      ],
+      "radius": 1.2247449
+    },
+    {
+      "mesh": "stage_lab/stage_praticavel_2x1x1.glb#0",
+      "centre": [
+        0.0,
+        -3.5,
+        1.52
+      ],
+      "radius": 1.2247449
+    },
+    {
+      "mesh": "stage_lab/guardrail.glb#0",
+      "centre": [
+        -1.0,
+        3.0,
+        0.49998632
+      ],
+      "radius": 1.1432666
+    },
+    {
+      "mesh": "stage_lab/stage_praticavel_2x1x1.glb#0",
+      "centre": [
+        -6.0,
+        -5.5,
+        0.51
+      ],
+      "radius": 1.2247449
+    },
+    {
+      "mesh": "stage_lab/stage_praticavel_2x1x1.glb#0",
+      "centre": [
+        2.0,
+        -2.5,
+        0.51
+      ],
+      "radius": 1.2247449
+    },
+    {
+      "mesh": "stage_lab/stage_praticavel_2x1x1.glb#0",
+      "centre": [
+        5.9604645e-8,
+        -2.5,
+        0.51
+      ],
+      "radius": 1.2247449
+    },
+    {
+      "mesh": "stage_lab/speaker_dual18sub.glb#0",
+      "centre": [
+        -3.0,
+        1.5000001,
+        0.28025
+      ],
+      "radius": 0.78943187
+    },
+    {
+      "mesh": "stage_lab/stage_praticavel_2x1x1.glb#0",
+      "centre": [
+        -4.0,
+        -1.5,
+        0.51
+      ],
+      "radius": 1.2247449
+    },
+    {
+      "mesh": "stage_lab/guardrail.glb#0",
+      "centre": [
+        5.0,
+        3.0,
+        0.49998632
+      ],
+      "radius": 1.1432666
+    },
+    {
+      "mesh": "stage_lab/stage_praticavel_2x1x1.glb#0",
+      "centre": [
+        -4.0,
+        -2.5,
+        0.51
+      ],
+      "radius": 1.2247449
+    },
+    {
+      "mesh": "stage_lab/stage_praticavel_2x1x1.glb#0",
+      "centre": [
+        -2.0,
+        -3.5,
+        0.51
+      ],
+      "radius": 1.2247449
+    },
+    {
+      "mesh": "stage_lab/stage_praticavel_2x1x1.glb#0",
+      "centre": [
+        -2.0,
+        -3.5,
+        1.52
+      ],
+      "radius": 1.2247449
+    },
+    {
+      "mesh": "stage_lab/stage_praticavel_2x1x1.glb#0",
+      "centre": [
+        4.0,
+        -3.5,
+        0.51
+      ],
+      "radius": 1.2247449
+    },
+    {
+      "mesh": "stage_lab/stage_praticavel_2x1x1.glb#0",
+      "centre": [
+        -4.0,
+        -5.5,
+        0.51
+      ],
+      "radius": 1.2247449
+    },
+    {
+      "mesh": "stage_lab/guardrail.glb#0",
+      "centre": [
+        3.0,
+        3.0,
+        0.49998632
+      ],
+      "radius": 1.1432666
+    },
+    {
+      "mesh": "stage_lab/guardrail.glb#0",
+      "centre": [
+        -11.0,
+        3.0,
+        0.49998632
+      ],
+      "radius": 1.1432666
+    },
+    {
+      "mesh": "stage_lab/stage_praticavel_2x1x1.glb#0",
+      "centre": [
+        5.9604645e-8,
+        -4.5,
+        0.51
+      ],
+      "radius": 1.2247449
+    },
+    {
+      "mesh": "stage_lab/speaker_dual18sub.glb#0",
+      "centre": [
+        4.5,
+        1.5000001,
+        0.28025
+      ],
+      "radius": 0.78943187
+    },
+    {
+      "mesh": "stage_lab/speaker_dual18sub.glb#0",
+      "centre": [
+        -7.5,
+        1.5000001,
+        0.28025
+      ],
+      "radius": 0.78943187
+    },
+    {
+      "mesh": "stage_lab/guardrail.glb#0",
+      "centre": [
+        -7.0,
+        3.0,
+        0.49998632
+      ],
+      "radius": 1.1432666
+    },
+    {
+      "mesh": "stage_lab/stage_praticavel_2x1x1.glb#0",
+      "centre": [
+        -2.0,
+        -4.5,
+        0.51
+      ],
+      "radius": 1.2247449
+    }
+  ],
+  "quality": "High",
+  "debug_view": "Pbr"
+}

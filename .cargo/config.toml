@@ -1,0 +1,19 @@
+# Settings for every cargo command run inside the repository.
+
+[env]
+# NVIDIA's driver caches compiled GPU pipelines on disk, capped at 1 GB by
+# default and never evicted. It keeps one cache per executable name, and a
+# test binary's name carries a hash that changes with its dependencies, so a
+# few months of builds fill it, and then every process that renders (each test
+# binary, each UI test app) recompiles every pipeline from scratch: 13 to 24 s
+# per process on an RTX card. 10 GB keeps the cache writing. Other GPUs ignore
+# the variable. If renders are slow again, clear ~/.cache/nvidia/GLCache.
+__GL_SHADER_DISK_CACHE_SIZE = "10737418240"
+# sccache, where a machine uses it, keys a compile on absolute paths, and a few
+# crates everything depends on (serde_core, thiserror) take a path inside the
+# target directory at compile time. So every dependency above them missed the
+# cache in every new checkout. This names the checkout, which sccache then
+# leaves out of the key, and one worktree's dependencies are another's cache
+# hits. Luma's own crates build incrementally and are never cached, so no
+# checkout is handed another's code. Nothing reads this without sccache.
+SCCACHE_BASEDIRS = { value = "", relative = true }

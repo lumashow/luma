@@ -1,0 +1,391 @@
+//! The grid is read like lines of text and takes the page's whole width, so a
+//! single-channel fixture is still a cell that can be seen and picked up.
+//!
+//! Collisions are `universe_occupancy`'s, verbatim — they and out-of-range are
+//! facts the allocator computed, not conditions redrawn here. A grid that
+//! decided for itself what overlapped would be the second occupancy rule in
+//! the codebase.
+//!
+//! The press remembers *which channel* of the fixture it landed on, so a run
+//! picked up by its middle lands where the pointer is.
+//! The drop calls `set_fixture_address` like any other typed address and shows
+//! the same refusal, because it is the same door.
+
+use std::rc::Rc;
+
+use luma_core::Luma;
+use luma_lib::models::fixtures::PatchedFixture;
+use luma_lib::models::patch::UniverseCell;
+use luma_ui::float;
+use luma_ui::node::{AgentNode as _, Role};
+use luma_ui::{fonts, ladder, rpx};
+use rune::{
+    Color, Cursor, Cx, Drag, El, Phase, ScrollSpec, Shape, canvas_with, col, el, row, text,
+};
+
+use crate::page::{self, Patch};
+
+/// Channels in a universe.
+const CELLS: i64 = 512;
+const CELL_GAP: f32 = 1.0;
+const GUTTER: f32 = 30.0;
+
+fn grid_key(universe: u16) -> String {
+    format!("rig/universe-grid-{universe}")
+}
+
+pub(crate) fn universes(page: &Patch, cx: &mut Cx<Luma>) -> El {
+    let mut body = col()
+        .key("rig/venue-universes")
+        .grow(1.0)
+        .min_h(0.0)
+        .scroll(ScrollSpec::default())
+        .gap(rpx(18.0))
+        .px(rpx(12.0))
+        .pb(rpx(12.0));
+    match (page.load_failed, page.data.as_ref()) {
+        (true, _) => {
+            body = body.child(luma_ui::plate(
+                "Could not read the patch",
+                ladder::muted_foreground(),
+            ));
+        }
+        (false, None) => body = body.child(float::empty_row("Reading the patch…")),
+        (false, Some(data)) => {
+            if data.universes.is_empty() {
+                body = body.child(
+                    float::empty_row("No universe is patched yet.")
+                        .agent_node(Role::Text, "No universe is patched yet."),
+                );
+            }
+            // Where each grid is laid out, scroll aside: a drag carried off
+            // one grid reads the channel under it on another by their offset.
+            let grids: Rc<Vec<(u16, [f32; 4])>> = Rc::new(
+                data.universes
+                    .iter()
+                    .filter_map(|u| cx.layout(&grid_key(*u)).map(|rect| (*u, rect)))
+                    .collect(),
+            );
+            for universe in &data.universes {
+                let cells = data.occupancy.get(universe).map_or(&[][..], Vec::as_slice);
+                let size = cx.layout_size(&grid_key(*universe));
+                body = body.child(section(page, *universe, cells, size, &grids));
+            }
+        }
+    }
+    body.agent_node(Role::Card, "Patch")
+}
+
+fn section(
+    page: &Patch,
+    universe: u16,
+    cells: &[UniverseCell],
+    size: Option<[f32; 2]>,
+    grids: &Rc<Vec<(u16, [f32; 4])>>,
+) -> El {
+    let mut section = col()
+        .gap(rpx(6.0))
+        .child(
+            text(format!("Universe {universe}"))
+                .font(fonts::sans(rpx(12.5), fonts::REGULAR))
+                .color(ladder::foreground()),
+        )
+        .child(grid(page, universe, cells, size, grids))
+        .children(collision_notes(universe, cells));
+    if let Some((_, message)) = page
+        .strip_refusal
+        .as_ref()
+        .filter(|(refused, _)| *refused == universe)
+    {
+        section = section.child(luma_ui::notice::line(message.clone()));
+    }
+    section
+}
+
+fn channel_at(size: [f32; 2], at: [f32; 2], columns: i64) -> u16 {
+    let rows = CELLS / columns;
+    let along = at[0] / size[0].max(1.0);
+    let down = at[1] / size[1].max(1.0);
+    #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+    let (row, column) = (
+        ((down * rows as f32).floor() as i64).clamp(0, rows - 1),
+        ((along * columns as f32).floor() as i64).clamp(0, columns - 1),
+    );
+    u16::try_from(row * columns + column + 1).unwrap_or(1)
+}
+
+fn pieces(start: i64, channels: i64, columns: i64) -> Vec<(i64, i64, i64)> {
+    let last = start + channels - 1;
+    (0..CELLS / columns)
+        .filter_map(|row| {
+            let first = row * columns + 1;
+            let from = start.max(first);
+            let to = last.min(first + columns - 1);
+            (from <= to).then(|| (row, from - first, to - from + 1))
+        })
+        .collect()
+}
+
+fn fills(page: &Patch, universe: u16, cells: &[UniverseCell]) -> Vec<Color> {
+    let mut fills: Vec<Color> = vec![ladder::trim(); CELLS as usize];
+    let mut paint = |start: i64, channels: i64, colour: Color| {
+        for address in start..start + channels {
+            if let Some(cell) = usize::try_from(address - 1)
+                .ok()
+                .and_then(|index| fills.get_mut(index))
+            {
+                *cell = colour;
+            }
+        }
+    };
+    let lifted = page.drag.as_ref().map(|drag| drag.fixture.as_str());
+    for (index, row) in page
+        .patched()
+        .filter(|row| row.universe == i64::from(universe))
+        .enumerate()
+    {
+        let colour = if lifted == Some(row.id.as_str()) {
+            ladder::foreground_alpha(0.12)
+        } else if page.selected.contains(&row.id) {
+            ladder::foreground_90()
+        } else if index % 2 == 0 {
+            ladder::hover()
+        } else {
+            // Two shades down the address order, so two fixtures that touch
+            // are told apart without a name on every cell.
+            ladder::foreground_alpha(0.26)
+        };
+        paint(row.address, row.num_channels, colour);
+    }
+    for (start, end) in collisions(cells) {
+        paint(
+            i64::from(start),
+            i64::from(end - start + 1),
+            ladder::danger(),
+        );
+    }
+    // Where the dragged run would land, so the ghost is under the pointer
+    // before anything is written.
+    if let Some(drag) = page.drag.as_ref().filter(|drag| drag.universe == universe)
+        && let Some(row) = page.row(&drag.fixture)
+    {
+        let start = i64::from(drag.over) - i64::from(drag.grabbed_channel);
+        // Let go, it is the fixture where it will be; in the hand, it is an
+        // offer.
+        let colour = if drag.dropped {
+            ladder::foreground_90()
+        } else {
+            ladder::accent()
+        };
+        paint(start, row.num_channels, colour);
+    }
+    fills
+}
+
+fn grid(
+    page: &Patch,
+    universe: u16,
+    cells: &[UniverseCell],
+    size: Option<[f32; 2]>,
+    grids: &Rc<Vec<(u16, [f32; 4])>>,
+) -> El {
+    let fills = fills(page, universe, cells);
+    let columns = page.grid_columns();
+    let rows = CELLS / columns;
+    // The cells are painted, not laid out: 512 squares a universe are a
+    // picture, and the runs over them are what a pointer and a script meet.
+    let painted = canvas_with(move |[w, h], _| {
+        #[allow(clippy::cast_precision_loss)]
+        let (cell_w, cell_h) = (w / columns as f32, h / rows as f32);
+        let mut shape = Shape::with_capacity(fills.len());
+        for (index, colour) in fills.iter().enumerate() {
+            #[allow(clippy::cast_precision_loss)]
+            let (column, row) = (
+                (index as i64 % columns) as f32,
+                (index as i64 / columns) as f32,
+            );
+            shape = shape.rounded_rect(
+                [
+                    column * cell_w,
+                    row * cell_h,
+                    cell_w - CELL_GAP,
+                    cell_h - CELL_GAP,
+                ],
+                2.0,
+                *colour,
+            );
+        }
+        shape
+    })
+    .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0));
+
+    let venue = page.venue_id.clone();
+    let grids = grids.clone();
+    let holders: Vec<(String, i64, i64)> = page
+        .patched()
+        .filter(|row| row.universe == i64::from(universe))
+        .map(|row| (row.id.clone(), row.address, row.num_channels))
+        .collect();
+    #[allow(clippy::cast_precision_loss)]
+    let mut cells_area = el()
+        .key(grid_key(universe))
+        .aspect_ratio(columns as f32 / rows as f32)
+        .cursor(Cursor::Grab)
+        .child(painted)
+        .on_drag(move |s: &mut Luma, drag: &mut Drag, tx| match drag.phase {
+            Phase::Down => {
+                let address = channel_at([drag.w, drag.h], [drag.x, drag.y], columns);
+                let held = holders.iter().find(|(_, start, width)| {
+                    (*start..*start + *width).contains(&i64::from(address))
+                });
+                if let Some((fixture, _, _)) = held {
+                    page::grab_strip(s, &venue, fixture.clone(), universe, address, tx);
+                }
+            }
+            Phase::Up => page::drop_strip(s, venue.clone()),
+            _ => {
+                let (strip, address) = over(&grids, universe, drag, columns);
+                if !page::drag_strip_to(s, &venue, strip, address) {
+                    tx.live_only();
+                }
+            }
+        })
+        .agent_node(Role::Card, format!("Universe {universe} channels"));
+    if let Some(size) = size {
+        for row in page
+            .patched()
+            .filter(|row| row.universe == i64::from(universe))
+        {
+            cells_area = cells_area.children(run(page, universe, row, size));
+        }
+    }
+
+    let gutter = col().w(rpx(GUTTER)).children((0..rows).map(|row| {
+        el().grow(1.0).items_center().child(
+            text((row * columns + 1).to_string())
+                .font(fonts::mono(rpx(10.0), fonts::REGULAR))
+                .color(ladder::foreground_alpha(0.4)),
+        )
+    }));
+    // The grid's width is its column's stretch, which its aspect ratio
+    // turns into its height; the gutter stretches to that.
+    row()
+        .w_full()
+        .child(gutter)
+        .child(col().grow(1.0).min_w(0.0).child(cells_area))
+}
+
+/// The grids keep their offsets from each other however the page is scrolled.
+fn over(grids: &[(u16, [f32; 4])], universe: u16, drag: &Drag, columns: i64) -> (u16, u16) {
+    let home = grids.iter().find(|(u, _)| *u == universe).map(|(_, r)| *r);
+    if let Some(home) = home {
+        let at = [home[0] + drag.x, home[1] + drag.y];
+        for (other, rect) in grids {
+            if at[1] >= rect[1] && at[1] < rect[1] + rect[3] {
+                let local = [at[0] - rect[0], at[1] - rect[1]];
+                return (*other, channel_at([rect[2], rect[3]], local, columns));
+            }
+        }
+    }
+    (
+        universe,
+        channel_at([drag.w, drag.h], [drag.x, drag.y], columns),
+    )
+}
+
+/// The cells under it are what is drawn; this is what is read and found.
+fn run(page: &Patch, universe: u16, fixture: &PatchedFixture, [w, h]: [f32; 2]) -> Vec<El> {
+    let name = fixture
+        .label
+        .clone()
+        .unwrap_or_else(|| fixture.model.clone());
+    let selected = page.selected.contains(&fixture.id);
+    let last = fixture.address + fixture.num_channels - 1;
+    let columns = page.grid_columns();
+    let rows = CELLS / columns;
+    #[allow(clippy::cast_precision_loss)]
+    let (cell_w, cell_h) = (w / columns as f32, h / rows as f32);
+
+    pieces(fixture.address, fixture.num_channels, columns)
+        .into_iter()
+        .enumerate()
+        .map(|(index, (line, column, width))| {
+            #[allow(clippy::cast_precision_loss)]
+            let part = row()
+                .key(format!("rig/grid-run-{}-{line}", fixture.id))
+                .absolute(column as f32 * cell_w, line as f32 * cell_h)
+                .size(width as f32 * cell_w, cell_h)
+                .clip_rounded(0.0)
+                .pl(rpx(4.0))
+                .pr(CELL_GAP)
+                .pb(CELL_GAP)
+                .items_center()
+                .gap(rpx(3.0));
+            if index > 0 {
+                return part;
+            }
+            // A hand-set address carries a dot before its name, so it reads on
+            // the grid as it does in the table: Auto patch would move it.
+            let mut part = part;
+            if fixture.address_pinned {
+                part = part.child(
+                    el().size(rpx(5.0), rpx(5.0))
+                        .radius(rpx(2.5))
+                        .fill(ladder::accent()),
+                );
+            }
+            part.child(
+                text(name.clone())
+                    .truncate()
+                    .font(fonts::sans(rpx(10.5), fonts::REGULAR))
+                    .color(if selected {
+                        ladder::background()
+                    } else {
+                        ladder::foreground()
+                    }),
+            )
+            .agent_node(
+                Role::Button,
+                format!("{name} at {universe}:{}–{last}", fixture.address),
+            )
+            .agent_focused(selected)
+        })
+        .collect()
+}
+
+fn collisions(cells: &[UniverseCell]) -> Vec<(u16, u16)> {
+    let mut runs: Vec<(u16, u16)> = Vec::new();
+    let mut colliding: Vec<u16> = cells
+        .iter()
+        .filter(|cell| cell.collision)
+        .map(|cell| cell.address)
+        .collect();
+    colliding.sort_unstable();
+    for address in colliding {
+        match runs.last_mut() {
+            Some((_, end)) if *end + 1 >= address => *end = address,
+            _ => runs.push((address, address)),
+        }
+    }
+    runs
+}
+
+/// Per run rather than per cell: 512 automation nodes would drown the tree, and
+/// "addresses 9 to 16 are claimed twice" is the sentence an operator needs —
+/// eight identical ones are not.
+///
+/// `universe:address`, because `1.5` reads as a number and `1:5` reads as an
+/// address — and `1.5–12` reads as neither.
+fn collision_notes(universe: u16, cells: &[UniverseCell]) -> Vec<El> {
+    collisions(cells)
+        .into_iter()
+        .map(|(start, end)| {
+            let text = if start == end {
+                format!("Collision at {universe}:{start}")
+            } else {
+                format!("Collision at {universe}:{start}–{end}")
+            };
+            luma_ui::notice::line(text)
+        })
+        .collect()
+}

@@ -1,0 +1,284 @@
+//! Each provider owns one branch of the `luma` namespace and knows nothing about
+//! Python; the manifest is the only contract. They all write into a single
+//! [`BindingBuilder`], which owns the cross-provider invariants (no duplicate
+//! paths, every tensor consistent with its artifact).
+//!
+//! **A missing data source is not an error.** A provider that cannot load its
+//! branch marks that *path* unavailable with the honest reason and
+//! keeps going; only a broken builder invariant or a failed workspace write
+//! aborts the assembly. That distinction is the whole point: the agent must be
+//! able to tell "this track has no stems" from "the assembly blew up".
+//!
+//! No UI types appear here. `resources_root` (the bundled fixture-definition
+//! root) is passed as a plain `&Path` so `luma-cli` can assemble bindings
+//! exactly like the app does.
+
+pub mod audio;
+pub mod features;
+pub mod nodes;
+pub mod perform;
+pub mod track;
+pub mod venue;
+
+use std::path::Path;
+
+use sqlx::SqlitePool;
+
+use crate::agent_execution::artifacts::ArtifactStore;
+use crate::agent_execution::bindings::assembler::BindingBuilder;
+use crate::agent_execution::bindings::manifest::{
+    AgentKind, AnalysisScope, AnalysisWindow, AxisSpec, BindingManifest, DType, Provenance,
+    TensorRef,
+};
+use crate::models::tracks::TrackSummary;
+use crate::storage::StorageRoot;
+
+pub const NO_TRACK: &str = "no track is open";
+pub const NO_VENUE: &str = "no venue is open";
+
+/// Deliberately free of UI types.
+#[derive(Debug, Clone, Default)]
+pub struct BindingScope {
+    /// `"track_copilot"` | `"venue_rig"` | `"perform_set"`.
+    pub agent_kind: String,
+    pub track_id: Option<String>,
+    pub venue_id: Option<String>,
+    pub score_id: Option<String>,
+    /// Whether this trusted host invocation authorizes edits to the selected
+    /// track timeline. Defaults to false and is never inferred from scope IDs.
+    pub track_editable: bool,
+    /// Detached authored score selected by the trusted execution adapter. When
+    /// present, `luma.track` reads this document instead of the live relational
+    /// projection while all other track/audio/features data remains shared.
+    pub track_document: Option<luma_patterns::Score>,
+    /// Window of interest in absolute track seconds.
+    pub window: Option<(f64, f64)>,
+}
+
+impl BindingScope {
+    fn agent_kind(&self) -> Result<AgentKind, String> {
+        AgentKind::parse(&self.agent_kind)
+    }
+
+    fn analysis_scope(&self) -> AnalysisScope {
+        AnalysisScope {
+            track_id: self.track_id.clone(),
+            venue_id: self.venue_id.clone(),
+            score_id: self.score_id.clone(),
+            window: self
+                .window
+                .map(|(start_s, end_s)| AnalysisWindow { start_s, end_s }),
+        }
+    }
+}
+
+/// Read-only; the artifact store is threaded
+/// separately because it is the one mutable resource.
+pub struct ProviderCtx<'a> {
+    pub pool: &'a SqlitePool,
+    pub storage: &'a StorageRoot,
+    /// Root of the bundled fixture definitions — needed to expand a
+    /// fixture into its heads, i.e. into evaluator primitives.
+    pub resources_root: &'a Path,
+    pub scope: &'a BindingScope,
+    /// Resolved once; every track-derived provider needs the hash.
+    pub track: Option<TrackSummary>,
+    pub score_document: Result<Option<luma_patterns::Score>, String>,
+}
+
+impl ProviderCtx<'_> {
+    pub fn track_hash(&self) -> Option<&str> {
+        self.track.as_ref().map(|t| t.track_hash.as_str())
+    }
+
+    pub fn track_id(&self) -> Option<&str> {
+        self.scope.track_id.as_deref()
+    }
+
+    /// The beat grid every binding reads for `track_id`: the one the scope's
+    /// score was written against, so the agent counts the bars its clips sit
+    /// on, or with no score the track's current grid.
+    pub fn grid<'a>(&'a self, track_id: &'a str) -> crate::database::local::tracks::Grid<'a> {
+        crate::database::local::tracks::Grid::in_scope(track_id, self.scope.score_id.as_deref())
+    }
+}
+
+/// `store` must be rooted at the thread's workspace: every
+/// artifact this writes lands under `<workspace>/inputs/`.
+///
+/// `luma.meta` and `luma.window` are **not** emitted here — the Python worker
+/// synthesizes them from the manifest envelope.
+pub async fn assemble_bindings(
+    pool: &SqlitePool,
+    storage: &StorageRoot,
+    resources_root: &Path,
+    scope: &BindingScope,
+    store: &mut ArtifactStore,
+) -> Result<BindingManifest, String> {
+    let agent_kind = scope.agent_kind()?;
+    let mut builder = BindingBuilder::new(agent_kind, scope.analysis_scope());
+
+    // A track id that doesn't resolve is a scope error the agent should see as
+    // an unavailable branch, not as a hard failure.
+    let track = match scope.track_id.as_deref() {
+        Some(id) => crate::database::local::tracks::get_track_by_id(pool, id).await?,
+        None => None,
+    };
+    let ctx = ProviderCtx {
+        pool,
+        storage,
+        resources_root,
+        scope,
+        score_document: track::resolve_document(pool, scope).await,
+        track,
+    };
+
+    track::provide(&mut builder, &ctx).await?;
+    audio::provide(&mut builder, &ctx, store).await?;
+    features::provide(&mut builder, &ctx, store).await?;
+    venue::provide(&mut builder, &ctx, store).await?;
+    perform::provide(&mut builder, &ctx).await?;
+    nodes::provide(&mut builder)?;
+
+    builder.build().map_err(String::from)
+}
+
+/// Mark a path unavailable. Sugar over the builder so providers read as a list
+/// of decisions rather than a list of `?`s.
+pub(crate) fn unavailable(
+    b: &mut BindingBuilder,
+    path: &str,
+    reason: impl Into<String>,
+) -> Result<(), String> {
+    b.unavailable(path, reason).map_err(String::from)?;
+    Ok(())
+}
+
+pub(crate) fn inline<T: serde::Serialize>(
+    b: &mut BindingBuilder,
+    path: &str,
+    value: T,
+) -> Result<(), String> {
+    b.inline(path, value).map_err(String::from)?;
+    Ok(())
+}
+
+/// Passing both is an invitation to have them
+/// disagree; every axis kind already knows its own length.
+fn shape_of(axes: &[AxisSpec]) -> Vec<usize> {
+    axes.iter().map(|a| a.len().unwrap_or(0)).collect()
+}
+
+pub(crate) fn put_f32(
+    b: &mut BindingBuilder,
+    store: &mut ArtifactStore,
+    path: &str,
+    data: &[f32],
+    axes: Vec<AxisSpec>,
+    unit: Option<&str>,
+    provenance: Provenance,
+) -> Result<(), String> {
+    let descriptor = store.write_raw_f32(data).map_err(String::from)?;
+    let mut tensor = TensorRef::new(
+        descriptor.id.clone(),
+        DType::F32,
+        shape_of(&axes),
+        axes,
+        provenance,
+    );
+    if let Some(u) = unit {
+        tensor = tensor.with_unit(u);
+    }
+    b.artifact(descriptor).map_err(String::from)?;
+    b.tensor(path, tensor).map_err(String::from)?;
+    Ok(())
+}
+
+pub(crate) fn put_f64(
+    b: &mut BindingBuilder,
+    store: &mut ArtifactStore,
+    path: &str,
+    data: &[f64],
+    axes: Vec<AxisSpec>,
+    unit: Option<&str>,
+    provenance: Provenance,
+) -> Result<(), String> {
+    let descriptor = store.write_raw_f64(data).map_err(String::from)?;
+    let mut tensor = TensorRef::new(
+        descriptor.id.clone(),
+        DType::F64,
+        shape_of(&axes),
+        axes,
+        provenance,
+    );
+    if let Some(u) = unit {
+        tensor = tensor.with_unit(u);
+    }
+    b.artifact(descriptor).map_err(String::from)?;
+    b.tensor(path, tensor).map_err(String::from)?;
+    Ok(())
+}
+
+pub(crate) fn put_i64(
+    b: &mut BindingBuilder,
+    store: &mut ArtifactStore,
+    path: &str,
+    data: &[i64],
+    axes: Vec<AxisSpec>,
+    provenance: Provenance,
+) -> Result<(), String> {
+    let descriptor = store.write_raw_i64(data).map_err(String::from)?;
+    let tensor = TensorRef::new(
+        descriptor.id.clone(),
+        DType::I64,
+        shape_of(&axes),
+        axes,
+        provenance,
+    );
+    b.artifact(descriptor).map_err(String::from)?;
+    b.tensor(path, tensor).map_err(String::from)?;
+    Ok(())
+}
+
+/// An `[event]` tensor of absolute track seconds — the shape beats, downbeats
+/// and drum onsets all share.
+pub(crate) fn put_event_times(
+    b: &mut BindingBuilder,
+    store: &mut ArtifactStore,
+    path: &str,
+    times: &[f32],
+    provenance: Provenance,
+) -> Result<(), String> {
+    put_f32(
+        b,
+        store,
+        path,
+        times,
+        vec![AxisSpec::index("event", times.len())],
+        Some("s"),
+        provenance,
+    )
+}
+
+/// The honest reason a preprocessed artifact is missing: the worker's own error
+/// when it failed, otherwise "has not run". Only the error's
+/// first line: the worker's traceback is a record of the app's own failure,
+/// not of the agent's code, and every binding the step feeds repeats it.
+pub(crate) async fn missing_reason(
+    pool: &SqlitePool,
+    track_id: &str,
+    preprocessor: &str,
+    what: &str,
+) -> String {
+    use crate::preprocessing::failures;
+    match failures::last_error(pool, track_id, preprocessor).await {
+        Ok(Some(error)) => format!(
+            "{what} preprocessing failed: {}",
+            failures::headline(&error)
+        ),
+        _ => format!("{what} preprocessing has not run for this track"),
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests;

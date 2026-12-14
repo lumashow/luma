@@ -1,0 +1,214 @@
+#!/usr/bin/env python3
+"""Open the real app on a sample library and look at it, over Rune's inspect socket.
+
+    scripts/inspect/luma open [--fresh] [--library DIR]   build, start, wait for the first idle frame
+    scripts/inspect/luma tree [TEXT]                      labelled elements: role, label, key, rect
+    scripts/inspect/luma snap PATH                        PNG of the frame the window presented
+    scripts/inspect/luma click LABEL|KEY|X Y              press the middle of an element, or a point
+    scripts/inspect/luma type TEXT                        type into the focused field
+    scripts/inspect/luma key NAME [MODS]                  Enter, Escape, ArrowDown, a, … (MODS: ctrl+shift, alt, cmd)
+    scripts/inspect/luma wait TEXT                        until an element shows TEXT (30 s)
+    scripts/inspect/luma call METHOD [JSON]               any method: hello, windows, tree, snap, input, wait, clock
+    scripts/inspect/luma close
+
+`open` writes the sample library (`sample-library`, in luma-app) into
+$TMPDIR/luma-sample unless it is already there (`--fresh` writes it again), or
+opens `--library DIR`, which must be a copy (`scripts/perf/copy_library.py`):
+the app writes to what it opens. The app runs with the cloud off, from a debug
+build, on the desktop; its log is luma.log in the library. Running `open`
+again rebuilds and restarts it.
+
+The protocol is Rune's (`crates/rune/src/tooling/inspect_socket` in the
+pinned checkout): newline-delimited JSON-RPC 2.0. `input` takes `--script`
+events, e.g. {"type": "drag", "key": "seam", "dy": 120} or
+{"type": "scroll", "x": 600, "y": 400, "dy": -300}. Unix only.
+"""
+
+import json
+import os
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+MANIFEST = ROOT / "app" / "Cargo.toml"
+RUNTIME = Path(os.environ.get("XDG_RUNTIME_DIR") or tempfile.gettempdir())
+# Under the 107 bytes a Unix socket path may hold, wherever $TMPDIR is.
+SOCKET = RUNTIME / "luma-inspect.sock"
+PID = RUNTIME / "luma-inspect.pid"
+SAMPLE = Path(tempfile.gettempdir()) / "luma-sample"
+# What sample-library writes first; a directory without it is not one to remove.
+MARKER = "night-bloom.mp3"
+
+
+def fail(message):
+    sys.exit(f"luma: {message}")
+
+
+def cargo(command, *args):
+    subprocess.run(["cargo", command, "--manifest-path", str(MANIFEST), *args], check=True)
+
+
+def target_dir():
+    metadata = subprocess.run(
+        ["cargo", "metadata", "--format-version", "1", "--no-deps", "--manifest-path", str(MANIFEST)],
+        check=True, capture_output=True, text=True,
+    )
+    return Path(json.loads(metadata.stdout)["target_directory"])
+
+
+class Inspector:
+    def __init__(self):
+        self.sock = socket.socket(socket.AF_UNIX)
+        try:
+            self.sock.connect(str(SOCKET))
+        except OSError as error:
+            fail(f"no app on {SOCKET} ({error}); run `scripts/inspect/luma open`")
+        self.file = self.sock.makefile("rw")
+        self.id = 0
+
+    def call(self, method, params=None):
+        self.id += 1
+        request = {"jsonrpc": "2.0", "id": self.id, "method": method}
+        if params is not None:
+            request["params"] = params
+        self.file.write(json.dumps(request) + "\n")
+        self.file.flush()
+        reply = json.loads(self.file.readline())
+        if "error" in reply:
+            fail(f"{method}: {reply['error'].get('message', reply['error'])}")
+        return reply["result"]
+
+    def elements(self):
+        return self.call("tree")["tree"]["elements"]
+
+    def input(self, *events):
+        return self.call("input", {"events": list(events)})
+
+
+def stop():
+    try:
+        pid = int(PID.read_text())
+        os.killpg(pid, signal.SIGTERM)
+        for _ in range(100):
+            os.kill(pid, 0)
+            time.sleep(0.05)
+    except (FileNotFoundError, ValueError, ProcessLookupError):
+        pass
+    PID.unlink(missing_ok=True)
+
+
+def open_app(args):
+    library = SAMPLE
+    fresh = "--fresh" in args
+    if "--library" in args:
+        library = Path(args[args.index("--library") + 1]).resolve()
+    elif fresh and library.exists():
+        if not (library / MARKER).exists():
+            fail(f"{library} is not a sample library; not removing it")
+        shutil.rmtree(library)
+    stop()
+    if library == SAMPLE and not library.exists():
+        cargo("run", "-q", "-p", "luma-app", "--features", "sample", "--bin", "sample-library", "--", str(library))
+    cargo("build", "-q", "-p", "luma-app", "--bin", "Luma")
+    env = dict(os.environ, LUMA_CONFIG_DIR=str(library), LUMA_CLOUD="off")
+    # The sample library patches made-up fixtures from a library of its own.
+    own = sorted((library / "fixture-library").glob("*/index.json"))
+    if own:
+        env["LUMA_FIXTURE_LIBRARY_ROOT"] = str(own[-1].parent)
+    log = open(library / "luma.log", "w")
+    app = subprocess.Popen(
+        [str(target_dir() / "debug" / "Luma"), "--inspect-socket", str(SOCKET)],
+        env=env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
+    )
+    PID.write_text(str(app.pid))
+    # The first frame compiles every pipeline.
+    for _ in range(1200):
+        if app.poll() is not None:
+            fail(f"the app exited ({app.returncode}); see {library / 'luma.log'}")
+        if SOCKET.exists():
+            try:
+                Inspector().call("wait", {"idle": True, "timeout": 120})
+                break
+            except SystemExit:
+                pass
+        time.sleep(0.1)
+    else:
+        fail(f"no inspect socket after two minutes; see {library / 'luma.log'}")
+    print(f"open on {library}\nsocket {SOCKET}\nlog    {library / 'luma.log'}")
+
+
+def labelled(elements):
+    for element in elements:
+        name = element.get("label") or element.get("text")
+        if name or element.get("testId"):
+            yield element, name or ""
+
+
+def center(element):
+    x, y, w, h = element["rect"]
+    return x + w / 2, y + h / 2
+
+
+def find(inspector, target):
+    """The element keyed `target`, else the one labelled or showing it."""
+    elements = [e for e in inspector.elements() if e["rect"][2] > 0 and e["rect"][3] > 0]
+    for match in (
+        lambda e, name: e.get("key") == target,
+        lambda e, name: name == target and e.get("testId"),
+        lambda e, name: name == target,
+    ):
+        found = [e for e, name in labelled(elements) if match(e, name)]
+        if found:
+            return found[-1]
+    fail(f"nothing is keyed, labelled or shows {target!r}; see `scripts/inspect/luma tree`")
+
+
+def main():
+    if len(sys.argv) < 2 or sys.argv[1] in ("-h", "--help", "help"):
+        print(__doc__.strip())
+        return
+    command, args = sys.argv[1], sys.argv[2:]
+    if command == "open":
+        return open_app(args)
+    if command == "close":
+        return stop()
+    inspector = Inspector()
+    if command == "tree":
+        for element, name in labelled(inspector.elements()):
+            line = f"{element.get('testId') or element['role']:<16} {name!r:<40} " \
+                   f"{element.get('key') or '':<32} {[round(v) for v in element['rect']]}"
+            if not args or args[0].lower() in line.lower():
+                print(line)
+    elif command == "snap" and len(args) == 1:
+        shot = inspector.call("snap", {"path": str(Path(args[0]).resolve())})
+        print(f"{shot['path']} {shot['width']}x{shot['height']} @{shot['scale']}x")
+    elif command == "click" and args:
+        if len(args) == 2 and all(a.replace(".", "", 1).isdigit() for a in args):
+            x, y = map(float, args)
+        else:
+            x, y = center(find(inspector, " ".join(args)))
+        inspector.input({"type": "click", "x": x, "y": y})
+    elif command == "type" and args:
+        inspector.input({"type": "type", "text": " ".join(args)})
+    elif command == "key" and args:
+        event = {"type": "key", "name": args[0]}
+        for mod in args[1].split("+") if len(args) > 1 else []:
+            event[mod] = True
+        inspector.input(event)
+    elif command == "wait" and args:
+        inspector.call("wait", {"text": " ".join(args), "timeout": 30})
+    elif command == "call" and args:
+        params = json.loads(args[1]) if len(args) > 1 else None
+        print(json.dumps(inspector.call(args[0], params), indent=1))
+    else:
+        fail(f"usage: see `scripts/inspect/luma --help`")
+
+
+if __name__ == "__main__":
+    main()

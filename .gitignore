@@ -1,0 +1,65 @@
+# Logs
+logs/
+*.log
+bun-debug.log*
+
+# Dependencies
+node_modules/
+
+# Build outputs
+dist/
+
+# Environment files
+.env
+.env.*
+!.env.example
+
+# Editor directories and files
+.DS_Store
+.idea/
+*.swp
+
+# Rust build artifacts, wherever a target directory lands
+target/
+# luma-perf's own tree. Unanchored so it also catches a stray
+# tree from a relative CARGO_TARGET_DIR, which cargo resolves against the cwd.
+target-perf/
+
+# Bundled Python runtime (downloaded during build)
+backend/python-runtime/*
+!backend/python-runtime/.gitkeep
+
+# Bundled ffmpeg binary (downloaded during build)
+backend/ffmpeg-runtime/*
+!backend/ffmpeg-runtime/.gitkeep
+
+# Model weights (downloaded by scripts/models/fetch, listed in
+# backend/python/weights.json)
+backend/python/n2n/weights.pt
+backend/python/classifier/bar_window_classifier.pt
+
+# Python cache files
+__pycache__/
+*.pyc
+*.pyo
+
+# Local tool configs
+.claude/*
+!.claude/settings.json
+.mcp.json
+
+# SQLite databases
+*.sqlite
+*.db
+
+# Local scratch: experiments, large datasets and binaries
+experiments/
+
+# Harness output: saved screenshots
+harness/shots/
+
+# The PowerSync test stack's run directory
+deploy/test-stack/run/
+
+# Supabase CLI state (`supabase db push` writes it)
+supabase/.temp/

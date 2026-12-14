@@ -1,0 +1,54 @@
+[package]
+name = "luma-app"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "Luma"
+path = "src/main.rs"
+
+# Developer tools, kept out of the shipped app by their features.
+[[bin]]
+name = "sample-library"
+path = "src/bin/sample-library/main.rs"
+required-features = ["sample"]
+
+[[bin]]
+name = "luma-perf"
+path = "src/bin/luma-perf/main.rs"
+required-features = ["perf"]
+
+[dependencies]
+rune.workspace = true
+luma-ui.workspace = true
+luma-core.workspace = true
+luma-settings.workspace = true
+luma-onboarding.workspace = true
+luma-chat.workspace = true
+luma-live.workspace = true
+luma-library.workspace = true
+luma-stage.workspace = true
+luma-rig.workspace = true
+luma-arrange.workspace = true
+luma_lib.workspace = true
+env_logger = { version = "0.11", default-features = false, features = ["humantime"] }
+log = "0.4"
+chrono = "0.4"
+# sample-library
+luma-patterns = { path = "../../../backend/crates/patterns", optional = true }
+sqlx = { version = "0.9.0-alpha.1", features = ["runtime-tokio", "sqlite"], optional = true }
+tokio = { version = "1", features = ["rt-multi-thread"], optional = true }
+base64 = { version = "0.21", optional = true }
+sha2 = { version = "0.10", optional = true }
+serde_json = { version = "1", optional = true }
+# luma-perf: the stage renderer's GPU timings, and the SIGINT that stops an
+# attached profiler.
+luma-render = { workspace = true, optional = true }
+libc = { version = "0.2", optional = true }
+
+[features]
+sample = ["dep:luma-patterns", "dep:sqlx", "dep:tokio", "dep:base64", "dep:sha2", "dep:serde_json"]
+perf = ["dep:luma-render", "dep:libc", "dep:serde_json"]
+# Subsecond live function-body hot patching under `rune dev`.
+hot = ["rune/hot"]

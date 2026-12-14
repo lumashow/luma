@@ -1,0 +1,4 @@
+# There are no docs pages. Copies of the app up to 0.12.1 open /docs from
+# Help, so every old docs link lands on the front page.
+/docs / 302
+/docs/* / 302

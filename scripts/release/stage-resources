@@ -1,0 +1,84 @@
+#!/usr/bin/env bash
+# Copy what an installed Luma reads at runtime into one resource directory.
+#
+#   scripts/release/stage-resources <dest>
+#
+# The layout is the contract `backend/src/resources.rs` reads:
+#
+#   <dest>/python-runtime/   standalone CPython (downloaded by backend/build.rs)
+#   <dest>/ffmpeg-runtime/   ffmpeg (downloaded by backend/build.rs)
+#   <dest>/python/           the analysis workers, without tests or caches
+#   <dest>/resources/        fixture-library/, meshes/, skills/
+#
+# Run after a cargo build, which is what downloads the two runtimes.
+set -euo pipefail
+
+dest=${1:?usage: stage-resources <dest>}
+repo=$(cd "$(dirname "$0")/../.." && pwd)
+
+case "$(uname -s)" in
+    MINGW*|MSYS*|CYGWIN*)
+        python_bin="$repo/backend/python-runtime/python/python.exe"
+        ffmpeg_bin="$repo/backend/ffmpeg-runtime/ffmpeg.exe"
+        ;;
+    *)
+        python_bin="$repo/backend/python-runtime/python/bin/python3"
+        ffmpeg_bin="$repo/backend/ffmpeg-runtime/ffmpeg"
+        ;;
+esac
+for required in "$python_bin" "$ffmpeg_bin" "$repo/backend/python/consonance-ACE/requirements.txt"; do
+    if [[ ! -e "$required" ]]; then
+        echo "stage-resources: missing $required" >&2
+        echo "  build first, with submodules initialised and Git LFS files pulled" >&2
+        exit 1
+    fi
+done
+# The model weights are not in git.
+if ! python3 "$repo/scripts/models/fetch" >&2; then
+    echo "stage-resources: the model weights did not download (scripts/models/fetch)" >&2
+    exit 1
+fi
+
+mkdir -p "$dest/resources"
+if command -v rsync >/dev/null 2>&1; then
+    copy() { rsync -a --delete --exclude '__pycache__' --exclude '*.pyc' --exclude '.git' --exclude '.DS_Store' "$@"; }
+else
+    py=""
+    for cand in python3 python; do
+        if command -v "$cand" >/dev/null 2>&1 && "$cand" -c "import sys" >/dev/null 2>&1; then
+            py="$cand"
+            break
+        fi
+    done
+    if [[ -z "$py" ]]; then
+        echo "stage-resources: need rsync or python to copy resources" >&2
+        exit 1
+    fi
+    to_native() {
+        if command -v cygpath >/dev/null 2>&1; then cygpath -w "$1"; else printf '%s' "$1"; fi
+    }
+    copy() {
+        local excludes=('__pycache__' '*.pyc' '.git' '.DS_Store')
+        while [[ $# -gt 2 && $1 == --exclude ]]; do
+            excludes+=("$2")
+            shift 2
+        done
+        local src dst
+        src=$(to_native "$1")
+        dst=$(to_native "$2")
+        "$py" -c '
+import os, shutil, sys
+src, dst, *excludes = sys.argv[1:]
+if os.path.exists(dst):
+    shutil.rmtree(dst)
+shutil.copytree(src, dst, symlinks=True, ignore=shutil.ignore_patterns(*excludes))
+' "$src" "$dst" "${excludes[@]}"
+    }
+fi
+
+copy "$repo/backend/python-runtime/" "$dest/python-runtime/"
+copy "$repo/backend/ffmpeg-runtime/" "$dest/ffmpeg-runtime/"
+copy --exclude 'tests' --exclude '.gitkeep' "$repo/backend/python/" "$dest/python/"
+for tree in fixture-library meshes skills; do
+    copy "$repo/resources/$tree/" "$dest/resources/$tree/"
+done

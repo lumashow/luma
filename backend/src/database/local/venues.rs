@@ -1,0 +1,247 @@
+use uuid::Uuid;
+
+use sqlx::FromRow;
+
+use crate::database::local::venue_access::{AuthorizedVenue, Owner, Standing, VenueAccess, Write};
+use crate::models::venues::{Venue, VenueMember, ROLE_MEMBER, ROLE_OWNER};
+use luma_scene::environment::{VenueEnvironment, VenueHaze};
+
+/// The stored columns of a venue aliased `venue`. Its `role` and `capability`
+/// are not among them: they are the reader's, set by [`read_by`].
+macro_rules! venue_columns {
+    () => {
+        "venue.id, venue.uid, venue.name, venue.description, venue.share_code,
+         venue.environment, venue.haze, venue.created_at, venue.updated_at"
+    };
+}
+
+fn read_by(mut venue: Venue, standing: Standing) -> Venue {
+    let role = if standing.owner {
+        ROLE_OWNER
+    } else {
+        ROLE_MEMBER
+    };
+    venue.role = role.into();
+    venue.capability = standing.capability;
+    venue
+}
+
+/// The venues the admitted principal can open, each with its standing from
+/// the one rule, `auth_venue_access`. A query appends its own `WHERE` or
+/// `ORDER BY`; read each row with [`admitted`].
+macro_rules! admitted_venues {
+    () => {
+        concat!(
+            "SELECT ",
+            venue_columns!(),
+            ", access.owner, access.edit, access.manage
+             FROM venues venue
+             JOIN auth_venue_access access ON access.venue_id = venue.id "
+        )
+    };
+}
+
+fn admitted(row: &sqlx::sqlite::SqliteRow) -> Result<Venue, String> {
+    let venue = Venue::from_row(row).map_err(|e| format!("Failed to read a venue: {e}"))?;
+    Ok(read_by(venue, Standing::from_row(row)?))
+}
+
+pub async fn get_venue(access: &mut impl AuthorizedVenue) -> Result<Venue, String> {
+    let venue_id = access.venue_id().to_string();
+    let row = sqlx::query_as::<_, Venue>(concat!(
+        "SELECT ",
+        venue_columns!(),
+        " FROM venues venue WHERE venue.id = ?"
+    ))
+    .bind(venue_id)
+    .fetch_one(&mut *access.connection())
+    .await
+    .map_err(|e| format!("Failed to fetch venue: {}", e))?;
+
+    Ok(read_by(row, access.standing()))
+}
+
+pub async fn list_venues(pool: &sqlx::SqlitePool) -> Result<Vec<Venue>, String> {
+    sqlx::query(concat!(
+        admitted_venues!(),
+        "ORDER BY venue.updated_at DESC"
+    ))
+    .fetch_all(pool)
+    .await
+    .map_err(|e| format!("Failed to list venues: {}", e))?
+    .iter()
+    .map(admitted)
+    .collect()
+}
+
+pub async fn create_venue(
+    pool: &sqlx::SqlitePool,
+    name: String,
+    description: Option<String>,
+) -> Result<Venue, String> {
+    let mut access = begin_venue(pool, &name, description.as_deref()).await?;
+    let venue = get_venue(&mut access).await?;
+    access.commit().await?;
+    Ok(venue)
+}
+
+/// A new venue and the write lease on it, uncommitted: whatever the caller
+/// writes into the venue lands with it or not at all. There is no deleting a
+/// venue, so one that is created with contents is never created without them.
+pub async fn begin_venue<'a>(
+    pool: &'a sqlx::SqlitePool,
+    name: &str,
+    description: Option<&str>,
+) -> Result<VenueAccess<'a, Write>, String> {
+    let id = Uuid::new_v4().to_string();
+    let mut transaction = pool
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(|error| format!("Failed to begin venue creation: {error}"))?;
+    let principal: String = sqlx::query_scalar::<_, Option<String>>(
+        "SELECT active_uid FROM auth_write_admission
+         WHERE singleton = 1 AND armed = 1 AND accepting = 1 AND maintenance = 0",
+    )
+    .fetch_optional(&mut *transaction)
+    .await
+    .map_err(|error| format!("Failed to authorize venue creation: {error}"))?
+    .ok_or_else(|| "Venue creation is not currently admitted".to_string())?
+    // Every venue has an owner; there is no signed-out one.
+    .ok_or_else(|| "Sign in to Luma before creating a venue".to_string())?;
+
+    sqlx::query("INSERT INTO venues (id, name, description, uid) VALUES (?, ?, ?, ?)")
+        .bind(&id)
+        .bind(name)
+        .bind(description)
+        .bind(&principal)
+        .execute(&mut *transaction)
+        .await
+        .map_err(|e| format!("Failed to create venue: {}", e))?;
+    // The root is part of the venue, so it is written with it: a venue with
+    // no root is one whose rows are still arriving from sync.
+    sqlx::query("INSERT INTO venue_nodes (id, uid, venue_id, kind) VALUES (?, ?, ?, 'venue')")
+        .bind(Uuid::new_v4().to_string())
+        .bind(&principal)
+        .bind(&id)
+        .execute(&mut *transaction)
+        .await
+        .map_err(|e| format!("Failed to create the venue's root: {e}"))?;
+    VenueAccess::<Write>::within(transaction, &id)
+        .await
+        .map_err(|_| "The created venue is not its creator's".to_string())
+}
+
+/// Set this venue's lighting environment, synced with the venue.
+///
+/// One write for both modes, because the value is one closed enum: switching a
+/// room from indoor to outdoor and moving its one dial are the same edit, and a
+/// pair of setters would let a caller write a mode without the scalar that mode
+/// needs.
+///
+/// The ordinary venue dirtiness trigger schedules delivery of this edit.
+pub async fn set_environment(
+    access: &mut VenueAccess<'_, Write>,
+    environment: VenueEnvironment,
+) -> Result<(), String> {
+    let venue_id = access.venue_id().to_string();
+    sqlx::query("UPDATE venues SET environment = ? WHERE id = ?")
+        .bind(environment.to_record())
+        .bind(venue_id)
+        .execute(&mut *access.connection())
+        .await
+        .map_err(|e| format!("Failed to set venue environment: {e}"))?;
+    Ok(())
+}
+
+/// Set this venue's haze, synced with the venue.
+///
+/// One write for the whole value, like [`set_environment`]: enabled, density
+/// and appearance are one look, and a per-field setter would let a caller write
+/// a density onto a room whose haze is off and wonder why nothing changed.
+///
+/// The march's cost knobs are not here and never will be — see
+/// `luma_scene::environment::VenueHaze`.
+///
+/// The ordinary venue dirtiness trigger schedules delivery of this edit.
+pub async fn set_haze(access: &mut VenueAccess<'_, Write>, haze: VenueHaze) -> Result<(), String> {
+    let venue_id = access.venue_id().to_string();
+    sqlx::query("UPDATE venues SET haze = ? WHERE id = ?")
+        .bind(haze.sanitized().to_record())
+        .bind(venue_id)
+        .execute(&mut *access.connection())
+        .await
+        .map_err(|e| format!("Failed to set venue haze: {e}"))?;
+    Ok(())
+}
+
+/// Set or clear the venue's share code, synced with the venue.
+///
+/// Owner-only by the guard's type, as on the server, where a trigger on
+/// `venues` refuses a member's change to the code. Errors with [`SHARE_CODE_TAKEN`] when another
+/// venue on this device already holds `code`.
+pub async fn set_share_code(
+    access: &mut VenueAccess<'_, Owner>,
+    code: Option<&str>,
+) -> Result<(), String> {
+    let venue_id = access.venue_id().to_string();
+    sqlx::query("UPDATE venues SET share_code = ? WHERE id = ?")
+        .bind(code)
+        .bind(venue_id)
+        .execute(&mut *access.connection())
+        .await
+        .map_err(|error| match error.as_database_error() {
+            Some(database) if database.is_unique_violation() => SHARE_CODE_TAKEN.to_string(),
+            _ => format!("Failed to set the venue's share code: {error}"),
+        })?;
+    Ok(())
+}
+
+pub const SHARE_CODE_TAKEN: &str = "share code already in use";
+
+/// The venue's owner and every account that joined it, owner first, then in
+/// the order they joined.
+pub async fn venue_members(access: &mut impl AuthorizedVenue) -> Result<Vec<VenueMember>, String> {
+    let venue_id = access.venue_id().to_string();
+    let you = access.principal().to_owned();
+    let rows: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT uid, 'owner', created_at FROM venues WHERE id = ?1 AND uid IS NOT NULL
+         UNION ALL
+         SELECT * FROM (
+             SELECT uid, 'member', created_at FROM venue_members
+             WHERE venue_id = ?1
+               AND uid IS NOT (SELECT uid FROM venues WHERE id = ?1)
+             ORDER BY created_at, uid
+         )",
+    )
+    .bind(venue_id)
+    .fetch_all(&mut *access.connection())
+    .await
+    .map_err(|error| format!("Failed to read the venue's members: {error}"))?;
+    Ok(rows
+        .into_iter()
+        .map(|(uid, role, since)| VenueMember {
+            is_you: you == uid,
+            uid,
+            role,
+            since,
+        })
+        .collect())
+}
+
+/// Take `uid`'s access to the venue away. The upload carries the delete to
+/// the server, whose delete policy on `venue_members` lets the owner remove
+/// anyone, and the venue's rows leave that account's devices on its next
+/// checkpoint. Whether a row went is the answer.
+pub async fn remove_venue_member(
+    access: &mut VenueAccess<'_, Owner>,
+    uid: &str,
+) -> Result<bool, String> {
+    let venue_id = access.venue_id().to_string();
+    let removed = sqlx::query("DELETE FROM venue_members WHERE venue_id = ? AND uid = ?")
+        .bind(venue_id)
+        .bind(uid)
+        .execute(&mut *access.connection())
+        .await
+        .map_err(|error| format!("Failed to remove the member: {error}"))?;
+    Ok(removed.rows_affected() > 0)
+}

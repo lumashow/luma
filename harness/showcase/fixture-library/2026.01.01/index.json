@@ -1,0 +1,1 @@
+{"format":"luma-fixtures/0","version":"2026.01.01","count":1,"modes":1,"fixtures":[{"id":"northlight/arc-beam","manufacturer":"Northlight","model":"Arc Beam","name":"Northlight Arc Beam","category":"moving_head_beam","cells":1,"modes":[{"name":"8ch","footprint":8,"options":{"channels":"8"}}],"quality":{"geometry":"verified","modes":{"8ch":"manual"}}}]}

@@ -1,0 +1,7 @@
+# The one toolchain for both workspaces (`backend/` and `app/`). rustup reads
+# this file from any directory inside the repository, so plain `cargo` uses it.
+# Rune requires 1.99, and powersync_core needs at least 1.96.
+# The release workflow's Mac job names the same version; bump both together.
+[toolchain]
+channel = "1.99.1"
+components = ["rustfmt", "clippy"]

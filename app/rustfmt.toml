@@ -1,0 +1,3 @@
+# The app workspace is edition 2024; the repository root file says 2021 for the
+# backend workspace, and rustfmt takes the nearest file.
+edition = "2024"

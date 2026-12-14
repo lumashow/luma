@@ -1,0 +1,15 @@
+[package]
+name = "luma-rig"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+rune.workspace = true
+luma-core.workspace = true
+luma-ui.workspace = true
+luma_lib.workspace = true
+luma-render.workspace = true
+luma-scene.workspace = true
+log = "0.4"
+tokio = { version = "1", features = ["rt"] }

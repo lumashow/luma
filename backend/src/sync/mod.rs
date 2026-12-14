@@ -1,0 +1,16 @@
+pub(crate) mod audio;
+pub mod connector;
+pub mod error;
+pub mod files;
+mod legacy_audio;
+pub mod media;
+pub mod progress;
+pub mod schema;
+pub mod service;
+pub mod supabase;
+pub mod triggers;
+
+#[cfg(test)]
+mod powersync_tests;
+#[cfg(test)]
+mod two_device_tests;

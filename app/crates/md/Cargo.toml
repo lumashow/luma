@@ -1,0 +1,10 @@
+[package]
+name = "luma-md"
+version = "0.0.0"
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+rune = { workspace = true }
+luma-ui-base = { workspace = true }
+pulldown-cmark = { version = "0.12", default-features = false }

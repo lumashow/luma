@@ -1,0 +1,143 @@
+[workspace]
+resolver = "3"
+# Listed, not globbed: a glob takes in a crate directory before its
+# Cargo.toml is written, and that breaks every build in the workspace. Add a
+# crate here when its manifest exists.
+members = [
+    "crates/app",
+    "crates/chat",
+    "crates/arrange",
+    "crates/arrange-doc",
+    "crates/arrange-sheet",
+    "crates/core",
+    "crates/md",
+    "crates/onboarding",
+    "crates/render",
+    "crates/scene",
+    "crates/settings",
+    "crates/stage",
+    "crates/ui",
+    "crates/ui-arg",
+    "crates/ui-base",
+    "crates/ui-float",
+    "crates/ui-text",
+    "crates/update",
+    "crates/live",
+    "crates/library",
+    "crates/rig",
+]
+
+[workspace.package]
+edition = "2024"
+publish = false
+
+[workspace.dependencies]
+rune = { git = "https://github.com/anomalyco/rune", rev = "2a84313ec3bfa276f61920f66cacf3306b7e432e", features = ["tooling", "native-file-dialog"] }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "2a84313ec3bfa276f61920f66cacf3306b7e432e" }
+rune-edit = { git = "https://github.com/anomalyco/rune", rev = "2a84313ec3bfa276f61920f66cacf3306b7e432e" }
+rune-motion = { git = "https://github.com/anomalyco/rune", rev = "2a84313ec3bfa276f61920f66cacf3306b7e432e" }
+rune-headless = { git = "https://github.com/anomalyco/rune", rev = "2a84313ec3bfa276f61920f66cacf3306b7e432e" }
+
+luma-ui = { path = "crates/ui" }
+luma-ui-base = { path = "crates/ui-base" }
+luma-ui-text = { path = "crates/ui-text" }
+luma-md = { path = "crates/md" }
+luma-chat = { path = "crates/chat" }
+luma-ui-float = { path = "crates/ui-float" }
+luma-ui-arg = { path = "crates/ui-arg" }
+luma-core = { path = "crates/core" }
+luma-library = { path = "crates/library" }
+luma-stage = { path = "crates/stage" }
+luma-onboarding = { path = "crates/onboarding" }
+luma-settings = { path = "crates/settings" }
+luma-rig = { path = "crates/rig" }
+luma-arrange = { path = "crates/arrange" }
+luma-arrange-doc = { path = "crates/arrange-doc" }
+luma-live = { path = "crates/live" }
+luma-arrange-sheet = { path = "crates/arrange-sheet" }
+
+luma-render = { path = "crates/render" }
+luma-scene = { path = "crates/scene" }
+luma-update = { path = "crates/update" }
+luma_lib = { package = "luma", path = "../backend" }
+
+# Rune draws with wgpu 30.0.1, and luma-render must share that device, so both
+# resolve to this one version.
+wgpu = { version = "=30.0.1", default-features = false, features = ["std", "parking_lot", "wgsl", "vulkan", "metal", "dx12"] }
+glam = "0.30"
+bytemuck = { version = "1", features = ["derive"] }
+
+# A dependency's `[patch]` does not reach the workspace that depends on it, so
+# Rune's own patches and Luma's wgpu 30.0.1 fixes are declared here:
+# - julianallchin/wgpu (`v30-rune`): wgpu 30.0.1 plus Luma's three fixes
+#   (concurrent submits during `configure_surface`, swapchain teardown queue
+#   locking, Metal HDR colour-space lookup) and Rune's `wgpu-hal` + `naga`
+#   patches at the pinned Rune rev.
+# - The rest come unchanged from Rune's repository at the pinned rev.
+[patch.crates-io]
+naga = { git = "https://github.com/julianallchin/wgpu", rev = "77d2373bc0c23ecf149f185e7d744e115fb58ed9" }
+wgpu = { git = "https://github.com/julianallchin/wgpu", rev = "77d2373bc0c23ecf149f185e7d744e115fb58ed9" }
+wgpu-core = { git = "https://github.com/julianallchin/wgpu", rev = "77d2373bc0c23ecf149f185e7d744e115fb58ed9" }
+wgpu-core-deps-apple = { git = "https://github.com/julianallchin/wgpu", rev = "77d2373bc0c23ecf149f185e7d744e115fb58ed9" }
+wgpu-core-deps-emscripten = { git = "https://github.com/julianallchin/wgpu", rev = "77d2373bc0c23ecf149f185e7d744e115fb58ed9" }
+wgpu-core-deps-wasm = { git = "https://github.com/julianallchin/wgpu", rev = "77d2373bc0c23ecf149f185e7d744e115fb58ed9" }
+wgpu-core-deps-windows-linux-android = { git = "https://github.com/julianallchin/wgpu", rev = "77d2373bc0c23ecf149f185e7d744e115fb58ed9" }
+wgpu-hal = { git = "https://github.com/julianallchin/wgpu", rev = "77d2373bc0c23ecf149f185e7d744e115fb58ed9" }
+wgpu-naga-bridge = { git = "https://github.com/julianallchin/wgpu", rev = "77d2373bc0c23ecf149f185e7d744e115fb58ed9" }
+wgpu-types = { git = "https://github.com/julianallchin/wgpu", rev = "77d2373bc0c23ecf149f185e7d744e115fb58ed9" }
+winit = { git = "https://github.com/anomalyco/rune", rev = "2a84313ec3bfa276f61920f66cacf3306b7e432e" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "2a84313ec3bfa276f61920f66cacf3306b7e432e" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "2a84313ec3bfa276f61920f66cacf3306b7e432e" }
+accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "2a84313ec3bfa276f61920f66cacf3306b7e432e" }
+accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "2a84313ec3bfa276f61920f66cacf3306b7e432e" }
+accesskit_unix = { git = "https://github.com/anomalyco/rune", rev = "2a84313ec3bfa276f61920f66cacf3306b7e432e" }
+accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "2a84313ec3bfa276f61920f66cacf3306b7e432e" }
+
+# Build scripts and proc macros never ship, so stripping them buys nothing,
+# and the `strip` of Apple's command line tools 27.2 writes some of them with
+# a string table that macOS 27 refuses to load ("mis-aligned LINKEDIT string
+# pool"), which fails the build where rustc loads the proc macro.
+[profile.release.build-override]
+strip = false
+
+[profile.dev]
+debug = "line-tables-only"
+
+# Rune is unusably slow at opt-level 0. `"*"` reaches
+# dependencies only, never workspace members.
+[profile.dev.package."*"]
+opt-level = 2
+debug = false
+
+# The per-frame CPU path, which `"*"` above cannot reach because these are
+# workspace members. Frame assembly walks every fixture, cluster binning walks
+# every cone, and the pick snapshot rebuilds a BVH — 19.1 ms at opt-level 0 vs
+# 1.0 ms at 2 on the 480-fixture stage.
+[profile.dev.package.luma-render]
+opt-level = 2
+
+[profile.dev.package.luma-scene]
+opt-level = 2
+
+# objc2 checks every selector's type signature on every `msg_send!` while its
+# debug assertions are on; a sample of the Metal renderer worker put 66% of
+# `CommandEncoder::finish` there.
+[profile.dev.package.objc2]
+debug-assertions = false
+
+# wgpu turns the Vulkan validation layers on wherever `wgpu-types` is built
+# with debug assertions; with them a dev build presented in 17 ms where a
+# release build took 0.6 ms.
+[profile.dev.package.wgpu-types]
+debug-assertions = false
+
+[profile.rune-hot]
+inherits = "dev"
+debug = 0
+incremental = true
+
+[profile.rune-hot.package.png]
+opt-level = 3
+
+[profile.rune-hot.package.fdeflate]
+opt-level = 3

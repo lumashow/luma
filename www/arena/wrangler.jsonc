@@ -1,0 +1,27 @@
+// Luma Arena at luma.show/arena: blind A/B lighting benchmark on Cloudflare Workers, D1, and R2.
+// Secrets (set via `bunx wrangler secret put`): IP_SALT, HIDDEN_MODELS.
+{
+  "name": "luma-arena",
+  "main": "src/index.js",
+  "compatibility_date": "2026-11-01",
+  "workers_dev": false,
+  "preview_urls": false,
+  "routes": [{ "pattern": "luma.show/arena*", "zone_name": "luma.show" }],
+  "rules": [
+    { "type": "Text", "globs": ["**/*.html", "**/*.css"], "fallthrough": true },
+    { "type": "Data", "globs": ["**/*.png"], "fallthrough": true }
+  ],
+  "d1_databases": [{ "binding": "DB", "database_name": "luma-arena", "database_id": "2f6b8ff3-aae7-4a57-a55a-745bcedd9f3e" }],
+  "r2_buckets": [{ "binding": "CLIPS", "bucket_name": "luma-arena-clips" }],
+  "triggers": { "crons": ["*/5 * * * *"] },
+  "vars": {
+    "ACTIVE_SUITE": "v5",
+    "FALLBACK_SUITE": "v4",
+    "MIN_SUITE_VOTES": "15",
+    "SENTINEL": "0.05",
+    "CHECK": "0.10",
+    "REPEAT": "0.10",
+    "VOTES_PER_MINUTE": "16",
+    "SESSIONS_PER_IP_HOUR": "20"
+  }
+}

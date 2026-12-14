@@ -1,0 +1,70 @@
+#!/usr/bin/env bash
+# Build the Windows portable archive:
+#
+#   dist/luma-windows-x86_64.zip
+#     Luma/Luma.exe
+#     Luma/python-runtime/
+#     Luma/ffmpeg-runtime/
+#     Luma/python/
+#     Luma/resources/
+#
+# `backend/src/resources.rs` checks the directory beside `Luma.exe`, so the
+# unpacked folder runs from anywhere without an installer.
+#
+# Environment: LUMA_RELEASE_CHANNEL, LUMA_COMMIT_SHA — see bundle-mac.
+set -euo pipefail
+
+repo=$(cd "$(dirname "$0")/../.." && pwd)
+here="$repo/scripts/release"
+cd "$repo"
+
+py=""
+for cand in python3 python; do
+    if command -v "$cand" >/dev/null 2>&1 && "$cand" -c "import sys" >/dev/null 2>&1; then
+        py="$cand"
+        break
+    fi
+done
+if [[ -z "$py" ]]; then
+    echo "bundle-windows: python not found" >&2
+    exit 1
+fi
+
+version=$(sed -n 's/^version = "\(.*\)"/\1/p' backend/Cargo.toml | head -1)
+dist="$repo/dist"
+target_dir=$(cargo metadata --manifest-path app/Cargo.toml --format-version 1 --no-deps |
+    "$py" -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')
+if command -v cygpath >/dev/null 2>&1; then
+    target_dir=$(cygpath -u "$target_dir")
+fi
+
+# Strawberry Perl must precede Git's MSYS perl for vendored OpenSSL (`openssl-src`).
+if [[ -d /c/Strawberry/perl/bin ]]; then
+    export PATH="/c/Strawberry/perl/bin:$PATH"
+fi
+
+echo "Building Luma $version (windows-x86_64, ${LUMA_RELEASE_CHANNEL:-dev})"
+cargo build --release --locked --manifest-path app/Cargo.toml -p luma-app
+
+app="$dist/Luma"
+rm -rf "$app"
+mkdir -p "$app"
+cp "$target_dir/release/Luma.exe" "$app/Luma.exe"
+"$here/stage-resources" "$app"
+
+archive_name="luma-windows-x86_64.zip"
+rm -f "$dist/$archive_name"
+if command -v 7z >/dev/null 2>&1; then
+    (cd "$dist" && 7z a -tzip -mx=5 "$archive_name" Luma >/dev/null)
+else
+    (cd "$dist" && "$py" -c '
+import os, sys, zipfile
+archive = sys.argv[1]
+with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED, compresslevel=5) as zf:
+    for root, _, files in os.walk("Luma"):
+        for f in files:
+            path = os.path.join(root, f)
+            zf.write(path, path)
+' "$archive_name")
+fi
+echo "Wrote $dist/$archive_name"

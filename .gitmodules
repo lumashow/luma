@@ -1,0 +1,4 @@
+[submodule "backend/python/consonance-ACE"]
+	path = backend/python/consonance-ACE
+	url = https://github.com/andreamust/consonance-ACE.git
+

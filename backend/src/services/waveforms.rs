@@ -1,0 +1,439 @@
+//! Stored envelopes serve library previews. Native timelines load filtered
+//! sample-rate bands once and aggregate their GPU hierarchy at draw time.
+
+use sqlx::SqlitePool;
+use std::path::Path;
+use std::time::Instant;
+
+use crate::audio::{filter_3band, stereo_to_mono, FilteredBands, SAMPLE_RATE};
+use crate::database::local;
+use crate::database::local::track_access::{Operate, Read, VisibleTrackAccess};
+use crate::models::waveforms::{BandEnvelopes, BandGains, TrackWaveform, WaveformSignal};
+use crate::preprocessing::{AnalysisGuard, AnalysisTaskGroup};
+
+pub const PREVIEW_WAVEFORM_SIZE: usize = 1000;
+
+pub const FULL_WAVEFORM_SIZE: usize = 30000;
+
+/// Returns the payload and the [`BandGains`] its envelopes are in — the two are
+/// one measurement, and separating them is how a range ends up drawn in units
+/// nothing else shares.
+pub(crate) async fn ensure_track_waveform(
+    pool: &SqlitePool,
+    track_id: &str,
+    analysis: &AnalysisGuard,
+) -> Result<(TrackWaveform, BandGains), String> {
+    analysis.checkpoint()?;
+    let mut initial = VisibleTrackAccess::<Read>::read(pool, track_id).await?;
+    let initial_principal = initial.principal().to_owned();
+    let (file_path, track_hash): (String, String) =
+        sqlx::query_as("SELECT file_path, track_hash FROM tracks WHERE id = ?")
+            .bind(track_id)
+            .fetch_one(initial.connection())
+            .await
+            .map_err(|error| format!("Failed to load waveform source: {error}"))?;
+    drop(initial);
+
+    let (mut waveform, gains) =
+        compute_waveform_payload(file_path, &track_hash, track_id, analysis).await?;
+    analysis.checkpoint()?;
+
+    // Publication and the identity transition use the same SQLite write lock.
+    // Once this guard is admitted, the payload either commits for the exact
+    // principal/source hash or the transition wins and nothing is written.
+    let mut publication = VisibleTrackAccess::<Operate>::operate(pool, track_id).await?;
+    if publication.principal() != initial_principal {
+        return Err("Authenticated identity changed while processing waveform".into());
+    }
+    let (uid, current_hash): (Option<String>, String) =
+        sqlx::query_as("SELECT uid, track_hash FROM tracks WHERE id = ?")
+            .bind(track_id)
+            .fetch_one(publication.connection())
+            .await
+            .map_err(|error| format!("Failed to verify waveform source: {error}"))?;
+    if current_hash != track_hash {
+        return Err("Track audio changed while processing waveform".into());
+    }
+    analysis.checkpoint()?;
+
+    waveform.uid = uid;
+    let db_started = Instant::now();
+    local::waveforms::upsert_track_waveform_for_connection(
+        publication.connection(),
+        &waveform,
+        gains,
+    )
+    .await?;
+    let db_ms = db_started.elapsed().as_millis();
+    publication.commit().await?;
+
+    eprintln!("[waveform] track {track_id} published in {db_ms}ms");
+    Ok((waveform, gains))
+}
+
+async fn compute_waveform_payload(
+    file_path: String,
+    track_hash: &str,
+    track_id: &str,
+    analysis: &AnalysisGuard,
+) -> Result<(TrackWaveform, BandGains), String> {
+    let t_total = Instant::now();
+
+    eprintln!("[waveform] computing waveforms for track {}", track_id);
+
+    let t0 = Instant::now();
+    let track_hash = track_hash.to_owned();
+    let samples = tokio::task::spawn_blocking(move || -> Result<Vec<f32>, String> {
+        let audio = crate::audio::load_or_decode_audio_shared(Path::new(&file_path), &track_hash)?;
+        Ok(stereo_to_mono(&audio))
+    })
+    .await
+    .map_err(|e| format!("Waveform decode task failed: {}", e))??;
+    analysis.checkpoint()?;
+    let decode_ms = t0.elapsed().as_millis();
+
+    if samples.is_empty() {
+        return Err("Cannot compute waveform for empty audio".into());
+    }
+
+    // Use the actual decoded sample count for duration — metadata can differ
+    // due to encoder padding, VBR headers, etc.
+    let decoded_duration = samples.len() as f64 / SAMPLE_RATE as f64;
+
+    let t0 = Instant::now();
+
+    let preview_samples = compute_waveform(&samples, PREVIEW_WAVEFORM_SIZE);
+    let full_samples = compute_waveform(&samples, FULL_WAVEFORM_SIZE);
+    analysis.checkpoint()?;
+    let waveform_ms = t0.elapsed().as_millis();
+
+    // Filter once, reuse for both resolutions. The gains come from the full
+    // resolution and are then applied to *both*, so the preview and the full
+    // envelope are one unit system rather than two percentiles of two different
+    // bucketizations.
+    let t0 = Instant::now();
+    let filtered = filter_3band(&samples, SAMPLE_RATE as f32);
+
+    let full_peaks = bucketize_band_peaks(&filtered, 0..samples.len(), FULL_WAVEFORM_SIZE);
+    let gains = BandGains::from_peaks(&full_peaks);
+    let bands = gains.compress(&full_peaks);
+    let preview_bands = gains.compress(&bucketize_band_peaks(
+        &filtered,
+        0..samples.len(),
+        PREVIEW_WAVEFORM_SIZE,
+    ));
+    analysis.checkpoint()?;
+    let bands_ms = t0.elapsed().as_millis();
+
+    eprintln!(
+        "[waveform] track {} computed in {}ms (decode={}ms waveform={}ms bands={}ms)",
+        track_id,
+        t_total.elapsed().as_millis(),
+        decode_ms,
+        waveform_ms,
+        bands_ms,
+    );
+
+    let waveform = TrackWaveform {
+        track_id: track_id.to_owned(),
+        uid: None,
+        preview_samples,
+        full_samples: Some(full_samples),
+        bands: Some(bands),
+        preview_bands: Some(preview_bands),
+        duration_seconds: decoded_duration,
+    };
+    Ok((waveform, gains))
+}
+
+/// The envelopes and their band gains are one row, from one measurement of
+/// one decode, so they cannot disagree.
+pub async fn get_track_waveform(
+    pool: &SqlitePool,
+    tasks: &AnalysisTaskGroup,
+    track_id: &str,
+) -> Result<(TrackWaveform, BandGains), String> {
+    let epoch = tasks.current_epoch()?;
+    let lease = tasks.lease(epoch)?;
+    let analysis = lease.guard();
+    let mut access = VisibleTrackAccess::<Read>::read(pool, track_id).await?;
+    let duration_seconds: Option<f64> =
+        sqlx::query_scalar("SELECT duration_seconds FROM tracks WHERE id = ?")
+            .bind(track_id)
+            .fetch_one(access.connection())
+            .await
+            .map_err(|error| format!("Failed to load track duration: {error}"))?;
+    let duration_seconds = duration_seconds.unwrap_or(0.0);
+
+    let row = local::waveforms::fetch_track_waveform_for_connection(access.connection(), track_id)
+        .await?;
+    let gains = local::waveforms::fetch_band_gains(access.connection(), track_id).await?;
+    if let (Some(row), Some(gains)) = (row, gains) {
+        return Ok((build_waveform(track_id, duration_seconds, row)?, gains));
+    }
+    drop(access);
+
+    ensure_track_waveform(pool, track_id, &analysis).await
+}
+
+/// Total wherever [`get_track_waveform`] is: the fast path is the stored
+/// scalars, and a track with no cached row is computed through the one path
+/// that computes them rather than re-derived here — a second derivation would
+/// be a second unit system, which is exactly what these exist to prevent.
+async fn band_gains(
+    pool: &SqlitePool,
+    tasks: &AnalysisTaskGroup,
+    track_id: &str,
+) -> Result<BandGains, String> {
+    let mut access = VisibleTrackAccess::<Read>::read(pool, track_id).await?;
+    let stored = local::waveforms::fetch_band_gains(access.connection(), track_id).await?;
+    access.finish().await?;
+
+    match stored {
+        Some(gains) => Ok(gains),
+        None => Ok(get_track_waveform(pool, tasks, track_id).await?.1),
+    }
+}
+
+pub async fn get_track_waveform_signal(
+    pool: &SqlitePool,
+    tasks: &AnalysisTaskGroup,
+    track_id: &str,
+) -> Result<WaveformSignal, String> {
+    let gains = band_gains(pool, tasks, track_id).await?;
+    let mut access = VisibleTrackAccess::<Read>::read(pool, track_id).await?;
+    let (file_path, track_hash): (String, String) =
+        sqlx::query_as("SELECT file_path, track_hash FROM tracks WHERE id = ?")
+            .bind(track_id)
+            .fetch_one(access.connection())
+            .await
+            .map_err(|error| format!("Failed to load waveform source: {error}"))?;
+    drop(access);
+
+    // The same key the audio host decodes under, so the track being played is
+    // the track being measured and neither pays for the other's copy.
+    let audio = tokio::task::spawn_blocking(move || {
+        crate::audio::load_or_decode_audio_shared(Path::new(&file_path), &track_hash)
+    })
+    .await
+    .map_err(|error| format!("Waveform decode task failed: {error}"))??;
+
+    tokio::task::spawn_blocking(move || signal_of(&audio, Some(gains)))
+        .await
+        .map_err(|error| format!("Waveform filtering failed: {error}"))
+}
+
+pub async fn file_waveform_signal(path: std::path::PathBuf) -> Result<WaveformSignal, String> {
+    tokio::task::spawn_blocking(move || {
+        let audio = crate::audio::decode_file_shared(&path)?;
+        if audio.is_empty() {
+            return Err("Cannot compute waveform for empty audio".to_string());
+        }
+        Ok(signal_of(&audio, None))
+    })
+    .await
+    .map_err(|error| format!("Waveform decode task failed: {error}"))?
+}
+
+fn signal_of(audio: &[f32], gains: Option<BandGains>) -> WaveformSignal {
+    let mono = stereo_to_mono(audio);
+    let filtered = filter_3band(&mono, SAMPLE_RATE as f32);
+    let gains = gains.unwrap_or_else(|| {
+        BandGains::from_peaks(&bucketize_band_peaks(
+            &filtered,
+            0..mono.len(),
+            FULL_WAVEFORM_SIZE,
+        ))
+    });
+    WaveformSignal {
+        bands: [filtered.low, filtered.mid, filtered.high],
+        gains,
+        ceilings: BandGains::ceilings(),
+    }
+}
+
+/// Every bucket covers at least one sample: past one bucket per sample the
+/// buckets repeat rather than coming back empty, which is what makes a request
+/// finer than the audio a flat answer instead of an error.
+fn bucket_range(
+    range: &std::ops::Range<usize>,
+    buckets: usize,
+    index: usize,
+) -> std::ops::Range<usize> {
+    let span = range.end - range.start;
+    let edge = |bucket: usize| range.start + (bucket * span) / buckets;
+    let from = edge(index);
+    from..edge(index + 1).max(from + 1).min(range.end)
+}
+
+fn build_waveform(
+    _track_id: &str,
+    metadata_duration: f64,
+    mut waveform: TrackWaveform,
+) -> Result<TrackWaveform, String> {
+    if waveform.duration_seconds <= 0.0 {
+        waveform.duration_seconds = metadata_duration;
+    }
+    Ok(waveform)
+}
+
+/// Returns min/max pairs for each bucket (interleaved: [min0, max0, min1, max1, ...])
+pub fn compute_waveform(samples: &[f32], num_buckets: usize) -> Vec<f32> {
+    if samples.is_empty() || num_buckets == 0 {
+        return vec![0.0; num_buckets * 2];
+    }
+
+    if samples.len() < num_buckets {
+        let mut result = Vec::with_capacity(num_buckets * 2);
+        for i in 0..num_buckets {
+            let sample = samples.get(i).copied().unwrap_or(0.0);
+            result.push(sample.min(0.0));
+            result.push(sample.max(0.0));
+        }
+        return result;
+    }
+
+    let total = samples.len() as f64;
+    let buckets = num_buckets as f64;
+
+    let mut result = Vec::with_capacity(num_buckets * 2);
+    for bucket_idx in 0..num_buckets {
+        let start = (bucket_idx as f64 * total / buckets) as usize;
+        let end = (((bucket_idx + 1) as f64 * total / buckets) as usize).min(samples.len());
+
+        let bucket = &samples[start..end];
+        let (min_val, max_val) = bucket
+            .iter()
+            .fold((f32::INFINITY, f32::NEG_INFINITY), |(min, max), &sample| {
+                (min.min(sample), max.max(sample))
+            });
+
+        result.push(if min_val.is_finite() { min_val } else { 0.0 });
+        result.push(if max_val.is_finite() { max_val } else { 0.0 });
+    }
+
+    result
+}
+
+/// Per-bucket band peaks in the audio's own units, before any normalisation.
+///
+/// Distinct from [`BandEnvelopes`] on purpose: these two are the same three
+/// vectors in different units, and the type is what stops one being drawn where
+/// the other belongs.
+pub struct BandPeaks {
+    low: Vec<f32>,
+    mid: Vec<f32>,
+    high: Vec<f32>,
+}
+
+impl BandPeaks {
+    fn silent(buckets: usize) -> Self {
+        BandPeaks {
+            low: vec![0.0; buckets],
+            mid: vec![0.0; buckets],
+            high: vec![0.0; buckets],
+        }
+    }
+}
+
+/// The three scales are the rekordbox look: the quieter bands paint over the
+/// louder ones and read as an outline around them, which only works while the
+/// ceiling of each is fixed and known on both sides of the seam.
+#[derive(Clone, Copy)]
+enum Band {
+    Low,
+    Mid,
+    High,
+}
+
+impl Band {
+    fn scale(self) -> f32 {
+        match self {
+            Band::Low => 0.95,
+            Band::Mid => 0.8,
+            Band::High => 0.6,
+        }
+    }
+}
+
+impl BandGains {
+    pub fn ceilings() -> [f32; 3] {
+        [Band::Low.scale(), Band::Mid.scale(), Band::High.scale()]
+    }
+
+    /// The divisor a band normalises against: the 99th percentile of its peaks,
+    /// so a handful of transients cannot flatten the rest of the track.
+    ///
+    /// Floored well above zero, which is what makes [`BandGains::compress`]
+    /// total — silence normalises to silence rather than to a division by it.
+    fn of(peaks: &[f32]) -> f32 {
+        let mut sorted = peaks.to_vec();
+        sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let index = (sorted.len() as f32 * 0.99) as usize;
+        sorted.get(index).copied().unwrap_or(1.0).max(0.0001)
+    }
+
+    pub fn from_peaks(peaks: &BandPeaks) -> Self {
+        BandGains {
+            low: Self::of(&peaks.low),
+            mid: Self::of(&peaks.mid),
+            high: Self::of(&peaks.high),
+        }
+    }
+
+    fn gain(&self, band: Band) -> f32 {
+        match band {
+            Band::Low => self.low,
+            Band::Mid => self.mid,
+            Band::High => self.high,
+        }
+    }
+
+    /// Raw band peaks to stored envelope units: normalise, log-compress to lift
+    /// the quiet detail, then scale to the band's ceiling.
+    ///
+    /// The only place that mapping exists, so anything compressed with the same
+    /// gains is directly comparable however it was bucketized.
+    pub fn compress(&self, peaks: &BandPeaks) -> BandEnvelopes {
+        let band = |values: &[f32], band: Band| {
+            let (gain, scale) = (self.gain(band), band.scale());
+            values
+                .iter()
+                .map(|peak| (1.0 + 9.0 * (peak / gain).clamp(0.0, 1.0)).log10() * scale)
+                .collect()
+        };
+        BandEnvelopes {
+            low: band(&peaks.low, Band::Low),
+            mid: band(&peaks.mid, Band::Mid),
+            high: band(&peaks.high, Band::High),
+        }
+    }
+}
+
+pub fn bucketize_band_peaks(
+    filtered: &FilteredBands,
+    range: std::ops::Range<usize>,
+    num_buckets: usize,
+) -> BandPeaks {
+    if num_buckets == 0 || range.end <= range.start {
+        return BandPeaks::silent(num_buckets);
+    }
+
+    let peak = |values: &[f32], bucket: std::ops::Range<usize>| {
+        values[bucket]
+            .iter()
+            .fold(0.0f32, |max, &s| max.max(s.abs()))
+    };
+    let mut peaks = BandPeaks {
+        low: Vec::with_capacity(num_buckets),
+        mid: Vec::with_capacity(num_buckets),
+        high: Vec::with_capacity(num_buckets),
+    };
+    for index in 0..num_buckets {
+        let bucket = bucket_range(&range, num_buckets, index);
+        peaks.low.push(peak(&filtered.low, bucket.clone()));
+        peaks.mid.push(peak(&filtered.mid, bucket.clone()));
+        peaks.high.push(peak(&filtered.high, bucket));
+    }
+    peaks
+}

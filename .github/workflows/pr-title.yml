@@ -1,0 +1,22 @@
+name: PR title
+
+# Holds pull request titles to the conventional-commit format in
+# .github/pull_request_template.md.
+on:
+  pull_request:
+    types: [opened, edited, reopened, synchronize]
+
+permissions: {}
+
+jobs:
+  pr-title:
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          TITLE: ${{ github.event.pull_request.title }}
+        run: |
+          pattern='^(feat|fix|perf|refactor|ci|docs|chore|test)(\([a-z0-9][a-z0-9._/-]*\))?!?: [^ ]'
+          if ! [[ $TITLE =~ $pattern ]]; then
+            echo "::error::The title must be 'type(scope): imperative summary', with a type of feat, fix, perf, refactor, ci, docs, chore or test. The scope is optional."
+            exit 1
+          fi

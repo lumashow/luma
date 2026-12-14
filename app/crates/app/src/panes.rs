@@ -1,0 +1,260 @@
+use luma_core::Luma;
+use luma_core::session::Stored;
+use luma_core::workspace::{Mode, Target};
+use luma_ui::glass;
+use luma_ui::node::{AgentNode as _, Role};
+use luma_ui::pane::{self, Seam};
+use luma_ui::split::SplitFraction;
+use std::time::Duration;
+
+use rune::{Drag, El, Phase, Tx};
+
+pub const AGENT_MIN: f32 = 300.0;
+pub const CONTENT_MIN: f32 = 480.0;
+pub const SEAM_WIDTH: f32 = 4.0;
+const STAGE_FLOOR: f32 = 140.0;
+const BODY_FLOOR: f32 = 200.0;
+const DECK_WIDTH_KEY: &str = "deck-panel-width";
+const DECK_DEFAULT: f32 = 860.0;
+const DECK_MIN: f32 = 480.0;
+const DECK_MAX: f32 = 2400.0;
+const DECK_STAGE_MIN: f32 = 320.0;
+
+pub struct Panes {
+    agent: SplitFraction,
+    stage: SplitFraction,
+    score_stage: SplitFraction,
+    live_stage: Option<f32>,
+    deck: Stored<Option<f32>>,
+    /// Only the toggle slides the panel; every other change of its width
+    /// lands at once.
+    slide: Option<Slide>,
+}
+
+#[derive(Clone, Copy)]
+enum Slide {
+    Asked,
+    Since(f64),
+}
+
+impl Default for Panes {
+    fn default() -> Self {
+        Self {
+            agent: agent_split(),
+            stage: SplitFraction::new(0.5, STAGE_FLOOR, BODY_FLOOR),
+            score_stage: SplitFraction::new(0.65, 300.0, 240.0),
+            live_stage: None,
+            deck: Stored::new(DECK_WIDTH_KEY),
+            slide: None,
+        }
+    }
+}
+
+fn agent_split() -> SplitFraction {
+    SplitFraction::new(0.25, AGENT_MIN, CONTENT_MIN)
+}
+
+fn panes(s: &Luma) -> &Panes {
+    s.area::<Panes>()
+}
+
+fn panes_mut(s: &mut Luma) -> &mut Panes {
+    s.area_mut::<Panes>()
+}
+
+pub fn load(s: &mut Luma) {
+    let read = s.library.get_session_item(DECK_WIDTH_KEY);
+    s.spawn(read, |s, stored, _| match stored {
+        Ok(stored) => panes_mut(s).deck = Stored::read(DECK_WIDTH_KEY, stored.as_deref()),
+        Err(error) => log::warn!("[panes] could not read the deck panel width: {error}"),
+    });
+}
+
+pub fn page_width(window_width: f32) -> f32 {
+    window_width - 2.0 * glass::WINDOW_TRIM
+}
+
+pub fn agent_width(s: &Luma, window_width: f32) -> Option<f32> {
+    agent_open_width(s, window_width).filter(|_| !s.shell.agent_hidden)
+}
+
+pub fn agent_open_width(s: &Luma, window_width: f32) -> Option<f32> {
+    let room = page_width(window_width) - SEAM_WIDTH;
+    let seats = crate::shell::page_has_agent(s) && room >= AGENT_MIN + CONTENT_MIN;
+    seats.then(|| panes(s).agent.resolve(room).0)
+}
+
+pub fn slide_agent(s: &mut Luma) {
+    if !luma_core::runtime::Runtime::with(|runtime| runtime.reduced_motion) {
+        panes_mut(s).slide = Some(Slide::Asked);
+    }
+}
+
+pub fn sliding(s: &Luma) -> bool {
+    panes(s).slide.is_some()
+}
+
+/// True when the slide ended, which unmounts a panel that slid shut.
+pub fn frame(s: &mut Luma, clock: f64, tx: &mut Tx) -> bool {
+    let lasts = luma_ui::motion::SWEEP_MS as f64 / 1000.0;
+    let panes = panes_mut(s);
+    match panes.slide {
+        None => false,
+        Some(Slide::Asked) => {
+            panes.slide = Some(Slide::Since(clock));
+            tx.wake_after(Duration::ZERO);
+            false
+        }
+        Some(Slide::Since(start)) if clock - start >= lasts => {
+            panes.slide = None;
+            true
+        }
+        Some(Slide::Since(_)) => {
+            tx.wake_after(Duration::ZERO);
+            false
+        }
+    }
+}
+
+pub fn agent_grip(width: f32, page: f32) -> El {
+    pane::resize_handle(
+        "agent-seam",
+        Seam::Vertical,
+        width + SEAM_WIDTH / 2.0,
+        glass::glass_hover(),
+        move |s: &mut Luma, drag: &Drag, _: &mut Tx| {
+            let Some(at) = follow(drag, width + SEAM_WIDTH / 2.0, drag.x, drag.start_x) else {
+                return;
+            };
+            panes_mut(s)
+                .agent
+                .drag_to(at - SEAM_WIDTH / 2.0, page - SEAM_WIDTH);
+        },
+        |s: &mut Luma, _: &mut Tx| panes_mut(s).agent.reset(),
+    )
+    // The closed role vocabulary's nearest thing to a grip whose position
+    // along an axis is the value.
+    .agent_node(Role::Slider, "Agent width")
+}
+
+/// The grip is drawn on the seam, so the pointer's way from where it took
+/// hold of the grip (`start`) is how far the seam moves.
+/// The handler is the one from the last build, so `at` is the seam as drawn.
+fn follow(drag: &Drag, at: f32, now: f32, start: f32) -> Option<f32> {
+    (drag.phase != Phase::Down).then(|| at + now - start)
+}
+
+pub fn content_height(window_height: f32) -> f32 {
+    window_height
+        - crate::chrome::HEIGHT
+        - crate::status_bar::HEIGHT
+        - SEAM_WIDTH
+        - pane::HANDLE_WIDTH
+}
+
+pub fn stage_height(s: &Luma, live_controls: Option<f32>, available: f32) -> f32 {
+    let panes = panes(s);
+    match live_controls {
+        Some(controls) => live_stage_height(panes.live_stage, controls, available),
+        None => stage_split(s).resolve(available).0,
+    }
+}
+
+fn stage_split(s: &Luma) -> &SplitFraction {
+    let panes = panes(s);
+    if scoring(s) {
+        &panes.score_stage
+    } else {
+        &panes.stage
+    }
+}
+
+fn scoring(s: &Luma) -> bool {
+    s.workspace.mode() == Mode::Arrange
+        && matches!(s.workspace.active(), Some(Target::Score { .. }))
+}
+
+fn live_stage_height(dragged: Option<f32>, controls: f32, available: f32) -> f32 {
+    let rest = available + pane::HANDLE_WIDTH - controls;
+    dragged
+        .unwrap_or(rest)
+        .clamp(STAGE_FLOOR, (available - BODY_FLOOR).max(STAGE_FLOOR))
+}
+
+pub fn stage_grip(height: f32, live: bool, available: f32) -> El {
+    pane::resize_handle(
+        "visualizer-seam",
+        Seam::Horizontal,
+        height + SEAM_WIDTH / 2.0,
+        glass::glass_hover(),
+        move |s: &mut Luma, drag: &Drag, _: &mut Tx| {
+            let Some(at) = follow(drag, height + SEAM_WIDTH / 2.0, drag.y, drag.start_y) else {
+                return;
+            };
+            let offset = at - SEAM_WIDTH / 2.0;
+            if live {
+                panes_mut(s).live_stage = Some(offset);
+            } else if scoring(s) {
+                panes_mut(s).score_stage.drag_to(offset, available);
+            } else {
+                panes_mut(s).stage.drag_to(offset, available);
+            }
+        },
+        |s: &mut Luma, _: &mut Tx| {
+            let panes = panes_mut(s);
+            panes.live_stage = None;
+            panes.stage.reset();
+            panes.score_stage.reset();
+        },
+    )
+    .agent_node(Role::Slider, "Stage height")
+}
+
+pub fn deck_width(s: &Luma, room: f32) -> f32 {
+    let wanted = panes(s).deck.value().unwrap_or(DECK_DEFAULT);
+    wanted.clamp(DECK_MIN, deck_ceiling(room))
+}
+
+fn deck_ceiling(room: f32) -> f32 {
+    (room - SEAM_WIDTH - DECK_STAGE_MIN)
+        .min(DECK_MAX)
+        .max(DECK_MIN)
+}
+
+pub fn deck_grip(width: f32, room: f32) -> El {
+    pane::resize_handle(
+        "deck-seam",
+        Seam::Vertical,
+        width + SEAM_WIDTH / 2.0,
+        glass::glass_hover(),
+        move |s: &mut Luma, drag: &Drag, _: &mut Tx| {
+            let Some(at) = follow(drag, width + SEAM_WIDTH / 2.0, drag.x, drag.start_x) else {
+                return;
+            };
+            let width = (at - SEAM_WIDTH / 2.0)
+                .clamp(DECK_MIN, deck_ceiling(room))
+                .round();
+            s.store_session(|s| &mut panes_mut(s).deck, Some(width));
+        },
+        |s: &mut Luma, _: &mut Tx| s.store_session(|s| &mut panes_mut(s).deck, None),
+    )
+    .agent_node(Role::Slider, "Deck panel width")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_split_keeps_both_floors() {
+        let split = agent_split();
+        for room in [AGENT_MIN + CONTENT_MIN + 1.0, 1280.0, 1920.0, 3200.0] {
+            let (agent, content) = split.resolve(room);
+            assert!(agent >= AGENT_MIN - 0.001, "agent {agent} at {room}");
+            assert!(
+                content >= CONTENT_MIN - 0.001,
+                "content {content} at {room}"
+            );
+        }
+    }
+}

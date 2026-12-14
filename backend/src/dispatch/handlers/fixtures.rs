@@ -1,0 +1,217 @@
+use crate::database::local::fixtures as fixtures_db;
+use crate::database::local::venue_access::{Read, VenueAccess, VenueResource, Write};
+use crate::database::local::venue_graph::rig_changed;
+use crate::dispatch::AppServices;
+use crate::error::CommandError;
+use crate::models::fixtures::{FixtureDefinition, FixtureEntry, PatchedFixture};
+use crate::models::patch::{AutoPatchReport, UniverseCell};
+use crate::services::fixture_create;
+use crate::services::fixtures as fixture_service;
+use crate::services::patch as patch_service;
+
+pub async fn get_patched_fixtures(
+    services: &AppServices,
+    venue_id: String,
+) -> Result<Vec<PatchedFixture>, CommandError> {
+    let mut access =
+        VenueAccess::<Read>::read(&services.db.0, VenueResource::Venue(&venue_id)).await?;
+    let fixtures = fixtures_db::get_patched_fixtures(&mut access).await?;
+    publish_patch(services, fixtures.clone());
+    Ok(fixtures)
+}
+
+/// Build the in-memory index of the bundled fixture definitions. Returns how
+/// many were indexed; [`search_fixtures`] fails until this has run.
+pub async fn initialize_fixtures(services: &AppServices) -> Result<usize, CommandError> {
+    Ok(fixture_service::initialize_fixtures(&services.resources_root, &services.fixtures).await?)
+}
+
+/// Search the bundled definitions, building the index if this is the first ask.
+///
+/// "Not initialized yet" was an error every caller had to know to pre-empt with
+/// a call it could not have known to make — and the index is derived from a
+/// directory that does not change while the app runs, so there was never a
+/// decision behind it. [`initialize_fixtures`] stays as the way to *rebuild*
+/// one deliberately.
+pub async fn search_fixtures(
+    services: &AppServices,
+    query: String,
+    offset: usize,
+    limit: usize,
+) -> Result<Vec<FixtureEntry>, CommandError> {
+    if !services.fixtures.is_indexed() {
+        fixture_service::initialize_fixtures(&services.resources_root, &services.fixtures).await?;
+    }
+    Ok(fixture_service::search_fixtures(
+        query,
+        offset,
+        limit,
+        &services.fixtures,
+    )?)
+}
+
+pub async fn get_fixture_definition(
+    services: &AppServices,
+    path: String,
+) -> Result<FixtureDefinition, CommandError> {
+    let definition = crate::fixtures::definition(&services.resources_root, &path)?;
+    Ok((*definition).clone())
+}
+
+/// Put one fixture at a hand-chosen address, and pin it there.
+///
+/// Refuses a collision or a footprint past 512 with the conflict named; it
+/// does not truncate.
+pub async fn set_fixture_address(
+    services: &AppServices,
+    venue_id: String,
+    id: String,
+    universe: i64,
+    address: i64,
+) -> Result<(), CommandError> {
+    let mut access = fixture_write(services, &venue_id, &id).await?;
+    patch_service::set_address(&mut access, &id, narrow(universe)?, narrow(address)?).await?;
+    commit_and_publish(services, access).await
+}
+
+pub async fn auto_patch(
+    services: &AppServices,
+    venue_id: String,
+) -> Result<AutoPatchReport, CommandError> {
+    let mut access =
+        VenueAccess::<Write>::write(&services.db.0, VenueResource::Venue(&venue_id)).await?;
+    let report = patch_service::auto_patch(&mut access, &services.resources_root).await?;
+    commit_and_publish(services, access).await?;
+    Ok(report)
+}
+
+/// One universe as 512 cells — the single source for a footprint strip.
+pub async fn universe_occupancy(
+    services: &AppServices,
+    venue_id: String,
+    universe: i64,
+) -> Result<Vec<UniverseCell>, CommandError> {
+    let mut access =
+        VenueAccess::<Read>::read(&services.db.0, VenueResource::Venue(&venue_id)).await?;
+    Ok(patch_service::universe_occupancy(&mut access, narrow(universe)?).await?)
+}
+
+pub async fn universes_in_use(
+    services: &AppServices,
+    venue_id: String,
+) -> Result<Vec<u16>, CommandError> {
+    let mut access =
+        VenueAccess::<Read>::read(&services.db.0, VenueResource::Venue(&venue_id)).await?;
+    Ok(patch_service::universes_in_use(&mut access).await?)
+}
+
+/// Repatch one fixture into another of its definition's modes.
+///
+/// `allow_move` off is the page's first ask: a mode whose width no longer fits
+/// where the fixture stands comes back refused, naming the conflict, and
+/// nothing is written. On is the answer to the question that refusal asked,
+/// and the returned row says where the allocator put it.
+pub async fn set_fixture_mode(
+    services: &AppServices,
+    venue_id: String,
+    id: String,
+    mode_name: String,
+    allow_move: bool,
+) -> Result<PatchedFixture, CommandError> {
+    let mut access = fixture_write(services, &venue_id, &id).await?;
+    let fixture = patch_service::set_mode(
+        &mut access,
+        &services.resources_root,
+        &id,
+        &mode_name,
+        allow_move,
+    )
+    .await?;
+    commit_and_publish(services, access).await?;
+    Ok(fixture)
+}
+
+pub async fn set_address_pinned(
+    services: &AppServices,
+    venue_id: String,
+    id: String,
+    pinned: bool,
+) -> Result<(), CommandError> {
+    let mut access = fixture_write(services, &venue_id, &id).await?;
+    patch_service::set_pinned(&mut access, &id, pinned).await?;
+    commit_and_publish(services, access).await
+}
+
+pub async fn remove_patched_fixture(
+    services: &AppServices,
+    venue_id: String,
+    id: String,
+) -> Result<(), CommandError> {
+    let mut access = fixture_write(services, &venue_id, &id).await?;
+    require_changed(fixture_create::delete(&mut access, &id).await?)?;
+    commit_and_publish(services, access).await
+}
+
+pub async fn rename_patched_fixture(
+    services: &AppServices,
+    venue_id: String,
+    id: String,
+    label: String,
+) -> Result<(), CommandError> {
+    let mut access = fixture_write(services, &venue_id, &id).await?;
+    require_changed(fixtures_db::update_fixture_label(&mut access, &id, &label).await?)?;
+    commit_and_publish(services, access).await
+}
+
+/// Open a write scope on one fixture. `venue_id` is a redundant cross-check —
+/// the authorized resource is the fixture itself.
+async fn fixture_write<'a>(
+    services: &'a AppServices,
+    venue_id: &str,
+    id: &str,
+) -> Result<VenueAccess<'a, Write>, CommandError> {
+    let access = VenueAccess::<Write>::write(&services.db.0, VenueResource::Fixture(id)).await?;
+    access.require_venue(venue_id)?;
+    Ok(access)
+}
+
+/// Commit a patch-mutating write and republish the resulting patch.
+///
+/// Every fixture mutation ends this way, so the read-back, the commit, the
+/// DMX output push and the cache invalidation stay in one place and cannot drift
+/// apart per command.
+async fn commit_and_publish(
+    services: &AppServices,
+    mut access: VenueAccess<'_, Write>,
+) -> Result<(), CommandError> {
+    let patch = fixtures_db::get_patched_fixtures(&mut access).await?;
+    access.commit().await?;
+    publish_patch(services, patch);
+    rig_changed();
+    Ok(())
+}
+
+/// Publish patch changes when the desktop has enabled physical output.
+/// Headless hosts retain database edits without opening a socket.
+fn publish_patch(services: &AppServices, patch: Vec<PatchedFixture>) {
+    if let Some(output) = services.output.as_ref() {
+        output.update_patch(patch);
+    }
+}
+
+/// The wire carries `i64` because that is what a JSON number decodes to; DMX
+/// counts are `u16`. Narrowing is a refusal, not a clamp — a negative universe
+/// is a caller bug, and truncating it would invent a valid one.
+fn narrow(value: i64) -> Result<u16, CommandError> {
+    u16::try_from(value)
+        .map_err(|_| CommandError::Invalid(format!("{value} is not a DMX universe or address")))
+}
+
+/// A write that touched no row means the resource was not in scope.
+pub(super) fn require_changed(rows_affected: u64) -> Result<(), CommandError> {
+    if rows_affected == 1 {
+        Ok(())
+    } else {
+        Err(CommandError::NotFound("Venue resource not found".into()))
+    }
+}
