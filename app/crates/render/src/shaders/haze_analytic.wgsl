@@ -13,6 +13,12 @@
 // no step loop, no texture read and no shadow walk. The haze is uniform at
 // its mean extinction (inside the medium's envelope), and gobos and haze
 // shadows are not drawn.
+//
+// The span is clipped to where the medium is lit (`SceneRay::fog_span`), and
+// indoors the camera's path takes no extinction before it: a walled room's
+// haze ends at its walls, an edge three nodes cannot place, and seen from
+// outside the room a beam's glow stepped in bands where the nodes crossed
+// it.
 
 @group(2) @binding(0) var analytic_out: texture_storage_2d<rgba16float, write>;
 
@@ -22,7 +28,7 @@
 // the angle the ray turns through about the face calls for. One piece for
 // every ray the cells did not ask more of drew the edge of where they did,
 // an arc around the face, across a strobe's glow.
-fn analytic_panel(li: u32, ray: SceneRay, span: vec2<f32>) -> vec3<f32> {
+fn analytic_panel(li: u32, ray: SceneRay, span: vec2<f32>, clear: f32) -> vec3<f32> {
     let rest = light_rest[li];
     let core = light_core[li];
     let sigma = haze.depth.z;
@@ -48,7 +54,7 @@ fn analytic_panel(li: u32, ray: SceneRay, span: vec2<f32>) -> vec3<f32> {
             let distance = length(q);
             let cells = panel_scatter(rest.panel, rest.direction, rest.cos_beam, rest.cos_field, q, ray.dir);
             let density = medium_envelope(haze.medium, haze.camera_pos.xyz + ray.dir * t);
-            let transmittance = exp(-sigma * (t + distance));
+            let transmittance = exp(-sigma * (t - clear + distance));
             sum += panel_tint(cells) * (weights[j] * beam_range_falloff(distance, core.range)
                 * density * transmittance * (1.0 + tangent * tangent));
         }
@@ -59,9 +65,13 @@ fn analytic_panel(li: u32, ray: SceneRay, span: vec2<f32>) -> vec3<f32> {
 fn analytic_beam(li: u32, ray: SceneRay) -> vec3<f32> {
     let rest = light_rest[li];
     if rest.haze_gain <= 0.0 { return vec3<f32>(0.0); }
-    let span = beam_span(li, ray);
+    let cone = beam_span(li, ray);
+    let span = vec2<f32>(max(cone.x, ray.fog_span.x), min(cone.y, ray.fog_span.y));
     if span.y <= span.x { return vec3<f32>(0.0); }
-    if rest.panel > 0.5 { return analytic_panel(li, ray, span); }
+    // Clear air between the camera and an indoor medium; outdoors the haze
+    // has no edge before the lit bounds.
+    let clear = select(0.0, ray.fog_span.x, haze.medium.max.w <= 0.0);
+    if rest.panel > 0.5 { return analytic_panel(li, ray, span, clear); }
     let core = light_core[li];
     let sigma = haze.depth.z;
     let oc = haze.camera_pos.xyz - core.position;
@@ -84,7 +94,7 @@ fn analytic_beam(li: u32, ray: SceneRay) -> vec3<f32> {
         let phase = haze_phase(-dot(q, ray.dir) / max(distance, 1e-4));
         let density = medium_envelope(haze.medium, haze.camera_pos.xyz + ray.dir * t);
         // Camera path and light path, both at the mean extinction.
-        let transmittance = exp(-sigma * (t + distance));
+        let transmittance = exp(-sigma * (t - clear + distance));
         sum += weights[j] * angular * phase * beam_range_falloff(distance, core.range) * density * transmittance;
     }
     let tint = beam_tint(li);
