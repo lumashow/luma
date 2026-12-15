@@ -7,7 +7,7 @@ use luma_core::Luma;
 use luma_patterns::clip_graph::{ClipGraph, EffectControl, Input, Unit, definition, grid};
 use luma_ui::icons::IconName;
 use luma_ui::{
-    Enabled, float, fonts, glass, ladder,
+    Enabled, float, fonts, ladder,
     node::{AgentNode as _, Role},
     slider,
 };
@@ -353,8 +353,6 @@ fn section_header(list: El, host: &HostRef, sheet: &State, name: &str, key: Stri
         .gap(HEADER_GAP)
         .h(20.)
         .cursor(rune::Cursor::Pointer)
-        .radius(luma_ui::radius::ROW)
-        .hover_fill(glass::glass_hover())
         .child(label.grow(1.))
         .child(arrow);
     let list = list.child(
