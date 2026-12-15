@@ -41,9 +41,9 @@ class Song:
         self.analysis = dict(row.get("analysis") or {"state": "missing"})
 
     @property
-    def analysed(self):
-        """Whether its analysis has ended, complete or with failed steps."""
-        return self.analysis["state"] in ("ready", "incomplete")
+    def analysing(self):
+        """Whether its first analysis is queued or running, so worth waiting for."""
+        return self.analysis["state"] == "analysing"
 
     def status(self):
         """Its analysis in words."""
@@ -122,7 +122,7 @@ class Library:
     def open_song(self, song, brief=None, *, wait=60):
         song = self._song(song)
         budget = float(wait) if brief else 0.0
-        while budget > 0 and not song.analysed:
+        while budget > 0 and song.analysing:
             answer = self._call("library.song",
                                 {"id": song.id, "wait_s": min(budget, _WAIT_SLICE_S)})
             song = Song(answer["song"])
@@ -130,7 +130,7 @@ class Library:
             if waited <= 0:
                 break
             budget -= waited
-        if brief and wait > 0 and not song.analysed:
+        if brief and wait > 0 and song.analysing:
             print(f"{song.title!r} is not ready: {song.status()}. Nothing was opened and "
                   "nothing was handed over. Tell the user you are waiting for its analysis, "
                   "then call luma.open_song again with the same brief.")
@@ -143,6 +143,9 @@ class Library:
                   "and stop.")
         else:
             print(f"{song.title!r}: {made}opened its timeline for the user.")
+        if song.analysis["state"] == "missing":
+            print("It has no analysis and none is queued, so its chat has no beats to work "
+                  "with: tell the user.")
         return True
 
     def open_perform(self, brief=None):

@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex};
 
 use serde_json::{json, Value};
 
-use super::{Analysis, Here, ImportHandles, LibraryHost};
+use super::{Analysis, Here, ImportHandles, ImportRequest, Importer, LibraryHost};
 use crate::dispatch::{dispatch, AppServices};
 use crate::events::{Event, EventSink, Events, Handoff, HandoffPlace};
 use crate::models::agent_threads::AgentThread;
@@ -180,6 +180,37 @@ async fn a_file_from_a_path_is_imported_then_opened_on_this_venue() {
         }],
         "without a brief the place is shown and nothing is asked there"
     );
+    library.settle().await;
+}
+
+/// On one thread the analysis has had no turn to run when the import answers.
+#[tokio::test]
+async fn an_imported_song_is_queued_by_the_time_the_import_answers() {
+    let library = Library::new().await;
+    let host = library.host(Here::Venue);
+    let audio = library.directory.path().join("song.wav");
+    crate::test_support::write_wav(&audio, 1);
+
+    let imported = Importer {
+        pool: &host.pool,
+        storage: &host.storage,
+        workers: &host.import.workers,
+        events: &host.import.events,
+        tasks: &host.import.tasks,
+    }
+    .import(
+        TEST_OWNER.to_owned(),
+        "file",
+        vec![Ok(ImportRequest::File(
+            audio.to_string_lossy().into_owned(),
+        ))],
+    )
+    .await
+    .unwrap();
+
+    let queued = host.import.tasks.activity().snapshot().tracks;
+    assert_eq!(queued.len(), 1);
+    assert_eq!(queued[0].track_id, imported.tracks[0].id);
     library.settle().await;
 }
 
@@ -437,7 +468,7 @@ fn a_song_is_ready_once_nothing_it_needs_is_to_come() {
             failed: failed.to_vec()
         }
     );
-    // Imported a moment ago, its analysis not yet queued: still to wait for.
+    // Its analysis failed a while ago or never ran, and none is queued.
     assert_eq!(Analysis::of(None, false, &[]), Analysis::Missing);
-    assert!(!Analysis::of(None, false, &[]).settled());
+    assert!(Analysis::of(None, false, &[]).settled());
 }

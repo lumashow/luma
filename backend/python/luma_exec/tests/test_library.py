@@ -27,6 +27,7 @@ from luma_exec.bindings import (  # noqa: E402
 from luma_exec.host_errors import LumaHostCallError  # noqa: E402
 
 READY = {"state": "ready"}
+QUEUED = {"state": "analysing", "doing": []}
 STEMS = {"state": "analysing", "doing": ["Separating stems"]}
 
 
@@ -58,7 +59,7 @@ class Host:
             if not payload["path"].endswith(".wav"):
                 raise LumaHostCallError(
                     "refused", f"{payload['path']} was not imported: Not an audio file Luma can read")
-            song = row("new", Path(payload["path"]).stem, analysis={"state": "missing"})
+            song = row("new", Path(payload["path"]).stem, analysis=QUEUED)
             self.rows["new"] = song
             return {"song": song}
         if method == "library.open_song":
@@ -105,7 +106,7 @@ class SongsTests(unittest.TestCase):
         self.assertIn("score here, 42 clips", listing)
         self.assertIn("no score here yet", listing)
         self.assertIn("Separating stems", listing)
-        self.assertEqual([song.analysed for song in songs], [True, False])
+        self.assertEqual([song.analysing for song in songs], [False, True])
         self.assertEqual([song.title for song in luma.songs("tide")], ["Low Tide"])
 
     def test_an_empty_library_says_how_a_song_gets_in(self):
@@ -157,7 +158,7 @@ class OpenSongTests(unittest.TestCase):
         luma = namespace(host)
 
         song = luma.import_song("/music/My Song.wav")
-        self.assertEqual((song.title, song.analysed), ("My Song", False))
+        self.assertEqual((song.title, song.analysing), ("My Song", True))
         opened, said = quiet(luma.open_song, song, brief="Make a show for my song.")
 
         self.assertTrue(opened)
@@ -184,6 +185,17 @@ class OpenSongTests(unittest.TestCase):
         opened, _ = quiet(luma.open_song, "Night Drive", brief="Make a show.")
         self.assertTrue(opened)
         self.assertEqual(len(host.made("library.open_song")), 1)
+
+    def test_a_song_nothing_will_analyse_is_handed_over_without_waiting(self):
+        host = Host([row("a", "Night Drive", analysis={"state": "missing"})])
+        luma = namespace(host)
+
+        opened, said = quiet(luma.open_song, "Night Drive", brief="Make a show.")
+
+        self.assertTrue(opened)
+        self.assertEqual(host.made("library.song"), [])
+        self.assertEqual(len(host.made("library.open_song")), 1)
+        self.assertIn("no analysis", said)
 
     def test_a_timeline_opened_with_no_request_does_not_wait_for_analysis(self):
         host = Host([row("a", "Night Drive", analysis=STEMS)])

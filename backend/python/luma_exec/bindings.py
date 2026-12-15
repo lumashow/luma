@@ -719,8 +719,7 @@ class LumaNamespace(LumaRecord):
         A song still being analysed is waited for, up to `wait` seconds.
         Returns False, having opened nothing, when it is not ready by then:
         tell the user you are waiting and call it again. `wait=0` hands over
-        without waiting, for a song whose analysis is not coming. Returns
-        True once the song is open. From the song's own chat it is refused:
+        without waiting. Returns True once the song is open. From the song's own chat it is refused:
         work there.
         """
         return self._library().open_song(song, brief, wait=wait)
