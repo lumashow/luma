@@ -18,7 +18,8 @@ mode. Build, add, measure, apply.
 3. **Build the graph.** Start from a catalog row or `preset("Chase")`. Change
    the numbers that the music asks for. Expose useful controls on every clip,
    including supporting aim clips. A wired angle gets its controls from the
-   values driving it. Use section names like Rhythm or Movement. The Inspector
+   values driving it. Only group two or more related controls together.
+   Leave single controls ungrouped. Use section names like Rhythm or Movement. The Inspector
    already provides Selection, Effect, Compositing and Timing.
 4. **Add** with `edit.add_clip(graph, name="Kick chase", at=("9", "13"), selection="name")`.
    A position is `bar.beat.16th`, all three from 1; the range excludes its end.

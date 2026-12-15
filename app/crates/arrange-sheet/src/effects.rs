@@ -36,7 +36,7 @@ pub fn inspector(host: HostRef, s: &Luma, open: impl Fn(&mut Luma, &mut Tx) + 's
             .min_w(0.)
             .truncate(),
     );
-    if subject.is_some() {
+    if let Some(subject) = &subject {
         let toggle = host.clone();
         header = header.child(
             luma_ui::icon_button(IconName::Gear, Enabled::Yes)
@@ -50,14 +50,31 @@ pub fn inspector(host: HostRef, s: &Luma, open: impl Fn(&mut Luma, &mut Tx) + 's
             .is_some_and(|sheet| sheet.open == Some(Menu::Effect))
         {
             let (close, choose) = (host.clone(), host.clone());
-            let menu = float::popover_card().padding(4.).child(
-                luma_ui::button("Edit graph", Enabled::Yes)
-                    .key("edit-effect-graph")
+            let mut menu = float::popover_card().w(156.);
+            if !subject.graph.effect_controls.is_empty() {
+                let modify = host.clone();
+                menu = menu.child(
+                    float::menu_row(float::RowState::Rest, "modify-effect-controls")
+                        .child(float::row_label("Modify controls"))
+                        .on_press_tx(move |s: &mut Luma, tx| {
+                            with_sheet(&modify, s, |sheet| sheet.open = None);
+                            s.emit(
+                                luma_core::Event::SuggestToAgent(
+                                    "Make the selected effect’s controls ".into(),
+                                ),
+                                tx,
+                            );
+                        })
+                        .agent_node(Role::Button, "Modify controls"),
+                );
+            }
+            let menu = menu.child(
+                float::menu_row(float::RowState::Rest, "edit-effect-graph")
+                    .child(float::row_label("Edit graph"))
                     .on_press_tx(move |s: &mut Luma, tx| {
                         with_sheet(&choose, s, |sheet| sheet.open = None);
                         open(s, tx);
                     })
-                    .el()
                     .agent_node(Role::Button, "Edit graph"),
             );
             float::mount(float::anchored_below_end(

@@ -656,6 +656,9 @@ class ClipBuilderTests(unittest.TestCase):
             with self.subTest(record["name"]):
                 controls = record["graph"].get("effect_controls")
                 self.assertTrue(controls)
+                sections = [c["section"] for c in controls if "section" in c]
+                for name in set(sections):
+                    self.assertGreaterEqual(sections.count(name), 2, name)
                 for control in controls:
                     self.assertNotIn(control.get("section", "").strip().casefold(),
                                      {"selection", "effect", "compositing", "timing"})
