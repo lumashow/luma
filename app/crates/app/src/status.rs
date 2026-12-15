@@ -1,9 +1,11 @@
+use std::collections::HashMap;
 use std::mem::discriminant;
 use std::time::{Duration, Instant};
 
-use luma_core::Luma;
 use luma_core::shell::Gate;
-use luma_lib::models::background::BackgroundWork;
+use luma_core::songs::InFlight;
+use luma_core::{Event, Luma};
+use luma_lib::models::background::{BackgroundWork, JobKind, JobState};
 use luma_lib::models::sync::{SyncStatus, SyncSummary};
 
 /// A quick background sync should not flash the bar at every edit.
@@ -160,9 +162,32 @@ pub fn watch_sync(s: &mut Luma) {
     });
 }
 
+fn in_flight(work: &BackgroundWork) -> HashMap<String, InFlight> {
+    work.jobs
+        .iter()
+        .filter(|job| {
+            job.kind == JobKind::Analysis
+                && matches!(job.state, JobState::Running | JobState::Queued)
+        })
+        .filter_map(|job| {
+            let song = InFlight {
+                doing: job.what.clone(),
+                unheard: job.unheard,
+            };
+            Some((job.track_id.clone()?, song))
+        })
+        .collect()
+}
+
 pub fn watch_background(s: &mut Luma) {
     let read = s.library.background_work();
-    s.spawn_if(read, |s, result, _| {
+    s.spawn_if(read, |s, result, tx| {
+        if let Ok(work) = &result {
+            let moved = s.songs.analysis_moved(in_flight(work));
+            if !moved.is_empty() {
+                s.emit(Event::AnalysisMoved(moved), tx);
+            }
+        }
         let state = &mut status(s).background;
         let changed = match result {
             Ok(work) => {
@@ -218,7 +243,7 @@ pub fn dismiss_refusals(s: &mut Luma) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use luma_lib::models::background::{BackgroundJob, JobKind, JobState};
+    use luma_lib::models::background::BackgroundJob;
 
     fn connected(pending: usize, uploading: bool) -> SyncStatus {
         SyncStatus {
@@ -271,6 +296,7 @@ mod tests {
                     track_id: Some(format!("t{index}")),
                     track: Some(format!("Track {index}")),
                     steps: Vec::new(),
+                    unheard: false,
                     state: JobState::Queued,
                 })
                 .collect(),
