@@ -8,6 +8,9 @@
 //! `node` a `#!/usr/bin/env node` script names is found too, plus the few
 //! variables shell init owns that it needs ([`child_env_defaults`]).
 //!
+//! A Windows launcher can have an older PATH than a new terminal. Append
+//! the machine and user PATHs from the registry, then installer defaults.
+//!
 //! The tools Luma bundles are found from the resource directory instead, and
 //! sandboxed workers set their own PATH on purpose; neither goes through here.
 //!
@@ -125,8 +128,82 @@ pub fn find_in(name: &str, path: &OsStr) -> Option<PathBuf> {
 
 #[cfg(windows)]
 mod windows {
-    use std::ffi::OsStr;
-    use std::path::PathBuf;
+    use std::ffi::{OsStr, OsString};
+    use std::path::{Path, PathBuf};
+
+    pub(super) fn registry_path() -> Option<OsString> {
+        let machine = windows_registry::LOCAL_MACHINE
+            .open(r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment")
+            .ok();
+        let user = windows_registry::CURRENT_USER.open("Environment").ok();
+        let read = |key: &windows_registry::Key, name: &str| key.get_string(name).ok();
+        let lookup = |name: &str| {
+            std::env::var(name)
+                .ok()
+                .or_else(|| user.as_ref().and_then(|k| read(k, name)))
+                .or_else(|| machine.as_ref().and_then(|k| read(k, name)))
+        };
+        let paths = [machine.as_ref(), user.as_ref()]
+            .into_iter()
+            .flatten()
+            .filter_map(|key| read(key, "Path"))
+            .flat_map(|path| std::env::split_paths(&path).collect::<Vec<_>>())
+            .filter_map(|dir| expand(dir.to_str()?, &lookup))
+            .filter(|dir| dir.is_absolute());
+        std::env::join_paths(paths).ok()
+    }
+
+    // Expand one entry at a time. An unknown variable or a reference to
+    // PATH itself must not invalidate the other entries.
+    fn expand(entry: &str, lookup: &impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
+        let mut rest = entry.trim();
+        let mut result = String::new();
+        while let Some((prefix, tail)) = rest.split_once('%') {
+            let (name, suffix) = tail.split_once('%')?;
+            if name.eq_ignore_ascii_case("path") {
+                return None;
+            }
+            result.push_str(prefix);
+            result.push_str(&lookup(name)?);
+            rest = suffix;
+        }
+        result.push_str(rest);
+        Some(result.into())
+    }
+
+    // Keep directories before they exist: the installer may create them
+    // after Luma has cached its search path.
+    pub(super) fn install_dirs(
+        home: Option<&Path>,
+        roaming: Option<PathBuf>,
+        local: Option<PathBuf>,
+        env: impl Fn(&str) -> Option<OsString>,
+    ) -> Vec<PathBuf> {
+        let mut dirs = Vec::new();
+        if let Some(home) = home {
+            dirs.push(home.join(".local/bin"));
+        }
+        if let Some(root) = roaming {
+            dirs.push(root.join("npm"));
+            dirs.push(root.join("fnm/aliases/default"));
+        }
+        let var = |key| env(key).map(PathBuf::from).filter(|dir| dir.is_absolute());
+        dirs.extend(var("NVM_SYMLINK"));
+        dirs.extend(var("FNM_MULTISHELL_PATH"));
+        dirs.extend(var("FNM_DIR").map(|dir| dir.join("aliases/default")));
+        dirs.extend(var("VOLTA_HOME").map(|dir| dir.join("bin")));
+        dirs.extend(var("PNPM_HOME"));
+        if let Some(root) = local {
+            dirs.push(root.join("Volta/bin"));
+            dirs.push(root.join("pnpm"));
+            dirs.push(root.join("Programs/nodejs"));
+        }
+        if let Some(home) = home {
+            dirs.push(home.join(".bun/bin"));
+            dirs.push(home.join("scoop/shims"));
+        }
+        dirs
+    }
 
     /// What `CreateProcess` starts, alone or through `cmd.exe`.
     const LAUNCHABLE: [&str; 4] = ["com", "exe", "bat", "cmd"];
@@ -166,12 +243,50 @@ mod windows {
     #[cfg(test)]
     mod tests {
         use super::*;
-        use std::path::Path;
 
         fn file(path: PathBuf) -> PathBuf {
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(&path, "").unwrap();
             path
+        }
+
+        #[test]
+        fn registry_entries_expand_variables_without_recursing_into_path() {
+            let lookup = |name: &str| (name == "TOOLS").then(|| r"C:\User Tools".to_owned());
+            assert_eq!(
+                expand(r"%TOOLS%\bin", &lookup),
+                Some(PathBuf::from(r"C:\User Tools\bin"))
+            );
+            assert_eq!(expand(r"%missing%\bin", &lookup), None);
+            assert_eq!(expand("%Path%", &|_| Some("recursive".into())), None);
+        }
+
+        #[test]
+        fn a_custom_node_manager_directory_is_searched() {
+            let dir = tempfile::tempdir().unwrap();
+            let exe = file(dir.path().join("bin/claude.exe"));
+            let dirs = install_dirs(None, None, None, |key| {
+                (key == "VOLTA_HOME").then(|| dir.path().as_os_str().to_owned())
+            });
+            let path = std::env::join_paths(dirs).unwrap();
+            assert_eq!(find_with("claude", &path, None), Some(exe));
+        }
+
+        #[test]
+        fn npm_shims_are_found_after_startup_without_shadowing_path() {
+            let dir = tempfile::tempdir().unwrap();
+            let bin = dir.path().join("bin");
+            let roaming = dir.path().join("Roaming");
+            let path = super::super::compose(
+                Some(bin.as_os_str()),
+                None,
+                install_dirs(None, Some(roaming.clone()), None, |_| None),
+            );
+            let shim = file(roaming.join("npm/codex.cmd"));
+            let find = || find_with("codex", &path, Some(OsStr::new(".EXE;.CMD")));
+            assert_eq!(find(), Some(shim));
+            let preferred = file(bin.join("codex.exe"));
+            assert_eq!(find(), Some(preferred));
         }
 
         #[test]
@@ -290,18 +405,22 @@ fn compose(own: Option<&OsStr>, login: Option<&OsStr>, known: Vec<PathBuf>) -> O
     std::env::join_paths(dirs).unwrap_or_default()
 }
 
+/// A desktop launch can inherit a PATH missing npm's global prefix.
+#[cfg(windows)]
+fn known_dirs(home: Option<&Path>) -> Vec<PathBuf> {
+    windows::install_dirs(home, dirs::config_dir(), dirs::data_local_dir(), |key| {
+        std::env::var_os(key)
+    })
+}
+
 /// Where the common installers put CLIs, for when the login shell gave
 /// nothing: native installers, bun, volta, npm's global prefix, pnpm, nvm's
-/// node versions (newest first) and Homebrew. Missing ones are skipped, but
-/// for the native installers' `~/.local/bin`, the one directory Windows gets:
-/// the installer there does not put it on PATH.
+/// node versions (newest first) and Homebrew.
+#[cfg(unix)]
 fn known_dirs(home: Option<&Path>) -> Vec<PathBuf> {
     // The native installers' directory stays even before it exists: the
     // search path is taken once, and a CLI Luma installs lands there.
     let native = home.map(|home| home.join(".local").join("bin"));
-    if cfg!(windows) {
-        return native.into_iter().collect();
-    }
     let mut dirs = Vec::new();
     if let Some(home) = home {
         for dir in [
@@ -330,6 +449,7 @@ fn known_dirs(home: Option<&Path>) -> Vec<PathBuf> {
 }
 
 /// `…/v22.13.0/bin` as `(22, 13, 0)`, so `v22` sorts above `v9`.
+#[cfg(unix)]
 fn node_version(bin: &Path) -> Vec<u64> {
     bin.parent()
         .and_then(Path::file_name)
@@ -365,9 +485,12 @@ fn login_snapshot() -> Option<Snapshot> {
     snapshot
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
 fn login_snapshot() -> Option<Snapshot> {
-    None
+    Some(Snapshot {
+        path: Some(windows::registry_path()?),
+        vars: Vec::new(),
+    })
 }
 
 #[cfg(all(test, unix))]
@@ -937,11 +1060,10 @@ mod tests {
     fn windows_searches_the_native_installers_directory_before_it_exists() {
         let home = tempfile::tempdir().unwrap();
         let native = home.path().join(".local").join("bin");
-        assert_eq!(known_dirs(Some(home.path())), [native.clone()]);
+        let path = compose(None, None, known_dirs(Some(home.path())));
         let exe = native.join("claude.exe");
         std::fs::create_dir_all(&native).unwrap();
         std::fs::write(&exe, "").unwrap();
-        let path = compose(None, None, known_dirs(Some(home.path())));
         let found = windows::find_with("claude", &path, Some(OsStr::new(".EXE")));
         assert_eq!(found, Some(exe));
     }
