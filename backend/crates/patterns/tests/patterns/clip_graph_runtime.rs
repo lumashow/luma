@@ -1365,6 +1365,7 @@ fn inline_values(graph: &ClipGraph) -> ClipGraph {
     for id in values {
         out.nodes.remove(&id);
     }
+    out.prune_controls();
     out.check().unwrap();
     out
 }

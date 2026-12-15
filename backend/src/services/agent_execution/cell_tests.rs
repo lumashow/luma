@@ -74,8 +74,21 @@ async fn test_pool(dir: &Path) -> SqlitePool {
         .expect("pool")
 }
 
+/// The requests chats handed to other places, as a host would hear them.
+#[derive(Clone, Default)]
+struct Handoffs(Arc<std::sync::Mutex<Vec<crate::events::Handoff>>>);
+
+impl crate::events::EventSink for Handoffs {
+    fn emit(&self, event: crate::events::Event) {
+        if let crate::events::Event::AgentHandoff(handoff) = event {
+            self.0.lock().unwrap().push(handoff);
+        }
+    }
+}
+
 struct Fixture {
     _dir: tempfile::TempDir,
+    handoffs: Handoffs,
     pool: SqlitePool,
     storage: StorageRoot,
     resources_root: PathBuf,
@@ -101,6 +114,7 @@ impl Fixture {
         let service = PythonWorkspaceService::with_env(storage.agent_workspaces_dir(), env);
 
         let controls = Arc::new(crate::controls::ControlBanks::default());
+        let handoffs = Handoffs::default();
         let live = LiveHandles {
             perform: Arc::new(crate::perform::PerformSession::new(
                 crate::render_engine::RenderEngine::default(),
@@ -118,9 +132,19 @@ impl Fixture {
             )),
             controls,
             usage: crate::usage::Usage::off(),
+            import: crate::agent_execution::library_host::ImportHandles {
+                workers: crate::preprocessing::worker_environment::WorkerEnvironment::new(
+                    dir.path().join("cache"),
+                    None,
+                ),
+                events: crate::events::Events::new(handoffs.clone()),
+                tasks: crate::preprocessing::AnalysisTaskGroup::new(),
+                usage: crate::usage::Usage::off(),
+            },
         };
         let f = Self {
             _dir: dir,
+            handoffs,
             pool,
             storage,
             resources_root: repo_resources_root(),
@@ -810,6 +834,71 @@ impl Fixture {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_venue_chat_finds_a_song_and_hands_the_request_to_its_chat() {
+    let Some(f) = Fixture::new("song hand-off").await else {
+        return;
+    };
+    let (venue_id, thread) = f.empty_venue().await;
+    // The library lists the reader's own songs.
+    sqlx::query("UPDATE tracks SET uid = 'owner' WHERE id = ?")
+        .bind(TRACK_ID)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let out = f
+        .run_in_venue(
+            &thread,
+            &venue_id,
+            r#"
+songs = luma.songs("hex")
+print(songs)
+luma.open_song(songs[0], brief="Make a light show for this song.")
+"#,
+        )
+        .await;
+    expect_ok(&out, "hand a show to the song's chat");
+    assert!(out.stdout.contains("Hex — Surgeon"), "{}", out.stdout);
+    assert!(out.stdout.contains("no score here yet"), "{}", out.stdout);
+    assert_eq!(out.repr.as_deref(), Some("True"), "{}", out.stdout);
+
+    let handed = std::mem::take(&mut *f.handoffs.0.lock().unwrap());
+    let [handoff] = &handed[..] else {
+        panic!("one hand-off, got {handed:?}");
+    };
+    assert_eq!(handoff.venue_id, venue_id);
+    assert_eq!(
+        handoff.brief.as_deref(),
+        Some("Make a light show for this song.")
+    );
+    let crate::events::HandoffPlace::Song { track_id, score_id } = &handoff.place else {
+        panic!("a song's score, got {:?}", handoff.place);
+    };
+    assert_eq!(track_id, TRACK_ID);
+    let (track, venue): (String, String) =
+        sqlx::query_as("SELECT track_id, venue_id FROM scores WHERE id = ?")
+            .bind(score_id)
+            .fetch_one(&f.pool)
+            .await
+            .expect("the score the hand-off names exists");
+    assert_eq!(
+        (track.as_str(), venue.as_str()),
+        (TRACK_ID, venue_id.as_str())
+    );
+
+    // The venue chat itself still has no score to edit.
+    let track = f.run_in_venue(&thread, &venue_id, "luma.track").await;
+    assert!(
+        track
+            .repr
+            .as_deref()
+            .is_some_and(|repr| repr.contains("no track is open")),
+        "{:?}",
+        track.repr
+    );
+    f.service.shutdown_all();
+}
+
 fn session_turn(thread: &str) -> String {
     format!("{thread}-session")
 }
@@ -1465,7 +1554,9 @@ projector.path
 import io
 import matplotlib.image as image
 edit = luma.track.edit()
-edit.add_clip(laser(count=5, size=1), name="Fan", seconds=(0, 4), selection="lasers")
+fan = laser(count=5, size=1)
+fan.expose(fan.output, "size", label="Size")
+edit.add_clip(fan, name="Fan", seconds=(0, 4), selection="lasers")
 def light(shot):
     pixels = image.imread(io.BytesIO(shot.read_bytes()))[..., :3]
     return int((pixels.max(axis=-1) > 0.95).sum())

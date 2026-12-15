@@ -65,6 +65,7 @@ impl Editor {
             split,
         } = resolved;
         self.clips = clips?.into();
+        self.audition.retain(&self.clips);
         self.beats = beats.map(Rc::new);
         self.previews
             .retain(|id, _| score.clips.contains_key(id.as_ref()));

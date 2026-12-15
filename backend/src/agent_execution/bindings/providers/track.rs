@@ -11,6 +11,9 @@ use crate::database::local;
 use crate::database::local::scores::rows;
 use crate::database::local::venue_access::{AuthorizedVenue, Read, VenueAccess, VenueResource};
 
+/// A chat on a venue or its Perform set has no track, and a way to one.
+const NO_TRACK_HERE: &str = "no track is open in this chat: luma.songs() lists the library, and luma.open_song(song, brief=...) opens a song's score on this venue and hands its chat the request";
+
 /// A track can exist without a score selected (notably in graph-agent scope).
 const NO_TIMELINE: &str = "no authored lighting timeline is in scope for this agent thread";
 
@@ -21,7 +24,11 @@ pub const NO_KEY_SOURCE: &str =
 
 pub async fn provide(b: &mut BindingBuilder, ctx: &ProviderCtx<'_>) -> Result<(), String> {
     let Some(track) = ctx.track.as_ref() else {
-        return unavailable(b, "track", NO_TRACK);
+        let reason = match ctx.scope.venue_id {
+            Some(_) => NO_TRACK_HERE,
+            None => NO_TRACK,
+        };
+        return unavailable(b, "track", reason);
     };
 
     inline(b, "track.id", &track.id)?;

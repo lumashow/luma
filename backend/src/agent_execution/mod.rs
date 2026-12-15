@@ -10,6 +10,7 @@ pub mod error;
 pub mod headless_env;
 #[cfg(test)]
 mod kernel_tests;
+pub mod library_host;
 pub mod perform_host;
 #[cfg(test)]
 mod python_constants_tests;

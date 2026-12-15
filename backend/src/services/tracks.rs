@@ -18,6 +18,7 @@ use crate::models::tracks::{
     ImportRejection, StageOutcome, TrackBrowserRow, TrackImportFailure, TrackImportPhase,
     TrackImportProgress, TrackImportResult, TrackSummary, MAX_TRACK_DURATION_SECS,
 };
+use crate::preprocessing::activity::Batch;
 use crate::preprocessing::concurrency::{analysis_worker_count, run_bounded_track_jobs};
 use crate::preprocessing::{scheduler, AnalysisGuard, AnalysisTaskGroup, WorkerEnvironment};
 use crate::storage::StorageRoot;
@@ -455,11 +456,14 @@ impl Importer<'_> {
             let events = self.events.clone();
             let analysed = new_ids.clone();
             let usage = self.usage.clone();
+            // Before this answers, so the song is never seen in the library
+            // with its analysis not yet queued.
+            let batch = self.tasks.activity().batch(&new_ids);
             let spawned = self.tasks.spawn(epoch, move |analysis| async move {
                 // Cut short by an identity change, it finished nothing.
                 let songs = analysed.len();
                 if let Some(failed) = run_background_analysis(
-                    pool, storage, workers, events, analysed, analysis, import,
+                    pool, storage, workers, events, analysed, batch, analysis, import,
                 )
                 .await
                 {
@@ -606,6 +610,7 @@ async fn run_background_analysis(
     workers: WorkerEnvironment,
     events: Events,
     track_ids: Vec<String>,
+    batch: Batch,
     analysis: AnalysisGuard,
     import: scheduler::ImportEventContext,
 ) -> Option<usize> {
@@ -647,6 +652,7 @@ async fn run_background_analysis(
         workers,
         events.clone(),
         track_ids.clone(),
+        batch,
         analysis.clone(),
         Some(import.clone()),
     );
@@ -690,6 +696,7 @@ pub fn refresh_track(
         workers.clone(),
         events.clone(),
     );
+    let batch = tasks.activity().batch(std::slice::from_ref(&track_id));
     tasks.spawn(tasks.current_epoch()?, move |analysis| async move {
         scheduler::run_for_tracks(
             pool,
@@ -697,6 +704,7 @@ pub fn refresh_track(
             workers,
             events,
             vec![track_id],
+            batch,
             analysis,
             None,
         )

@@ -132,7 +132,12 @@ impl Composer {
     }
 
     pub fn suggest(&mut self, prompt: &str) {
-        self.input.set_text(prompt);
+        let draft = self.input.text();
+        if draft.trim().is_empty() {
+            self.input.set_text(prompt);
+        } else if !draft.ends_with(prompt) {
+            self.input.set_text(format!("{draft}\n{prompt}"));
+        }
         self.input.focus();
     }
 
@@ -147,8 +152,9 @@ impl Composer {
         let capacity = match pill_w {
             Some(width) if width > 0.0 && cluster_w > 0.0 => {
                 // Inner compact room between left padding and the pinned cluster.
-                let room = (width - theme::PILL_BORDER_V - theme::SPACE_LG - (cluster_w + 16.0) - 8.0)
-                    .max(0.0);
+                let room =
+                    (width - theme::PILL_BORDER_V - theme::SPACE_LG - (cluster_w + 16.0) - 8.0)
+                        .max(0.0);
                 self.compact_capacity.set(Some((room, width)));
                 room
             }
@@ -353,6 +359,15 @@ fn send(key: &PanelKey, action: Action, theme: &Theme) -> El {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn suggestions_keep_an_unsent_draft_and_do_not_repeat() {
+        let mut composer = Composer::new();
+        composer.restore("Keep the colors");
+        composer.suggest("Make the controls ");
+        composer.suggest("Make the controls ");
+        assert_eq!(composer.draft(), "Keep the colors\nMake the controls ");
+    }
 
     #[test]
     fn only_an_idle_empty_composer_is_inert() {

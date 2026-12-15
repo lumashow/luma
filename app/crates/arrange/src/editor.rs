@@ -98,6 +98,7 @@ pub(crate) struct Editor {
     pub(crate) writes: u64,
     pub(crate) load_failed: bool,
     pub(crate) loaded: bool,
+    pub(crate) audition: crate::composite::Audition,
     pub(crate) composited: Option<Rc<[Clip]>>,
     /// One composite at a time: two installs racing would leave whichever
     /// landed later lighting the rig.
@@ -249,6 +250,7 @@ impl Editor {
             writes: 0,
             load_failed: false,
             loaded: false,
+            audition: Default::default(),
             composited: None,
             compositing: false,
             compositing_sent: None,
@@ -328,6 +330,7 @@ impl Editor {
         }
         assign_rows(&mut clips);
         self.clips = clips.into();
+        self.audition.retain(&self.clips);
         self.dirty = true;
     }
 

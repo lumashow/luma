@@ -5,6 +5,7 @@ use std::rc::Rc;
 use luma_core::shell::{Confirm, Overlay};
 use luma_core::workspace::{Mode, Target};
 use luma_core::{Action, Area, Event, Luma};
+use luma_lib::events::HandoffPlace;
 use luma_ui::dialog::{Host, ScrimDismiss};
 use luma_ui::glass;
 use luma_ui::node::{AgentNode as _, Role};
@@ -79,6 +80,23 @@ pub fn start(s: &mut Luma) {
     s.watch(replica, |s, tables, tx| {
         s.emit(Event::ReplicaChanged(tables), tx)
     });
+    let handoffs = s.library.agent_handoffs();
+    s.watch(handoffs, |s, handoff, tx| {
+        // A chat of a venue the window has since left moves nobody.
+        if s.venues.current() != Some(handoff.venue_id.as_str()) {
+            return;
+        }
+        let leaves_live = matches!(handoff.place, HandoffPlace::Song { .. });
+        let follow = move |s: &mut Luma, tx: &mut Tx| {
+            s.shell.settings_open = false;
+            luma_chat::hand_over(s, handoff.clone(), tx);
+        };
+        if leaves_live {
+            leaving_live(s, tx, follow);
+        } else {
+            follow(s, tx);
+        }
+    });
 }
 
 /// False when nothing of the shell's is up, so the areas after the shell, and
@@ -125,17 +143,25 @@ fn on_action(s: &mut Luma, action: Action, tx: &mut Tx) -> bool {
 }
 
 pub fn set_mode(s: &mut Luma, mode: Mode, tx: &mut Tx) {
-    if mode != Mode::Live && live_running(s) {
-        s.ask(Confirm {
-            title: "Leave Live?".into(),
-            body: "Luma stops following the decks until you come back.".into(),
-            verb: "Leave".into(),
-            destructive: false,
-            then: Rc::new(move |s, tx| show_mode(s, mode, tx)),
-        });
-        return;
+    if mode == Mode::Live {
+        show_mode(s, mode, tx);
+    } else {
+        leaving_live(s, tx, move |s, tx| show_mode(s, mode, tx));
     }
-    show_mode(s, mode, tx);
+}
+
+/// Do what takes the window away from Live, asking first while Live runs.
+fn leaving_live(s: &mut Luma, tx: &mut Tx, then: impl Fn(&mut Luma, &mut Tx) + 'static) {
+    if !live_running(s) {
+        return then(s, tx);
+    }
+    s.ask(Confirm {
+        title: "Leave Live?".into(),
+        body: "Luma stops following the decks until you come back.".into(),
+        verb: "Leave".into(),
+        destructive: false,
+        then: Rc::new(then),
+    });
 }
 
 /// Live runs while its page is on screen.
@@ -360,21 +386,31 @@ fn content(s: &Luma, cx: &mut Cx<Luma>) -> El {
             .min_w(0.0)
             .h_full()
             .child(stage);
+        let room =
+            panes::page_width(width) - panes::agent_width(s, width).map_or(0., |w| w + SEAM_WIDTH);
+        let trim = || el().w(SEAM_WIDTH).h_full().fill(glass::window_trim());
         if let Some(decks) = pages::deck_panel(s, cx) {
-            let room = match panes::agent_width(s, width) {
-                Some(agent) => panes::page_width(width) - agent - SEAM_WIDTH,
-                None => panes::page_width(width),
-            };
-            let deck_width = panes::deck_width(s, room);
+            let panel = panes::Panel::Deck;
+            let deck_width = panel.resolve(s, room);
             band = band
                 .child(col().key("deck-panel").w(deck_width).h_full().child(decks))
-                .child(el().w(SEAM_WIDTH).h_full().fill(glass::window_trim()))
+                .child(trim())
                 .child(visualizer)
-                .child(panes::deck_grip(deck_width, room));
+                .child(panel.grip(deck_width, room));
         } else {
-            band = band.child(visualizer).children(
-                luma_stage::environment_panel(s, cx).filter(|_| s.workspace.mode() == Mode::Rig),
-            );
+            band = band.child(visualizer);
+            if s.workspace.mode() == Mode::Arrange && panes::effects_fit(room) {
+                if let Some(controls) = luma_arrange::effect_controls(s) {
+                    let panel = panes::Panel::Effects;
+                    let width = panel.resolve(s, room);
+                    band = band
+                        .child(trim())
+                        .child(col().w(width).h_full().child(controls))
+                        .child(panel.grip(width, room));
+                }
+            } else if s.workspace.mode() == Mode::Rig {
+                band = band.children(luma_stage::environment_panel(s, cx));
+            }
         }
         column = column.child(band).child(
             el().key("stage-seam")

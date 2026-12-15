@@ -129,6 +129,7 @@ fn build_scene(editor: &Editor) -> Scene {
         view: editor.view,
         selected: editor.selected.clone(),
         cursor: editor.cursor,
+        audition: editor.audition.clone(),
         loop_region: editor.loop_region,
         menu: editor.menu,
         duration: f64::from(editor.transport.duration),

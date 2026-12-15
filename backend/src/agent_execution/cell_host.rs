@@ -2,7 +2,9 @@
 //! domain is in scope at all. Keeping the split here — rather than letting one
 //! domain handler grow a second domain's methods — is what lets a graph thread
 //! have `venue.render` without also having `track.apply`, and a Perform thread
-//! have `perform.add` without either.
+//! have `perform.add` without either. Every thread with a venue has the
+//! `library` domain, which edits none of them: it is how a request reaches the
+//! thread that does.
 
 use std::future::Future;
 use std::time::Duration;
@@ -10,6 +12,7 @@ use std::time::Duration;
 use serde::Deserialize;
 use serde_json::Value;
 
+use crate::agent_execution::library_host::LibraryHost;
 use crate::agent_execution::perform_host::PerformHost;
 use crate::agent_execution::track_host::TrackHost;
 use crate::agent_execution::venue_host::VenueHost;
@@ -29,6 +32,7 @@ pub struct CellHost {
     track: Option<std::sync::Arc<TrackHost>>,
     venue: Option<VenueHost>,
     perform: Option<PerformHost>,
+    library: Option<LibraryHost>,
     usage: Usage,
 }
 
@@ -40,14 +44,18 @@ impl CellHost {
         track: Option<std::sync::Arc<TrackHost>>,
         venue: Option<VenueHost>,
         perform: Option<PerformHost>,
+        library: Option<LibraryHost>,
         usage: Usage,
     ) -> Option<Self> {
-        (track.is_some() || venue.is_some() || perform.is_some()).then_some(Self {
-            track,
-            venue,
-            perform,
-            usage,
-        })
+        (track.is_some() || venue.is_some() || perform.is_some() || library.is_some()).then_some(
+            Self {
+                track,
+                venue,
+                perform,
+                library,
+                usage,
+            },
+        )
     }
 
     fn route(
@@ -75,7 +83,14 @@ impl CellHost {
                 Some(perform) => perform.handle(method, payload, context),
                 None => Err(HostCallError::new(
                     "forbidden",
-                    "this thread has no Perform set in scope; chat from the Perform tab",
+                    "this thread has no Perform set in scope; luma.open_perform(brief=...) takes the request to the Perform tab's chat",
+                )),
+            },
+            Some("library") => match &self.library {
+                Some(library) => library.handle(method, payload, context),
+                None => Err(HostCallError::new(
+                    "forbidden",
+                    "this thread has no venue in scope, so no songs to open on one",
                 )),
             },
             _ => Err(HostCallError::new(
@@ -125,6 +140,7 @@ fn edit(method: &str, payload: &Value) -> Option<(&'static str, &'static str)> {
             .is_some_and(|fields| fields.values().any(|value| !value.is_null()))
     };
     Some(match method {
+        "library.import" => ("library", "import"),
         "track.score_apply" => ("score", "score_apply"),
         "venue.place" => ("stage", "place"),
         "venue.attach" => ("stage", "attach"),

@@ -168,6 +168,10 @@ fn pause_away(s: &mut Luma, target: &Target) {
     let Some(editor) = crate::editor_mut(s, target) else {
         return;
     };
+    // On return the stage installs the saved score without playback filters.
+    if editor.audition.active() {
+        editor.invalidate_composite();
+    }
     if !editor.transport.playing {
         return;
     }
@@ -206,6 +210,9 @@ pub(crate) fn park(s: &mut Luma, keep: Option<&Target>) {
         let Some(editor) = crate::editor_mut(s, &target) else {
             continue;
         };
+        if editor.audition.active() {
+            editor.invalidate_composite();
+        }
         editor.transport.polling += 1;
         editor.transport.playing = false;
         editor.transport.ready = false;

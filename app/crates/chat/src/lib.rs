@@ -166,6 +166,34 @@ pub(crate) fn ensure_panel(s: &mut Luma, target: &Target, thread: Option<&str>) 
     }
 }
 
+/// Follow a hand-off: show the place a chat sent a request to, and give that
+/// place's chat the request as its next message.
+pub fn hand_over(s: &mut Luma, handoff: luma_lib::events::Handoff, tx: &mut Tx) {
+    use luma_lib::events::HandoffPlace;
+    let venue = handoff.venue_id;
+    let target = match handoff.place {
+        HandoffPlace::Song { track_id, score_id } => Target::Score {
+            venue,
+            track: track_id,
+            score: score_id,
+        },
+        HandoffPlace::Perform => Target::Perform { venue },
+    };
+    s.emit(
+        Event::Open {
+            target: target.clone(),
+            thread: None,
+        },
+        tx,
+    );
+    let Some(brief) = handoff.brief else {
+        return;
+    };
+    s.shell.agent_hidden = false;
+    ensure_panel(s, &target, None);
+    panel::hand_over(s, &PanelKey::Body(target), brief, tx);
+}
+
 pub(crate) fn open_reader(s: &mut Luma, thread: &str) {
     let (service, runtime) = s.library.agent_service();
     let agent = Agent::new(service, runtime);

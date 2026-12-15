@@ -235,6 +235,20 @@ after it. A new migration adds its line here.
 - `20261215051000_graph_write_format.sql` — deploy before publishing the
   format 7 reader. Applies the active reader minimum to incoming clip,
   Perform and draft graphs. Server only. No row changes or format bump.
+- `20261215062500_effect_controls.sql` — activate format 7 only after both
+  stable and nightly publish format 7 readers. Deploy before shipping the
+  Effect Controls editor. Server only. No row changes.
+
+- `20261215120000_score_venue_check.sql` — any time after
+  `20261112140000_scores_are_their_authors.sql`; no client depends on it and
+  the sync rules do not change. Until it runs, an account can insert or move
+  a score of its own into a venue it cannot open, and that venue's members
+  receive it. After it, someone removed from a venue still reads and deletes
+  the scores they left there; an edit to one that was still queued on their
+  device is refused and listed as not saved. It also drops the sixteen
+  `backup.*` snapshots older migrations took, which nothing reads; its
+  contract marker names 0.10.0, long published, so the first release after
+  the merge runs the drops. Server only; there is no local migration
 
 `row_model.sql` drops the old sync schema first and builds the row model, so
 the folder starts there and runs on a project that has been reset. On an
