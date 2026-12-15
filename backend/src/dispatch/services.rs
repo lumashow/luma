@@ -103,6 +103,11 @@ impl AppServices {
             perform: Arc::clone(&self.perform),
             inputs: Arc::clone(&self.inputs),
             controls: Arc::clone(&self.controls),
+            import: crate::agent_execution::library_host::ImportHandles {
+                workers: self.workers.clone(),
+                events: self.events.clone(),
+                tasks: self.analysis_tasks.clone(),
+            },
         }
     }
 

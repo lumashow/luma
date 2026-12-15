@@ -26,6 +26,12 @@ impl Library {
         (service, self.runtime().handle().clone())
     }
 
+    /// Each request a chat hands to another place's chat: the window shows
+    /// the place and that chat takes the request.
+    pub fn agent_handoffs(&self) -> tokio::sync::broadcast::Receiver<luma_lib::events::Handoff> {
+        self.handoffs.subscribe()
+    }
+
     /// The agent CLIs: version, account, plan usage. Reading one starts its
     /// CLI, which reads someone's account over the network, so with the cloud
     /// off nothing is read and the answer is `None`.

@@ -656,7 +656,7 @@ class LumaRecord:
 class LumaNamespace(LumaRecord):
     """The root `luma` object installed into the user namespace before each cell."""
 
-    __slots__ = ("manifest", "store")
+    __slots__ = ("manifest", "store", "library")
 
     #: The one exception a `luma.venue` verb raises. A class attribute rather
     #: than a binding, so it is reachable on an empty namespace and does not
@@ -670,10 +670,69 @@ class LumaNamespace(LumaRecord):
         items: Mapping[str, Any],
         manifest: Mapping[str, Any],
         store: ArtifactStore,
+        library: Any = None,
     ) -> None:
         super().__init__(items, "luma")
         object.__setattr__(self, "manifest", dict(manifest))
         object.__setattr__(self, "store", store)
+        object.__setattr__(self, "library", library)
+
+    # -- the song library, and the way to another chat ---------------------
+
+    def _library(self) -> Any:
+        library = object.__getattribute__(self, "library")
+        if library is None:
+            raise LumaUnavailableError(
+                "no venue is open in this chat, so there are no songs to open on one"
+            )
+        return library
+
+    def songs(self, text: str | None = None) -> Any:
+        """The song library, newest first, each with its score on this venue.
+
+        `text` is words that must each appear in the title or artist. Each
+        song prints its length, tempo, whether this venue has a score for it
+        and whether it is analysed. Pass one to `open_song`.
+        """
+        return self._library().songs(text)
+
+    def import_song(self, path: str) -> Any:
+        """Add an audio file to the library from a path on this computer.
+
+        Returns the song once it is in the library; its analysis runs on
+        behind it, and `open_song` waits for that. A path that is not there,
+        is not audio or is longer than ten minutes raises `LumaHostCallError`
+        with the reason; tell the user that reason.
+        """
+        return self._library().import_song(path)
+
+    def open_song(self, song: Any, brief: str | None = None, *, wait: float = 60) -> bool:
+        """Open a song's score on this venue and hand its chat a request.
+
+        `song` is one from `songs()` or `import_song()`, or a title. The
+        score is made if this venue has none for the song. The user is taken
+        to its timeline, and `brief` becomes the next message in that song's
+        chat, which does the work: write it as the request the user made, in
+        their words, with anything they said that the show depends on. With
+        no brief the timeline opens and nothing is asked.
+
+        A song still being analysed is waited for, up to `wait` seconds.
+        Returns False, having opened nothing, when it is not ready by then:
+        tell the user you are waiting and call it again. `wait=0` hands over
+        without waiting, for a song whose analysis is not coming. Returns
+        True once the song is open. From the song's own chat it is refused:
+        work there.
+        """
+        return self._library().open_song(song, brief, wait=wait)
+
+    def open_perform(self, brief: str | None = None) -> bool:
+        """Open this venue's Perform tab and hand its chat a request.
+
+        For what plays with no song: looks to store, pads, a busk page, a
+        color to hold. `brief` becomes the next message in the Perform tab's
+        chat; write it as `open_song`'s. From that chat it is refused.
+        """
+        return self._library().open_perform(brief)
 
     @property
     def revision(self) -> str:
@@ -746,6 +805,8 @@ class LumaNamespace(LumaRecord):
         if scope.get("venue_id") and selected in ("luma", "luma.venue"):
             out.append("Venue: describe()/nodes()/extent() measure live geometry; groups() lists exact selections; render() shows it.")
             out.append("Build: place(), cursor.add(), distribute(); catalog() lists pieces; fixture_library(query) finds lights.")
+        if scope.get("venue_id") and selected == "luma":
+            out.append('Songs: luma.songs() lists the library; luma.import_song(path) adds a file; luma.open_song(song, brief="...") opens its score on this venue and hands that song\'s chat the request; luma.open_perform(brief="...") does so for the Perform tab.')
         return "\n".join(out)
 
     def __repr__(self) -> str:
@@ -997,7 +1058,12 @@ def build_namespace(
     elif "window" not in items:
         items["window"] = Unavailable("no analysis window in scope", "luma.window")
 
-    return LumaNamespace(items, manifest, store)
+    library = None
+    if host_call is not None and scope.get("venue_id"):
+        from .library import Library
+
+        library = Library(host_call)
+    return LumaNamespace(items, manifest, store, library)
 
 
 def reconcile_facades(namespace, previous):
@@ -1077,7 +1143,10 @@ def reconcile_facades(namespace, previous):
 
     # Cache entries keep their original document/revision/records. Reinstalling
     # an earlier manifest after undo refreshes from it, never from a live alias.
-    return LumaNamespace(items, namespace.manifest, namespace.store)
+    return LumaNamespace(
+        items, namespace.manifest, namespace.store,
+        object.__getattribute__(namespace, "library"),
+    )
 
 
 def load_manifest(

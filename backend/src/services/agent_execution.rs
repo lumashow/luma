@@ -15,6 +15,7 @@ use sqlx::SqlitePool;
 use crate::agent::transcript::Role;
 use crate::agent_execution::artifacts::{ArtifactEncoding, ArtifactKind};
 use crate::agent_execution::bindings::providers::{assemble_bindings, BindingScope};
+use crate::agent_execution::library_host::{Here, ImportHandles, LibraryHost};
 use crate::agent_execution::perform_host::PerformHost;
 use crate::agent_execution::track_host::TrackHost;
 use crate::agent_execution::track_host::{TrackEditScope, TrackScope};
@@ -67,6 +68,7 @@ pub struct LiveHandles {
     pub(crate) perform: Arc<crate::perform::PerformSession>,
     pub(crate) inputs: Arc<crate::inputs::InputHub>,
     pub(crate) controls: Arc<crate::controls::ControlBanks>,
+    pub(crate) import: ImportHandles,
 }
 
 pub fn cancel_python_cell_inner(service: &PythonWorkspaceService, thread_id: &str) -> bool {
@@ -379,6 +381,18 @@ pub async fn run_python_cell_inner(
             track.clone(),
         )
     });
+    let library = Here::of(&thread)?.map(|(venue_id, here)| {
+        LibraryHost::new(
+            tokio::runtime::Handle::current(),
+            pool.clone(),
+            storage.clone(),
+            live.import.clone(),
+            current_user_id.to_owned(),
+            venue_id,
+            here,
+            attribution.clone(),
+        )
+    });
     let perform = resolved.perform.map(|venue_id| {
         PerformHost::new(
             tokio::runtime::Handle::current(),
@@ -390,7 +404,7 @@ pub async fn run_python_cell_inner(
             Arc::clone(&live.inputs),
         )
     });
-    let host = CellHost::new(track, venue, perform);
+    let host = CellHost::new(track, venue, perform, library);
     let executed = tokio::task::spawn_blocking(move || {
         // Once blocking execution begins, the task itself owns admission. If
         // the async command future is dropped, deletion still cannot overtake

@@ -76,6 +76,15 @@ pub fn start(s: &mut Luma) {
     s.watch(replica, |s, tables, tx| {
         s.emit(Event::ReplicaChanged(tables), tx)
     });
+    let handoffs = s.library.agent_handoffs();
+    s.watch(handoffs, |s, handoff, tx| {
+        // A chat of a venue the window has since left moves nobody.
+        if s.venues.current() != Some(handoff.venue_id.as_str()) {
+            return;
+        }
+        s.shell.settings_open = false;
+        luma_chat::hand_over(s, handoff, tx);
+    });
 }
 
 /// False when nothing of the shell's is up, so the areas after the shell, and

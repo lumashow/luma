@@ -10,7 +10,7 @@ use crate::agent_execution::spoken_groups::SpokenGroups;
 use crate::database::local::venue_access::{Read, VenueAccess, VenueResource};
 use crate::services::perform_set;
 
-const NOT_PERFORM: &str = "the Perform set is in scope only in the Perform tab's chats";
+const NOT_PERFORM: &str = "the Perform set is in scope only in the Perform tab's chats: luma.open_perform(brief=...) takes a request there";
 
 pub async fn provide(b: &mut BindingBuilder, ctx: &ProviderCtx<'_>) -> Result<(), String> {
     let venue_id = match (ctx.scope.agent_kind()?, ctx.scope.venue_id.as_deref()) {
