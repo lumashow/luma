@@ -686,12 +686,16 @@ async fn run_one(
 /// Under an import each track reports its stages as it runs; the terminal
 /// event is the caller's, because the DAG is not the only branch an import
 /// waits on — see [`ImportEventContext::complete`].
+///
+/// `batch` holds `track_ids`. The caller registers it, so one that answers
+/// before this runs can say the tracks are queued from that moment on.
 pub async fn run_for_tracks(
     pool: SqlitePool,
     storage: StorageRoot,
     workers: WorkerEnvironment,
     events: Events,
     track_ids: Vec<String>,
+    batch: Batch,
     analysis: AnalysisGuard,
     import: Option<ImportEventContext>,
 ) -> AnalysisSummary {
@@ -700,7 +704,7 @@ pub async fn run_for_tracks(
         import.as_ref().map_or(0, |import| import.done),
     ));
     let errors = Arc::new(Mutex::new(Vec::new()));
-    let batch = Arc::new(analysis.activity().batch(&track_ids));
+    let batch = Arc::new(batch);
     let breaker = Breaker::for_batch(batch.clone());
 
     run_bounded_track_jobs(&track_ids, &analysis, max_parallel, |track_id| {
@@ -790,7 +794,11 @@ pub async fn reconcile_on_startup(
         "[preprocessing] {} tracks need preprocessing, queueing...",
         queued.len()
     );
-    run_for_tracks(pool, storage, workers, events, queued, analysis, None).await;
+    let batch = analysis.activity().batch(&queued);
+    run_for_tracks(
+        pool, storage, workers, events, queued, batch, analysis, None,
+    )
+    .await;
     Ok(())
 }
 

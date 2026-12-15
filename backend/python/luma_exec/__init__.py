@@ -9,6 +9,7 @@ Modules:
     clip      Clip graph builders (bare names in every cell) and the shipped presets.
     score     Staged, host-checked editing of the track's score of clips.
     perform   A venue's Perform set: patterns, pages of cells, bindings, what plays.
+    library   The song library, and handing a request to another chat.
     track     Errors, snapshots and window output shared by `score`.
 
 The worker and binding data plane remain domain-neutral. `score` is a small
@@ -16,4 +17,4 @@ Python domain facade over plain binding values and an injected host capability;
 it knows nothing about SQLite or process transport.
 """
 
-__all__ = ["bindings", "clip", "display", "figures", "music", "perform", "score", "track", "worker"]
+__all__ = ["bindings", "clip", "display", "figures", "library", "music", "perform", "score", "track", "worker"]

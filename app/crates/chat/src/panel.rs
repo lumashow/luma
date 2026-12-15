@@ -70,6 +70,9 @@ pub struct Panel {
     /// A send pressed while the conversation was still opening, made once it
     /// can take a prompt.
     send_waiting: bool,
+    /// A request another chat handed to this one, sent as its next message
+    /// once the conversation can take one.
+    handed: Option<String>,
     pub(crate) usage_open: bool,
     /// Not durable and not derived from the transcript:
     /// [`luma_lib::agent::apply`] drops the event that carries it.
@@ -126,6 +129,7 @@ impl Panel {
             selection_saving: false,
             queued_selection: None,
             send_waiting: false,
+            handed: None,
             usage_open: false,
             subagents: Vec::new(),
             read_only,
@@ -828,12 +832,41 @@ pub(crate) fn send(s: &mut Luma, key: &PanelKey, tx: &mut Tx) {
 }
 
 fn send_if_waiting(s: &mut Luma, key: &PanelKey, tx: &mut Tx) {
+    send_handed(s, key, tx);
     let Some(p) = panel_mut(s, key) else {
         return;
     };
     if p.send_waiting && !p.selection_saving {
         p.send_waiting = false;
         send(s, key, tx);
+    }
+}
+
+pub(crate) fn hand_over(s: &mut Luma, key: &PanelKey, brief: String, tx: &mut Tx) {
+    if let Some(p) = panel_mut(s, key) {
+        p.handed = Some(brief);
+    }
+    send_handed(s, key, tx);
+}
+
+/// Nobody typed a handed request here, so it is not lost when it cannot be
+/// sent: it waits in the composer for the reader to send.
+fn send_handed(s: &mut Luma, key: &PanelKey, tx: &mut Tx) {
+    let Some(p) = panel_mut(s, key) else {
+        return;
+    };
+    if !matches!(p.conversation, Conversation::Open(_)) || p.selection_saving {
+        return;
+    }
+    let Some(brief) = p.handed.take() else {
+        return;
+    };
+    let prompt = UserPrompt {
+        text: brief.clone(),
+        context: Some(crate::turn_context(s, key)),
+    };
+    if !submit(s, key, prompt, tx) {
+        suggest(s, key, &brief, tx);
     }
 }
 

@@ -17,6 +17,7 @@ pub mod activity;
 pub mod artifact;
 pub mod concurrency;
 pub mod failures;
+pub mod listening;
 pub mod preprocessor;
 pub mod registry;
 pub mod scheduler;
