@@ -1,17 +1,10 @@
 name: Promote nightly to stable
 
-# Run on main to publish its tested nightly in one operation. A stable draft
+# Run on main to publish the latest tested nightly in one operation. A stable draft
 # published by hand still comes through the release event. GitHub's workflow
 # token does not trigger that event, so both paths share the last job.
 on:
   workflow_dispatch:
-    inputs:
-      bump:
-        description: Stable version increment
-        type: choice
-        options: [patch, minor, major]
-        default: patch
-        required: true
   release:
     types: [published]
 
@@ -22,57 +15,67 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  check:
-    if: github.event_name == 'workflow_dispatch'
+  promote:
+    if: >-
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
+      (github.event_name == 'release' && !github.event.release.prerelease)
     permissions:
       actions: read
-    runs-on: ubuntu-latest
-    steps:
-      - name: Verify CI passed for this main commit
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          [[ "$GITHUB_REF" == refs/heads/main ]] || { echo "::error::Select main."; exit 1; }
-          gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?event=push&branch=main&head_sha=$GITHUB_SHA&per_page=1" \
-            | jq -e --arg sha "$GITHUB_SHA" '.workflow_runs[0] | .head_sha == $sha and .conclusion == "success"'
-
-  build:
-    needs: check
-    permissions:
-      contents: write
-      actions: write
-    uses: ./.github/workflows/release.yml
-    with:
-      bump: ${{ inputs.bump }}
-    secrets: inherit
-
-  promote:
-    needs: build
-    if: >-
-      !cancelled() && (needs.build.result == 'success' ||
-      (github.event_name == 'release' && !github.event.release.prerelease))
-    permissions:
       contents: write
     runs-on: ubuntu-latest
-    env:
-      TAG: ${{ github.event.release.tag_name || needs.build.outputs.tag }}
-      R2_ENDPOINT: https://fdcb9cfa645f67879b0ba616e3130e66.r2.cloudflarestorage.com
-      AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
-      AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
-      AWS_DEFAULT_REGION: auto
-      AWS_REQUEST_CHECKSUM_CALCULATION: WHEN_REQUIRED
-      AWS_RESPONSE_CHECKSUM_VALIDATION: WHEN_REQUIRED
     steps:
+      - uses: actions/checkout@v4
+        if: github.event_name == 'workflow_dispatch'
+        with:
+          fetch-depth: 0
+          persist-credentials: false
       - name: Verify the staged release and publish stable
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name }}
+          R2_ENDPOINT: https://fdcb9cfa645f67879b0ba616e3130e66.r2.cloudflarestorage.com
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
+          AWS_REQUEST_CHECKSUM_CALCULATION: WHEN_REQUIRED
+          AWS_RESPONSE_CHECKSUM_VALIDATION: WHEN_REQUIRED
         run: |
           set -euo pipefail
-          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
           s3() { aws s3 --endpoint-url "$R2_ENDPOINT" --no-progress "$@"; }
           bucket=s3://luma-releases
-          s3 cp "$bucket/stable/$TAG/latest.json" candidate.json
           s3 cp "$bucket/stable/latest.json" stable.json
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            s3 cp "$bucket/nightly/latest.json" nightly.json
+            sha=$(jq -er '.commit' nightly.json)
+            version=$(jq -er 'select(.shared == true) | .version' nightly.json)
+            [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+-nightly\.[0-9]{8}\+[a-f0-9]{7}$ ]]
+            [[ "$sha" =~ ^[a-f0-9]{40}$ ]]
+            git rev-list --first-parent HEAD | grep -Fx "$sha"
+            jq -e --argjson build "$(git rev-list --first-parent --count "$sha")" '.build_number == $build' nightly.json
+            gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?event=push&branch=main&head_sha=$sha&per_page=1" \
+              | jq -e --arg sha "$sha" '.workflow_runs[0] | .head_sha == $sha and .conclusion == "success"'
+
+            mkdir -p dist
+            mapfile -t files < <(python3 scripts/release/promotion.py files)
+            for file in "${files[@]}"; do
+              s3 cp "$bucket/nightly/${version//+/-}/$file" "dist/$file"
+            done
+            TAG=$(python3 scripts/release/promotion.py promote)
+            if git show-ref --verify --quiet "refs/tags/$TAG"; then
+              echo "::error::$TAG already exists."
+              exit 1
+            fi
+            s3 cp "$bucket/nightly/latest.json" current.json
+            cmp nightly.json current.json
+            files+=(latest.json)
+            gh release create "$TAG" --draft --target "$sha" --generate-notes \
+              --title "Luma ${TAG#v}" --notes-file dist/changelog.md "${files[@]/#/dist/}"
+            for file in "${files[@]}"; do
+              s3 cp "dist/$file" "$bucket/stable/$TAG/$file" --cache-control "public, max-age=31536000, immutable"
+            done
+          fi
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          s3 cp "$bucket/stable/$TAG/latest.json" candidate.json
           jq -e --arg tag "$TAG" --slurpfile current stable.json '
             ("v" + .version) == $tag and
             (.build_number > $current[0].build_number or
@@ -80,14 +83,7 @@ jobs:
             ((.sync_format // 0) >= ($current[0].sync_format // 0))
           ' candidate.json
           if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
-            s3 cp "$bucket/nightly/latest.json" nightly.json
-            jq -e --arg sha "$GITHUB_SHA" --slurpfile nightly nightly.json '
-              .commit == $sha and .commit == $nightly[0].commit and
-              .build_number == $nightly[0].build_number and
-              .sync_format == $nightly[0].sync_format
-            ' candidate.json
-            gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json targetCommitish \
-              | jq -e --arg sha "$GITHUB_SHA" '.targetCommitish == $sha'
+            cmp dist/latest.json candidate.json
             gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false --latest
           fi
           # Move the manifest last, after the installer and all downloads.
