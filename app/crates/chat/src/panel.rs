@@ -16,6 +16,7 @@ use rune::{Cursor, Cx, El, GrowthSpec, ScrollSpec, Tx, col, el, memo, row, text}
 
 use crate::comments::Waiting;
 use crate::composer::Composer;
+use crate::outbox::{Message, Outbox, Wait};
 use crate::send_motion::SendMotion;
 use crate::theme::{self, Theme};
 use crate::transcript::{self, Entry, RowKey, RowKind};
@@ -67,12 +68,7 @@ pub struct Panel {
     pub(crate) model_picker: model_picker::ModelPicker,
     pub(crate) selection_saving: bool,
     queued_selection: Option<Selection>,
-    /// A send pressed while the conversation was still opening, made once it
-    /// can take a prompt.
-    send_waiting: bool,
-    /// A request another chat handed to this one, sent as its next message
-    /// once the conversation can take one.
-    handed: Option<String>,
+    outbox: Outbox,
     pub(crate) usage_open: bool,
     /// Not durable and not derived from the transcript:
     /// [`luma_lib::agent::apply`] drops the event that carries it.
@@ -128,8 +124,7 @@ impl Panel {
             selection: None,
             selection_saving: false,
             queued_selection: None,
-            send_waiting: false,
-            handed: None,
+            outbox: Outbox::default(),
             usage_open: false,
             subagents: Vec::new(),
             read_only,
@@ -159,6 +154,25 @@ impl Panel {
                     .is_none_or(|selection| self.model_picker.label_settled(selection)))
     }
 
+    fn opening(&self) -> bool {
+        !self.is_open() || self.selection_saving
+    }
+
+    /// A held message was written for this conversation and no other.
+    fn unsend(&mut self) {
+        if let Some(message) = self.outbox.take() {
+            self.give_back(message);
+        }
+    }
+
+    /// Back where it was written, ahead of anything written since.
+    fn give_back(&mut self, message: Message) {
+        if !message.text.is_empty() {
+            self.composer.restore(&message.text);
+        }
+        self.comments.give_back(message.comments);
+    }
+
     pub fn thread_id(&self) -> Option<&str> {
         match &self.conversation {
             Conversation::Open(id) => Some(id.as_str()),
@@ -179,12 +193,13 @@ impl Panel {
     }
 
     fn begin_read(&mut self) -> u64 {
-        if let Conversation::Open(thread) = &self.conversation {
+        self.unsend();
+        if let Some(thread) = self.thread_id().map(str::to_owned) {
             let draft = self.composer.draft().to_string();
             if draft.is_empty() {
-                self.drafts.remove(thread);
+                self.drafts.remove(&thread);
             } else {
-                self.drafts.insert(thread.clone(), draft);
+                self.drafts.insert(thread, draft);
             }
             self.composer.clear();
         }
@@ -194,7 +209,6 @@ impl Panel {
         self.model_picker.close();
         self.selection_saving = false;
         self.queued_selection = None;
-        self.send_waiting = false;
         self.error = None;
         self.fixing = false;
         self.verdicts.clear();
@@ -519,6 +533,7 @@ fn receive(
         Ok(detail) => detail,
         Err(error) => {
             if let Some(p) = panel_mut(s, key) {
+                p.unsend();
                 p.error = Some(error);
             }
             return;
@@ -531,6 +546,7 @@ fn receive(
         Ok(transcript) => transcript,
         Err(error) => {
             if let Some(p) = panel_mut(s, key) {
+                p.unsend();
                 p.error = Some(error);
             }
             return;
@@ -588,7 +604,7 @@ fn receive(
                 Err(error) => p.error = Some(error),
                 _ => {}
             }
-            send_if_waiting(s, &key, tx);
+            flush(s, &key, tx);
         });
         read_feedback(s, key, thread);
     }
@@ -693,7 +709,7 @@ pub(crate) fn select_model(s: &mut Luma, key: &PanelKey, selection: Selection, _
         if let Some(selection) = queued {
             select_model(s, &key, selection, tx);
         }
-        send_if_waiting(s, &key, tx);
+        flush(s, &key, tx);
     });
 }
 
@@ -802,86 +818,82 @@ fn resume(s: &mut Luma, key: &PanelKey) {
 }
 
 pub(crate) fn send(s: &mut Luma, key: &PanelKey, tx: &mut Tx) {
-    let context = crate::turn_context(s, key);
     let Some(p) = panel_mut(s, key) else {
         return;
     };
-    let text = p.composer.prompt();
-    if text.is_empty() && p.comments.is_empty() {
-        return;
-    }
-    // A send made in the moments a conversation opens waits: it goes once
-    // the thread and its model land.
-    if matches!(p.conversation, Conversation::Loading(_)) || p.selection_saving {
-        p.send_waiting = true;
-        return;
-    }
-    let prompt = UserPrompt {
-        text,
-        context: Some(TurnContext {
-            comments: p.comments.all(),
-            ..context
-        }),
+    let message = Message {
+        text: p.composer.prompt(),
+        comments: p.comments.all(),
     };
-    if submit(s, key, prompt, tx) {
-        if let Some(p) = panel_mut(s, key) {
-            p.composer.clear();
-            p.comments.clear();
-        }
+    if message.text.is_empty() && message.comments.is_empty() {
+        return;
     }
+    p.composer.clear();
+    p.comments.clear();
+    post(s, key, message, tx);
 }
 
-fn send_if_waiting(s: &mut Luma, key: &PanelKey, tx: &mut Tx) {
-    send_handed(s, key, tx);
-    let Some(p) = panel_mut(s, key) else {
-        return;
-    };
-    if p.send_waiting && !p.selection_saving {
-        p.send_waiting = false;
-        send(s, key, tx);
-    }
-}
-
+/// A request another chat handed to this one.
 pub(crate) fn hand_over(s: &mut Luma, key: &PanelKey, brief: String, tx: &mut Tx) {
-    if let Some(p) = panel_mut(s, key) {
-        p.handed = Some(brief);
-    }
-    send_handed(s, key, tx);
-}
-
-/// Nobody typed a handed request here, so it is not lost when it cannot be
-/// sent: it waits in the composer for the reader to send.
-fn send_handed(s: &mut Luma, key: &PanelKey, tx: &mut Tx) {
-    let Some(p) = panel_mut(s, key) else {
-        return;
+    let message = Message {
+        text: brief,
+        comments: Vec::new(),
     };
-    if !matches!(p.conversation, Conversation::Open(_)) || p.selection_saving {
-        return;
-    }
-    let Some(brief) = p.handed.take() else {
-        return;
-    };
-    let prompt = UserPrompt {
-        text: brief.clone(),
-        context: Some(crate::turn_context(s, key)),
-    };
-    if !submit(s, key, prompt, tx) {
-        suggest(s, key, &brief, tx);
-    }
+    post(s, key, message, tx);
 }
 
 pub(crate) fn send_comment(s: &mut Luma, key: &PanelKey, comment: Comment, tx: &mut Tx) {
-    let prompt = UserPrompt {
+    let message = Message {
         text: String::new(),
+        comments: vec![comment],
+    };
+    post(s, key, message, tx);
+}
+
+fn post(s: &mut Luma, key: &PanelKey, message: Message, tx: &mut Tx) {
+    if let Some(p) = panel_mut(s, key) {
+        p.outbox.hold(message);
+        flush(s, key, tx);
+    }
+}
+
+/// Send what is held if nothing is left to wait for.
+pub(crate) fn flush(s: &mut Luma, key: &PanelKey, tx: &mut Tx) {
+    let unheard = crate::outbox::unheard(s, key);
+    if panel(s, key).is_some_and(|p| Wait::of(p.opening(), unheard, p.is_streaming()).is_none()) {
+        deliver(s, key, tx);
+    }
+}
+
+/// The reader would rather not wait for the analysis.
+pub(crate) fn send_now(s: &mut Luma, key: &PanelKey, tx: &mut Tx) {
+    if panel(s, key).is_some_and(|p| !p.opening()) {
+        deliver(s, key, tx);
+    }
+}
+
+fn deliver(s: &mut Luma, key: &PanelKey, tx: &mut Tx) {
+    let context = crate::turn_context(s, key);
+    let Some(message) = panel_mut(s, key).and_then(|p| p.outbox.take()) else {
+        return;
+    };
+    let prompt = UserPrompt {
+        text: message.text.clone(),
         context: Some(TurnContext {
-            comments: vec![comment.clone()],
-            ..crate::turn_context(s, key)
+            comments: message.comments.clone(),
+            ..context
         }),
     };
-    if !submit(s, key, prompt, tx) {
-        if let Some(p) = panel_mut(s, key) {
-            p.comments.add(comment);
-        }
+    if !submit(s, key, prompt, tx)
+        && let Some(p) = panel_mut(s, key)
+    {
+        p.give_back(message);
+    }
+}
+
+pub(crate) fn take_back(s: &mut Luma, key: &PanelKey) {
+    if let Some(p) = panel_mut(s, key) {
+        p.unsend();
     }
 }
 
@@ -1516,6 +1528,10 @@ fn footer_view(s: &Luma, p: &Panel, centered: bool, cx: &mut Cx<Luma>) -> El {
         .max_w(theme::MAX_CONTENT_WIDTH);
     if let Some(list) = crate::comments::list(&p.comments, key, theme) {
         column = column.child(list);
+    }
+    let wait = Wait::of(p.opening(), crate::outbox::unheard(s, key), false);
+    if let Some(held) = crate::outbox::card(&p.outbox, wait, key, theme) {
+        column = column.child(held);
     }
     column = column.child(crate::composer::view(p, streaming, picker, gauge, theme));
     if p.resumable() {
