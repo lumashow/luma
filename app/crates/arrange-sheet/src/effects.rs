@@ -35,12 +35,17 @@ pub fn inspector(
     let count = host.count(s);
     let subject = host.subject(s).filter(|_| count == 1);
     let title = subject.as_ref().map_or("Inspector", |v| v.name);
-    let mut header = row().w_full().items_center().gap(6.).child(
-        view::words(title, 14., fonts::MEDIUM, ladder::foreground())
-            .grow(1.)
-            .min_w(0.)
-            .truncate(),
-    );
+    let mut header = row()
+        .key("inspector/header")
+        .w_full()
+        .items_center()
+        .gap(6.)
+        .child(
+            view::words(title, 14., fonts::MEDIUM, ladder::foreground())
+                .grow(1.)
+                .min_w(0.)
+                .truncate(),
+        );
     if let Some(subject) = &subject {
         let toggle = host.clone();
         header = header.child(
@@ -117,11 +122,17 @@ pub fn inspector(
     let Some(fields) = built.controls.as_ref() else {
         return panel;
     };
-    let mut list = col()
+    let viewport = col()
         .key(format!("effects/{}", subject.id))
         .w_full()
         .grow(1.)
         .min_h(0.)
+        .scroll(Default::default())
+        .scroll_edge_fade(20.);
+    let mut list = col()
+        .w_full()
+        .animated_changes()
+        .growth(rune::GrowthSpec::default())
         .gap(8.)
         .pb(12.);
     let mut effect = col().w_full().gap(8.);
@@ -279,7 +290,7 @@ pub fn inspector(
         panel = panel.child(luma_ui::caption(err.clone()))
     }
     panel
-        .child(list.scroll(Default::default()).scroll_edge_fade(20.))
+        .child(viewport.child(list))
         .child(footer)
         .agent_node(Role::Card, "Inspector")
 }
@@ -316,6 +327,8 @@ fn property_row(label: &str, value: El) -> El {
 
 fn section(list: El, host: &HostRef, sheet: &State, name: &str, body: El) -> El {
     let card = col()
+        .key(format!("inspector/card/{name}"))
+        .fold_glide(luma_ui::motion::COLLAPSE)
         .w_full()
         .fill(ladder::stripe())
         .radius(10.)
@@ -330,11 +343,7 @@ fn section_header(list: El, host: &HostRef, sheet: &State, name: &str, key: Stri
     let folded = sheet.folded.contains(&key);
     let nested = key.starts_with("effect/");
     let (h, n) = (host.clone(), key.clone());
-    let icon = if folded {
-        IconName::ChevronRight
-    } else {
-        IconName::ChevronDown
-    };
+    let trigger = format!("effects/section/{key}");
     let label = view::words(
         name,
         12.,
@@ -346,7 +355,15 @@ fn section_header(list: El, host: &HostRef, sheet: &State, name: &str, key: Stri
         },
     )
     .truncate();
-    let arrow = icon.el(CHEVRON).color(ladder::muted_foreground());
+    let arrow = IconName::ChevronRight
+        .el(CHEVRON)
+        .color(ladder::muted_foreground())
+        .rotate(if folded {
+            0.
+        } else {
+            std::f32::consts::FRAC_PI_2
+        })
+        .rotate_motion(luma_ui::motion::COLLAPSE);
     let head = row()
         .w_full()
         .items_center()
@@ -356,8 +373,10 @@ fn section_header(list: El, host: &HostRef, sheet: &State, name: &str, key: Stri
         .child(label.grow(1.))
         .child(arrow);
     let list = list.child(
-        head.key(format!("effects/section/{key}"))
-            .on_press_tx(move |s: &mut Luma, _| {
+        head.key(trigger.clone())
+            .expanded(!folded)
+            .on_press_tx(move |s: &mut Luma, tx| {
+                tx.keep_on_screen(trigger.clone());
                 with_sheet(&h, s, |sheet| {
                     if !sheet.folded.remove(&n) {
                         sheet.folded.insert(n.clone());
