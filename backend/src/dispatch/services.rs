@@ -78,6 +78,10 @@ pub struct AppServices {
     /// Media transfer, when this host runs it: only its progress is read here,
     /// for the status bar's sync item.
     pub(crate) media: Option<crate::sync::media::Media>,
+    /// Anonymous usage data. Records nothing unless this host armed it.
+    pub(crate) usage: crate::usage::Usage,
+    /// What sends it, until the host starts it after its first frame.
+    usage_pump: std::sync::Mutex<Option<crate::usage::Pump>>,
 }
 
 /// An owning, cloneable handle to services, for work that outlives the
@@ -176,6 +180,8 @@ impl AppServices {
             fixture_principal: None,
             sync: None,
             media: None,
+            usage: crate::usage::Usage::off(),
+            usage_pump: std::sync::Mutex::new(None),
         }
     }
 
@@ -193,6 +199,36 @@ impl AppServices {
     pub fn with_media(mut self, media: crate::sync::media::Media) -> Self {
         self.media = Some(media);
         self
+    }
+
+    /// Arm anonymous usage data, where the build carries a project to send it
+    /// to. Nothing leaves before [`Self::start_usage`], and nothing at all
+    /// until the person has answered the notice.
+    #[must_use]
+    pub(crate) fn with_usage(mut self) -> Self {
+        if let Some(sink) = crate::usage::PostHog::configured() {
+            let (usage, pump) = crate::usage::Usage::armed(
+                self.db.0.clone(),
+                self.storage.path().to_path_buf(),
+                Arc::new(sink),
+            );
+            self.usage = usage;
+            self.usage_pump = std::sync::Mutex::new(Some(pump));
+        }
+        self
+    }
+
+    /// Start sending what [`Self::usage`] records. Call it from a Tokio
+    /// runtime, once, after the first frame; before it, events wait.
+    pub fn start_usage(&self) {
+        let pump = self.usage_pump.lock().ok().and_then(|mut pump| pump.take());
+        if let Some(pump) = pump {
+            tokio::spawn(pump.run());
+        }
+    }
+
+    pub fn usage(&self) -> &crate::usage::Usage {
+        &self.usage
     }
 
     /// Set this host's Python environment up in the background, and make

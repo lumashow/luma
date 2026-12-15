@@ -128,6 +128,7 @@ pub async fn boot(config: &HostConfig) -> Result<AppServices, String> {
         sync: false,
         output: false,
         audio: false,
+        usage: false,
     })
     .await?;
     Ok(booted.services)

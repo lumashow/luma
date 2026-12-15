@@ -31,6 +31,7 @@ async fn open(directory: &Path, resources_root: PathBuf) -> AppServices {
         sync: false,
         output: false,
         audio: false,
+        usage: false,
     })
     .await
     .unwrap()

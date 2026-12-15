@@ -277,8 +277,34 @@ impl Turn {
         applied
     }
 
-    /// `None` resumes the thread's unfinished turn instead of asking anew.
+    /// [`Self::take_turn`], counted for [`crate::usage`]: that a message was
+    /// sent, and on which engine and in what broad way a turn failed. Never
+    /// what was asked or answered.
     async fn drive(&mut self, prompt: Option<UserPrompt>) -> Result<(), AgentError> {
+        let usage = self.service.services().usage().clone();
+        let engine = self.engine_key().await;
+        if prompt.is_some() {
+            usage.record(crate::usage::Event::agent_message_sent(engine));
+        }
+        let turned = self.take_turn(prompt).await;
+        if let Err(error) = &turned {
+            usage.record(crate::usage::Event::agent_turn_failed(engine, error.kind()));
+        }
+        turned
+    }
+
+    /// The engine the thread runs on, by its stored name.
+    async fn engine_key(&self) -> &'static str {
+        let pool = &self.service.services().db().0;
+        db::get_thread(pool, &self.thread_id, &self.principal)
+            .await
+            .ok()
+            .and_then(|detail| Engine::parse(&detail.thread.engine).ok())
+            .map_or("unknown", Engine::key)
+    }
+
+    /// `None` resumes the thread's unfinished turn instead of asking anew.
+    async fn take_turn(&mut self, prompt: Option<UserPrompt>) -> Result<(), AgentError> {
         let pool = self.service.services().db().0.clone();
         let lease = engine::state::RunLease::acquire(
             self.service.services().storage().path(),

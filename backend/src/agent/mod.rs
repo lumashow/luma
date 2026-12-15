@@ -572,6 +572,30 @@ pub enum AgentError {
     HeadMoved,
 }
 
+impl AgentError {
+    /// The failure by a fixed name, for [`crate::usage`]: the kind of thing
+    /// that went wrong, with none of its text.
+    #[must_use]
+    pub fn kind(&self) -> &'static str {
+        match self {
+            AgentError::Invalid(_) => "invalid",
+            AgentError::Storage(_) => "storage",
+            AgentError::HeadMoved => "head_moved",
+            AgentError::Model(ModelError::NotConfigured(..)) => "no_api_key",
+            AgentError::Model(ModelError::Unknown(_)) => "unknown_model",
+            AgentError::Model(ModelError::Unroutable(_)) => "unroutable_model",
+            AgentError::Model(ModelError::Transport(_)) => "transport",
+            AgentError::Model(ModelError::Protocol { .. }) => "malformed_stream",
+            AgentError::Model(ModelError::Status { status, .. }) => match status {
+                401 | 403 => "provider_auth",
+                429 => "provider_rate_limit",
+                400..=499 => "provider_rejected",
+                _ => "provider_error",
+            },
+        }
+    }
+}
+
 impl From<AgentError> for crate::error::CommandError {
     fn from(error: AgentError) -> Self {
         match error {

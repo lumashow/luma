@@ -246,6 +246,9 @@ impl Library {
                 sync: syncing,
                 output: desktop,
                 audio: true,
+                // Never from a build someone is developing, and never on a
+                // library copy: only a released app with the cloud on.
+                usage: desktop && cloud && !cfg!(debug_assertions),
             })
             .await?;
             // `current_account` makes no request — see its handler — which is the property this

@@ -324,9 +324,30 @@ pub struct Importer<'a> {
     pub workers: &'a WorkerEnvironment,
     pub events: &'a Events,
     pub tasks: &'a AnalysisTaskGroup,
+    pub usage: &'a crate::usage::Usage,
 }
 
 impl Importer<'_> {
+    /// [`Self::insert`], counted for [`crate::usage`]: that an import began,
+    /// and whether it brought anything in.
+    pub async fn import(
+        &self,
+        principal: String,
+        source: &'static str,
+        requests: Vec<Result<ImportRequest, TrackImportFailure>>,
+    ) -> Result<TrackImportResult, String> {
+        use crate::usage::Event as Usage;
+        self.usage.record(Usage::import_started(source));
+        let result = self.insert(principal, source, requests).await;
+        let brought = matches!(&result, Ok(result) if !result.tracks.is_empty());
+        self.usage.record(if brought {
+            Usage::import_finished(source)
+        } else {
+            Usage::import_failed(source)
+        });
+        result
+    }
+
     /// Import in two phases: this call owns durable insertion — hash, copy,
     /// metadata, catalog row — and the analysis task group owns analysis after
     /// it returns. An `Err` request is a row its library does not have,
@@ -334,7 +355,7 @@ impl Importer<'_> {
     ///
     /// An identity transition mid-batch rolls back every row this call
     /// inserted.
-    pub async fn import(
+    async fn insert(
         &self,
         principal: String,
         source: &str,
@@ -421,9 +442,16 @@ impl Importer<'_> {
             let workers = self.workers.clone();
             let events = self.events.clone();
             let analysed = new_ids.clone();
+            let usage = self.usage.clone();
             let spawned = self.tasks.spawn(epoch, move |analysis| async move {
-                run_background_analysis(pool, storage, workers, events, analysed, analysis, import)
-                    .await;
+                // Cut short by an identity change, it finished nothing.
+                if run_background_analysis(
+                    pool, storage, workers, events, analysed, analysis, import,
+                )
+                .await
+                {
+                    usage.record(crate::usage::Event::analysis_finished());
+                }
             });
             if let Err(cause) = spawned {
                 return Err(self.rollback(&new_ids, &principal, cause).await);
@@ -557,7 +585,8 @@ fn analysis_stages() -> Vec<String> {
 /// Run background analysis for a batch of tracks: the preprocessing DAG and
 /// the waveform branch beside it, then the import's terminal event once both
 /// have drained — a track is not analysed while its waveform is still being
-/// drawn, so neither is the import.
+/// drawn, so neither is the import. `false` when an identity change stopped
+/// it before the end.
 async fn run_background_analysis(
     pool: SqlitePool,
     storage: StorageRoot,
@@ -566,9 +595,9 @@ async fn run_background_analysis(
     track_ids: Vec<String>,
     analysis: AnalysisGuard,
     import: scheduler::ImportEventContext,
-) {
+) -> bool {
     if analysis.checkpoint().is_err() {
-        return;
+        return false;
     }
     // Every track is queued before any work starts, so a consumer knows the
     // whole of each track's analysis before the first stage of any of them.
@@ -581,14 +610,14 @@ async fn run_background_analysis(
     // cheap track-row population step, not a preprocessor.
     for track_id in &track_ids {
         if analysis.checkpoint().is_err() {
-            return;
+            return false;
         }
         if let Err(e) = backfill_metadata_gaps(&pool, track_id).await {
             eprintln!("[preprocessing] metadata gap-fill failed for {track_id}: {e}");
         }
     }
     if analysis.checkpoint().is_err() {
-        return;
+        return false;
     }
     // Waveform generation is an independent peer to the typed artifact DAG;
     // the identity task group owns and drains both branches together.
@@ -604,6 +633,7 @@ async fn run_background_analysis(
     );
     let ((), summary) = tokio::join!(waveforms, preprocessing);
     import.complete(&events, summary);
+    true
 }
 
 /// Analyse a track again from its audio, in the background: every step

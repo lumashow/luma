@@ -20,6 +20,7 @@ use sqlx::{Sqlite, SqliteConnection, Transaction};
 
 use crate::dispatch::AppServices;
 use crate::error::CommandError;
+use crate::usage::Event;
 
 /// Ask Supabase to email a six-digit login code.
 ///
@@ -27,19 +28,20 @@ use crate::error::CommandError;
 /// URL. A renderer that owned this call would have to own `SUPABASE_URL` and
 /// the anon key too, and the host already does — so both halves of the
 /// exchange live here and a renderer only says which email and which code.
-pub async fn send_login_code(_services: &AppServices, email: String) -> Result<(), CommandError> {
+pub async fn send_login_code(services: &AppServices, email: String) -> Result<(), CommandError> {
+    services.usage.record(Event::sign_in_started());
     let email = email.trim();
-    if !plausible_email(email) {
-        return Err(CommandError::Internal(
-            SignInFailure::Address.prose().into(),
-        ));
-    }
-    otp_post(
-        "otp",
-        &serde_json::json!({ "email": email, "create_user": true }),
-    )
-    .await?;
-    Ok(())
+    let sent = if plausible_email(email) {
+        otp_post(
+            "otp",
+            &serde_json::json!({ "email": email, "create_user": true }),
+        )
+        .await
+        .map(drop)
+    } else {
+        Err(SignInFailure::Address)
+    };
+    sent.map_err(|failure| failure.told(services, "send"))
 }
 
 /// Exchange an emailed code for a session, and install it.
@@ -64,7 +66,8 @@ pub async fn verify_login_code(
             "type": "email",
         }),
     )
-    .await?;
+    .await
+    .map_err(|failure| failure.told(services, "verify"))?;
     set_session_item(
         services,
         crate::database::local::auth::SUPABASE_SESSION_KEY.to_string(),
@@ -74,11 +77,13 @@ pub async fn verify_login_code(
     if let Some(sync) = &services.sync {
         sync.session_changed();
     }
-    crate::database::local::auth::get_current_user_id(&services.state_db.0)
+    let principal = crate::database::local::auth::get_current_user_id(&services.state_db.0)
         .await?
         .ok_or_else(|| {
             CommandError::Internal("Supabase accepted the code but installed no session".into())
-        })
+        })?;
+    services.usage.record(Event::sign_in_finished());
+    Ok(principal)
 }
 
 /// Who this library belongs to: the admitted principal and the address to name
@@ -217,6 +222,29 @@ impl SignInFailure {
         }
     }
 
+    /// The failure by a fixed name, for [`crate::usage`].
+    const fn slug(self) -> &'static str {
+        match self {
+            Self::Address => "address",
+            Self::WrongCode => "wrong_code",
+            Self::TooManyEmails => "too_many_emails",
+            Self::TooManyAttempts => "too_many_attempts",
+            Self::EmailNotSent => "email_not_sent",
+            Self::Closed => "closed",
+            Self::Unreachable => "unreachable",
+            Self::Service => "service",
+            Self::Other => "other",
+        }
+    }
+
+    /// The error the sign-in column shows, with the failure counted.
+    fn told(self, services: &AppServices, step: &'static str) -> CommandError {
+        services
+            .usage
+            .record(Event::sign_in_failed(step, self.slug()));
+        CommandError::Internal(self.prose().into())
+    }
+
     /// GoTrue names its failures in `error_code`; the status is the fallback
     /// for a proxy or an older server that sends none. `/verify` refuses a
     /// wrong code and a spent one with the same 403.
@@ -253,26 +281,28 @@ impl SignInFailure {
 ///
 /// A failure is told in Luma's words and the server's own are logged: GoTrue
 /// says "magic link" for a code, and a proxy can answer with a page.
-async fn otp_post(endpoint: &str, body: &serde_json::Value) -> Result<String, CommandError> {
-    let response = crate::database::local::auth::SupabaseAuthServer::new()?
+async fn otp_post(endpoint: &str, body: &serde_json::Value) -> Result<String, SignInFailure> {
+    let response = crate::database::local::auth::SupabaseAuthServer::new()
+        .map_err(|error| {
+            log::warn!("sign-in {endpoint}: {error}");
+            SignInFailure::Other
+        })?
         .request(reqwest::Method::POST, endpoint)
         .json(body)
         .send()
         .await
         .map_err(|error| {
             log::warn!("sign-in {endpoint}: {error}");
-            SignInFailure::Unreachable.prose().to_string()
+            SignInFailure::Unreachable
         })?;
     let status = response.status();
     let text = response.text().await.map_err(|error| {
         log::warn!("sign-in {endpoint}: unreadable response: {error}");
-        SignInFailure::Service.prose().to_string()
+        SignInFailure::Service
     })?;
     if !status.is_success() {
         log::warn!("sign-in {endpoint}: {status}: {text}");
-        return Err(CommandError::Internal(
-            SignInFailure::of(endpoint, status, &text).prose().into(),
-        ));
+        return Err(SignInFailure::of(endpoint, status, &text));
     }
     Ok(text)
 }

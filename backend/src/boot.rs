@@ -45,6 +45,9 @@ pub struct Boot {
     pub output: bool,
     /// Let the persisted audio setting open the machine's audio device.
     pub audio: bool,
+    /// Send anonymous usage data ([`crate::usage`]) once the person has
+    /// agreed. Only the released desktop app with the cloud on says yes.
+    pub usage: bool,
 }
 
 pub struct Booted {
@@ -70,6 +73,7 @@ pub async fn open(boot: Boot) -> Result<Booted, String> {
         sync,
         output,
         audio,
+        usage,
     } = boot;
 
     // Every host finds the bundled ffmpeg from the executable's own location;
@@ -148,6 +152,9 @@ pub async fn open(boot: Boot) -> Result<Booted, String> {
     }
     if audio {
         services = services.with_audio_device();
+    }
+    if usage {
+        services = services.with_usage();
     }
 
     // Two subsystems keep their own copy of the settings they read and are
