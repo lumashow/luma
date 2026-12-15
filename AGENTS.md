@@ -162,6 +162,7 @@ Bad: `Fixed "Venue resource not found" when saving haze` (admits a bug, leaks an
 
 - **Title:** a conventional commit, `type(scope): imperative summary` like a commit subject (e.g., `feat(timeline): add comments for the chat`). CI checks it.
 - **Body:** fill in `.github/pull_request_template.md`, keeping its sections and their order. Its **Screenshots** section takes before and after images for any change to the UI or to the rendering.
+- **Screenshots:** snap before and after with `scripts/inspect/luma snap`, open each to check it shows the change, write `![Before](before.png)` and `![After](after.png)` where they belong in the body, and pass `--attach before.png --attach after.png` to `gh pr create` or `gh pr edit` (gh ≥ 2.99): gh uploads each file and puts its URL in place of the path. Never commit them.
 - Link issues or context when there are any.
 
 ## Groups & Selection

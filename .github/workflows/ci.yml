@@ -1,15 +1,17 @@
 name: CI
 
-# A change that touches only the website builds on Cloudflare, not here. A
-# push to main that CI skips publishes no nightly either, since the release
-# waits on this workflow.
+# A change that touches only the website builds on Cloudflare, not here, and
+# one that touches only root-level docs or the PR template needs no build.
+# Markdown elsewhere (agent prompts, skills) ships in the app, so it still
+# runs. A push to main that CI skips publishes no nightly either, since the
+# release waits on this workflow.
 on:
   pull_request:
     branches: [main]
-    paths-ignore: ["www/**"]
+    paths-ignore: ["www/**", "*.md", ".github/pull_request_template.md"]
   push:
     branches: [main]
-    paths-ignore: ["www/**"]
+    paths-ignore: ["www/**", "*.md", ".github/pull_request_template.md"]
   workflow_dispatch:
 
 # A newer push to a pull request supersedes the run still going on it. Branch
