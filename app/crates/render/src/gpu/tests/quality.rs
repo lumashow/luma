@@ -329,3 +329,37 @@ fn a_bar_reflects_continuously_along_a_truss_brace() -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+/// The warm beam seen from outside a walled room whose near wall cuts
+/// through its cone: the haze, and the beam's glow in it, ends at the wall.
+fn walled_beam_frame(quality: Quality) -> Frame {
+    let mut frame = beam_frame(quality, 0.6);
+    let light = &mut frame.fixture_cones[0];
+    light.cos_beam = 0.8;
+    light.cos_field = 0.6;
+    let room = luma_scene::Aabb::new(Vec3::new(-4.0, -0.4, 0.0), Vec3::new(4.0, 4.0, 4.0));
+    frame.haze_bounds = room;
+    frame.walls = Some(room);
+    frame
+}
+
+/// Across the beam, each row of its glow rises to one peak and falls away:
+/// the haze in the room is uniform and the wall a plane, so nothing along a
+/// ray can make a second one. Low's three nodes about the lamp once sampled
+/// the wall's edge itself, and the glow stepped in bands where they crossed.
+#[test]
+fn analytic_beams_end_smoothly_at_the_wall() -> anyhow::Result<()> {
+    let mut renderer = Renderer::new()?;
+    let pixels = renderer.render(&walled_beam_frame(Quality::Low), WIDTH, HEIGHT, 1)?;
+    let (w, h) = (WIDTH as usize, HEIGHT as usize);
+    // The rows where the near wall cuts the cone, above where the beam meets
+    // the floor. A step down of one level is the eight-bit rounding.
+    for y in h * 3 / 10..h * 9 / 20 {
+        let row: Vec<i32> = (0..w).map(|x| i32::from(pixels[(y * w + x) * 4])).collect();
+        let peak = (0..w).max_by_key(|&x| row[x]).unwrap();
+        let rises = row[..=peak].windows(2).all(|pair| pair[1] >= pair[0] - 1);
+        let falls = row[peak..].windows(2).all(|pair| pair[1] <= pair[0] + 1);
+        assert!(rises && falls, "row {y} has more than one peak: {row:?}");
+    }
+    Ok(())
+}
