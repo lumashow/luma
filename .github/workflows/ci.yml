@@ -155,8 +155,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Install the agent executor's libraries
-        run: pip install numpy scipy librosa matplotlib
+      - name: Install the libraries the Python tests use
+        run: pip install numpy scipy librosa matplotlib filelock
       - name: Test the agent executor
         run: python backend/python/luma_exec/tests/run_tests.py
       - name: Test the analysis workers

@@ -9,12 +9,15 @@ import json
 import platform
 import shutil
 import sys
+import traceback
 import warnings
 from pathlib import Path
 
 import soundfile
 import torch
 from demucs import separate as demucs_separate
+
+from model_download import ModelDownloadError, ensure_checkpoint
 
 
 def _detect_device() -> str:
@@ -75,6 +78,13 @@ def main() -> int:
     audio_path = args.audio_file.resolve()
     if not audio_path.exists():
         print(f"Error: audio file does not exist: {audio_path}", file=sys.stderr)
+        return 1
+
+    try:
+        ensure_checkpoint(args.model)
+    except ModelDownloadError as exc:
+        traceback.print_exc()
+        print(json.dumps({"error": str(exc)}), file=sys.stderr)
         return 1
 
     print(f"[audio_preprocessor] separating {audio_path}", file=sys.stderr, flush=True)

@@ -9,7 +9,8 @@ matplotlib>=3.8.0
 # that ships a wheel.
 --no-binary demucs
 demucs==4.0.1
-torchcodec>=0.0.4
+# model_download.py holds a lock while it downloads.
+filelock>=3.0
 # consonance-ACE pins lightning==2.5.1, which loads checkpoints unsafely
 # (GHSA-qqmf-gpg7-g8gw). runtime/python.rs drops that pin when it installs
 # the consonance-ACE requirements, so this one governs.

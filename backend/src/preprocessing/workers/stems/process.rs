@@ -34,6 +34,7 @@ pub fn separate_stems(
     audio_path: &Path,
     target_dir: &Path,
 ) -> Result<Vec<StemFile>, String> {
+    crate::preprocessing::workers::deploy_model_download(env)?;
     let mut cmd = env.worker_command(WORKER_SCRIPT_NAME, WORKER_SOURCE)?;
     cmd.arg(audio_path)
         .arg(target_dir)

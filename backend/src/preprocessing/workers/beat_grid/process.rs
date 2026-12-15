@@ -27,6 +27,7 @@ struct WorkerResponse {
 }
 
 pub fn compute_beats(env: &WorkerEnvironment, audio_path: &Path) -> Result<BeatAnalysis, String> {
+    crate::preprocessing::workers::deploy_model_download(env)?;
     let mut cmd = env.worker_command(WORKER_SCRIPT_NAME, WORKER_SOURCE)?;
     let output = cmd
         .arg(audio_path)
