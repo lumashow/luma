@@ -13,8 +13,8 @@ use luma_ui::{
 };
 use rune::{El, Phase, Tx, col, row};
 
-const CHEVRON: f32 = 12.;
-const HEADER_GAP: f32 = 6.;
+const CHEVRON: f32 = 10.;
+const HEADER_GAP: f32 = 4.;
 const INDENT: f32 = CHEVRON + HEADER_GAP;
 
 pub fn inspector(host: HostRef, s: &Luma, open: impl Fn(&mut Luma, &mut Tx) + 'static) -> El {
@@ -24,9 +24,9 @@ pub fn inspector(host: HostRef, s: &Luma, open: impl Fn(&mut Luma, &mut Tx) + 's
         .h_full()
         .min_h(0.)
         .fill(ladder::background())
-        .px(12.)
+        .px(8.)
         .py(10.)
-        .gap(10.);
+        .gap(8.);
     let count = host.count(s);
     let subject = host.subject(s).filter(|_| count == 1);
     let title = subject.as_ref().map_or("Inspector", |v| v.name);
@@ -117,9 +117,9 @@ pub fn inspector(host: HostRef, s: &Luma, open: impl Fn(&mut Luma, &mut Tx) + 's
         .w_full()
         .grow(1.)
         .min_h(0.)
-        .gap(9.)
+        .gap(8.)
         .pb(12.);
-    let mut effect = col().w_full().gap(9.);
+    let mut effect = col().w_full().gap(8.);
     if graph.effect_controls.is_empty() {
         let prompt = format!(
             "Create Effect Controls for the clip {:?} (id {}). Expose useful parameters with natural labels and ranges. Keep the effect's values, wiring and appearance unchanged.",
@@ -155,7 +155,7 @@ pub fn inspector(host: HostRef, s: &Luma, open: impl Fn(&mut Luma, &mut Tx) + 's
                 continue;
             }
         }
-        let mut controls = col().w_full().gap(9.);
+        let mut controls = col().w_full().gap(8.);
         for c in graph
             .effect_controls
             .iter()
@@ -197,18 +197,11 @@ pub fn inspector(host: HostRef, s: &Luma, open: impl Fn(&mut Luma, &mut Tx) + 's
         });
     }
 
-    list = section(
-        list,
-        &host,
-        sheet,
-        "Selection",
-        row()
-            .w_full()
-            .child(view::selection_select(&host, s, sheet)),
-    );
-    list = section(list, &host, sheet, "Effect", effect);
-    let mut timing = col().w_full().gap(5.);
-    let mut compositing = col().w_full().gap(5.).child(property_row(
+    let selection = row()
+        .w_full()
+        .child(view::selection_select(&host, s, sheet));
+    let mut timing = col().w_full().gap(3.);
+    let mut compositing = col().w_full().gap(3.).child(property_row(
         "Blend",
         view::blend_select(&host, sheet, built),
     ));
@@ -269,8 +262,14 @@ pub fn inspector(host: HostRef, s: &Luma, open: impl Fn(&mut Luma, &mut Tx) + 's
             timing = timing.child(line);
         }
     }
-    list = section(list, &host, sheet, "Compositing", compositing);
-    list = section(list, &host, sheet, "Timing", timing);
+    for (name, body) in [
+        ("Selection", selection),
+        ("Effect", effect),
+        ("Compositing", compositing),
+        ("Timing", timing),
+    ] {
+        list = section(list, &host, sheet, name, body);
+    }
     if let Some(err) = &sheet.error {
         panel = panel.child(luma_ui::caption(err.clone()))
     }
@@ -310,12 +309,15 @@ fn property_row(label: &str, value: El) -> El {
 }
 
 fn section(list: El, host: &HostRef, sheet: &State, name: &str, body: El) -> El {
-    let (list, folded) = section_header(list, host, sheet, name, name.to_owned());
-    if folded {
-        list
-    } else {
-        list.child(body.pl(INDENT))
-    }
+    let card = col()
+        .w_full()
+        .fill(ladder::stripe())
+        .radius(10.)
+        .px(10.)
+        .py(7.)
+        .gap(5.);
+    let (card, folded) = section_header(card, host, sheet, name, name.to_owned());
+    list.child(if folded { card } else { card.child(body) })
 }
 
 fn section_header(list: El, host: &HostRef, sheet: &State, name: &str, key: String) -> (El, bool) {
@@ -327,32 +329,30 @@ fn section_header(list: El, host: &HostRef, sheet: &State, name: &str, key: Stri
     } else {
         IconName::ChevronDown
     };
+    let label = view::words(
+        name,
+        12.,
+        fonts::MEDIUM,
+        if nested {
+            ladder::muted_foreground()
+        } else {
+            ladder::foreground()
+        },
+    )
+    .truncate();
+    let arrow = icon.el(CHEVRON).color(ladder::muted_foreground());
+    let head = row()
+        .w_full()
+        .items_center()
+        .gap(HEADER_GAP)
+        .h(20.)
+        .cursor(rune::Cursor::Pointer)
+        .radius(luma_ui::radius::ROW)
+        .hover_fill(glass::glass_hover())
+        .child(label.grow(1.))
+        .child(arrow);
     let list = list.child(
-        row()
-            .mt(3.)
-            .w_full()
-            .items_center()
-            .gap(HEADER_GAP)
-            .h(luma_ui::CONTROL_HEIGHT)
-            .cursor(rune::Cursor::Pointer)
-            .radius(luma_ui::radius::ROW)
-            .hover_fill(glass::glass_hover())
-            .child(icon.el(CHEVRON).color(ladder::muted_foreground()))
-            .child(
-                view::words(
-                    name,
-                    if nested { 12. } else { 13. },
-                    fonts::MEDIUM,
-                    if nested {
-                        ladder::muted_foreground()
-                    } else {
-                        ladder::foreground()
-                    },
-                )
-                .truncate(),
-            )
-            .child(rune::el().grow(1.).h(1.).fill(ladder::trim()))
-            .key(format!("effects/section/{key}"))
+        head.key(format!("effects/section/{key}"))
             .on_press_tx(move |s: &mut Luma, _| {
                 with_sheet(&h, s, |sheet| {
                     if !sheet.folded.remove(&n) {
