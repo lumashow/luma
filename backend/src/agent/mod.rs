@@ -552,6 +552,14 @@ pub enum TurnEvent {
         #[serde(default)]
         worked_ms: u64,
     },
+    /// The turn failed, and the assistant row `id` now ends with `reason`,
+    /// durably: a thread reopened later still says why it stopped. Sent just
+    /// before a failed [`TurnEvent::TurnEnded`], and only when the reason
+    /// could be written to the thread.
+    MessageFailed {
+        id: String,
+        reason: String,
+    },
     TurnEnded {
         outcome: TurnOutcome,
     },
@@ -584,6 +592,7 @@ impl AgentError {
             AgentError::Model(ModelError::NotConfigured(..)) => "no_api_key",
             AgentError::Model(ModelError::Unknown(_)) => "unknown_model",
             AgentError::Model(ModelError::Unroutable(_)) => "unroutable_model",
+            AgentError::Model(ModelError::BatchOnly(_)) => "batch_only_model",
             AgentError::Model(ModelError::Transport(_)) => "transport",
             AgentError::Model(ModelError::Protocol { .. }) => "malformed_stream",
             AgentError::Model(ModelError::Status { status, .. }) => match status {
@@ -592,6 +601,17 @@ impl AgentError {
                 400..=499 => "provider_rejected",
                 _ => "provider_error",
             },
+        }
+    }
+
+    /// The one line a reader is told when a turn fails. A provider's failure
+    /// is reworded from its status and body ([`ModelError::reason`]); the
+    /// other variants are sentences already, kept to one line.
+    #[must_use]
+    pub fn reason(&self) -> String {
+        match self {
+            AgentError::Model(error) => error.reason(),
+            other => model::one_line(&other.to_string()),
         }
     }
 }

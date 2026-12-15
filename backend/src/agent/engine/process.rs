@@ -207,13 +207,19 @@ fn command_in(
         None => match crate::runtime::user_path::find_in(cli.name, search_path) {
             Some(path) => native_beside_shim(cli, &path).unwrap_or(path),
             None => {
+                // Where Luma looked is for the log: the message is shown in
+                // the chat and kept with the thread.
+                eprintln!(
+                    "[agent] {} is on none of: {}",
+                    cli.label,
+                    search_path.to_string_lossy()
+                );
                 return Err(protocol(format!(
-                    "{} (`{}`){NOT_FOUND} Install it or set {}. Luma looked in: {}",
+                    "{} (`{}`){NOT_FOUND} Install it or set {}.",
                     cli.label,
                     cli.name,
                     override_variable(cli),
-                    search_path.to_string_lossy()
-                )))
+                )));
             }
         },
     };
@@ -402,8 +408,10 @@ mod tests {
         assert_eq!(frame["script"], login_bin.join("codex").to_str().unwrap());
     }
 
+    /// The message is shown in the chat and kept with the thread, so it says
+    /// what to do and leaves the machine's directories to the log.
     #[test]
-    fn a_missing_cli_is_named_with_where_luma_looked() {
+    fn a_missing_cli_is_named_with_what_to_do() {
         let dir = tempfile::tempdir().unwrap();
         let search = std::env::join_paths([dir.path().join("a"), dir.path().join("b")]).unwrap();
         let error = command_in(CODEX, dir.path(), None, &search, Vec::new())
@@ -416,7 +424,7 @@ mod tests {
             ),
             "{error}"
         );
-        assert!(error.contains(search.to_str().unwrap()), "{error}");
+        assert!(!error.contains(dir.path().to_str().unwrap()), "{error}");
     }
 
     #[test]

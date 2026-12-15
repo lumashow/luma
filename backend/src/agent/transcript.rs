@@ -143,6 +143,12 @@ pub enum AgentChatPart {
         data: Value,
     },
     StepStart,
+    /// `data-turn-failed` on the wire: the turn writing this row ended here,
+    /// and `reason` is the one line the reader is told. Builds from before
+    /// this part keep it as [`AgentChatPart::Unknown`] and show nothing.
+    Failed {
+        reason: String,
+    },
     Unknown(Value),
 }
 
@@ -222,6 +228,10 @@ impl AgentChatPart {
             AgentChatPart::StepStart => {
                 map.insert("type".into(), "step-start".into());
             }
+            AgentChatPart::Failed { reason } => {
+                map.insert("type".into(), "data-turn-failed".into());
+                map.insert("text".into(), reason.clone().into());
+            }
             AgentChatPart::Unknown(value) => return value.clone(),
         }
         Value::Object(map)
@@ -257,6 +267,9 @@ impl AgentChatPart {
                 data: object.get("data").cloned().unwrap_or(Value::Null),
             },
             "step-start" => AgentChatPart::StepStart,
+            "data-turn-failed" => AgentChatPart::Failed {
+                reason: string("text").unwrap_or_default(),
+            },
             "dynamic-tool" => AgentChatPart::Tool(ToolPart {
                 name: string("toolName"),
                 dynamic: true,
@@ -339,6 +352,29 @@ impl AgentChatMessage {
             .join("\n")
     }
 
+    /// Why the turn writing this row failed, while nothing has been written
+    /// after the failure: a resumed row keeps the part and stops ending in it.
+    #[must_use]
+    pub fn failure(&self) -> Option<&str> {
+        match self.parts.last() {
+            Some(AgentChatPart::Failed { reason }) => Some(reason),
+            _ => None,
+        }
+    }
+
+    /// Whether the row has told its reader something since its last failure,
+    /// or at all when it has none: words, a tool call, a final answer that is
+    /// not blank. Reasoning does not count, since a reply is what was said.
+    #[must_use]
+    pub fn answered(&self) -> bool {
+        let since = self
+            .parts
+            .iter()
+            .rposition(|part| matches!(part, AgentChatPart::Failed { .. }))
+            .map_or(0, |at| at + 1);
+        self.parts[since..].iter().any(says)
+    }
+
     pub fn parse_parts(parts: &Value) -> Result<Vec<AgentChatPart>, String> {
         parts
             .as_array()
@@ -378,6 +414,15 @@ impl Transcript {
     #[must_use]
     pub fn head_message_id(&self) -> Option<String> {
         self.messages.last().map(|message| message.id.clone())
+    }
+
+    /// Why the last turn failed, when the thread still ends there.
+    #[must_use]
+    pub fn failure(&self) -> Option<&str> {
+        self.messages
+            .last()
+            .filter(|message| message.role == Role::Assistant)
+            .and_then(AgentChatMessage::failure)
     }
 
     /// What the most recent model request cost, or [`None`] in a conversation
@@ -690,6 +735,35 @@ pub fn apply(transcript: &mut Transcript, event: &TurnEvent) -> Applied {
                 ..Applied::default()
             }
         }
+        TurnEvent::MessageFailed { id, reason } => {
+            let Some(row) = transcript
+                .messages
+                .iter()
+                .rposition(|message| message.id == *id)
+            else {
+                return Applied::default();
+            };
+            let message = &mut transcript.messages[row];
+            // A retry that failed again before saying anything replaces the
+            // reason it retried: the row says why it stopped once.
+            if !message.answered() {
+                if let Some(earlier) = message
+                    .parts
+                    .iter()
+                    .rposition(|part| matches!(part, AgentChatPart::Failed { .. }))
+                {
+                    message.parts.remove(earlier);
+                }
+            }
+            message.parts.push(AgentChatPart::Failed {
+                reason: reason.clone(),
+            });
+            Applied {
+                row: Some(row),
+                part: Some(message.parts.len() - 1),
+                appended: None,
+            }
+        }
         // Live-only or host-only: a subagent milestone and a wait for Python
         // setup are not transcript, and the other two are notifications
         // to the editor.
@@ -726,7 +800,7 @@ pub const INTERRUPTED: &str = "Interrupted: Luma stopped before this tool call r
 impl Transcript {
     /// Whether the last turn stopped part way: a prompt nobody answered, or an
     /// assistant row whose last step asked for tools, or that has a step
-    /// without an end, or a call without a result.
+    /// without an end, or a call without a result, or that a failure cut off.
     ///
     /// Read from the rows alone, so a thread reopened after a quit answers the
     /// same as the turn that was writing it. Rows written before steps were
@@ -759,6 +833,7 @@ impl Transcript {
                     _ => None,
                 });
                 open_call
+                    || last.failure().is_some()
                     || matches!((step_start, step_end), (Some(start), end) if end.is_none_or(|end| end < start))
                     || stop == Some(super::model::StopReason::ToolUse.as_str())
             }
@@ -840,6 +915,20 @@ fn now_ms() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
         .unwrap_or_default()
+}
+
+/// Whether a part is something the reader was told. A CLI engine's final
+/// answer is a part of its own, and arrives blank when the model said nothing.
+fn says(part: &AgentChatPart) -> bool {
+    match part {
+        AgentChatPart::Text { text } => !text.trim().is_empty(),
+        AgentChatPart::Tool(_) => true,
+        AgentChatPart::Unknown(value) if value["type"] == "data-final-answer" => value["text"]
+            .as_str()
+            .is_some_and(|text| !text.trim().is_empty()),
+        AgentChatPart::Unknown(_) => true,
+        _ => false,
+    }
 }
 
 /// One assistant row is several model messages: a row accumulates every step of
@@ -1453,6 +1542,82 @@ mod tests {
         };
         assert_eq!(reread.worked_ms(), Some(4200));
         assert_eq!(transcript.requests().count(), 1, "no step was added");
+    }
+
+    #[test]
+    fn a_failure_stays_on_its_row_and_leaves_the_turn_resumable() {
+        let failed = |reason: &str| TurnEvent::MessageFailed {
+            id: "a1".into(),
+            reason: reason.into(),
+        };
+        let failures = |transcript: &Transcript| {
+            transcript.messages[0]
+                .parts
+                .iter()
+                .filter(|part| matches!(part, AgentChatPart::Failed { .. }))
+                .count()
+        };
+        let mut transcript = Transcript {
+            messages: vec![assistant(vec![AgentChatPart::StepStart])],
+        };
+        assert!(!transcript.messages[0].answered());
+        apply(&mut transcript, &failed("No key."));
+        assert_eq!(transcript.failure(), Some("No key."));
+        assert!(transcript.unfinished(), "{transcript:#?}");
+
+        let stored = transcript.messages[0].parts_json();
+        assert_eq!(
+            stored[1],
+            json!({ "type": "data-turn-failed", "text": "No key." })
+        );
+        assert_eq!(
+            AgentChatMessage::parse_parts(&stored).unwrap(),
+            transcript.messages[0].parts,
+            "the reason survives the parts column"
+        );
+
+        // A retry that fails again before saying anything says why once.
+        apply(&mut transcript, &TurnEvent::StepStarted);
+        apply(&mut transcript, &failed("Still no key."));
+        assert_eq!(transcript.failure(), Some("Still no key."));
+        assert_eq!(failures(&transcript), 1, "{transcript:#?}");
+
+        // A resume writes on after the failure, and the row ends as any other.
+        for event in [
+            TurnEvent::StepStarted,
+            TurnEvent::TextDelta { text: "Hi".into() },
+            TurnEvent::MessageEnded {
+                id: "a1".into(),
+                stop_reason: StopReason::EndTurn,
+                usage: Usage::default(),
+                worked_ms: 1,
+            },
+        ] {
+            apply(&mut transcript, &event);
+        }
+        assert_eq!(transcript.failure(), None);
+        assert!(!transcript.unfinished(), "{transcript:#?}");
+        assert!(transcript.messages[0].answered());
+
+        // What was said before a failure answers nothing after it, and a
+        // later failure stays beside the one the answer followed.
+        apply(&mut transcript, &failed("Rate limited."));
+        apply(&mut transcript, &TurnEvent::StepStarted);
+        assert!(!transcript.messages[0].answered());
+        apply(&mut transcript, &failed("Rate limited."));
+        assert_eq!(failures(&transcript), 2, "{transcript:#?}");
+    }
+
+    #[test]
+    fn a_blank_final_answer_answers_nothing() {
+        let answer = |text: &str| {
+            assistant(vec![
+                AgentChatPart::StepStart,
+                AgentChatPart::Unknown(json!({ "type": "data-final-answer", "text": text })),
+            ])
+        };
+        assert!(!answer(" ").answered());
+        assert!(answer("Darker it is.").answered());
     }
 
     #[test]

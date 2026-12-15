@@ -259,6 +259,7 @@ impl Panel {
             RowKind::Block { part, block, .. } => format!("b{part}.{block}"),
             RowKind::Tool { part } => format!("t{part}"),
             RowKind::Work { part, .. } => format!("w{part}"),
+            RowKind::Failure { part } => format!("f{part}"),
         };
         format!("{}/{message}/{kind}", self.key.scope())
     }
@@ -1522,7 +1523,8 @@ fn footer_view(s: &Luma, p: &Panel, centered: bool, cx: &mut Cx<Luma>) -> El {
         column = column.child(resume_strip(key, theme));
     }
     let fix = p.fix_offer().map(|(service, fix)| (service, fix, p.fixing));
-    if let Some(strip) = error_strip(p.error.as_deref(), fix, key, theme) {
+    let recorded = p.error.is_some() && p.transcript.failure() == p.error.as_deref();
+    if let Some(strip) = error_strip(p.error.as_deref(), recorded, fix, key, theme) {
         column = column.child(strip);
     }
     crate::subagents::pill(&p.subagents, key, &footer_key(key), theme);
@@ -1574,7 +1576,9 @@ fn resume_strip(key: &PanelKey, theme: &Theme) -> El {
         .child(
             text("The last turn stopped before it finished.")
                 .font(luma_ui::fonts::sans(11.0, luma_ui::fonts::REGULAR))
-                .color(theme.text_muted),
+                .color(theme.text_muted)
+                .truncate()
+                .shrink(),
         )
         .child(
             luma_ui::button("Resume", luma_ui::Enabled::Yes)
@@ -1585,18 +1589,34 @@ fn resume_strip(key: &PanelKey, theme: &Theme) -> El {
         )
 }
 
-/// A missing CLI is said plainly rather than with the directories Luma
-/// searched.
+/// What the strip under the composer says, if anything. A failure the
+/// transcript already shows (`recorded`) is not said twice: the strip is then
+/// only where its fix is offered, named in a few words. A missing CLI is said
+/// plainly rather than with the directories Luma searched.
+fn strip_text(error: Option<&str>, recorded: bool, fix: Option<(Service, Fix)>) -> Option<String> {
+    let error = error?;
+    match fix {
+        Some((service, Fix::Install)) => Some(format!("{} isn't installed.", service.label())),
+        Some((service, Fix::SignIn)) if recorded => {
+            Some(format!("{} isn't signed in.", service.label()))
+        }
+        None if recorded => None,
+        _ => Some(error.to_string()),
+    }
+}
+
 fn error_strip(
     error: Option<&str>,
+    recorded: bool,
     fix_offer: Option<(Service, Fix, bool)>,
     key: &PanelKey,
     theme: &Theme,
 ) -> Option<El> {
-    let mut error = error?.to_string();
-    if let Some((service, Fix::Install, _)) = fix_offer {
-        error = format!("{} isn't installed.", service.label());
-    }
+    let error = strip_text(
+        error,
+        recorded,
+        fix_offer.map(|(service, fix, _)| (service, fix)),
+    )?;
     let mut strip = row()
         .h(theme::STATUS_STRIP_HEIGHT)
         .w_full()
@@ -1630,4 +1650,29 @@ fn error_strip(
         );
     }
     Some(strip)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_strip_does_not_repeat_a_reason_the_transcript_shows() {
+        let reason = Some("Claude Code isn't signed in. Sign in, then send again.");
+        let sign_in = Some((Service::Claude, Fix::SignIn));
+        // Not on the thread: the strip is the only place it can be read.
+        assert_eq!(strip_text(reason, false, None).as_deref(), reason);
+        assert_eq!(strip_text(reason, false, sign_in).as_deref(), reason);
+        // On the thread: silent, unless it is where the fix is offered.
+        assert_eq!(strip_text(reason, true, None), None);
+        let named = strip_text(reason, true, sign_in).expect("the fix needs its strip");
+        assert!(named.len() < reason.unwrap().len(), "{named}");
+        for recorded in [false, true] {
+            assert_eq!(
+                strip_text(reason, recorded, Some((Service::Codex, Fix::Install))).as_deref(),
+                Some("Codex isn't installed.")
+            );
+        }
+        assert_eq!(strip_text(None, false, sign_in), None);
+    }
 }

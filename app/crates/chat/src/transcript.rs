@@ -49,6 +49,8 @@ pub enum RowKind {
         part: usize,
         count: usize,
     },
+    /// Why the turn failed, where it stopped.
+    Failure { part: usize },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -145,9 +147,14 @@ pub fn work_key(message_id: &str, part: usize) -> String {
     format!("{message_id}:{part}")
 }
 
+/// What a compact row never folds into a work run: the reply's words, and
+/// the reason a turn failed.
 fn written(message: &AgentChatMessage, turn: &Entry, part: usize) -> bool {
-    matches!(message.parts.get(part), Some(AgentChatPart::Text { .. }))
-        && !paints_nothing(message, turn, part)
+    match message.parts.get(part) {
+        Some(AgentChatPart::Text { .. }) => !paints_nothing(message, turn, part),
+        Some(AgentChatPart::Failed { .. }) => true,
+        _ => false,
+    }
 }
 
 fn work_end(message: &AgentChatMessage, turn: &Entry, part: usize) -> usize {
@@ -239,6 +246,14 @@ fn push_part_rows(
             });
             continue;
         }
+        if let AgentChatPart::Failed { reason } = item {
+            rows.push(RowKey {
+                turn: ix,
+                kind: RowKind::Failure { part },
+                version: version(fnv1a(FNV_OFFSET, reason.as_bytes()), streaming),
+            });
+            continue;
+        }
         let reasoning = matches!(item, AgentChatPart::Reasoning { .. });
         if markdown_of(item).is_none() {
             continue;
@@ -262,7 +277,7 @@ fn push_part_rows(
 
 fn paints_nothing(message: &AgentChatMessage, turn: &Entry, part: usize) -> bool {
     match message.parts.get(part) {
-        Some(AgentChatPart::Tool(_)) | None => false,
+        Some(AgentChatPart::Tool(_) | AgentChatPart::Failed { .. }) | None => false,
         Some(item) if markdown_of(item).is_some() => turn
             .parts
             .get(part)
@@ -606,6 +621,19 @@ pub fn row_el(key: &RowKey, turn: &Entry, message: &AgentChatMessage, ctx: &RowC
             ),
             None => (el(), String::new()),
         },
+        RowKind::Failure { part } => match message.parts.get(part) {
+            Some(AgentChatPart::Failed { reason }) => (
+                text(reason.clone())
+                    .font(style(MD_TEXT_SIZE, MD_LINE_HEIGHT, 400.0))
+                    .color(theme.danger)
+                    .wrap()
+                    .w_full()
+                    .selectable(true)
+                    .selection_color(luma_md::render::selection_wash(theme)),
+                reason.clone(),
+            ),
+            _ => (el(), String::new()),
+        },
         RowKind::Work { part, count } => {
             let running = ctx.live && part + count == message.parts.len();
             let label = if running {
@@ -688,8 +716,10 @@ pub fn row_el(key: &RowKey, turn: &Entry, message: &AgentChatMessage, ctx: &RowC
         .map(|state| crate::working::trailer(state, ctx.row_id, theme));
     let assistant = matches!(message.role, Role::Assistant);
     // The lane is reserved whether or not it holds anything, so the thumbs and
-    // the stamp arriving at the end of a turn move nothing.
-    let lane = (ctx.last_of_turn && assistant).then(|| {
+    // the stamp arriving at the end of a turn move nothing. A failed turn has
+    // no reply to rate or copy.
+    let failed = matches!(key.kind, RowKind::Failure { .. });
+    let lane = (ctx.last_of_turn && assistant && !failed).then(|| {
         let stamp = (!ctx.live)
             .then_some(turn.time)
             .flatten()
@@ -984,6 +1014,45 @@ mod tests {
         assert_eq!(rows[0].kind, RowKind::Tool { part: 0 });
         assert_eq!(rows[1].kind, RowKind::Tool { part: 3 });
         assert_eq!(top_gap_for(Some(&rows[0]), &rows[1]), 0.0);
+    }
+
+    /// A failed turn shows its reason in both layouts, on a row of its own:
+    /// alone when nothing was written, and after the work it cut off.
+    #[test]
+    fn a_failure_gets_its_own_row_and_is_never_folded_into_work() {
+        let failed = || AgentChatPart::Failed {
+            reason: "OpenRouter needs an API key.".into(),
+        };
+        let none = HashSet::new();
+        for (parts, at) in [
+            (vec![failed()], 0),
+            (vec![AgentChatPart::StepStart, probe("1"), failed()], 2),
+        ] {
+            let message = AgentChatMessage {
+                id: "a".into(),
+                role: Role::Assistant,
+                parts,
+            };
+            let mut entry = Entry::restored();
+            entry.sync(&message, false);
+            let transcript = Transcript {
+                messages: vec![message],
+            };
+            for on in [false, true] {
+                let rows = rows_for(
+                    &transcript,
+                    std::slice::from_ref(&entry),
+                    None,
+                    Compact { on, open: &none },
+                );
+                assert_eq!(
+                    rows.last().map(|row| row.kind),
+                    Some(RowKind::Failure { part: at }),
+                    "compact {on}: {rows:?}"
+                );
+                assert_eq!(rows.len(), at.min(1) + 1, "compact {on}: {rows:?}");
+            }
+        }
     }
 
     fn probe(id: &str) -> AgentChatPart {
