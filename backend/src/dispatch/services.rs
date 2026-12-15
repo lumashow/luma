@@ -78,6 +78,10 @@ pub struct AppServices {
     /// Media transfer, when this host runs it: only its progress is read here,
     /// for the status bar's sync item.
     pub(crate) media: Option<crate::sync::media::Media>,
+    /// Anonymous usage data. Records nothing unless this host armed it.
+    pub(crate) usage: crate::usage::Usage,
+    /// What sends it, until the host starts it after its first frame.
+    usage_pump: std::sync::Mutex<Option<crate::usage::Pump>>,
 }
 
 /// An owning, cloneable handle to services, for work that outlives the
@@ -103,10 +107,12 @@ impl AppServices {
             perform: Arc::clone(&self.perform),
             inputs: Arc::clone(&self.inputs),
             controls: Arc::clone(&self.controls),
+            usage: self.usage.clone(),
             import: crate::agent_execution::library_host::ImportHandles {
                 workers: self.workers.clone(),
                 events: self.events.clone(),
                 tasks: self.analysis_tasks.clone(),
+                usage: self.usage.clone(),
             },
         }
     }
@@ -181,6 +187,8 @@ impl AppServices {
             fixture_principal: None,
             sync: None,
             media: None,
+            usage: crate::usage::Usage::off(),
+            usage_pump: std::sync::Mutex::new(None),
         }
     }
 
@@ -198,6 +206,33 @@ impl AppServices {
     pub fn with_media(mut self, media: crate::sync::media::Media) -> Self {
         self.media = Some(media);
         self
+    }
+
+    /// Record anonymous usage data through `usage`. Nothing leaves before
+    /// [`Self::start_usage`] runs `pump`.
+    #[must_use]
+    pub(crate) fn with_usage(
+        mut self,
+        usage: crate::usage::Usage,
+        pump: crate::usage::Pump,
+    ) -> Self {
+        self.workers = self.workers.with_usage(usage.clone());
+        self.usage = usage;
+        self.usage_pump = std::sync::Mutex::new(Some(pump));
+        self
+    }
+
+    /// Start sending what [`Self::usage`] records. Call it from a Tokio
+    /// runtime, once, after the first frame; before it, events wait.
+    pub fn start_usage(&self) {
+        let pump = self.usage_pump.lock().ok().and_then(|mut pump| pump.take());
+        if let Some(pump) = pump {
+            tokio::spawn(pump.run());
+        }
+    }
+
+    pub fn usage(&self) -> &crate::usage::Usage {
+        &self.usage
     }
 
     /// Set this host's Python environment up in the background, and make

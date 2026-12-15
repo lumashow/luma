@@ -13,6 +13,7 @@ publish = false
 # Span markers (`profiling::scope!`): nothing unless a build turns a backend
 # on, as `luma-perf` does.
 profiling = "1"
+log = "0.4"
 luma-scene = { path = "../scene" }
 # The build a library fixture's `Definition` carries: its meshes, joints and
 # cells, which the frame builder draws. Serde and glam only.

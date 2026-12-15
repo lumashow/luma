@@ -53,6 +53,7 @@ pub fn compute_drum_onsets(
     if !output.status.success() {
         return Err(crate::preprocessing::workers::failed(
             "n2n worker",
+            output.status,
             &String::from_utf8_lossy(&output.stderr),
         ));
     }

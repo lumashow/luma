@@ -331,6 +331,7 @@ async fn drain_layer(
             }
             Err(error) => {
                 indeterminate = true;
+                log::error!("[preprocessing] a step of track {track_id} did not end: {error}");
                 errors.push(format!("preprocessor task join error: {error}"));
             }
         }
@@ -630,12 +631,14 @@ async fn run_one(
 
     let started = std::time::Instant::now();
     let result = p.run(ctx, track_id).await;
+    let took = started.elapsed();
+    let usage = ctx.workers().usage();
     // The only stage-cost record the pipeline keeps. Emitted for failures too,
     // because a slow failure and a fast one are different problems.
     eprintln!(
         "[preprocessing] {} track={track_id} duration_ms={} {}",
         p.name(),
-        started.elapsed().as_millis(),
+        took.as_millis(),
         if result.is_ok() { "ok" } else { "failed" }
     );
 
@@ -647,6 +650,7 @@ async fn run_one(
 
     match result {
         Ok(()) => {
+            usage.record(crate::usage::Event::step_finished(p.name(), took));
             breaker.succeeded(p.name());
             failures::clear(ctx.pool(), track_id, p.name()).await?;
             settle(StageOutcome::Done);
@@ -657,6 +661,7 @@ async fn run_one(
             // The stage's outcome and the track's error carry its first line,
             // which is what the import list and the import's error show.
             let reason = failures::headline(&err).to_owned();
+            usage.record(crate::usage::Event::step_failed(p.name(), &err, took));
             breaker.failed(p.name(), &reason);
             if let Some((_, report)) = err.split_once('\n') {
                 eprintln!(

@@ -192,6 +192,11 @@ pub async fn set_laser_output(
 ) -> Result<LaserOutput, CommandError> {
     let hub = hub(services)?;
     hub.set_laser_output(on);
+    if on {
+        services
+            .usage
+            .record(crate::usage::Event::output_enabled("laser"));
+    }
     Ok(hub.laser_output())
 }
 

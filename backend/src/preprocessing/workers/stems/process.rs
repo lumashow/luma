@@ -103,7 +103,8 @@ pub fn separate_stems(
 
     if !status.success() {
         return Err(crate::preprocessing::workers::failed(
-            &format!("Stem worker ({status})"),
+            "Stem worker",
+            status,
             &stderr_text,
         ));
     }

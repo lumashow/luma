@@ -61,6 +61,15 @@ pub enum ImportRejection {
 }
 
 impl ImportRejection {
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Missing => "missing",
+            Self::TooLong => "too_long",
+            Self::Unreadable => "unreadable",
+            Self::Other => "other",
+        }
+    }
+
     pub fn sentence(self) -> String {
         match self {
             Self::Missing => "The file is no longer there".to_string(),

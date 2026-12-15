@@ -140,7 +140,7 @@ pub fn luma_preset_picker<S: 'static>(
                 )
                 .help(name)
                 .on_press_tx(move |s: &mut S, tx: &mut Tx| on_pick(s, pick, tx))
-                .agent_node(Role::Button, name)
+                .agent_node(Role::Button, name.to_owned())
         };
         let mut tiles: Vec<El> = options
             .iter()

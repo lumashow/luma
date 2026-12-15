@@ -104,6 +104,61 @@ impl NodeFlags {
     }
 }
 
+/// What a control is called. Text written in the code is `Fixed`: it is the
+/// same on every machine, so a click may be counted under it. Text built at
+/// run time may be somebody's venue, song or message, and is only ever shown.
+/// A borrowed `&str` that is not `'static` does not convert: say which it is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Label {
+    Fixed(&'static str),
+    Built(String),
+}
+
+impl Label {
+    /// The words, for drawing them.
+    pub fn text(&self) -> &str {
+        match self {
+            Self::Fixed(text) => text,
+            Self::Built(text) => text,
+        }
+    }
+}
+
+impl From<&'static str> for Label {
+    fn from(text: &'static str) -> Self {
+        Self::Fixed(text)
+    }
+}
+
+impl From<String> for Label {
+    fn from(text: String) -> Self {
+        Self::Built(text)
+    }
+}
+
+impl From<&String> for Label {
+    fn from(text: &String) -> Self {
+        Self::Built(text.clone())
+    }
+}
+
+impl From<Label> for String {
+    fn from(label: Label) -> Self {
+        match label {
+            Label::Fixed(text) => text.to_owned(),
+            Label::Built(text) => text,
+        }
+    }
+}
+
+/// What a labelled element is, readable from a hit test (`Picked::data`):
+/// its role, and its label only when the code wrote it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Tag {
+    pub role: Role,
+    pub label: Option<&'static str>,
+}
+
 thread_local! {
     /// The role and flags of the element the last `agent_node` call named, so
     /// the chained `agent_disabled` / `agent_focused` can rewrite its test
@@ -113,11 +168,11 @@ thread_local! {
 }
 
 pub trait AgentNode: Sized {
-    fn agent_node(self, role: Role, label: impl Into<String>) -> Self {
+    fn agent_node(self, role: Role, label: impl Into<Label>) -> Self {
         self.agent_node_with(role, label, NodeFlags::default())
     }
 
-    fn agent_node_with(self, role: Role, label: impl Into<String>, flags: NodeFlags) -> Self;
+    fn agent_node_with(self, role: Role, label: impl Into<Label>, flags: NodeFlags) -> Self;
 
     /// Must directly follow
     /// [`AgentNode::agent_node`] in the chain.
@@ -129,9 +184,20 @@ pub trait AgentNode: Sized {
 }
 
 impl AgentNode for El {
-    fn agent_node_with(self, role: Role, label: impl Into<String>, flags: NodeFlags) -> Self {
+    fn agent_node_with(self, role: Role, label: impl Into<Label>, flags: NodeFlags) -> Self {
         LAST.set(Some((role, flags)));
-        let el = self.test_id(flags.test_id(role)).label(label);
+        let label = label.into();
+        let named = Tag {
+            role,
+            label: match &label {
+                Label::Fixed(text) => Some(text),
+                Label::Built(_) => None,
+            },
+        };
+        let el = self
+            .test_id(flags.test_id(role))
+            .label(String::from(label))
+            .data(named);
         if flags.disabled {
             el.disabled(true)
         } else {
@@ -159,7 +225,7 @@ fn reflag(el: El, change: impl FnOnce(NodeFlags) -> NodeFlags) -> El {
 }
 
 impl AgentNode for crate::Control {
-    fn agent_node_with(self, role: Role, label: impl Into<String>, flags: NodeFlags) -> Self {
+    fn agent_node_with(self, role: Role, label: impl Into<Label>, flags: NodeFlags) -> Self {
         let flags = flags.and_disabled(flags.disabled || self.enabled() == crate::Enabled::No);
         self.map(|el| el.agent_node_with(role, label, flags))
     }
@@ -176,9 +242,53 @@ impl AgentNode for crate::Control {
 /// `rect` is `[x, y, w, h]` in the canvas element's points. Mount it in the canvas element, after the
 /// painted shape. With no handler of its own it takes no presses; the canvas
 /// under it does.
-pub fn paint_node(role: Role, label: impl Into<String>, rect: [f32; 4], flags: NodeFlags) -> El {
+pub fn paint_node(role: Role, label: impl Into<Label>, rect: [f32; 4], flags: NodeFlags) -> El {
     rune::el()
         .absolute(rect[0], rect[1])
         .size(rect[2], rect[3])
         .agent_node_with(role, label, flags)
+}
+
+#[cfg(test)]
+mod tests {
+    use rune::{Env, Runtime, col, el};
+
+    use super::*;
+
+    /// What a press at the middle of a 100 by 40 control labelled `label`
+    /// would be counted as.
+    fn pressed(label: impl Into<Label>) -> Tag {
+        let mut runtime = Runtime::new(
+            label.into(),
+            |label: &Label, _| {
+                col().size(100.0, 40.0).child(
+                    el().size(100.0, 40.0)
+                        .agent_node(Role::Button, label.clone()),
+                )
+            },
+            (100.0, 40.0),
+            Env::new(true, 1.0),
+        );
+        runtime.frame(0.0);
+        *runtime
+            .element_at(50.0, 20.0)
+            .expect("the control is under the point")
+            .data::<Tag>()
+            .expect("a labelled control is tagged")
+    }
+
+    #[test]
+    fn a_label_written_in_the_code_is_counted_by_name() {
+        let tag = pressed("Add fixture");
+        assert_eq!(tag.role, Role::Button);
+        assert_eq!(tag.label, Some("Add fixture"));
+    }
+
+    #[test]
+    fn a_label_built_at_run_time_is_counted_by_role_alone() {
+        let venue = String::from("Halcyon Hall");
+        assert_eq!(pressed(venue.clone()).label, None);
+        assert_eq!(pressed(format!("Open {venue}")).label, None);
+        assert_eq!(pressed(venue).role, Role::Button);
+    }
 }

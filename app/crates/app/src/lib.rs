@@ -13,6 +13,7 @@ mod seat;
 mod shell;
 mod status;
 mod status_bar;
+mod usage;
 
 pub fn app(library: Library) -> App<Luma> {
     let mut spec = AppSpec::new("Luma", (1200.0, 800.0), || unreachable!(), shell::view);
@@ -29,6 +30,15 @@ pub fn app(library: Library) -> App<Luma> {
         .on_key_capture(keys::capture)
         .on_quit_request(shell::quit_request)
         .on_close_request(shell::close_request);
+    // Usage data waits for the first frame: reading the machine and opening
+    // the queue are not work a launch waits for.
+    let ready = app.handle();
+    let app = app.on_ready(move |window| {
+        let display = window
+            .display()
+            .map(|display| (display.size, display.scale));
+        ready.update(move |s: &mut Luma, _| s.library.start_usage(display));
+    });
     let handle = app.handle();
     app.init(move || {
         let mut luma = Luma::new(library, handle, areas::AREAS);

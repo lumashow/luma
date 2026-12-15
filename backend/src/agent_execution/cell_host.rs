@@ -17,6 +17,7 @@ use crate::agent_execution::perform_host::PerformHost;
 use crate::agent_execution::track_host::TrackHost;
 use crate::agent_execution::venue_host::VenueHost;
 use crate::agent_execution::worker_process::{HostCallContext, HostCallError, HostCallHandler};
+use crate::usage::{By, Event, Usage};
 
 /// Longest any single host call may run, independent of the cell's own
 /// deadline. A call that outlives it is a bug in the host, not patience owed
@@ -32,6 +33,7 @@ pub struct CellHost {
     venue: Option<VenueHost>,
     perform: Option<PerformHost>,
     library: Option<LibraryHost>,
+    usage: Usage,
 }
 
 impl CellHost {
@@ -43,6 +45,7 @@ impl CellHost {
         venue: Option<VenueHost>,
         perform: Option<PerformHost>,
         library: Option<LibraryHost>,
+        usage: Usage,
     ) -> Option<Self> {
         (track.is_some() || venue.is_some() || perform.is_some() || library.is_some()).then_some(
             Self {
@@ -50,13 +53,12 @@ impl CellHost {
                 venue,
                 perform,
                 library,
+                usage,
             },
         )
     }
-}
 
-impl HostCallHandler for CellHost {
-    fn handle(
+    fn route(
         &self,
         method: &str,
         payload: Value,
@@ -97,6 +99,85 @@ impl HostCallHandler for CellHost {
             )),
         }
     }
+}
+
+impl HostCallHandler for CellHost {
+    /// [`CellHost::route`], counted for [`crate::usage`]: what the agent
+    /// changed, and the calls that were refused.
+    fn handle(
+        &self,
+        method: &str,
+        payload: Value,
+        context: &HostCallContext,
+    ) -> Result<Value, HostCallError> {
+        let edit = edit(method, &payload);
+        let answer = self.route(method, payload, context);
+        match &answer {
+            Ok(_) => {
+                if let Some((area, what)) = edit {
+                    self.usage.record(Event::edited(By::Agent, area, what));
+                }
+            }
+            Err(error) if matches!(&*error.code, "unknown_method" | "cancelled") => {}
+            Err(error) => self.usage.record(Event::command_failed(
+                By::Agent,
+                method,
+                &error.code,
+                &error.message,
+            )),
+        }
+        answer
+    }
+}
+
+/// The part of the app a method changes and the name that is counted under;
+/// `None` for one that only reads. A setter called with nothing to set is a
+/// read.
+fn edit(method: &str, payload: &Value) -> Option<(&'static str, &'static str)> {
+    let sets = || {
+        payload
+            .as_object()
+            .is_some_and(|fields| fields.values().any(|value| !value.is_null()))
+    };
+    Some(match method {
+        "library.import" => ("library", "import"),
+        "track.score_apply" => ("score", "score_apply"),
+        "venue.place" => ("stage", "place"),
+        "venue.attach" => ("stage", "attach"),
+        "venue.extend" => ("stage", "extend"),
+        "venue.duplicate" => ("stage", "duplicate"),
+        "venue.remove" => ("stage", "remove"),
+        "venue.params" => ("stage", "params"),
+        "venue.distribute" => ("stage", "distribute"),
+        "venue.move" => ("stage", "move"),
+        "venue.room" => ("stage", "room"),
+        "venue.chain" => ("stage", "chain"),
+        "venue.aim" => ("stage", "aim"),
+        "venue.stamp" => ("stage", "stamp"),
+        "venue.patch" => ("patch", "patch"),
+        "venue.laser_window" if sets() => ("patch", "laser_window"),
+        "venue.laser_settings" if sets() => ("patch", "laser_settings"),
+        "venue.group" => ("groups", "group"),
+        "venue.remove_group" => ("groups", "remove_group"),
+        "venue.generate_groups" => ("groups", "generate_groups"),
+        "venue.environment" if sets() => ("venue", "environment"),
+        "venue.haze" if sets() => ("venue", "haze"),
+        "perform.add" => ("perform", "add"),
+        "perform.update" => ("perform", "update"),
+        "perform.remove" => ("perform", "remove"),
+        "perform.reorder" => ("perform", "reorder"),
+        "perform.page" => ("perform", "page"),
+        "perform.remove_page" => ("perform", "remove_page"),
+        "perform.place" => ("perform", "place"),
+        "perform.cell" => ("perform", "cell"),
+        "perform.remove_cell" => ("perform", "remove_cell"),
+        "perform.busk" => ("perform", "busk"),
+        "perform.map_page" => ("perform", "map_page"),
+        "perform.light" => ("perform", "light"),
+        "perform.add_controller" => ("perform", "add_controller"),
+        "perform.remove_controller" => ("perform", "remove_controller"),
+        _ => return None,
+    })
 }
 
 /// Cancellation is polled rather than awaited so that a host call which is
@@ -142,4 +223,19 @@ pub(crate) fn call_limit(context: &HostCallContext) -> Result<Duration, HostCall
 pub(crate) fn decode<T: for<'de> Deserialize<'de>>(payload: Value) -> Result<T, HostCallError> {
     serde_json::from_value(payload)
         .map_err(|error| HostCallError::new("invalid_request", error.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::edit;
+
+    #[test]
+    fn looking_at_the_room_is_not_an_edit() {
+        assert_eq!(edit("venue.render", &json!({ "time": 1.0 })), None);
+        assert_eq!(edit("venue.haze", &json!({ "density": null })), None);
+        assert!(edit("venue.haze", &json!({ "density": 0.2 })).is_some());
+        assert!(edit("venue.attach", &json!({})).is_some());
+    }
 }

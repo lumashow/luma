@@ -30,6 +30,15 @@ pub(crate) fn require_subgroups(
     Ok(())
 }
 
+/// The adapter of the device in use, if there is one. Never makes a device
+/// and never waits for one being made, so a frame can ask.
+pub fn adapter_in_use() -> Option<wgpu::AdapterInfo> {
+    let slot = SHARED.try_lock().ok()?;
+    slot.as_ref()
+        .filter(|context| !context.is_lost())
+        .map(|context| context.adapter_info())
+}
+
 impl DeviceContext {
     pub fn shared() -> anyhow::Result<Arc<Self>> {
         let mut slot = SHARED
@@ -78,7 +87,7 @@ impl DeviceContext {
             let lost = lost.clone();
             move |reason, message| {
                 lost.store(true, Ordering::Relaxed);
-                eprintln!("luma device lost ({reason:?}): {message}");
+                log::error!("luma device lost ({reason:?}): {message}");
             }
         });
         let context = Arc::new(Self {

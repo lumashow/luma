@@ -178,6 +178,19 @@ impl Library {
         })
     }
 
+    /// [`Self::save_perform_layout`] for the layout a set without one opens
+    /// with: the app's own doing, so not counted as somebody's edit.
+    pub fn keep_generated_layout(
+        &self,
+        venue_id: &str,
+        layout: PerformLayout,
+    ) -> impl Future<Output = Result<(), LibraryError>> + use<> {
+        let venue_id = venue_id.to_owned();
+        self.call("keep_generated_layout", |services| async move {
+            handlers::perform::save_perform_layout(&services, venue_id, layout).await
+        })
+    }
+
     /// Answers the page's id.
     pub fn perform_add_busk_page(
         &self,

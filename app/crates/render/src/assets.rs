@@ -59,13 +59,13 @@ impl Library {
             let library = luma_fixture::library::root(Some(&shipped))?;
             let spec = library.join("fixtures").join(format!("{id}.json"));
             let text = std::fs::read_to_string(&spec)
-                .inspect_err(|error| eprintln!("{}: {error}", spec.display()))
+                .inspect_err(|error| log::warn!("{}: {error}", spec.display()))
                 .ok()?;
             let fixture = luma_fixture::Fixture::from_json(&text)
-                .inspect_err(|error| eprintln!("{}: {error}", spec.display()))
+                .inspect_err(|error| log::warn!("{}: {error}", spec.display()))
                 .ok()?;
             luma_fixture::build(&fixture)
-                .inspect_err(|error| eprintln!("{}: {error}", spec.display()))
+                .inspect_err(|error| log::warn!("{}: {error}", spec.display()))
                 .ok()
                 .map(std::sync::Arc::new)
         })();

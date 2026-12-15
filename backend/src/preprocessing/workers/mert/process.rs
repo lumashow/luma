@@ -58,6 +58,7 @@ pub fn compute_mert_cache(
     if !output.status.success() {
         return Err(crate::preprocessing::workers::failed(
             "MERT worker",
+            output.status,
             &String::from_utf8_lossy(&output.stderr),
         ));
     }

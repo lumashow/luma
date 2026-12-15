@@ -42,13 +42,13 @@ pub fn prose(title: &str, body: &str) -> El {
                 .wrap()
                 .font(fonts::sans(15.0, fonts::REGULAR))
                 .color(glass::ink(0.95))
-                .agent_node(Role::Text, title),
+                .agent_node(Role::Text, title.to_owned()),
         )
         .child(
             text(body)
                 .wrap()
                 .font(fonts::sans(13.0, fonts::REGULAR))
                 .color(glass::ink(0.6))
-                .agent_node(Role::Text, body),
+                .agent_node(Role::Text, body.to_owned()),
         )
 }

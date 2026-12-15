@@ -1,5 +1,4 @@
 use luma_core::Luma;
-use luma_core::events::Event;
 use luma_core::keymap::context;
 use luma_core::shell::{AreaOverlay, Overlay};
 use luma_lib::models::sync::SyncStatus;
@@ -58,16 +57,7 @@ fn showing(s: &Luma) -> bool {
 
 /// A programmatic close does not ask again.
 fn leave(s: &mut Luma, tx: &mut Tx) {
-    s.emit(Event::Quitting, tx);
-    let writes = s.flush_session();
-    s.spawn(
-        async move {
-            for write in writes {
-                write.await;
-            }
-        },
-        |_, (), tx| tx.close_window(),
-    );
+    s.wind_down(tx, |tx| tx.close_window());
 }
 
 fn changes(n: usize) -> String {

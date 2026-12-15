@@ -2500,6 +2500,7 @@ dependencies = [
  "glam",
  "half",
  "image",
+ "log",
  "luma-fixture",
  "luma-scene",
  "objc2",

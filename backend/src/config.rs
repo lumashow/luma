@@ -20,3 +20,9 @@ pub fn powersync_url() -> String {
 pub fn postgrest_url() -> String {
     format!("{}/rest/v1", SUPABASE_URL.trim_end_matches('/'))
 }
+
+/// The PostHog project anonymous usage data goes to ([`crate::usage`]). A
+/// project key is public: it can only add events. Empty means nothing is
+/// ever sent, whatever the switch says.
+pub const POSTHOG_KEY: &str = "phc_qEEcr9an7VZUSoxTjWqPAdUnF6wDNyYzWc98nXCxdrVV";
+pub const POSTHOG_HOST: &str = "https://us.i.posthog.com";

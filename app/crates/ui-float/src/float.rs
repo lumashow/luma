@@ -24,7 +24,7 @@ use crate::select;
 use luma_ui_base::color::to_srgb;
 use luma_ui_base::icons::IconName;
 use luma_ui_base::motion::fade_hover;
-use luma_ui_base::node::{AgentNode as _, Role};
+use luma_ui_base::node::{AgentNode as _, Label, Role};
 use luma_ui_base::{
     Borders as _, CONTROL_HEIGHT, Enabled, fonts, glass, instant_paint, ladder, radius, rpx,
 };
@@ -421,11 +421,11 @@ pub(crate) fn hint_row() -> El {
     row().items_center().gap(rpx(5.0))
 }
 
-pub fn btn(label: impl Into<String>, key: impl Into<String>) -> El {
+pub fn btn(label: impl Into<Label>, key: impl Into<String>) -> El {
     let label = label.into();
     quiet(btn_shape().key(key))
         .child(
-            words(label.clone(), 13.0, ladder::foreground_alpha(0.72))
+            words(label.text(), 13.0, ladder::foreground_alpha(0.72))
                 .group_color(ladder::foreground_alpha(1.0)),
         )
         .agent_node(Role::Button, label)
@@ -433,10 +433,10 @@ pub fn btn(label: impl Into<String>, key: impl Into<String>) -> El {
 
 /// [`btn`] for a verb that destroys: the danger tone is on the word, because
 /// the card already has its one primary shape.
-pub fn btn_danger(label: impl Into<String>, key: impl Into<String>) -> El {
+pub fn btn_danger(label: impl Into<Label>, key: impl Into<String>) -> El {
     let label = label.into();
     quiet(btn_shape().key(key))
-        .child(words(label.clone(), 13.0, ladder::danger()))
+        .child(words(label.text(), 13.0, ladder::danger()))
         .agent_node(Role::Button, label)
 }
 
@@ -454,10 +454,10 @@ fn quiet(shape: El) -> El {
 
 /// It is the only place on this tier where ink becomes a *surface* rather than
 /// a state. One per card, or the card has no primary action.
-pub fn btn_primary(label: impl Into<String>) -> El {
+pub fn btn_primary(label: impl Into<Label>) -> El {
     let label = label.into();
     btn_primary_paint(btn_shape())
-        .child(primary_text(label.clone(), 13.0))
+        .child(primary_text(label.text(), 13.0))
         .agent_node(Role::Button, label)
 }
 

@@ -252,6 +252,28 @@ struct TurnSetup<'a> {
     cache_retention: CacheRetention,
 }
 
+/// Counts how a turn ended when it goes out of scope. Stop drops the turn's
+/// future where it stands, so one dropped with no ending was stopped.
+struct CountedTurn {
+    usage: crate::usage::Usage,
+    engine: &'static str,
+    about: &'static str,
+    started: std::time::Instant,
+    ended: Option<Result<(), &'static str>>,
+}
+
+impl Drop for CountedTurn {
+    fn drop(&mut self) {
+        use crate::usage::Event;
+        let took = self.started.elapsed();
+        self.usage.record(match self.ended {
+            Some(Ok(())) => Event::agent_turn_finished(self.engine, self.about, took),
+            Some(Err(reason)) => Event::agent_turn_failed(self.engine, self.about, reason),
+            None => Event::agent_turn_stopped(self.engine, self.about, took),
+        });
+    }
+}
+
 impl Turn {
     /// Fold the event into the transcript, then hand it to the host. The two
     /// stay in lockstep because rehydration reads the same transcript.
@@ -261,8 +283,47 @@ impl Turn {
         applied
     }
 
-    /// `None` resumes the thread's unfinished turn instead of asking anew.
+    /// [`Self::take_turn`], counted for [`crate::usage`]: that a message was
+    /// sent, on which engine and about what part of the app, and how the turn
+    /// ended. Never what was asked or answered.
     async fn drive(&mut self, prompt: Option<UserPrompt>) -> Result<(), AgentError> {
+        let usage = self.service.services().usage().clone();
+        let pool = &self.service.services().db().0;
+        let thread = db::get_thread(pool, &self.thread_id, &self.principal)
+            .await
+            .ok()
+            .map(|detail| detail.thread);
+        let engine = thread
+            .as_ref()
+            .and_then(|thread| Engine::parse(&thread.engine).ok())
+            .map_or("unknown", Engine::key);
+        let about = match thread.as_ref().map(|thread| thread.route()) {
+            Some(Ok(ThreadRoute::Track { .. })) => "score",
+            Some(Ok(ThreadRoute::Venue { .. })) => "venue",
+            Some(Ok(ThreadRoute::Perform { .. })) => "perform",
+            Some(Ok(ThreadRoute::Unbound)) => "unbound",
+            Some(Err(_)) | None => "unknown",
+        };
+        let subagent = thread.is_some_and(|thread| thread.parent_thread_id.is_some());
+        if prompt.is_some() {
+            usage.record(crate::usage::Event::agent_message_sent(
+                engine, about, subagent,
+            ));
+        }
+        let mut counted = CountedTurn {
+            usage,
+            engine,
+            about,
+            started: std::time::Instant::now(),
+            ended: None,
+        };
+        let turned = self.take_turn(prompt).await;
+        counted.ended = Some(turned.as_ref().map_err(AgentError::kind).copied());
+        turned
+    }
+
+    /// `None` resumes the thread's unfinished turn instead of asking anew.
+    async fn take_turn(&mut self, prompt: Option<UserPrompt>) -> Result<(), AgentError> {
         let pool = self.service.services().db().0.clone();
         let lease = engine::state::RunLease::acquire(
             self.service.services().storage().path(),

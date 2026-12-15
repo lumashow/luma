@@ -311,12 +311,12 @@ fn restart_to_update(s: &mut Luma, tx: &mut Tx) {
         #[cfg(target_os = "linux")]
         {
             RESTART.get_or_init(|| restart.clone());
-            tx.quit();
+            s.wind_down(tx, |tx| tx.quit());
         }
         #[cfg(not(target_os = "linux"))]
         {
             let _ = restart;
-            tx.relaunch();
+            s.wind_down(tx, |tx| tx.relaunch());
         }
     }
 }

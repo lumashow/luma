@@ -36,6 +36,7 @@ pub fn compute_beats(env: &WorkerEnvironment, audio_path: &Path) -> Result<BeatA
     if !output.status.success() {
         return Err(crate::preprocessing::workers::failed(
             "Python worker",
+            output.status,
             &String::from_utf8_lossy(&output.stderr),
         ));
     }

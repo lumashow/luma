@@ -46,6 +46,7 @@ mod settings;
 mod sources;
 mod stage;
 mod tracks;
+mod usage;
 mod venues;
 
 pub use account::Account;
@@ -253,6 +254,9 @@ impl Library {
                 sync: syncing,
                 output: desktop,
                 audio: true,
+                // Never from a build someone is developing, and never on a
+                // library copy: only a released app with the cloud on.
+                usage: desktop && cloud && !cfg!(debug_assertions),
             })
             .await?;
             // `current_account` makes no request — see its handler — which is the property this
@@ -296,7 +300,7 @@ impl Library {
             let analysis_services = services.clone();
             runtime.spawn(async move {
                 if let Err(error) = analysis_services.reconcile_analysis().await {
-                    eprintln!("startup analysis reconciliation failed: {error}");
+                    log::error!("startup analysis reconciliation failed: {error}");
                 }
             });
         }
@@ -401,7 +405,13 @@ impl Library {
         F: FnOnce(SharedServices) -> Fut,
         Fut: Future<Output = Result<T, LibraryError>> + Send + 'static,
     {
-        let task = self.runtime().spawn(work(self.services.clone()));
+        let work = work(self.services.clone());
+        let usage = self.services.usage().clone();
+        let task = self.runtime().spawn(async move {
+            let answer = work.await;
+            usage::count(&usage, name, &answer);
+            answer
+        });
         async move {
             task.await
                 .map_err(|error| LibraryError::at(name, Cause::Cancelled(error.to_string())))?

@@ -131,6 +131,7 @@ impl Fixture {
                 false,
             )),
             controls,
+            usage: crate::usage::Usage::off(),
             import: crate::agent_execution::library_host::ImportHandles {
                 workers: crate::preprocessing::worker_environment::WorkerEnvironment::new(
                     dir.path().join("cache"),
@@ -138,6 +139,7 @@ impl Fixture {
                 ),
                 events: crate::events::Events::new(handoffs.clone()),
                 tasks: crate::preprocessing::AnalysisTaskGroup::new(),
+                usage: crate::usage::Usage::off(),
             },
         };
         let f = Self {
@@ -1946,4 +1948,35 @@ print("other scores passed")
         .await;
     expect_ok(&out, "other scores");
     assert!(out.stdout.contains("other scores passed"), "{out:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_the_agent_changes_and_is_refused_is_counted_as_the_agents() {
+    use crate::usage::{Event, Usage};
+
+    let Some(mut f) = Fixture::new("usage").await else {
+        return;
+    };
+    let (usage, mut taken) = Usage::kept();
+    f.live.usage = usage;
+    let (venue_id, thread) = f.empty_venue().await;
+    let out = f
+        .run_in_venue(
+            &thread,
+            &venue_id,
+            r#"a = luma.venue.place("truss", at=(0.0, 0.0), length=2.0)"#,
+        )
+        .await;
+    expect_ok(&out, "place a truss");
+    let counted = taken();
+    let names: Vec<_> = counted.iter().map(Event::name).collect();
+    assert_eq!(names, ["edited", "cell_finished"]);
+    assert!(format!("{counted:?}").contains("\"agent\""), "{counted:?}");
+
+    let out = f
+        .run_in_venue(&thread, &venue_id, r#"luma.venue.trim(a, universe=7)"#)
+        .await;
+    assert_ne!(out.status, "ok", "{out:?}");
+    let names: Vec<_> = taken().iter().map(Event::name).collect();
+    assert_eq!(names, ["command_failed", "cell_finished"]);
 }

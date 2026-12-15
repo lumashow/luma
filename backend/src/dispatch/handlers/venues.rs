@@ -5,6 +5,7 @@ use crate::error::CommandError;
 use crate::models::venue_graph::VenueTemplate;
 use crate::models::venues::{Venue, VenueMember};
 use crate::services::{venue_sharing, venue_template};
+use crate::usage::Event;
 use luma_scene::environment::{VenueEnvironment, VenueHaze};
 
 /// Every venue in the signed-in account's library, owned and joined alike.
@@ -29,7 +30,9 @@ pub async fn create_venue(
     name: String,
     description: Option<String>,
 ) -> Result<Venue, CommandError> {
-    Ok(venues_db::create_venue(&services.db.0, name, description).await?)
+    let venue = venues_db::create_venue(&services.db.0, name, description).await?;
+    services.usage.record(Event::venue_created(false));
+    Ok(venue)
 }
 
 /// A new venue holding the demo rig: a stage, its lights and their groups,
@@ -37,7 +40,9 @@ pub async fn create_venue(
 /// built.
 pub async fn create_demo_venue(services: &AppServices) -> Result<Venue, CommandError> {
     let template = venue_template::demo()?;
-    Ok(venue_template::create(&services.db.0, template).await?)
+    let venue = venue_template::create(&services.db.0, template).await?;
+    services.usage.record(Event::venue_created(true));
+    Ok(venue)
 }
 
 /// The venue as a document a new venue can be made from: how the demo venue

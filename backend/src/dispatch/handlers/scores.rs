@@ -43,6 +43,9 @@ pub async fn edit_score_document(
         .map_err(|error| CommandError::Invalid(error.to_string()))?;
     rows::save_score(access.connection(), &score_id, &edited).await?;
     access.commit().await?;
+    if edited.clips.keys().any(|id| !stored.clips.contains_key(id)) {
+        services.usage.record(crate::usage::Event::clip_created());
+    }
     Ok(())
 }
 

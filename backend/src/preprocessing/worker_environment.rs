@@ -10,6 +10,7 @@ use std::process::Command;
 
 use crate::preprocessing::AnalysisGuard;
 use crate::runtime::python::{self as python_env, BackgroundSetup};
+use crate::usage::Usage;
 
 #[derive(Clone, Debug)]
 pub struct WorkerEnvironment {
@@ -18,6 +19,8 @@ pub struct WorkerEnvironment {
     /// The host's background Python setup, when it runs one.
     setup: Option<BackgroundSetup>,
     background: bool,
+    /// Where the setup and the steps that run here say how they went.
+    usage: Usage,
 }
 
 impl WorkerEnvironment {
@@ -28,7 +31,18 @@ impl WorkerEnvironment {
             resource_dir,
             setup: None,
             background: false,
+            usage: Usage::off(),
         }
+    }
+
+    #[must_use]
+    pub fn with_usage(mut self, usage: Usage) -> Self {
+        self.usage = usage;
+        self
+    }
+
+    pub fn usage(&self) -> &Usage {
+        &self.usage
     }
 
     /// Launch every worker below the UI
@@ -53,6 +67,7 @@ impl WorkerEnvironment {
         let setup = python_env::setup_python_env_background(
             self.cache_dir.clone(),
             self.resource_dir.clone(),
+            self.usage.clone(),
         );
         self.setup = Some(setup.clone());
         setup

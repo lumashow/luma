@@ -29,6 +29,7 @@ use crate::database::local::venue_access::{Read, VenueAccess, VenueResource};
 use crate::models::agent_execution::{PythonCellFigure, PythonCellResult, PythonScopeInput};
 use crate::models::agent_threads::{AgentThread, ThreadRoute};
 use crate::storage::StorageRoot;
+use crate::usage::{Event, Usage};
 
 /// How many bytes of PNG one cell may hand back to the model. Figures past the
 /// budget are dropped with a notice rather than silently truncated — an
@@ -68,6 +69,7 @@ pub struct LiveHandles {
     pub(crate) perform: Arc<crate::perform::PerformSession>,
     pub(crate) inputs: Arc<crate::inputs::InputHub>,
     pub(crate) controls: Arc<crate::controls::ControlBanks>,
+    pub(crate) usage: Usage,
     pub(crate) import: ImportHandles,
 }
 
@@ -316,7 +318,7 @@ pub async fn run_python_cell_inner(
         waiting(false);
         match started {
             Ok(Ok(())) => {}
-            Ok(Err(outcome)) => return Ok(project(&workspace, outcome)),
+            Ok(Err(outcome)) => return Ok(project(&workspace, outcome, &live.usage)),
             Err(e) => return Err(format!("the python kernel start task failed: {e}")),
         }
     }
@@ -326,7 +328,7 @@ pub async fn run_python_cell_inner(
         // workspace reports a cancelled cell interrupted without touching
         // Python.
         let outcome = workspace.run_cell(&code, DEFAULT_CELL_TIMEOUT, &cancel);
-        return Ok(project(&workspace, outcome));
+        return Ok(project(&workspace, outcome, &live.usage));
     }
 
     // Assembly is async (it reads the database) and holds the workspace's
@@ -404,7 +406,8 @@ pub async fn run_python_cell_inner(
             Arc::clone(&live.inputs),
         )
     });
-    let host = CellHost::new(track, venue, perform, library);
+    let usage = live.usage.clone();
+    let host = CellHost::new(track, venue, perform, library, usage.clone());
     let executed = tokio::task::spawn_blocking(move || {
         // Once blocking execution begins, the task itself owns admission. If
         // the async command future is dropped, deletion still cannot overtake
@@ -421,7 +424,7 @@ pub async fn run_python_cell_inner(
             ),
             None => workspace_for_cell.run_cell(&code, DEFAULT_CELL_TIMEOUT, &cancel),
         };
-        Ok::<_, String>(project(&workspace_for_cell, outcome))
+        Ok::<_, String>(project(&workspace_for_cell, outcome, &usage))
     })
     .await;
     interrupt.disarm();
@@ -445,7 +448,13 @@ impl Drop for CancelOnDrop {
     }
 }
 
-fn project(workspace: &Workspace, outcome: CellOutcome) -> PythonCellResult {
+fn project(workspace: &Workspace, outcome: CellOutcome, usage: &Usage) -> PythonCellResult {
+    usage.record(match &outcome.status {
+        ExecStatus::Ok => Event::cell_finished("ok"),
+        ExecStatus::Interrupted => Event::cell_finished("interrupted"),
+        ExecStatus::Error => Event::cell_raised(outcome.traceback.as_deref().unwrap_or_default()),
+        ExecStatus::Failed { reason } => Event::cell_lost(reason),
+    });
     let mut notices = outcome.notices;
     notices.extend(
         outcome

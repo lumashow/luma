@@ -70,6 +70,7 @@ impl Library {
                 workers: WorkerEnvironment::new(self.directory.path().join("no-python"), None),
                 events: Events::new(self.handoffs.clone()),
                 tasks: self.services.analysis_tasks.clone(),
+                usage: self.services.usage.clone(),
             },
             TEST_OWNER.to_owned(),
             self.venue.clone(),
@@ -197,6 +198,7 @@ async fn an_imported_song_is_queued_by_the_time_the_import_answers() {
         workers: &host.import.workers,
         events: &host.import.events,
         tasks: &host.import.tasks,
+        usage: &host.import.usage,
     }
     .import(
         TEST_OWNER.to_owned(),

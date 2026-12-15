@@ -34,6 +34,7 @@ use crate::services::catalog;
 use crate::services::tracks::{ImportRequest, Importer};
 use crate::storage::StorageRoot;
 use crate::sync::triggers::TurnAttribution;
+use crate::usage::Usage;
 
 /// The longest one `library.song` call waits for analysis. Short of
 /// [`crate::agent_execution::cell_host::MAX_HOST_CALL_DURATION`], so a wait
@@ -48,6 +49,7 @@ pub struct ImportHandles {
     pub(crate) workers: WorkerEnvironment,
     pub(crate) events: Events,
     pub(crate) tasks: AnalysisTaskGroup,
+    pub(crate) usage: Usage,
 }
 
 /// Where the calling chat is. A hand-off goes somewhere else, and only a
@@ -371,6 +373,7 @@ impl LibraryHost {
             workers: &self.import.workers,
             events: &self.import.events,
             tasks: &self.import.tasks,
+            usage: &self.import.usage,
         };
         let imported = importer
             .import(

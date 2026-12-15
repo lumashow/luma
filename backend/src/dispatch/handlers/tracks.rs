@@ -123,6 +123,7 @@ pub(crate) fn importer(services: &AppServices) -> track_service::Importer<'_> {
         workers: &services.workers,
         events: &services.events,
         tasks: &services.analysis_tasks,
+        usage: &services.usage,
     }
 }
 

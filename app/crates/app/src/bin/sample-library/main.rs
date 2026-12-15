@@ -63,6 +63,7 @@ async fn write(dir: &Path) {
         sync: false,
         output: false,
         audio: false,
+        usage: false,
     })
     .await
     .unwrap_or_else(|error| fail("open the library", error))

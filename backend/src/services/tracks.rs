@@ -325,9 +325,42 @@ pub struct Importer<'a> {
     pub workers: &'a WorkerEnvironment,
     pub events: &'a Events,
     pub tasks: &'a AnalysisTaskGroup,
+    pub usage: &'a crate::usage::Usage,
 }
 
 impl Importer<'_> {
+    /// [`Self::insert`], counted for [`crate::usage`]: that an import began,
+    /// how many songs it brought in and why it turned others away.
+    pub async fn import(
+        &self,
+        principal: String,
+        source: &'static str,
+        requests: Vec<Result<ImportRequest, TrackImportFailure>>,
+    ) -> Result<TrackImportResult, String> {
+        use crate::usage::Event as Usage;
+        self.usage
+            .record(Usage::import_started(source, requests.len()));
+        let result = self.insert(principal, source, requests).await;
+        match &result {
+            Ok(done) => {
+                for refused in &done.failures {
+                    self.usage.record(Usage::song_refused(
+                        source,
+                        refused.reason.key(),
+                        &refused.message,
+                    ));
+                }
+                self.usage.record(Usage::import_finished(
+                    source,
+                    done.tracks.len(),
+                    done.failures.len(),
+                ));
+            }
+            Err(error) => self.usage.record(Usage::import_failed(source, error)),
+        }
+        result
+    }
+
     /// Import in two phases: this call owns durable insertion — hash, copy,
     /// metadata, catalog row — and the analysis task group owns analysis after
     /// it returns. An `Err` request is a row its library does not have,
@@ -335,7 +368,7 @@ impl Importer<'_> {
     ///
     /// An identity transition mid-batch rolls back every row this call
     /// inserted.
-    pub async fn import(
+    async fn insert(
         &self,
         principal: String,
         source: &str,
@@ -422,14 +455,20 @@ impl Importer<'_> {
             let workers = self.workers.clone();
             let events = self.events.clone();
             let analysed = new_ids.clone();
+            let usage = self.usage.clone();
             // Before this answers, so the song is never seen in the library
             // with its analysis not yet queued.
             let batch = self.tasks.activity().batch(&new_ids);
             let spawned = self.tasks.spawn(epoch, move |analysis| async move {
-                run_background_analysis(
+                // Cut short by an identity change, it finished nothing.
+                let songs = analysed.len();
+                if let Some(failed) = run_background_analysis(
                     pool, storage, workers, events, analysed, batch, analysis, import,
                 )
-                .await;
+                .await
+                {
+                    usage.record(crate::usage::Event::analysis_finished(songs, failed));
+                }
             });
             if let Err(cause) = spawned {
                 return Err(self.rollback(&new_ids, &principal, cause).await);
@@ -563,7 +602,8 @@ fn analysis_stages() -> Vec<String> {
 /// Run background analysis for a batch of tracks: the preprocessing DAG and
 /// the waveform branch beside it, then the import's terminal event once both
 /// have drained — a track is not analysed while its waveform is still being
-/// drawn, so neither is the import.
+/// drawn, so neither is the import. Returns how many tracks the DAG failed on,
+/// or `None` when an identity change stopped it before the end.
 async fn run_background_analysis(
     pool: SqlitePool,
     storage: StorageRoot,
@@ -573,9 +613,9 @@ async fn run_background_analysis(
     batch: Batch,
     analysis: AnalysisGuard,
     import: scheduler::ImportEventContext,
-) {
+) -> Option<usize> {
     if analysis.checkpoint().is_err() {
-        return;
+        return None;
     }
     // Every track is queued before any work starts, so a consumer knows the
     // whole of each track's analysis before the first stage of any of them.
@@ -588,18 +628,24 @@ async fn run_background_analysis(
     // cheap track-row population step, not a preprocessor.
     for track_id in &track_ids {
         if analysis.checkpoint().is_err() {
-            return;
+            return None;
         }
         if let Err(e) = backfill_metadata_gaps(&pool, track_id).await {
-            eprintln!("[preprocessing] metadata gap-fill failed for {track_id}: {e}");
+            log::warn!("[preprocessing] metadata gap-fill failed for {track_id}: {e}");
         }
     }
     if analysis.checkpoint().is_err() {
-        return;
+        return None;
     }
     // Waveform generation is an independent peer to the typed artifact DAG;
     // the identity task group owns and drains both branches together.
-    let waveforms = run_waveform_jobs(&pool, &track_ids, &analysis, Some((&import, &events)));
+    let waveforms = run_waveform_jobs(
+        &pool,
+        &track_ids,
+        &analysis,
+        workers.usage().clone(),
+        Some((&import, &events)),
+    );
     let preprocessing = scheduler::run_for_tracks(
         pool.clone(),
         storage,
@@ -611,7 +657,9 @@ async fn run_background_analysis(
         Some(import.clone()),
     );
     let ((), summary) = tokio::join!(waveforms, preprocessing);
+    let failed = summary.errors.len();
     import.complete(&events, summary);
+    Some(failed)
 }
 
 /// Analyse a track again from its audio, in the background: every step
@@ -700,11 +748,13 @@ async fn run_waveform_jobs(
     pool: &SqlitePool,
     track_ids: &[String],
     analysis: &AnalysisGuard,
+    usage: crate::usage::Usage,
     import: Option<(&scheduler::ImportEventContext, &Events)>,
 ) {
     run_bounded_track_jobs(track_ids, analysis, analysis_worker_count(), |track_id| {
         let pool = pool.clone();
         let analysis = analysis.clone();
+        let usage = usage.clone();
         let report = import.map(|(import, events)| {
             scheduler::StageReport::new(import.clone(), events.clone(), track_id.clone())
         });
@@ -725,14 +775,26 @@ async fn run_waveform_jobs(
             if let Some(report) = &report {
                 report.started(WAVEFORM_STAGE);
             }
+            let started = std::time::Instant::now();
             match crate::services::waveforms::ensure_track_waveform(&pool, &track_id, &analysis)
                 .await
             {
-                Ok(_) => settle(StageOutcome::Done),
+                Ok(_) => {
+                    usage.record(crate::usage::Event::step_finished(
+                        WAVEFORM_STAGE,
+                        started.elapsed(),
+                    ));
+                    settle(StageOutcome::Done);
+                }
                 // A retired identity publishes nothing — see the scheduler.
                 Err(_) if analysis.is_cancelled() => {}
                 Err(e) => {
                     eprintln!("[preprocessing] waveform failed for {track_id}: {e}");
+                    usage.record(crate::usage::Event::step_failed(
+                        WAVEFORM_STAGE,
+                        &e,
+                        started.elapsed(),
+                    ));
                     settle(StageOutcome::Failed(e));
                 }
             }

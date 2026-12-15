@@ -136,13 +136,13 @@ impl Drop for Process {
                         Ok(Some(_)) => break,
                         Ok(None) => std::thread::sleep(std::time::Duration::from_millis(10)),
                         Err(error) => {
-                            eprintln!("[agent] could not reap native process: {error}");
+                            log::warn!("[agent] could not reap native process: {error}");
                             break;
                         }
                     }
                 })
             {
-                eprintln!("[agent] could not start native process reaper: {error}");
+                log::warn!("[agent] could not start native process reaper: {error}");
             }
         }
     }

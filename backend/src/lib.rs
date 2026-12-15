@@ -46,6 +46,7 @@ pub mod sync;
 #[cfg(test)]
 mod test_support;
 mod topo;
+pub mod usage;
 pub mod venue_graph;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

@@ -156,6 +156,7 @@ pub fn analyze_genres(
     if !output.status.success() {
         return Err(crate::preprocessing::workers::failed(
             "Genre worker",
+            output.status,
             &String::from_utf8_lossy(&output.stderr),
         ));
     }

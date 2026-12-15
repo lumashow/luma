@@ -33,7 +33,7 @@ fn warn_floor_once(floor: luma_scene::environment::Floor, error: &anyhow::Error)
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     if !warned.contains(&floor) {
         warned.push(floor);
-        eprintln!("floor {floor:?} is drawn plain: {error:#}");
+        log::warn!("floor {floor:?} is drawn plain: {error:#}");
     }
 }
 

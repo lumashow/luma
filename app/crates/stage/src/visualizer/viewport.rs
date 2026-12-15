@@ -239,6 +239,7 @@ impl Visualizer {
         // operator's percent, so the percent alone would mislead and this
         // is the only place the effective answer exists.
         self.stage.borrow_mut().render_size = Some((width, height));
+        self.tell_usage(library, (width, height));
         let display = slot.display;
         let headless = rune::is_headless();
 
@@ -487,6 +488,8 @@ impl Visualizer {
                                         // frame, not the ones measured a moment
                                         // ago on the prepaint doing the reading.
                                         sample.delivered = true;
+                                        stage.told.delivered =
+                                            stage.told.delivered.saturating_add(1);
                                         sample.presented_serial = Some(completed.serial);
                                         sample.profiled_serial = completed.timings_serial;
                                         sample.interval_ms = completed.interval_ms.unwrap_or(0.0);

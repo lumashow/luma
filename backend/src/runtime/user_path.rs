@@ -96,7 +96,7 @@ pub fn prefetch() {
             user_env();
         })
     {
-        eprintln!("[user-path] could not start the login shell reader: {error}");
+        log::warn!("[user-path] could not start the login shell reader: {error}");
     }
 }
 
@@ -473,14 +473,14 @@ fn login_snapshot() -> Option<Snapshot> {
     #[cfg(target_os = "macos")]
     let snapshot = snapshot.or_else(|| {
         let path = unix::launchctl_path()?;
-        eprintln!("[user-path] no login shell answered; using launchd's PATH");
+        log::warn!("[user-path] no login shell answered; using launchd's PATH");
         Some(Snapshot {
             path: Some(path),
             vars: Vec::new(),
         })
     });
     if snapshot.is_none() {
-        eprintln!("[user-path] no login shell answered; searching known install directories");
+        log::warn!("[user-path] no login shell answered; searching known install directories");
     }
     snapshot
 }
@@ -541,7 +541,7 @@ mod unix {
                     );
                     return Some(snapshot);
                 }
-                None => eprintln!(
+                None => log::warn!(
                     "[user-path] login shell {} reported no environment",
                     shell.display()
                 ),

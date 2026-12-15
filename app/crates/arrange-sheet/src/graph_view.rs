@@ -709,7 +709,7 @@ fn title(cx: &Ctx, id: &str, label: &str) -> El {
         .on_double_press_tx(move |s: &mut Luma, tx: &mut Tx| {
             canvas::rename_start(&host, s, &at, None, tx);
         })
-        .agent_node(Role::Text, label)
+        .agent_node(Role::Text, label.to_owned())
 }
 
 fn rename_field(cx: &Ctx, rename: &canvas::Rename, label: String) -> El {
