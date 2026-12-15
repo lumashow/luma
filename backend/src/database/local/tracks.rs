@@ -1462,6 +1462,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn duplicating_a_score_keeps_graph_fields_on_the_new_clip() {
+        use crate::services::catalog;
+        let (_directory, pool) = test_pool().await;
+        song_in_a_room(&pool).await;
+        let source = catalog::create_score(
+            &pool,
+            "song",
+            "room",
+            None,
+            crate::sync::triggers::Attribution::PERSON,
+        )
+        .await
+        .unwrap();
+        let graph =
+            serde_json::json!({"version": 5, "nodes": {}, "effect_controls": [{"name":"Speed"}]});
+        sqlx::query(
+            "INSERT INTO clips (id, uid, score_id, graph_json, graph, start, duration, seed, selection_json, blend_mode)
+             VALUES ('original', 'alice', ?, ?, '', 0, 4, '0', '{\"all\":true}', 'replace')",
+        )
+        .bind(&source.id).bind(graph.to_string()).execute(&pool).await.unwrap();
+        let copy = catalog::duplicate_score(&pool, &source.id, "Copy")
+            .await
+            .unwrap();
+        let (id, stored): (String, String) =
+            sqlx::query_as("SELECT id, graph_json FROM clips WHERE score_id = ?")
+                .bind(copy.id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_ne!(id, "original");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&stored).unwrap(),
+            graph
+        );
+    }
+
+    #[tokio::test]
     async fn a_score_reads_the_grid_it_was_written_against() {
         use crate::services::catalog;
         let (_directory, pool) = test_pool().await;

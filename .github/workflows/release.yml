@@ -148,8 +148,13 @@ jobs:
           # release it names to be out, as main's version may already be past
           # a stable still in draft. Unreadable fails: an empty bound checks
           # nothing.
-          published=$(curl -fsSL --retry 3 "$DOWNLOADS/stable/latest.json" | jq -er .version)
-          xargs --no-run-if-empty python3 scripts/release/check_migrations.py --version "${{ needs.prepare.outputs.version }}" --published "$published" < pending.txt
+          if [[ ! -s pending.txt ]]; then exit 0; fi
+          channels=$(mktemp -d)
+          for channel in stable nightly; do
+            curl -fsSL --retry 3 "$DOWNLOADS/$channel/latest.json" -o "$channels/$channel.json"
+          done
+          published=$(jq -er .version "$channels/stable.json")
+          xargs --no-run-if-empty python3 scripts/release/check_migrations.py --version "${{ needs.prepare.outputs.version }}" --published "$published" --channels "$channels" < pending.txt
       - name: Apply migrations
         env:
           SUPABASE_DB_URL: ${{ secrets.SUPABASE_DB_URL }}

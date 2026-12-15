@@ -898,7 +898,7 @@ class Graph:
     graph.source() Python that rebuilds this graph
     """
 
-    __slots__ = ("_output", "_nodes", "_ids", "name", "blend")
+    __slots__ = ("_output", "_nodes", "_ids", "_extensions", "name", "blend")
 
     def __init__(self, output, name=None, blend=None):
         names = {}
@@ -906,6 +906,7 @@ class Graph:
             names = _variables(_reachable(output))
             output, names = _flatten(output, names)
         nodes = _reachable(output) if output is not None else []
+        object.__setattr__(self, "_extensions", {})
         object.__setattr__(self, "_output", output)
         object.__setattr__(self, "_nodes", nodes)
         object.__setattr__(self, "_ids", _assign_ids(nodes, names))
@@ -925,7 +926,7 @@ class Graph:
             if node._at is not None:
                 record["at"] = copy.deepcopy(node._at)
             nodes[self._ids[id(node)]] = record
-        return {"version": VERSION, "nodes": nodes}
+        return {"version": VERSION, "nodes": nodes, **copy.deepcopy(self._extensions)}
 
     @property
     def nodes(self):
@@ -945,6 +946,12 @@ class Graph:
             if self._ids[id(node)] == node_id:
                 return node
         raise KeyError(node_id)
+
+    def with_editor_fields(self, fields):
+        """Carry the stored graph's opaque editor fields through generated source."""
+        if not isinstance(fields, dict) or {"nodes", "version"}.intersection(fields):
+            raise ClipError("editor fields cannot replace graph nodes or version")
+        return Graph.from_json({**self.json(), **fields}, name=self.name, blend=self.blend)
 
     def source(self):
         """Python that rebuilds this graph; the last line is the output call.
@@ -976,6 +983,8 @@ class Graph:
                 lines.append(text if node is self._output else f"{self._ids[id(node)]} = {text}")
             moved = self._renumbered(order, inline)
             if not moved:
+                if self._extensions:
+                    lines[-1] += f".with_editor_fields({self._extensions!r})"
                 return "\n".join(lines)
             # Running the code would number these differently: give them a line.
             inline -= moved
@@ -1003,9 +1012,17 @@ class Graph:
         data = _plain(data) or {}
         if not isinstance(data, dict):
             raise ClipError(f"graph: expected a graph object with nodes; got {data!r}")
+        # Older records are rebuilt by the builders. Never rewrite a future
+        # graph as the current version and silently change its meaning.
+        version = data.get("version", VERSION)
+        if type(version) is not int or not 1 <= version <= VERSION:
+            raise ClipError(f"graph: unsupported version {version!r}")
         stored = data.get("nodes") or {}
+        extensions = {k: v for k, v in data.items() if k not in ("nodes", "version")}
         if not stored:
-            return cls(None, name=name, blend=blend)
+            graph = cls(None, name=name, blend=blend)
+            object.__setattr__(graph, "_extensions", extensions)
+            return graph
 
         def wire(value):
             return isinstance(value, dict) and set(value) == {"node"}
@@ -1058,6 +1075,7 @@ class Graph:
             names = ", ".join(sorted(node._id for node in outputs)) or "none"
             raise ClipError(f"graph: expected one output node; got {names}. Example: one clip per output")
         graph = cls(outputs[0], name=name, blend=blend)
+        object.__setattr__(graph, "_extensions", extensions)
         missing = set(stored) - {graph._ids[id(node)] for node in graph._nodes}
         if missing:
             raise ClipError(f"graph: expected every node to reach the output; {', '.join(sorted(missing))} does not")

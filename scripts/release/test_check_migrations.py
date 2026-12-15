@@ -41,6 +41,27 @@ class ContractRule(unittest.TestCase):
         path = self.migration(DROP)
         self.assertTrue(check_migrations.check(path, (0, 6, 3), published=(0, 6, 3)))
 
+    def test_format_waits_for_both_download_channels(self):
+        path = self.migration("create or replace function public.data_format() returns integer "
+                              "language sql stable set search_path = '' as $$ select 7 $$;")
+        for stable, nightly in ((6, 7), (7, 6), (None, 7), (7, None), (7, 7), (7, 8)):
+            with self.subTest(stable=stable, nightly=nightly):
+                errors = check_migrations.check(path, (1, 1, 0), (1, 0, 0),
+                                                {"stable": stable, "nightly": nightly})
+                self.assertEqual(not errors, (stable or 0) >= 7 and (nightly or 0) >= 7)
+
+    def test_quoted_format_change_also_requires_published_readers(self):
+        path = self.migration('CREATE FUNCTION "public" . "data_format" () RETURNS integer '
+                              'LANGUAGE sql AS $body$ SELECT 7; $body$;')
+        self.assertTrue(check_migrations.check(path, (1, 1, 0), published=(1, 0, 0)))
+        self.assertEqual(check_migrations.check(path, (1, 1, 0), (1, 0, 0),
+                                                {"stable": 7, "nightly": 7}), [])
+
+    def test_format_cannot_be_hidden_in_a_dynamic_expression(self):
+        path = self.migration("create function public.data_format() returns integer "
+                              "language sql as $$ select 6 + 1 $$;")
+        self.assertTrue(check_migrations.check(path, (1, 1, 0)))
+
     def test_an_additive_migration_needs_no_marker(self):
         path = self.migration("alter table venues add column notes text;\n")
         self.assertEqual(check_migrations.check(path, (0, 6, 4), published=(0, 6, 2)), [])

@@ -318,7 +318,7 @@ async fn an_uploaded_boolean_is_a_json_boolean() {
 
 #[tokio::test]
 async fn a_stale_projection_clears_without_uploading() {
-    use crate::database::local::database::{reset_stale_projection, PROJECTION_VERSION};
+    use crate::database::local::database::{reset_stale_projection, SYNC_FORMAT};
 
     let (_directory, pool) = database("projection.db").await;
     let mut connection = writer(&pool).await;
@@ -356,7 +356,7 @@ async fn a_stale_projection_clears_without_uploading() {
             .fetch_one(&mut *connection)
             .await
             .expect("version"),
-        PROJECTION_VERSION
+        SYNC_FORMAT
     );
     assert_eq!(
         count("SELECT armed FROM auth_write_admission WHERE singleton = 1")

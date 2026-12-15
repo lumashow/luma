@@ -152,16 +152,20 @@ pub struct LaserPoints {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct ClipGraph {
     pub version: u32,
     pub nodes: BTreeMap<String, Node>,
+    /// Additional editor fields survive a read/edit/write by an older client.
+    /// Executable changes still require a known graph version and node types.
+    #[serde(flatten)]
+    extensions: BTreeMap<String, serde_json::Value>,
 }
 
 impl Default for ClipGraph {
     fn default() -> Self {
         Self {
             version: VERSION,
+            extensions: BTreeMap::new(),
             nodes: BTreeMap::new(),
         }
     }
@@ -457,6 +461,7 @@ impl ClipGraph {
     pub fn new(nodes: impl IntoIterator<Item = (String, Node)>) -> Self {
         Self {
             version: VERSION,
+            extensions: BTreeMap::new(),
             nodes: nodes.into_iter().collect(),
         }
     }

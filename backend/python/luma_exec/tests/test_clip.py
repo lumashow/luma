@@ -522,6 +522,24 @@ class ClipBuilderTests(unittest.TestCase):
         self.assertIn("every=0.3333", near.source())
         self.assertIn("0.25", run("t = time(every=0.25); color(brightness=curve(t, 'Drop'))").source())
 
+    def test_unknown_editor_fields_survive_without_sharing_mutable_data(self):
+        stored = dict(CHASE_JSON, effect_controls=[{"name": "Speed", "ticks": [1, 2]}])
+        graph = Graph.from_json(stored)
+        stored["effect_controls"].clear()
+        graph.json()["effect_controls"][0]["ticks"].append(4)
+        self.assertEqual(graph.json()["effect_controls"], [{"name": "Speed", "ticks": [1, 2]}])
+        self.assertEqual(run(graph.source()).json(), graph.json())
+        with self.assertRaises(ClipError):
+            graph.with_editor_fields({"nodes": {}})
+
+    def test_older_graphs_rebuild_but_future_or_invalid_versions_are_refused(self):
+        for version in (1, 3, 4):
+            with self.subTest(version=version):
+                self.assertEqual(Graph.from_json(dict(CHASE_JSON, version=version)).json(), CHASE_JSON)
+        for version in (999, 0, -1, True, "5", None):
+            with self.subTest(version=version), self.assertRaises(ClipError):
+                Graph.from_json(dict(CHASE_JSON, version=version))
+
     def test_json_round_trips_through_from_json(self):
         for name, code in CATALOG.items():
             with self.subTest(name):
