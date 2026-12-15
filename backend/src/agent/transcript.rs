@@ -362,15 +362,17 @@ impl AgentChatMessage {
         }
     }
 
-    /// Whether the row gives its reader nothing: no words and no tool call.
-    /// Reasoning does not count, since a reply is what was said.
+    /// Whether the row has told its reader something since its last failure,
+    /// or at all when it has none: words, a tool call, a final answer that is
+    /// not blank. Reasoning does not count, since a reply is what was said.
     #[must_use]
-    pub fn is_silent(&self) -> bool {
-        !self.parts.iter().any(|part| match part {
-            AgentChatPart::Text { text } => !text.trim().is_empty(),
-            AgentChatPart::Tool(_) | AgentChatPart::Unknown(_) => true,
-            _ => false,
-        })
+    pub fn answered(&self) -> bool {
+        let since = self
+            .parts
+            .iter()
+            .rposition(|part| matches!(part, AgentChatPart::Failed { .. }))
+            .map_or(0, |at| at + 1);
+        self.parts[since..].iter().any(says)
     }
 
     pub fn parse_parts(parts: &Value) -> Result<Vec<AgentChatPart>, String> {
@@ -742,6 +744,17 @@ pub fn apply(transcript: &mut Transcript, event: &TurnEvent) -> Applied {
                 return Applied::default();
             };
             let message = &mut transcript.messages[row];
+            // A retry that failed again before saying anything replaces the
+            // reason it retried: the row says why it stopped once.
+            if !message.answered() {
+                if let Some(earlier) = message
+                    .parts
+                    .iter()
+                    .rposition(|part| matches!(part, AgentChatPart::Failed { .. }))
+                {
+                    message.parts.remove(earlier);
+                }
+            }
             message.parts.push(AgentChatPart::Failed {
                 reason: reason.clone(),
             });
@@ -902,6 +915,20 @@ fn now_ms() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
         .unwrap_or_default()
+}
+
+/// Whether a part is something the reader was told. A CLI engine's final
+/// answer is a part of its own, and arrives blank when the model said nothing.
+fn says(part: &AgentChatPart) -> bool {
+    match part {
+        AgentChatPart::Text { text } => !text.trim().is_empty(),
+        AgentChatPart::Tool(_) => true,
+        AgentChatPart::Unknown(value) if value["type"] == "data-final-answer" => value["text"]
+            .as_str()
+            .is_some_and(|text| !text.trim().is_empty()),
+        AgentChatPart::Unknown(_) => true,
+        _ => false,
+    }
 }
 
 /// One assistant row is several model messages: a row accumulates every step of
@@ -1519,17 +1546,22 @@ mod tests {
 
     #[test]
     fn a_failure_stays_on_its_row_and_leaves_the_turn_resumable() {
+        let failed = |reason: &str| TurnEvent::MessageFailed {
+            id: "a1".into(),
+            reason: reason.into(),
+        };
+        let failures = |transcript: &Transcript| {
+            transcript.messages[0]
+                .parts
+                .iter()
+                .filter(|part| matches!(part, AgentChatPart::Failed { .. }))
+                .count()
+        };
         let mut transcript = Transcript {
             messages: vec![assistant(vec![AgentChatPart::StepStart])],
         };
-        assert!(transcript.messages[0].is_silent());
-        apply(
-            &mut transcript,
-            &TurnEvent::MessageFailed {
-                id: "a1".into(),
-                reason: "No key.".into(),
-            },
-        );
+        assert!(!transcript.messages[0].answered());
+        apply(&mut transcript, &failed("No key."));
         assert_eq!(transcript.failure(), Some("No key."));
         assert!(transcript.unfinished(), "{transcript:#?}");
 
@@ -1543,6 +1575,12 @@ mod tests {
             transcript.messages[0].parts,
             "the reason survives the parts column"
         );
+
+        // A retry that fails again before saying anything says why once.
+        apply(&mut transcript, &TurnEvent::StepStarted);
+        apply(&mut transcript, &failed("Still no key."));
+        assert_eq!(transcript.failure(), Some("Still no key."));
+        assert_eq!(failures(&transcript), 1, "{transcript:#?}");
 
         // A resume writes on after the failure, and the row ends as any other.
         for event in [
@@ -1559,7 +1597,27 @@ mod tests {
         }
         assert_eq!(transcript.failure(), None);
         assert!(!transcript.unfinished(), "{transcript:#?}");
-        assert!(!transcript.messages[0].is_silent());
+        assert!(transcript.messages[0].answered());
+
+        // What was said before a failure answers nothing after it, and a
+        // later failure stays beside the one the answer followed.
+        apply(&mut transcript, &failed("Rate limited."));
+        apply(&mut transcript, &TurnEvent::StepStarted);
+        assert!(!transcript.messages[0].answered());
+        apply(&mut transcript, &failed("Rate limited."));
+        assert_eq!(failures(&transcript), 2, "{transcript:#?}");
+    }
+
+    #[test]
+    fn a_blank_final_answer_answers_nothing() {
+        let answer = |text: &str| {
+            assistant(vec![
+                AgentChatPart::StepStart,
+                AgentChatPart::Unknown(json!({ "type": "data-final-answer", "text": text })),
+            ])
+        };
+        assert!(!answer(" ").answered());
+        assert!(answer("Darker it is.").answered());
     }
 
     #[test]

@@ -643,7 +643,7 @@ fn said(body: &str) -> Option<String> {
 
 /// Whitespace runs become one space, and a long text is cut: a reason is read
 /// in a chat row, not a log.
-fn one_line(text: &str) -> String {
+pub(crate) fn one_line(text: &str) -> String {
     const MAX_CHARS: usize = 200;
     let joined = text.split_whitespace().collect::<Vec<_>>().join(" ");
     if joined.chars().count() <= MAX_CHARS {

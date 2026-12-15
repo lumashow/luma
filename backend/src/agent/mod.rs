@@ -581,14 +581,14 @@ pub enum AgentError {
 }
 
 impl AgentError {
-    /// The one line a reader is told when a turn fails. The other variants
-    /// are already sentences; a provider's failure is reworded from its
-    /// status and body ([`ModelError::reason`]).
+    /// The one line a reader is told when a turn fails. A provider's failure
+    /// is reworded from its status and body ([`ModelError::reason`]); the
+    /// other variants are sentences already, kept to one line.
     #[must_use]
     pub fn reason(&self) -> String {
         match self {
             AgentError::Model(error) => error.reason(),
-            other => other.to_string(),
+            other => model::one_line(&other.to_string()),
         }
     }
 }

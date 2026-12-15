@@ -457,7 +457,7 @@ impl Turn {
                 .await?;
             // An engine that ends its run having said nothing has not
             // answered: the row is closed as it stands and the turn fails.
-            if self.row(&assistant_id)?.is_silent() {
+            if !self.row(&assistant_id)?.answered() {
                 return Err(AgentError::Invalid(silent_reason(stop_reason).into()));
             }
             if let Some(session) = self.native_session.take() {
@@ -523,6 +523,9 @@ impl Turn {
         // Another writer has the thread: its rows are not this turn's to
         // extend.
         if matches!(error, AgentError::HeadMoved) {
+            return;
+        }
+        if !unanswered(&self.transcript, self.head.as_deref()) {
             return;
         }
         let id = match self.transcript.messages.last() {
@@ -951,9 +954,9 @@ impl Turn {
         // closed once it is.
         transcript::apply(&mut self.transcript, &ended);
         self.commit(setup, assistant_id, true).await?;
+        let _ = self.events.send(ended);
         self.check_document().await?;
         self.remember_score().await;
-        let _ = self.events.send(ended);
         Ok(())
     }
 
@@ -1364,6 +1367,21 @@ impl Turn {
             model,
             duration_ms: u64::try_from(since.elapsed().as_millis()).unwrap_or(u64::MAX),
         });
+    }
+}
+
+/// Whether the thread still waits on its last prompt, so a failure has a row
+/// to be explained on: a durable prompt with no reply, or a reply that
+/// stopped part way or said nothing. A row that answered is not undone by
+/// what failed after it, and a prompt past `head` never became durable.
+pub(super) fn unanswered(transcript: &Transcript, head: Option<&str>) -> bool {
+    let Some(last) = transcript.messages.last() else {
+        return false;
+    };
+    match last.role {
+        Role::User => head == Some(last.id.as_str()),
+        Role::Assistant => transcript.unfinished() || !last.answered(),
+        Role::Session => false,
     }
 }
 

@@ -2098,6 +2098,24 @@ impl super::model::ModelClient for Refusing {
     }
 }
 
+/// A provider that starts answering, then breaks off with an error frame.
+struct Cut(&'static str);
+
+impl super::model::ModelClient for Cut {
+    fn stream(
+        &self,
+        _: super::model::ModelRequest,
+    ) -> futures_util::stream::BoxStream<'static, Result<ModelEvent, super::model::ModelError>>
+    {
+        let error = super::model::ModelError::Status {
+            provider: super::model::Provider::OpenRouter.as_str(),
+            status: 200,
+            body: r#"{"message":"Overloaded"}"#.into(),
+        };
+        futures_util::stream::iter([Ok(ModelEvent::TextDelta(self.0.into())), Err(error)]).boxed()
+    }
+}
+
 fn folded(events: &[TurnEvent]) -> Transcript {
     let mut transcript = Transcript::default();
     for event in events {
@@ -2164,6 +2182,110 @@ async fn a_refused_request_leaves_its_reason_on_the_thread_and_resumes() {
     assert_eq!(resumed.failure(), None);
     assert!(!resumed.unfinished(), "{resumed:#?}");
     assert_eq!(resumed.messages[1].text(), "Dark now.");
+}
+
+/// Resuming a failed turn retries it. A retry that fails again replaces the
+/// reason rather than adding a second, and one that says nothing has not
+/// answered, whatever the row said before the failure.
+#[tokio::test]
+async fn a_retried_failure_says_why_once_and_an_empty_retry_is_no_answer() {
+    let fixture = fixture().await;
+    let failures = |transcript: &Transcript| {
+        transcript.messages[1]
+            .parts
+            .iter()
+            .filter(|part| matches!(part, AgentChatPart::Failed { .. }))
+            .count()
+    };
+    let service = |model: Arc<dyn super::model::ModelClient>| {
+        AgentService::new(fixture.services.clone())
+            .with_model(model)
+            .with_tools(ToolRegistry::new(vec![Arc::new(EchoTool)]))
+    };
+    let events = drain(
+        &mut service(Arc::new(Cut("Let me look.")))
+            .turn(&fixture.thread_id, "make it dark".to_string().into()),
+    )
+    .await;
+    assert_eq!(failure_of(&events), "OpenRouter: Overloaded");
+
+    let refused = Arc::new(Refusing(
+        404,
+        r#"{"error":{"message":"No endpoints found."}}"#,
+    ));
+    drain(&mut service(refused).resume(&fixture.thread_id)).await;
+    let stored = rows_on_disk(&fixture).await;
+    assert_eq!(stored.failure(), Some("OpenRouter: No endpoints found."));
+    assert_eq!(failures(&stored), 1, "{stored:#?}");
+
+    let events = drain(&mut agent(&fixture, vec![Vec::new()]).resume(&fixture.thread_id)).await;
+    assert_eq!(failure_of(&events), "The model sent back an empty reply.");
+    let stored = rows_on_disk(&fixture).await;
+    assert_eq!(
+        stored.failure(),
+        Some("The model sent back an empty reply.")
+    );
+    assert_eq!(failures(&stored), 1, "{stored:#?}");
+    assert!(stored.unfinished());
+
+    drain(&mut agent(&fixture, vec![reply_step("Dark now.")]).resume(&fixture.thread_id)).await;
+    let stored = rows_on_disk(&fixture).await;
+    assert!(!stored.unfinished(), "{stored:#?}");
+    assert_eq!(stored.messages.len(), 2);
+    assert!(stored.messages[1].text().contains("Dark now."));
+}
+
+/// A failure is explained only where a prompt still waits: never on a
+/// reply that answered it, nor on a prompt that never reached the disk.
+#[test]
+fn a_failure_after_the_answer_leaves_the_answer_alone() {
+    use super::turn::unanswered;
+    let user = |id: &str| AgentChatMessage {
+        id: id.into(),
+        role: Role::User,
+        parts: vec![AgentChatPart::Text {
+            text: "make it dark".into(),
+        }],
+    };
+    let mut transcript = Transcript {
+        messages: vec![user("u1")],
+    };
+    assert!(unanswered(&transcript, Some("u1")));
+    assert!(
+        !unanswered(&transcript, None),
+        "the prompt never became durable"
+    );
+
+    for event in [
+        TurnEvent::MessageStarted {
+            id: "a1".into(),
+            role: Role::Assistant,
+        },
+        TurnEvent::StepStarted,
+    ] {
+        apply(&mut transcript, &event);
+    }
+    assert!(unanswered(&transcript, Some("u1")), "nothing said yet");
+    apply(
+        &mut transcript,
+        &TurnEvent::TextDelta {
+            text: "Dark now.".into(),
+        },
+    );
+    assert!(
+        unanswered(&transcript, Some("u1")),
+        "the step has not ended"
+    );
+    apply(
+        &mut transcript,
+        &TurnEvent::MessageEnded {
+            id: "a1".into(),
+            stop_reason: StopReason::EndTurn,
+            usage: Usage::default(),
+            worked_ms: 1,
+        },
+    );
+    assert!(!unanswered(&transcript, Some("a1")), "{transcript:#?}");
 }
 
 /// What the gateway conversations looked like when they synced: a prompt and
@@ -2313,6 +2435,10 @@ pathlib.Path(__file__).with_name('model').write_text(sys.argv[sys.argv.index('--
 send({'type':'control_response','response':{'request_id':'initialize','subtype':'success','response':{}}})
 assert read()['type']=='user'
 send({'type':'system','subtype':'init','session_id':'native','model':'claude-sonnet-5'})
+if pathlib.Path(__file__).with_name('silent').exists():
+    send({'type':'result','is_error':False,'result':'','usage':{'input_tokens':5,'output_tokens':0}})
+    sys.stdin.readline()
+    sys.exit()
 send({'type':'control_request','request_id':'call','request':{'subtype':'mcp_message','server_name':'luma','message':{'id':1,'method':'tools/call','params':{'name':'echo','arguments':{'value':'hi'}}}}})
 steer=None
 reply=None
@@ -2416,6 +2542,19 @@ async fn a_claude_turn_places_its_steer_where_the_cli_took_it_and_checkpoints() 
         .expect("checkpoint read")
         .expect("checkpoint at the head");
     assert_eq!(resumed.id, "native");
+    drop(lease);
+
+    // The CLI reports a blank result when the model said nothing: that is
+    // no answer, whatever frame it came in.
+    std::env::set_var("LUMA_CLAUDE_EXECUTABLE", &fake);
+    std::fs::write(fixture._dir.path().join("silent"), "").expect("silent");
+    let events = drain(&mut service.turn(&fixture.thread_id, "and now?".to_string().into())).await;
+    std::env::remove_var("LUMA_CLAUDE_EXECUTABLE");
+    assert_eq!(failure_of(&events), "The model sent back an empty reply.");
+    assert_eq!(
+        rows_on_disk(&fixture).await.failure(),
+        Some("The model sent back an empty reply.")
+    );
 }
 
 const FAKE_AGY: &str = r#"#!/usr/bin/env python3
