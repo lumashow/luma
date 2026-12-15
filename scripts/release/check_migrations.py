@@ -34,6 +34,7 @@ on every migration a pull request adds or changes. See deploy/README.md.
 """
 
 import argparse
+import json
 import pathlib
 import re
 import sys
@@ -59,6 +60,11 @@ TAKES_AWAY = re.compile(
     re.IGNORECASE | re.VERBOSE,
 )
 COMMENT = re.compile(r"--[^\n]*|/\*.*?\*/", re.DOTALL)
+FORMAT_DECL = re.compile(
+    r'\bcreate\s+(?:or\s+replace\s+)?function\s+(?:(?:public|"public")\s*\.\s*)?'
+    r'(?:data_format|"data_format")\s*\(\s*\)', re.I
+)
+FORMAT_BODY = re.compile(r"[^;]*?\bas\s+\$(\w*)\$\s*select\s+(\d+)\s*;?\s*\$\1\$", re.I)
 TEMP_FUNCTION = re.compile(r"\bcreate\s+function\s+pg_temp\.", re.IGNORECASE)
 FUNCTION_BODY = re.compile(r"\bas\s+\$(\w*)\$.*?\$\1\$", re.DOTALL | re.IGNORECASE)
 
@@ -73,7 +79,7 @@ def crate_version() -> str:
     return re.search(r'^version\s*=\s*"([^"]+)"', cargo, re.MULTILINE).group(1)
 
 
-def check(path: pathlib.Path, release: tuple, published=None) -> list[str]:
+def check(path: pathlib.Path, release: tuple, published=None, formats=None) -> list[str]:
     name = FILE_NAME.match(path.name)
     if name is None:
         return ["not named <14-digit version>_<snake_case name>.sql, so `supabase db push` would skip it"]
@@ -82,8 +88,21 @@ def check(path: pathlib.Path, release: tuple, published=None) -> list[str]:
         return [f"shares its version with {', '.join(twins)}"]
 
     sql = path.read_text()
+    # A mandatory update can only point at binaries already downloadable on
+    # both channels. A tag being built here is still a draft.
+    clean = COMMENT.sub("", sql)
+    for declaration in FORMAT_DECL.finditer(clean):
+        body = FORMAT_BODY.match(clean, declaration.end())
+        if not body:
+            return ["cannot determine public.data_format(): use a literal select"]
+        required = int(body[2])
+        if published is not None:
+            for channel in ("stable", "nightly"):
+                available = (formats or {}).get(channel)
+                if type(available) is not int or available < required:
+                    return [f"format {required} requires a published {channel} reader first (found {available})"]
     markers = MARKER.findall(sql)
-    code = FUNCTION_BODY.sub("", COMMENT.sub("", sql))
+    code = FUNCTION_BODY.sub("", clean)
     if TEMP_FUNCTION.search(code):
         return ["creates a pg_temp function without `or replace`; a later file pushed over the same connection may create it again"]
     taken = sorted({" ".join(match.group(0).lower().split()) for match in TAKES_AWAY.finditer(code)})
@@ -123,7 +142,15 @@ def main() -> int:
         "--published",
         help="the latest published stable release, which a contract's release must not be past",
     )
+    parser.add_argument("--channels", type=pathlib.Path, help="directory holding stable.json and nightly.json")
     args = parser.parse_args()
+    formats = {}
+    if args.channels:
+        if not args.published:
+            parser.error("--channels requires --published")
+        for channel in ("stable", "nightly"):
+            manifest = json.loads((args.channels / f"{channel}.json").read_text())
+            formats[channel] = manifest.get("sync_format")
 
     shipped = args.version or crate_version()
     # A nightly's version is `0.6.3-nightly.<date>+<sha>`: it ships 0.6.3's clients.
@@ -141,7 +168,7 @@ def main() -> int:
 
     failed = False
     for path in args.files:
-        for problem in check(path, release, published):
+        for problem in check(path, release, published, formats):
             failed = True
             print(f"::error file={path}::{path.name}: {problem}", file=sys.stderr)
     if not failed:

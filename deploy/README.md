@@ -60,11 +60,18 @@ the published stable still uses. So the release also passes the latest
 *published* stable version (`--published`): a contract runs only once the
 release it names is out.
 
-A migration that changes what synced rows mean cannot only add. It is a new
-data format: it raises `public.data_format()`, the commit raises
-`PROJECTION_VERSION` with it, and every older build is refused its writes and
-told to update. It converts every row itself, since no client will, and it still
-carries the contract marker for what it removes.
+Before raising `public.data_format()`, publish compatible readers on stable
+and nightly with writes of the new format disabled. Both published updater
+manifests must advertise at least the new `sync_format`. Only then merge
+the activation migration and enable writes. A build or draft in progress
+does not count. Use a literal `select` for the format so the release check
+can verify it before pushing.
+
+Raise `SYNC_FORMAT` in the reader release. On first open it advances
+SQLite's downgrade guard. Leave `MIN_REUSABLE_PROJECTION` alone when old
+rows and uploads remain valid. Raising that floor archives pending edits
+and clears older projections for a fresh download. An incompatible migration
+must convert the server rows and carry a contract marker for what it removes.
 
 The same check refuses a file not named `<14-digit version>_<name>.sql` (the
 CLI would skip it) or sharing another's version, and a `pg_temp` function
