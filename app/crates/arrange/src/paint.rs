@@ -31,6 +31,7 @@ pub(crate) struct Scene {
     pub(crate) view: View,
     pub(crate) selected: Vec<ClipId>,
     pub(crate) cursor: Option<Cursor>,
+    pub(crate) audition: crate::composite::Audition,
     pub(crate) loop_region: Option<(f64, f64)>,
     pub(crate) menu: Option<InsertMenu>,
     pub(crate) duration: f64,
@@ -168,6 +169,7 @@ pub(crate) fn over(scene: &Scene, [width, height]: [f32; 2], shape: Shape) -> Sh
     let view = scene.view;
     let (start, end) = view.visible(width);
     let layout = scene.layout(height);
+    let solo = scene.audition.focus(&scene.clips);
     pen.within([0., TRACK_AREA_Y, width, height], |pen| {
         for clip in scene.clips.iter() {
             if clip.end < start || clip.start > end {
@@ -175,6 +177,9 @@ pub(crate) fn over(scene: &Scene, [width, height]: [f32; 2], shape: Shape) -> Sh
             }
             let selected = scene.selected.contains(&clip.id);
             let box_ = clip_box(view, layout, clip);
+            if !scene.audition.includes(clip, solo) {
+                pen.rect(box_, ladder::background().alpha(0.65));
+            }
             fades::paint(pen, box_, clip, selected);
             frame(pen, box_, selected);
         }

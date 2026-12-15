@@ -17,7 +17,12 @@ const CHEVRON: f32 = 10.;
 const HEADER_GAP: f32 = 4.;
 const INDENT: f32 = CHEVRON + HEADER_GAP;
 
-pub fn inspector(host: HostRef, s: &Luma, open: impl Fn(&mut Luma, &mut Tx) + 'static) -> El {
+pub fn inspector(
+    host: HostRef,
+    s: &Luma,
+    footer: El,
+    open: impl Fn(&mut Luma, &mut Tx) + 'static,
+) -> El {
     let mut panel = col()
         .key("effect-controls")
         .w_full()
@@ -274,7 +279,8 @@ pub fn inspector(host: HostRef, s: &Luma, open: impl Fn(&mut Luma, &mut Tx) + 's
         panel = panel.child(luma_ui::caption(err.clone()))
     }
     panel
-        .child(list.scroll(Default::default()))
+        .child(list.scroll(Default::default()).scroll_edge_fade(20.))
+        .child(footer)
         .agent_node(Role::Card, "Inspector")
 }
 

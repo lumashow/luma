@@ -241,11 +241,8 @@ fn reload_all(s: &mut Luma, tx: &mut Tx) {
 /// groups, graph or lasers moved under unchanged clips.
 fn invalidate_composites(s: &mut Luma, venue: Option<&str>) {
     for editor in arrange(s).editors.values_mut() {
-        if venue.is_none_or(|id| editor.venue_id == id) && editor.composited.is_some() {
-            editor.composited = Some(std::rc::Rc::from([]));
-            if editor.compositing_sent.is_some() {
-                editor.compositing_sent = Some(std::rc::Rc::from([]));
-            }
+        if venue.is_none_or(|id| editor.venue_id == id) {
+            editor.invalidate_composite();
         }
     }
 }
@@ -267,10 +264,15 @@ pub fn effect_controls(s: &Luma) -> Option<El> {
         return None;
     }
     let host = sheet_host::host(&editor.target());
-    Some(luma_arrange_sheet::inspector(host, s, |s, tx| {
-        if let Some(target) = active_target(s) {
-            luma_arrange_sheet::flush_now(&sheet_host::host(&target), s, tx);
-            with_active(s, |editor| editor.graph_open = true);
-        }
-    }))
+    Some(luma_arrange_sheet::inspector(
+        host,
+        s,
+        toolbar::inspector_footer(editor),
+        |s, tx| {
+            if let Some(target) = active_target(s) {
+                luma_arrange_sheet::flush_now(&sheet_host::host(&target), s, tx);
+                with_active(s, |editor| editor.graph_open = true);
+            }
+        },
+    ))
 }
