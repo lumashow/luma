@@ -5,6 +5,8 @@ mod export;
 mod page;
 mod shortcuts;
 mod update;
+#[cfg(target_os = "linux")]
+pub use update::exec_installed_update;
 
 pub use page::{back, view};
 pub use update::{check_for_updates, fetch_required_update, required, update_item, update_put_off};

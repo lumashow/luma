@@ -1,37 +1,110 @@
-name: Promote
+name: Promote nightly to stable
 
-# Publishing a stable draft on GitHub is what releases it: this makes it
-# download.luma.show/stable/, which every stable install polls. The release
-# workflow uploaded its files to stable/<tag>/ when it built the draft.
-#
-# The nightly needs none of this; the release workflow makes each one the
-# channel's as it publishes it.
+# Run on main to publish the latest tested nightly in one operation. A stable draft
+# published by hand still comes through the release event. GitHub's workflow
+# token does not trigger that event, so both paths share the last job.
 on:
+  workflow_dispatch:
   release:
     types: [published]
 
 permissions: {}
 
+concurrency:
+  group: stable-publication
+  cancel-in-progress: false
+
 jobs:
   promote:
-    if: ${{ !github.event.release.prerelease }}
+    if: >-
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
+      (github.event_name == 'release' && !github.event.release.prerelease)
+    permissions:
+      actions: read
+      contents: write
     runs-on: ubuntu-latest
-    env:
-      TAG: ${{ github.event.release.tag_name }}
-      R2_ENDPOINT: https://fdcb9cfa645f67879b0ba616e3130e66.r2.cloudflarestorage.com
-      AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
-      AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
-      AWS_DEFAULT_REGION: auto
-      AWS_REQUEST_CHECKSUM_CALCULATION: WHEN_REQUIRED
-      AWS_RESPONSE_CHECKSUM_VALIDATION: WHEN_REQUIRED
     steps:
-      - name: Make the release the stable channel's
+      - uses: actions/checkout@v4
+        if: github.event_name == 'workflow_dispatch'
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify the staged release and publish stable
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name }}
+          R2_ENDPOINT: https://fdcb9cfa645f67879b0ba616e3130e66.r2.cloudflarestorage.com
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
+          AWS_REQUEST_CHECKSUM_CALCULATION: WHEN_REQUIRED
+          AWS_RESPONSE_CHECKSUM_VALIDATION: WHEN_REQUIRED
         run: |
+          set -euo pipefail
           s3() { aws s3 --endpoint-url "$R2_ENDPOINT" --no-progress "$@"; }
-          # The manifest last, so no install reads it before its files move.
-          for file in Luma-aarch64.dmg luma-linux-x86_64.tar.gz luma-windows-x86_64.zip latest.json; do
-            s3 cp "s3://luma-releases/stable/$TAG/$file" "s3://luma-releases/stable/$file" \
+          bucket=s3://luma-releases
+          s3 cp "$bucket/stable/latest.json" stable.json
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            # A rerun must finish the original publication even if nightly moved.
+            key="promotions/$GITHUB_RUN_ID.json"
+            pin="$bucket/$key"
+            count=$(aws s3api list-objects-v2 --endpoint-url "$R2_ENDPOINT" --bucket luma-releases \
+              --prefix "$key" --query KeyCount --no-paginate --output text)
+            if [[ "$count" == 0 ]]; then
+              s3 cp "$bucket/nightly/latest.json" "$pin"
+            fi
+            s3 cp "$pin" nightly.json
+            dir=$(python3 scripts/release/promotion.py path)
+            sha=$(jq -er '.commit' nightly.json)
+            git rev-list --first-parent HEAD | grep -Fx "$sha"
+            jq -e --argjson build "$(git rev-list --first-parent --count "$sha")" '.build_number == $build' nightly.json
+            gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?event=push&branch=main&head_sha=$sha&per_page=1" \
+              | jq -e --arg sha "$sha" '.workflow_runs[0] | .head_sha == $sha and .conclusion == "success"'
+
+            mkdir -p dist
+            mapfile -t files < <(python3 scripts/release/promotion.py files)
+            for file in "${files[@]}"; do
+              s3 cp "$bucket/$dir/$file" "dist/$file"
+            done
+            TAG=$(python3 scripts/release/promotion.py promote)
+            if git show-ref --verify --quiet "refs/tags/$TAG"; then
+              [[ "$(git rev-parse "$TAG^{commit}")" == "$sha" ]] || exit 1
+            fi
+            if gh release view "$TAG" --json isDraft,targetCommitish > release.json; then
+              jq -e --arg sha "$sha" '.targetCommitish == $sha' release.json
+            else
+              rm -f release.json
+            fi
+            manifest=dist/latest.json
+          else
+            [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+            dir="stable/$TAG"
+            manifest=candidate.json
+            s3 cp "$bucket/$dir/latest.json" "$manifest"
+          fi
+          jq -e --arg tag "$TAG" --slurpfile current stable.json '
+            ("v" + .version) == $tag and
+            (.build_number > $current[0].build_number or
+              (.build_number == $current[0].build_number and .commit == $current[0].commit and .version == $current[0].version)) and
+            ((.sync_format // 0) >= ($current[0].sync_format // 0))
+          ' "$manifest"
+
+          # Keep existing direct download links working. Updaters follow
+          # immutable URLs in the manifest, which commits the channel switch.
+          s3 cp "$bucket/$dir/install.sh" "$bucket/install.sh" \
+            --cache-control no-cache --metadata-directive REPLACE
+          for file in Luma-aarch64.dmg luma-linux-x86_64.tar.gz luma-windows-x86_64.zip; do
+            s3 cp "$bucket/$dir/$file" "$bucket/stable/$file" \
               --cache-control no-cache --metadata-directive REPLACE
           done
-          s3 cp "s3://luma-releases/stable/$TAG/install.sh" "s3://luma-releases/install.sh" \
-            --cache-control no-cache --metadata-directive REPLACE
+          s3 cp "$manifest" "$bucket/stable/latest.json" --cache-control no-cache
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            if [[ ! -f release.json ]]; then
+              gh release create "$TAG" --draft --target "$sha" --generate-notes \
+                --title "Luma ${TAG#v}" --notes-file dist/changelog.md
+            elif jq -e '.isDraft == false' release.json; then
+              exit 0
+            fi
+            gh release upload "$TAG" --clobber "${files[@]/#/dist/}" "$manifest"
+            gh release edit "$TAG" --draft=false --latest
+          fi

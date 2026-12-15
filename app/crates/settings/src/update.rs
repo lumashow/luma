@@ -290,11 +290,34 @@ fn relaunch_from_dialog(s: &mut Luma, tx: &mut Tx) {
     restart_to_update(s, tx);
 }
 
-/// Relaunch into the installed update. Rune starts the process again once
-/// this one has exited.
+// On Linux the running executable moves with the old bundle. Rune's
+// default relaunch resolves /proc/self/exe after that path has gone.
+#[cfg(target_os = "linux")]
+static RESTART: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+
+#[cfg(target_os = "linux")]
+pub fn exec_installed_update() {
+    use std::os::unix::process::CommandExt;
+    if let Some(path) = RESTART.get() {
+        let error = std::process::Command::new(path)
+            .args(std::env::args_os().skip(1))
+            .exec();
+        eprintln!("Could not restart {}: {error}", path.display());
+    }
+}
+
 fn restart_to_update(s: &mut Luma, tx: &mut Tx) {
-    if matches!(auto(s).status, Status::Updated { .. }) {
-        tx.relaunch();
+    if let Status::Updated { restart, .. } = &auto(s).status {
+        #[cfg(target_os = "linux")]
+        {
+            RESTART.get_or_init(|| restart.clone());
+            tx.quit();
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = restart;
+            tx.relaunch();
+        }
     }
 }
 
