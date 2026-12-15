@@ -1,5 +1,6 @@
 //! Seconds are a view of the score's beat positions.
 
+use std::collections::HashSet;
 use std::rc::Rc;
 
 use luma_arrange_doc::{Clip, ClipId, resolve_document, row_to_z, same_document, settle, z_ladder};
@@ -41,10 +42,17 @@ impl Resolved {
 
 /// With a new beat grid every strip needs fresh timing. Otherwise a strip
 /// depends only on its own clip. Keep its old pixels until the new ones land.
-fn preview_changes(previous: Option<&p::Score>, next: &p::Score) -> Vec<ClipId> {
+fn preview_changes(
+    previous: Option<&p::Score>,
+    next: &p::Score,
+    failed: &HashSet<ClipId>,
+) -> Vec<ClipId> {
     next.clips
         .iter()
-        .filter(|(id, clip)| previous.and_then(|score| score.clips.get(*id)) != Some(*clip))
+        .filter(|(id, clip)| {
+            failed.contains(id.as_str())
+                || previous.and_then(|score| score.clips.get(*id)) != Some(*clip)
+        })
         .map(|(id, _)| ClipId::from(id.as_str()))
         .collect()
 }
@@ -227,7 +235,7 @@ pub(crate) fn commit(s: &mut Luma, target: Target, _tx: &mut Tx) {
             };
             // The timeline pictures the clips as the editor holds them, which
             // a failed write leaves in place for the next one to send.
-            previews = preview_changes(Some(base), &candidate);
+            previews = preview_changes(Some(base), &candidate, &editor.preview_failed);
             match result {
                 Ok(()) => {
                     editor
@@ -322,6 +330,7 @@ pub(crate) fn reload(s: &mut Luma, target: Target, _tx: &mut Tx) {
                                 .as_ref()
                                 .is_some_and(|base| same_document(base, &resolved.contents.score))
                         {
+                            previews.extend(editor.preview_failed.iter().cloned());
                             return;
                         }
                         // The preview of a saved adjustment gives way to what
@@ -330,9 +339,15 @@ pub(crate) fn reload(s: &mut Luma, target: Target, _tx: &mut Tx) {
                         // Keep the actual installed baseline so the rig
                         // recompiles changed clips.
                         let composited = editor.composited.clone();
+                        // After a failed save the strips reflect the local edits,
+                        // even though graph_score still holds the stored base.
+                        let pictured = (!regridded)
+                            .then(|| editor.graph_candidate().ok())
+                            .flatten();
                         let updates = preview_changes(
-                            editor.graph_score.as_ref().filter(|_| !regridded),
+                            pictured.as_ref(),
                             &resolved.contents.score,
+                            &editor.preview_failed,
                         );
                         if let Err(error) = editor.install_contents(resolved) {
                             failed = Some(error);
@@ -416,13 +431,28 @@ mod tests {
         let added = next.clips.remove("gone").unwrap();
         next.clips.insert("added".into(), added);
         assert_eq!(
-            preview_changes(Some(&base), &next),
+            preview_changes(Some(&base), &next, &HashSet::new()),
             ["added", "edit"].map(ClipId::from)
         );
         assert_eq!(
-            preview_changes(None, &next),
+            preview_changes(None, &next, &HashSet::new()),
             ["added", "edit", "same"].map(ClipId::from)
         );
-        assert!(preview_changes(Some(&next), &next).is_empty());
+        // A failed local edit is reverted while another clip changes remotely.
+        let mut pictured = base.clone();
+        pictured.clips.get_mut("same").unwrap().duration = 12.;
+        assert_eq!(
+            preview_changes(Some(&pictured), &next, &HashSet::new()),
+            ["added", "edit", "same"].map(ClipId::from)
+        );
+        let failed = ["same", "edit", "gone"]
+            .map(ClipId::from)
+            .into_iter()
+            .collect();
+        assert_eq!(
+            preview_changes(Some(&base), &next, &failed),
+            ["added", "edit", "same"].map(ClipId::from)
+        );
+        assert!(preview_changes(Some(&next), &next, &HashSet::new()).is_empty());
     }
 }
