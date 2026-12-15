@@ -27,7 +27,8 @@ jobs:
           "C:\Strawberry\perl\bin" >> $env:GITHUB_PATH
           "LIBCLANG_PATH=C:\Program Files\LLVM\bin" >> $env:GITHUB_ENV
       - name: Test CLI discovery and launch
+        shell: bash
         run: >-
           cargo test --locked --manifest-path backend/Cargo.toml -p luma --lib
           --config 'profile.dev.package."*".opt-level=0'
-          runtime::user_path:: agent::engine::process::windows_tests::
+          -- runtime::user_path:: agent::engine::process::windows_tests::
