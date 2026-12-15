@@ -4,7 +4,8 @@
     t = time(every=2)
     place = space(shift=curve(t, "Ramp up", low=-0.2, high=1), scale=0.2)
     pill = curve(place, [[0, 0], [0, 1], [1, 1], [1, 0]])
-    clip = edit.add_clip(color(brightness=pill), name="Chase", at=("9", "13"), selection="bars")
+    graph = color(brightness=pill).expose(t, "every", label="Period")
+    clip = edit.add_clip(graph, name="Chase", at=("9", "13"), selection="bars")
     edit.window(at=("9", "10")).output.heatmap()
     edit.apply()
 
@@ -426,7 +427,11 @@ class Edit:
         """Run the Rust checker on one clip; raise ClipError with its text."""
         label = value.get("name") or id
         try:
-            result = self._track._call("track.clip_check", {"id": id, "clip": copy.deepcopy(value)})
+            old = self._candidate["clips"].get(id)
+            result = self._track._call("track.clip_check", {
+                "id": id, "clip": copy.deepcopy(value),
+                "require_controls": old is None or bool(old["graph"].get("effect_controls")),
+            })
         except LumaHostCallError as error:
             if error.code == "invalid_request":
                 raise ClipError(_prefixed(label, id, str(error))) from None
@@ -447,7 +452,8 @@ class Edit:
         later cell or conversation.
 
         graph is a Graph from color(), aim(), strobe() or laser(), preset("Chase"),
-        or a preset name. name is required unless the graph is a preset;
+        or a preset name. Expose controls on each graph, including aim, before adding it.
+        name is required unless the graph is a preset;
         a preset also gives its blend mode (motion presets are offset).
         With no blend and no preset, the blend is replace.
         Supply exactly one range: at=("17.1", "21.1") with positions

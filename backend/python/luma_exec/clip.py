@@ -3,6 +3,7 @@
     t = time(every=2)
     place = space(shift=curve(t, "Ramp up", low=-0.2, high=1), scale=0.2)
     graph = color(brightness=mask(place))
+    graph.expose(t, "every", label="Period")
     edit.add_clip(graph, name="Chase", at=("9", "13"), selection="bars")
 
 Every builder is a bare function. It returns one node. A node goes into an

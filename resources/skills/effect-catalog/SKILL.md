@@ -8,7 +8,9 @@ description: A starting vocabulary of lighting effects, as the Python that build
 Each row is one clip. The name is the shipped clip preset: `preset("Chase")`
 gives the same graph with its name and blend mode, and
 `preset("Chase").source()` prints the row's Python. The Python builds the
-graph with the bare builders; pass it to `edit.add_clip(graph, name=..., ...)`.
+graph with the bare builders. Expose useful controls on every graph, including
+aim, before calling `edit.add_clip(graph, name=..., ...)`. Presets already
+include controls.
 Change the numbers to fit the music. Read `node-cards` for what each node
 does.
 
