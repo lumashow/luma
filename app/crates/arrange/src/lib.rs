@@ -215,9 +215,7 @@ fn on_event(s: &mut Luma, event: &Event, tx: &mut Tx) {
             }
         }
         Event::FixturesPicked(chosen) => {
-            if let Some(target) = active_target(s)
-                .filter(|target| editor(s, target).is_some_and(Editor::clip_graph_shown))
-            {
+            if let Some(target) = active_target(s) {
                 luma_arrange_sheet::fixtures_picked(&sheet_host::host(&target), s, chosen, tx);
             }
         }

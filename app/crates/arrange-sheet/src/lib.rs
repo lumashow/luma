@@ -18,7 +18,7 @@ mod canvas;
 pub mod edit;
 mod effects;
 mod graph;
-pub use effects::inspector;
+pub use effects::{Property, inspector};
 mod graph_view;
 pub mod picker;
 mod place;
@@ -43,6 +43,11 @@ pub trait Host: Send + Sync + 'static {
     fn shape(&self, s: &Luma) -> Option<String>;
     /// A Perform pattern has no timeline to have one on.
     fn beats(&self, s: &Luma) -> Option<Beats>;
+    /// Only timeline clips have a span and fade handles.
+    fn properties(&self, _s: &Luma) -> Vec<(Property, f64, &'static str)> {
+        Vec::new()
+    }
+    fn set_property(&self, _s: &mut Luma, _property: Property, _value: f64, _tx: &mut Tx) {}
     /// Apply `edit` to every body of the subject now, each checked with
     /// [`edited`]; `first` opens a burst (a track editor records its History
     /// checkpoint). A body the edit leaves failing its checks keeps its old
@@ -154,6 +159,10 @@ impl Default for State {
 }
 
 impl State {
+    pub fn set_error(&mut self, message: Option<String>) {
+        self.error = message;
+    }
+
     pub fn invalidate(&mut self) {
         self.built = None;
     }
@@ -223,6 +232,7 @@ enum Menu {
 }
 
 struct Built {
+    properties: Vec<(Property, luma_ui::arg::number::DraftedNumber, &'static str)>,
     primary: String,
     count: usize,
     /// `None` when the bodies' shapes differ, which leaves only the name to
@@ -280,7 +290,12 @@ pub(crate) fn stale(host: &HostRef, s: &Luma) -> bool {
     if heads_wanted(host, s).is_some_and(|key| sheet.heads.key.as_ref() != Some(&key)) {
         return true;
     }
-    built.blend != subject.blend
+    !built
+        .properties
+        .iter()
+        .map(|(p, field, unit)| (*p, field.value(), *unit))
+        .eq(host.properties(s))
+        || built.blend != subject.blend
         || (built.synced_name != (subject.name.to_owned(), subject.placeholder())
             && !built.name.is_focused())
         || match &built.shape {
@@ -416,6 +431,7 @@ fn build(host: &HostRef, s: &Luma, primary: String) -> Option<Built> {
     let mut name = TextInput::search(placeholder.clone());
     name.set_text(name_text.clone());
     Some(Built {
+        properties: Vec::new(),
         primary,
         count: host.count(s),
         shape: None,
@@ -440,6 +456,7 @@ fn resync(host: &HostRef, s: &mut Luma) {
         return;
     };
     let name = (subject.name.to_owned(), subject.placeholder());
+    let properties = host.properties(s);
     let blend = subject.blend;
     let graph = subject.graph.clone();
     let Some(sheet) = host.sheet_mut(s) else {
@@ -448,6 +465,27 @@ fn resync(host: &HostRef, s: &mut Luma) {
     let Some(built) = sheet.built.as_mut() else {
         return;
     };
+    built.properties.truncate(properties.len());
+    for (i, (p, value, unit)) in properties.into_iter().enumerate() {
+        if let Some((key, field, suffix)) = built.properties.get_mut(i)
+            && *key == p
+            && *suffix == unit
+        {
+            if field.value() != value {
+                field.set_value(value);
+            }
+        } else {
+            built.properties.truncate(i);
+            let max = if p == Property::Opacity {
+                100.
+            } else {
+                f64::MAX
+            };
+            let field = luma_ui::arg::number::DraftedNumber::new(p.label(), value, 0., max, 100.)
+                .with_unit(unit);
+            built.properties.push((p, field, unit));
+        }
+    }
     built.blend = blend;
     built.output = graph.output_kind();
     if built.synced_name != name && !built.name.is_focused() {

@@ -262,7 +262,7 @@ impl Panel {
             Self::Deck => ("deck-seam", "Deck panel width", width + SEAM_WIDTH / 2.),
             Self::Effects => (
                 "effect-controls-seam",
-                "Effect controls width",
+                "Inspector width",
                 room - width - SEAM_WIDTH / 2.,
             ),
         };

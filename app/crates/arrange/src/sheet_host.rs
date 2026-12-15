@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use luma_arrange_doc::{Clip, MIN_CLIP, blend_modes};
-use luma_arrange_sheet::{self as sheet, Host, HostRef, Subject};
+use luma_arrange_sheet::{self as sheet, Host, HostRef, Property, Subject};
 use luma_core::Luma;
 use luma_core::workspace::Target;
 use luma_patterns::{BlendMode, ClipPreset, Selection};
@@ -10,6 +10,7 @@ use rune::{Cx, El, Tx, col};
 use crate::beat_grid::{SNAP_CAPTURE, bars_after, snap};
 use crate::commands::track_command;
 use crate::editor::Editor;
+use crate::fades;
 use crate::insertion::{InsertChoice, InsertMenu};
 
 const PLACE_BARS: usize = 4;
@@ -27,6 +28,38 @@ pub(crate) fn host(target: &Target) -> HostRef {
 fn primary_clip(editor: &Editor) -> Option<&Clip> {
     let id = editor.selected.first()?;
     editor.clips.iter().find(|clip| &clip.id == id)
+}
+
+fn interval(clock: Option<&luma_patterns::BeatTimeline>, start: f64, end: f64) -> f64 {
+    clock
+        .and_then(|c| Some(c.beat_at(end).ok()? - c.beat_at(start).ok()?))
+        .unwrap_or(end - start)
+}
+
+fn offset(clock: Option<&luma_patterns::BeatTimeline>, at: f64, distance: f64) -> f64 {
+    if distance == 0. {
+        return at;
+    }
+    clock
+        .and_then(|c| c.seconds_at(c.beat_at(at).ok()? + distance).ok())
+        .unwrap_or(at + distance)
+}
+
+fn inspector_fades(clip: &Clip) -> Option<fades::Fades> {
+    let graph = &clip.core.as_ref()?.graph;
+    let (out, node) = graph.output()?;
+    let source = node.inputs.get("alpha").and_then(|input| input.source());
+    if graph
+        .effect_controls
+        .iter()
+        .any(|c| (c.node == out && c.input == "alpha") || Some(c.node.as_str()) == source)
+    {
+        return None;
+    }
+    match fades::alpha(clip)? {
+        fades::Alpha::Fades(f) => Some(f),
+        fades::Alpha::Custom(_) => None,
+    }
 }
 
 fn selected_clips(editor: &Editor) -> impl Iterator<Item = &Clip> {
@@ -127,10 +160,119 @@ impl Host for TrackHost {
         })
     }
 
+    fn properties(&self, s: &Luma) -> Vec<(Property, f64, &'static str)> {
+        let Some(editor) = self.editor(s) else {
+            return vec![];
+        };
+        let Some(clip) = primary_clip(editor) else {
+            return vec![];
+        };
+        let clock = editor.beats.as_ref().and_then(|g| g.timeline().ok());
+        let unit = if clock.is_some() { "beats" } else { "s" };
+        let length = clip.end - clip.start;
+        let mut values = vec![
+            (Property::Start, clip.start, "s"),
+            (
+                Property::Duration,
+                interval(clock.as_ref(), clip.start, clip.end),
+                unit,
+            ),
+        ];
+        if let Some(f) = inspector_fades(clip) {
+            values.extend([
+                (
+                    Property::FadeIn,
+                    interval(clock.as_ref(), clip.start, clip.start + f.fade_in * length),
+                    unit,
+                ),
+                (
+                    Property::FadeOut,
+                    interval(clock.as_ref(), clip.end - f.fade_out * length, clip.end),
+                    unit,
+                ),
+                (Property::Opacity, f.level * 100., "%"),
+            ]);
+        }
+        values
+    }
+
+    fn set_property(&self, s: &mut Luma, property: Property, value: f64, tx: &mut Tx) {
+        let Some(editor) = self.editor(s) else { return };
+        let Some(clip) = primary_clip(editor) else {
+            return;
+        };
+        let clock = editor.beats.as_ref().and_then(|g| g.timeline().ok());
+        let length = clip.end - clip.start;
+        let (start, end) = match property {
+            Property::Start => (
+                value,
+                crate::beat_grid::shift_time(clock.as_ref(), clip.end, clip.start, value),
+            ),
+            Property::Duration => (clip.start, offset(clock.as_ref(), clip.start, value)),
+            _ => {
+                let Some(f) = inspector_fades(clip) else {
+                    return;
+                };
+                let changed = match property {
+                    Property::FadeIn => f.with_fade_in(
+                        (offset(clock.as_ref(), clip.start, value) - clip.start) / length,
+                    ),
+                    Property::FadeOut => f.with_fade_out(
+                        (clip.end - offset(clock.as_ref(), clip.end, -value)) / length,
+                    ),
+                    _ => fades::Fades {
+                        level: value / 100.,
+                        ..f
+                    },
+                };
+                if changed != f {
+                    sheet::graph_live(&host(&self.target), s, tx, |graph| {
+                        fades::write_fades(graph, changed)
+                    });
+                }
+                return;
+            }
+        };
+        // Typing a time must never cut a neighbouring clip.
+        let error = if !end.is_finite()
+            || end - start < MIN_CLIP
+            || end > f64::from(editor.transport.duration) + 1e-6
+        {
+            Some("Choose a duration that fits in the song.")
+        } else if editor.clips.iter().any(|c| {
+            c.id != clip.id && c.z == clip.z && c.start < end - 1e-6 && c.end > start + 1e-6
+        }) {
+            Some("That time overlaps another clip on this lane.")
+        } else {
+            None
+        };
+        let id = clip.id.clone();
+        if let Some(sheet) = self.sheet_mut(s) {
+            sheet.set_error(error.map(String::from));
+        }
+        if error.is_some() {
+            return;
+        }
+        track_command(s, tx, move |editor| {
+            let mut clips = editor.clips.to_vec();
+            let Some(clip) = clips.iter_mut().find(|c| c.id == id) else {
+                return;
+            };
+            let faded = fades::faded(clip);
+            clip.start = start;
+            clip.end = end;
+            if property == Property::Duration
+                && let Some(f) = faded
+            {
+                fades::refit(clip, f, length);
+            }
+            editor.cursor = Some(crate::editor::Cursor::over(clip));
+            editor.replace_clips(clips);
+        });
+    }
+
     /// The first edit of a burst records the undo checkpoint, so a whole
-    /// picker drag is one step. The clips' pictures on the timeline are drawn
-    /// again once the burst's write lands ([`crate::document::commit`]), as a
-    /// timeline gesture's are when it ends: the page hides the timeline.
+    /// drag is one undo step. Only edited clips need new previews.
     fn live(
         &self,
         s: &mut Luma,
@@ -289,4 +431,19 @@ pub(crate) fn close(s: &mut Luma, tx: &mut Tx) -> bool {
     sheet::flush_now(&host(&target), s, tx);
     crate::edit_tab(s, &target, |editor| editor.graph_open = false);
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn durations_and_backwards_fades_follow_the_local_tempo() {
+        let clock = luma_patterns::BeatTimeline::new(vec![0., 0.5, 1., 2., 3.], 0.).unwrap();
+        assert_eq!(interval(Some(&clock), 0.5, 2.), 2.);
+        assert_eq!(offset(Some(&clock), 0.5, 2.), 2.);
+        assert_eq!(offset(Some(&clock), 2., -2.), 0.5);
+        assert_eq!(offset(None, 2., -0.5), 1.5);
+        assert_eq!(interval(None, 0.5, 2.), 1.5);
+    }
 }

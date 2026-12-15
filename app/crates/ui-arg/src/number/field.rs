@@ -214,7 +214,8 @@ impl<S: 'static, T: DraftValue> NumberField<'_, S, T> {
                 Event::Cancelled => lens(s).revert(),
                 _ => {}
             })
-            .build();
+            .build()
+            .label(field.id.clone());
         let unit = match (field.unit, field.text()) {
             (Some("beats"), "1" | "-1") => Some("beat"),
             (Some("points"), "1") => Some("point"),

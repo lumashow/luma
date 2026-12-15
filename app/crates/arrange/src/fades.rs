@@ -227,6 +227,12 @@ fn alpha_of(graph: &ClipGraph) -> Option<Alpha> {
         Some(Input::Points(points)) => points.clone(),
         Some(_) => return None,
     };
+    if low == 0.
+        && high == 0.
+        && let Some(f) = Fades::of_curve(&shape)
+    {
+        return Some(Alpha::Fades(Fades { level: 0., ..f }));
+    }
     let line = shape.map(|v| low + v * (high - low));
     Some(match Fades::of_curve(&line) {
         Some(fades) => Alpha::Fades(fades),
@@ -239,7 +245,29 @@ pub(crate) fn store(clips: &mut [Clip], id: &str, value: &Level) -> bool {
     clips
         .iter_mut()
         .find(|clip| clip.id.as_ref() == id)
-        .is_some_and(|clip| set(clip, value))
+        .is_some_and(|clip| set(clip, |graph| write(graph, value)))
+}
+
+/// At zero opacity a flat line would lose the fade handles. Keep their
+/// shape and mute the curve with its upper bound instead.
+pub(crate) fn write_fades(graph: &mut ClipGraph, fades: Fades) {
+    if fades.level > EPSILON || (fades.fade_in <= EPSILON && fades.fade_out <= EPSILON) {
+        write(graph, &fades.value());
+        return;
+    }
+    write(graph, &Fades { level: 1., ..fades }.value());
+    let id = graph
+        .output()
+        .and_then(|(out, _)| over_clip(graph, out))
+        .map(|(id, _)| id.to_owned());
+    if let Some(id) = id {
+        graph
+            .nodes
+            .get_mut(&id)
+            .unwrap()
+            .inputs
+            .insert("high".into(), Input::Number(fades.level));
+    }
 }
 
 fn write(graph: &mut ClipGraph, value: &Level) {
@@ -279,12 +307,12 @@ fn write(graph: &mut ClipGraph, value: &Level) {
     luma_arrange_sheet::edit::prune(graph);
 }
 
-fn set(clip: &mut Clip, value: &Level) -> bool {
+fn set(clip: &mut Clip, edit: impl FnOnce(&mut ClipGraph)) -> bool {
     let Some(core) = clip.core.as_mut() else {
         return false;
     };
     let mut graph = core.graph.clone();
-    write(&mut graph, value);
+    edit(&mut graph);
     if graph == core.graph {
         return false;
     }
@@ -312,7 +340,7 @@ pub(crate) fn refit(clip: &mut Clip, fades: Fades, length: f64) {
     }
     .with_fade_in(fade_in / now)
     .with_fade_out(fade_out / now);
-    set(clip, &refit.value());
+    set(clip, |graph| write_fades(graph, refit));
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1072,6 +1100,20 @@ mod tests {
             node.inputs
                 .insert(name.into(), p::clip_graph::Input::Number(value));
             assert!(alpha_of(&moved).is_none(), "a time with {name} has a line");
+        }
+    }
+
+    #[test]
+    fn muting_and_restoring_opacity_preserves_the_fade_handles() {
+        let mut graph = ClipGraph::new([("color1".to_owned(), Node::new(Kind::Color))]);
+        let f = Fades::flat(0.8).with_fade_in(0.25).with_fade_out(0.125);
+        for level in [0.8, 0., 0.7] {
+            super::write_fades(&mut graph, Fades { level, ..f });
+            graph.check().unwrap();
+            let Some(Alpha::Fades(back)) = alpha_of(&graph) else {
+                panic!()
+            };
+            assert_eq!(back, Fades { level, ..f });
         }
     }
 

@@ -25,7 +25,7 @@ pub fn inspector(host: HostRef, s: &Luma, open: impl Fn(&mut Luma, &mut Tx) + 's
         .gap(10.);
     let count = host.count(s);
     let subject = host.subject(s).filter(|_| count == 1);
-    let title = subject.as_ref().map_or("Effect controls", |v| v.name);
+    let title = subject.as_ref().map_or("Inspector", |v| v.name);
     let mut header = row().w_full().items_center().gap(6.).child(
         view::words(title, 14., fonts::MEDIUM, ladder::foreground())
             .grow(1.)
@@ -69,18 +69,42 @@ pub fn inspector(host: HostRef, s: &Luma, open: impl Fn(&mut Luma, &mut Tx) + 's
     panel = panel.child(header);
     let Some(subject) = subject else {
         return panel.child(luma_ui::caption(if count > 1 {
-            "Select one effect to edit its controls"
+            "Select one clip to inspect"
         } else {
-            "Select an effect to edit its controls"
+            "Select a clip to inspect"
         }));
     };
     let graph = subject.graph;
+    if crate::stale(&host, s) {
+        s.handle().update_if(move |s, tx| {
+            sync(&host, s, tx);
+            true
+        });
+        return panel;
+    }
+    let Some(sheet) = host.sheet(s) else {
+        return panel;
+    };
+    let Some(built) = sheet.built.as_ref() else {
+        return panel;
+    };
+    let Some(fields) = built.controls.as_ref() else {
+        return panel;
+    };
+    let mut list = col()
+        .key(format!("effects/{}", subject.id))
+        .w_full()
+        .grow(1.)
+        .min_h(0.)
+        .gap(9.)
+        .pb(12.);
+    let mut effect = col().w_full().gap(9.);
     if graph.effect_controls.is_empty() {
         let prompt = format!(
             "Create Effect Controls for the clip {:?} (id {}). Expose useful parameters with natural labels and ranges. Keep the effect's values, wiring and appearance unchanged.",
             subject.name, subject.id
         );
-        return panel
+        effect = effect
             .child(luma_ui::caption("This effect has no controls yet."))
             .child(
                 luma_ui::button("Generate controls", Enabled::Yes)
@@ -92,26 +116,6 @@ pub fn inspector(host: HostRef, s: &Luma, open: impl Fn(&mut Luma, &mut Tx) + 's
                     .agent_node(Role::Button, "Generate controls"),
             );
     }
-    if crate::stale(&host, s) {
-        s.handle().update_if(move |s, tx| {
-            sync(&host, s, tx);
-            true
-        });
-        return panel;
-    }
-    let Some(sheet) = host.sheet(s) else {
-        return panel;
-    };
-    let Some(fields) = sheet.built.as_ref().and_then(|b| b.controls.as_ref()) else {
-        return panel;
-    };
-    let mut list = col()
-        .key(format!("effects/{}", subject.id))
-        .w_full()
-        .grow(1.)
-        .min_h(0.)
-        .gap(9.)
-        .pb(12.);
     let mut sections = vec![None];
     for c in &graph.effect_controls {
         if !sections.contains(&c.section.as_deref()) {
@@ -120,36 +124,9 @@ pub fn inspector(host: HostRef, s: &Luma, open: impl Fn(&mut Luma, &mut Tx) + 's
     }
     for section in sections {
         if let Some(name) = section {
-            let folded = sheet.folded.contains(name);
-            let (h, n) = (host.clone(), name.to_owned());
-            let icon = if folded {
-                IconName::ChevronRight
-            } else {
-                IconName::ChevronDown
-            };
-            list = list.child(
-                row()
-                    .mt(3.)
-                    .w_full()
-                    .items_center()
-                    .gap(6.)
-                    .h(luma_ui::CONTROL_HEIGHT)
-                    .cursor(rune::Cursor::Pointer)
-                    .radius(luma_ui::radius::ROW)
-                    .hover_fill(glass::glass_hover())
-                    .child(icon.el(12.).color(ladder::muted_foreground()))
-                    .child(view::words(name, 12., fonts::MEDIUM, ladder::foreground()).truncate())
-                    .child(rune::el().grow(1.).h(1.).fill(ladder::trim()))
-                    .key(format!("effects/section/{name}"))
-                    .on_press_tx(move |s: &mut Luma, _| {
-                        with_sheet(&h, s, |sheet| {
-                            if !sheet.folded.remove(&n) {
-                                sheet.folded.insert(n.clone());
-                            }
-                        })
-                    })
-                    .agent_node(Role::Button, name.to_owned()),
-            );
+            let (next, folded) =
+                section_header(effect, &host, sheet, name, format!("effect/{name}"));
+            effect = next;
             if folded {
                 continue;
             }
@@ -173,28 +150,183 @@ pub fn inspector(host: HostRef, s: &Luma, open: impl Fn(&mut Luma, &mut Tx) + 's
                             .child(graph_view::label_text(&c.label).grow(1.).min_w(0.))
                             .child(reading),
                     );
-                    if let Some(scale) = Scale::new(c, graph) {
-                        if let Some(Input::Number(value)) = edit::shown(graph, &c.node, &c.input) {
-                            group = group.child(slider(&host, subject.id, c, value, scale));
-                        }
+                    if let Some(scale) = Scale::new(c, graph)
+                        && let Some(Input::Number(value)) = edit::shown(graph, &c.node, &c.input)
+                    {
+                        group = group.child(slider(&host, subject.id, c, value, scale));
                     }
-                    list = list.child(group);
+                    effect = effect.child(group);
                 } else {
-                    list = list.child(graph_view::control_field(
+                    effect = effect.child(graph_view::control_field(
                         &host, s, graph, &c.node, &c.input, &c.label, field,
                     ));
                 }
             } else if let Some(control) = choice(&host, sheet, graph, c) {
-                list = list.child(control);
+                effect = effect.child(control);
             }
         }
     }
+
+    list = section(list, &host, sheet, "Effect", effect);
+    list = section(
+        list,
+        &host,
+        sheet,
+        "Fixtures",
+        property_row("Selection", view::selection_select(&host, s, sheet)),
+    );
+    let mut timing = col().w_full().gap(5.);
+    let mut compositing = col().w_full().gap(5.).child(property_row(
+        "Blend",
+        view::blend_select(&host, sheet, built),
+    ));
+    for (p, number, _) in &built.properties {
+        let p = *p;
+        let lens = host.clone();
+        let primary = built.primary.clone();
+        let update = host.clone();
+        let id = built.primary.clone();
+        let field = number
+            .view(move |s: &mut Luma| {
+                let state = crate::sheet_of(&lens, s);
+                state
+                    .built
+                    .as_mut()
+                    .filter(|b| b.primary == primary)
+                    .and_then(|b| b.properties.iter_mut().find(|(key, _, _)| *key == p))
+                    .map(|(_, field, _)| field)
+                    .unwrap_or(&mut state.spares.number)
+            })
+            .on_commit(move |s, value, tx| {
+                if update.count(s) == 1 && update.subject(s).is_some_and(|sub| sub.id == id) {
+                    crate::flush_now(&update, s, tx);
+                    update.set_property(s, p, value, tx);
+                    sync(&update, s, tx);
+                }
+            })
+            .inline(112.);
+        let line = property_row(p.label(), field);
+        if p == Property::Opacity {
+            let h = host.clone();
+            let clip = built.primary.clone();
+            compositing = compositing.child(line).child(
+                slider::detent_fader((number.value() / 100.) as f32, 0, ladder::accent())
+                    .key("inspector/opacity")
+                    .w_full()
+                    .h(18.)
+                    .cursor(rune::Cursor::Pointer)
+                    .on_drag(move |s: &mut Luma, d: &mut rune::Drag, tx: &mut Tx| {
+                        if h.count(s) != 1 || h.subject(s).is_none_or(|sub| sub.id != clip) {
+                            return;
+                        }
+                        if d.phase == Phase::Down || d.phase == Phase::Up {
+                            crate::flush_now(&h, s, tx);
+                        }
+                        if d.phase != Phase::Up {
+                            h.set_property(
+                                s,
+                                p,
+                                (f64::from(slider::detent_fraction(d.x, d.w)) * 100.).round(),
+                                tx,
+                            );
+                        }
+                    })
+                    .agent_node(Role::Slider, "Opacity"),
+            );
+        } else {
+            timing = timing.child(line);
+        }
+    }
+    list = section(list, &host, sheet, "Clip timing", timing);
+    list = section(list, &host, sheet, "Compositing", compositing);
     if let Some(err) = &sheet.error {
         panel = panel.child(luma_ui::caption(err.clone()))
     }
     panel
         .child(list.scroll(Default::default()))
-        .agent_node(Role::Card, "Effect controls")
+        .agent_node(Role::Card, "Inspector")
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Property {
+    Start,
+    Duration,
+    FadeIn,
+    FadeOut,
+    Opacity,
+}
+
+impl Property {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Start => "Start",
+            Self::Duration => "Duration",
+            Self::FadeIn => "Fade in",
+            Self::FadeOut => "Fade out",
+            Self::Opacity => "Opacity",
+        }
+    }
+}
+
+fn property_row(label: &str, value: El) -> El {
+    row()
+        .w_full()
+        .items_center()
+        .gap(8.)
+        .child(graph_view::label_text(label).grow(1.))
+        .child(value)
+}
+
+fn section(list: El, host: &HostRef, sheet: &State, name: &str, body: El) -> El {
+    let (list, folded) = section_header(list, host, sheet, name, name.to_owned());
+    if folded { list } else { list.child(body) }
+}
+
+fn section_header(list: El, host: &HostRef, sheet: &State, name: &str, key: String) -> (El, bool) {
+    let folded = sheet.folded.contains(&key);
+    let nested = key.starts_with("effect/");
+    let (h, n) = (host.clone(), key.clone());
+    let icon = if folded {
+        IconName::ChevronRight
+    } else {
+        IconName::ChevronDown
+    };
+    let list = list.child(
+        row()
+            .mt(3.)
+            .w_full()
+            .items_center()
+            .gap(6.)
+            .h(luma_ui::CONTROL_HEIGHT)
+            .cursor(rune::Cursor::Pointer)
+            .radius(luma_ui::radius::ROW)
+            .hover_fill(glass::glass_hover())
+            .child(icon.el(12.).color(ladder::muted_foreground()))
+            .child(
+                view::words(
+                    name,
+                    if nested { 12. } else { 13. },
+                    fonts::MEDIUM,
+                    if nested {
+                        ladder::muted_foreground()
+                    } else {
+                        ladder::foreground()
+                    },
+                )
+                .truncate(),
+            )
+            .child(rune::el().grow(1.).h(1.).fill(ladder::trim()))
+            .key(format!("effects/section/{key}"))
+            .on_press_tx(move |s: &mut Luma, _| {
+                with_sheet(&h, s, |sheet| {
+                    if !sheet.folded.remove(&n) {
+                        sheet.folded.insert(n.clone());
+                    }
+                })
+            })
+            .agent_node(Role::Button, name.to_owned()),
+    );
+    (list, folded)
 }
 
 fn choice(host: &HostRef, sheet: &State, graph: &ClipGraph, c: &EffectControl) -> Option<El> {
