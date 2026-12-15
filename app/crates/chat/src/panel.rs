@@ -818,12 +818,14 @@ fn resume(s: &mut Luma, key: &PanelKey) {
 }
 
 pub(crate) fn send(s: &mut Luma, key: &PanelKey, tx: &mut Tx) {
+    let context = crate::turn_context(s, key);
     let Some(p) = panel_mut(s, key) else {
         return;
     };
     let message = Message {
         text: p.composer.prompt(),
         comments: p.comments.all(),
+        context: Some(context),
     };
     if message.text.is_empty() && message.comments.is_empty() {
         return;
@@ -838,6 +840,7 @@ pub(crate) fn hand_over(s: &mut Luma, key: &PanelKey, brief: String, tx: &mut Tx
     let message = Message {
         text: brief,
         comments: Vec::new(),
+        context: None,
     };
     post(s, key, message, tx);
 }
@@ -846,6 +849,7 @@ pub(crate) fn send_comment(s: &mut Luma, key: &PanelKey, comment: Comment, tx: &
     let message = Message {
         text: String::new(),
         comments: vec![comment],
+        context: Some(crate::turn_context(s, key)),
     };
     post(s, key, message, tx);
 }
@@ -873,10 +877,13 @@ pub(crate) fn send_now(s: &mut Luma, key: &PanelKey, tx: &mut Tx) {
 }
 
 fn deliver(s: &mut Luma, key: &PanelKey, tx: &mut Tx) {
-    let context = crate::turn_context(s, key);
     let Some(message) = panel_mut(s, key).and_then(|p| p.outbox.take()) else {
         return;
     };
+    let context = message
+        .context
+        .clone()
+        .unwrap_or_else(|| crate::turn_context(s, key));
     let prompt = UserPrompt {
         text: message.text.clone(),
         context: Some(TurnContext {

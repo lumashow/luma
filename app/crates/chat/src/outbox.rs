@@ -4,7 +4,7 @@
 
 use luma_core::Luma;
 use luma_core::workspace::Target;
-use luma_lib::agent::Comment;
+use luma_lib::agent::{Comment, TurnContext};
 use luma_ui::icons::IconName;
 use luma_ui::node::{AgentNode as _, Role as NodeRole};
 use luma_ui::{Enabled, float};
@@ -37,6 +37,9 @@ impl Wait {
 pub struct Message {
     pub text: String,
     pub comments: Vec<Comment>,
+    /// What the writer was looking at as they sent it. `None` for a request
+    /// from another chat, which is about nothing on screen here.
+    pub context: Option<TurnContext>,
 }
 
 #[derive(Debug, Default)]
@@ -44,7 +47,8 @@ pub struct Outbox(Option<Message>);
 
 impl Outbox {
     /// A second message before the first has gone joins it: they reach the
-    /// chat together, in the order they were written.
+    /// chat together, in the order they were written, with what was on screen
+    /// at the last.
     pub fn hold(&mut self, message: Message) {
         let held = self.0.get_or_insert_default();
         if !held.text.is_empty() && !message.text.is_empty() {
@@ -52,6 +56,7 @@ impl Outbox {
         }
         held.text.push_str(&message.text);
         held.comments.extend(message.comments);
+        held.context = message.context.or(held.context.take());
     }
 
     pub fn take(&mut self) -> Option<Message> {
@@ -142,6 +147,7 @@ mod tests {
         Message {
             text: text.into(),
             comments: Vec::new(),
+            context: None,
         }
     }
 
@@ -160,5 +166,32 @@ mod tests {
         outbox.hold(said("Keep it blue."));
         assert_eq!(outbox.take(), Some(said("Make a show.\n\nKeep it blue.")));
         assert_eq!(outbox.take(), None);
+    }
+
+    /// A request from another chat names no place here, so it leaves alone the
+    /// one a held message was written at.
+    #[test]
+    fn a_held_message_keeps_what_was_on_screen_as_it_was_last_written() {
+        let at = |comment: &str| {
+            Some(TurnContext {
+                scope: None,
+                editor: None,
+                perform: None,
+                comments: vec![Comment {
+                    text: comment.into(),
+                    cursor: None,
+                    clips: Vec::new(),
+                    clips_omitted: 0,
+                }],
+            })
+        };
+        let mut outbox = Outbox::default();
+        for context in [at("intro"), at("drop"), None] {
+            outbox.hold(Message {
+                context,
+                ..said("Make this blue.")
+            });
+        }
+        assert_eq!(outbox.take().unwrap().context, at("drop"));
     }
 }
