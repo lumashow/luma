@@ -25,6 +25,32 @@ fn clip(graph: ClipGraph) -> Clip {
 }
 
 #[test]
+fn graph_edits_preserve_unrecognized_editor_fields() {
+    let extra = json!([{"node":"wash","input":"alpha","range":[0,1]}]);
+    let mut stored = json!({"version":5,"nodes":{"wash":{"kind":"color"}},
+        "effect_controls":extra, "future":{"nested":[true,null]}});
+    let mut graph = ClipGraph::from_json(&stored.to_string()).unwrap();
+    graph
+        .nodes
+        .get_mut("wash")
+        .unwrap()
+        .inputs
+        .insert("alpha".into(), Input::Number(0.6));
+    graph.check().unwrap();
+    let saved = serde_json::to_value(graph).unwrap();
+    assert_eq!(saved["effect_controls"], extra);
+    assert_eq!(saved["future"], stored["future"]);
+    assert_eq!(saved["nodes"]["wash"]["inputs"]["alpha"], 0.6);
+    stored["version"] = json!(999);
+    assert!(ClipGraph::from_json(&stored.to_string())
+        .unwrap()
+        .check()
+        .is_err());
+    stored["nodes"]["wash"]["kind"] = json!("not_a_node");
+    assert!(ClipGraph::from_json(&stored.to_string()).is_err());
+}
+
+#[test]
 fn every_preset_round_trips_and_passes() {
     let shipped = presets();
     assert!(!shipped.clips.is_empty());

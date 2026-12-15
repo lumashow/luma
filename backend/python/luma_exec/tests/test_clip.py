@@ -522,6 +522,18 @@ class ClipBuilderTests(unittest.TestCase):
         self.assertIn("every=0.3333", near.source())
         self.assertIn("0.25", run("t = time(every=0.25); color(brightness=curve(t, 'Drop'))").source())
 
+    def test_unknown_editor_fields_survive_without_sharing_mutable_data(self):
+        stored = dict(CHASE_JSON, effect_controls=[{"name": "Speed", "ticks": [1, 2]}])
+        graph = Graph.from_json(stored)
+        stored["effect_controls"].clear()
+        graph.json()["effect_controls"][0]["ticks"].append(4)
+        self.assertEqual(graph.json()["effect_controls"], [{"name": "Speed", "ticks": [1, 2]}])
+        self.assertEqual(run(graph.source()).json(), graph.json())
+        with self.assertRaises(ClipError):
+            graph.with_editor_fields({"nodes": {}})
+        with self.assertRaises(ClipError):
+            Graph.from_json(dict(stored, version=999))
+
     def test_json_round_trips_through_from_json(self):
         for name, code in CATALOG.items():
             with self.subTest(name):
