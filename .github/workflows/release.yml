@@ -24,10 +24,14 @@ on:
   workflow_call:
   workflow_dispatch:
 
-# Manual branch checks must never cancel a production build.
+# One build per ref at a time. Main and tags queue: a running build always
+# finishes, so no deploy is cut short, and a newer push replaces the one
+# waiting, so the latest commit ships next. Two nightlies never run at once,
+# so an older one cannot overwrite a newer one's manifest. A manual run on
+# another branch only checks the build, and a newer one replaces it.
 concurrency:
   group: release-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref_type != 'tag' }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' && github.ref_type != 'tag' }}
 
 permissions:
   contents: read
