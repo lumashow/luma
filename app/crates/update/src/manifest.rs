@@ -13,6 +13,9 @@ use crate::Channel;
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct Manifest {
+    /// Both feeds distribute the same binary for a given build number.
+    #[serde(default)]
+    pub shared: bool,
     pub build_number: Option<u64>,
     pub version: String,
     #[serde(default)]
@@ -73,7 +76,10 @@ impl Manifest {
         if base(&published) < base(&running) {
             return Ok(false);
         }
-        if channel == Channel::Stable && current.channel == Channel::Stable && published <= running
+        if !self.shared
+            && channel == Channel::Stable
+            && current.channel == Channel::Stable
+            && published <= running
         {
             return Ok(false);
         }
@@ -82,7 +88,8 @@ impl Manifest {
             return Ok(false);
         };
         Ok(next > installed
-            || (next == installed
+            || (!self.shared
+                && next == installed
                 && channel != current.channel
                 && self.commit.is_some()
                 && self.commit == current.commit))
@@ -93,9 +100,12 @@ impl Manifest {
     /// Across a channel switch there is no "since": a stable version and a
     /// nightly commit do not order against each other.
     pub fn changes_since(&self, channel: Channel, current: &Current) -> Vec<Change> {
-        let newer: Vec<&Change> = match current.channel {
+        let newer: Vec<&Change> = match channel {
+            _ if current.channel == Channel::Dev => Vec::new(),
             Channel::Dev => Vec::new(),
-            _ if channel != current.channel => self.own_change().into_iter().collect(),
+            _ if !self.shared && channel != current.channel => {
+                self.own_change().into_iter().collect()
+            }
             Channel::Nightly => self
                 .changes
                 .iter()
@@ -108,7 +118,12 @@ impl Manifest {
                 self.changes
                     .iter()
                     .filter(|change| {
-                        parse_version(&change.version).is_ok_and(|version| version > running)
+                        parse_version(&change.version).is_ok_and(|version| {
+                            version > running
+                                || (self.shared
+                                    && version == running
+                                    && change.commit != current.commit)
+                        })
                     })
                     .collect()
             }
@@ -190,6 +205,37 @@ mod tests {
             version: version.into(),
             commit: commit.map(Into::into),
         }
+    }
+
+    #[test]
+    fn shared_archives_follow_build_order_even_within_one_version() {
+        let mut manifest = Manifest::parse(MANIFEST).unwrap();
+        manifest.shared = true;
+        for feed in [Channel::Stable, Channel::Nightly] {
+            let mut installed = current(Channel::Stable, "0.6.0", Some("aaaa"));
+            assert!(manifest.offers(feed, &installed).unwrap());
+            installed.build_number = Some(20);
+            installed.commit = manifest.commit.clone();
+            assert!(!manifest.offers(feed, &installed).unwrap());
+            installed.version = "0.7.0".into();
+            installed.build_number = Some(19);
+            assert!(!manifest.offers(feed, &installed).unwrap());
+        }
+    }
+
+    #[test]
+    fn shared_builds_show_changes_since_the_installed_commit() {
+        let mut manifest = with_changes();
+        manifest.shared = true;
+        let installed = current(Channel::Stable, "0.8.0", Some("c6"));
+        assert_eq!(
+            manifest.changes_since(Channel::Nightly, &installed).len(),
+            2
+        );
+        assert_eq!(
+            manifest.changes_since(Channel::Stable, &installed),
+            manifest.changes[..1]
+        );
     }
 
     #[test]

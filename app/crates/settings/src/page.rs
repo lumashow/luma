@@ -1045,11 +1045,13 @@ fn account(s: &Luma) -> Vec<Section> {
 }
 
 fn about(s: &Luma, values: &AppSettings) -> Vec<Section> {
-    // The running build's own channel, which a switch does not change until
-    // the build it installs is the one running.
     let build = crate::update::build(s);
     let (button, status) = crate::update::about(s);
-    let version = format!("Luma {} · {}", build.version, build.channel.name());
+    let channel = match build.channel {
+        luma_update::Channel::Dev => build.channel,
+        _ => crate::update::followed(s, values.update_channel.as_deref()),
+    };
+    let version = format!("Luma {} · {}", build.version, channel.name());
     let mut lines = col()
         .grow(1.0)
         .min_w(0.0)
@@ -1088,7 +1090,7 @@ fn update_channel(s: &Luma, values: &AppSettings) -> Row {
     let followed = crate::update::followed(s, values.update_channel.as_deref());
     let help = match followed {
         luma_update::Channel::Nightly => {
-            "A build of the newest work, most days, less tested than a release. Choosing Stable installs the latest release, even one older than this."
+            "A build of the newest work, most days, less tested than a release. Choosing Stable waits for a newer stable build."
         }
         _ => "Tested releases. Nightly is a build of the newest work, most days.",
     };
