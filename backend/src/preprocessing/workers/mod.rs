@@ -20,6 +20,20 @@ use serde::Deserialize;
 use sqlx::SqlitePool;
 
 use crate::database::local::tracks as tracks_db;
+use crate::preprocessing::WorkerEnvironment;
+
+/// Put `model_download.py` beside the scripts of the workers that import it:
+/// beats and stems, whose models are downloaded on first use.
+pub(crate) fn deploy_model_download(env: &WorkerEnvironment) -> Result<(), String> {
+    env.deploy_script(
+        "model_download.py",
+        include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/python/model_download.py"
+        )),
+    )
+    .map(|_| ())
+}
 
 /// The error of a worker process that exited unsuccessfully: one line naming
 /// the worker and what it last said, then everything it wrote to stderr.

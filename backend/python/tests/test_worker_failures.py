@@ -23,6 +23,7 @@ WORKERS = pathlib.Path(__file__).resolve().parents[1]
 RUN = r"""
 import importlib.abc
 import importlib.util
+import os
 import runpy
 import sys
 import types
@@ -70,6 +71,7 @@ class StandIns(importlib.abc.MetaPathFinder, importlib.abc.Loader):
 
 sys.meta_path.insert(0, StandIns())
 sys.argv = [script, *args]
+sys.path.insert(0, os.path.dirname(script))
 runpy.run_path(script, run_name="__main__")
 """
 

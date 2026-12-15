@@ -702,6 +702,7 @@ def main() -> int:
     try:
         from beat_this.inference import Audio2Frames
         from beat_this.preprocessing import load_audio
+        from model_download import ensure_checkpoint
     except Exception as exc:
         traceback.print_exc()
         print(
@@ -719,7 +720,8 @@ def main() -> int:
 
     try:
         signal, sr = load_audio(args.audio_file)
-        tracker = Audio2Frames(checkpoint_path=str(args.checkpoint), device=_detect_device(), float16=False)
+        checkpoint = ensure_checkpoint(args.checkpoint)
+        tracker = Audio2Frames(checkpoint_path=str(checkpoint), device=_detect_device(), float16=False)
         beat_logits, downbeat_logits = tracker(signal, sr)
         hop_seconds = 441 / 22050  # matches beat_this preprocessing
         bpm, offset, bpb, beats, downbeats = fixed_grid(
