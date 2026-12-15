@@ -1,6 +1,4 @@
-use std::{
-    collections::HashSet, future::Future, path::Path, pin::Pin, sync::Mutex, time::Duration,
-};
+use std::{collections::HashSet, future::Future, path::Path, pin::Pin, time::Duration};
 
 pub use ::powersync as sdk;
 pub use powersync_http::Client as HttpClient;
@@ -110,7 +108,7 @@ impl Connections {
         Ok(Database {
             sql: self.sql,
             sync,
-            tasks: Mutex::new(tasks),
+            tasks,
         })
     }
 }
@@ -119,23 +117,22 @@ impl Connections {
 pub struct Database {
     pub sql: SqlitePool,
     pub sync: PowerSyncDatabase,
-    tasks: Mutex<Vec<Task>>,
+    tasks: Vec<Task>,
 }
 
 impl Database {
     pub async fn close(self) {
         self.sync.disconnect().await;
         self.sql.close().await;
-        let tasks = std::mem::take(&mut *self.tasks.lock().expect("poisoned"));
-        for task in tasks {
+        for task in self.tasks {
             task.stop().await;
         }
     }
 
-    /// Stop the SDK's tasks now, while other handles to this database are
-    /// still alive. For a host that is quitting and cannot wait for the last
-    /// handle to go.
-    pub fn stop_tasks(&self) {
-        self.tasks.lock().expect("poisoned").clear();
+    /// Transfer actor lifetime to the session future before sharing the
+    /// database. Dropping that future stops the actors even on cancellation.
+    #[must_use]
+    pub fn take_tasks(&mut self) -> impl Send + 'static {
+        std::mem::take(&mut self.tasks)
     }
 }

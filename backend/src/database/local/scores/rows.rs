@@ -157,6 +157,11 @@ pub async fn save_score(
     let mut changed = Changed::default();
     let mut stored = load_score(&mut *connection, score_id).await?;
 
+    for (id, clip) in &candidate.clips {
+        clip.graph
+            .check_editor_fields(stored.clips.get(id).map(|old| &old.graph))?;
+    }
+
     // Statements upload in the order they run, and the server holds a label
     // unique at each one. So deletes go first, and a label is taken off the
     // clip that had it before another clip gets it.
@@ -374,6 +379,29 @@ mod tests {
                 "strobe1": {"kind": "strobe", "inputs": {"rate": rate}}}},
         }))
         .expect("a valid clip")
+    }
+
+    #[tokio::test]
+    async fn editor_fields_can_only_round_trip_on_their_original_clip() {
+        let (_directory, pool) = seeded().await;
+        let mut connection = pool.acquire().await.unwrap();
+        let mut score = Score::default();
+        score.clips.insert("c".into(), clip(1, 0.0));
+        save_score(&mut connection, "s", &score).await.unwrap();
+        let mut graph = serde_json::to_value(&score.clips["c"].graph).unwrap();
+        graph["effect_controls"] = serde_json::json!(["Speed"]);
+        score.clips.get_mut("c").unwrap().graph = serde_json::from_value(graph.clone()).unwrap();
+        assert!(save_score(&mut connection, "s", &score).await.is_err());
+        sqlx::query("UPDATE clips SET graph_json = ? WHERE id = 'c'")
+            .bind(graph.to_string())
+            .execute(&mut *connection)
+            .await
+            .unwrap();
+        score.clips.get_mut("c").unwrap().seed = 2;
+        save_score(&mut connection, "s", &score).await.unwrap();
+        assert_eq!(load_score(&mut connection, "s").await.unwrap(), score);
+        score.clips.insert("copy".into(), score.clips["c"].clone());
+        assert!(save_score(&mut connection, "s", &score).await.is_err());
     }
 
     /// A u64 seed does not fit a SQLite integer, and `json_extract` rounds it

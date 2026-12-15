@@ -105,4 +105,35 @@ mod tests {
             .unwrap()
             .is_err());
     }
+
+    #[tokio::test]
+    async fn cancelling_a_session_stops_its_actors_while_the_database_is_still_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = Connections::open(&dir.path().join("cancel.db"), 1)
+            .await
+            .unwrap()
+            .start(Default::default(), HttpClient::new())
+            .await
+            .unwrap();
+        let (alive, stopped) = oneshot::channel::<()>();
+        db.tasks.push(Task::spawn(async move {
+            let _alive = alive;
+            std::future::pending::<()>().await;
+        }));
+        let tasks = db.take_tasks();
+        let session = tokio::spawn(async move {
+            let _tasks = tasks;
+            std::future::pending::<()>().await;
+        });
+        session.abort();
+        assert!(session.await.unwrap_err().is_cancelled());
+        assert!(stopped.await.is_err());
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT 1")
+                .fetch_one(&db.sql)
+                .await
+                .unwrap(),
+            1
+        );
+    }
 }

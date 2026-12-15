@@ -458,6 +458,18 @@ fn wrong_list<E: de::Error>(json: &serde_json::Value) -> E {
 }
 
 impl ClipGraph {
+    /// This reader can carry opaque fields, but format 6 peers cannot read
+    /// new ones. Only the exact fields already stored on this row may pass.
+    pub fn check_editor_fields(&self, stored: Option<&Self>) -> std::result::Result<(), String> {
+        if stored.map_or(self.extensions.is_empty(), |old| {
+            self.extensions == old.extensions
+        }) {
+            Ok(())
+        } else {
+            Err("Editing graph extension fields requires a newer sync format".into())
+        }
+    }
+
     pub fn new(nodes: impl IntoIterator<Item = (String, Node)>) -> Self {
         Self {
             version: VERSION,

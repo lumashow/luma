@@ -76,10 +76,11 @@ impl Service {
     }
 
     pub fn start(
-        database: Database,
+        mut database: Database,
         state_pool: SqlitePool,
         events: Events,
     ) -> Result<Self, String> {
+        let tasks = database.take_tasks();
         let database = Arc::new(database);
         let (shutdown, _) = watch::channel(false);
         let service = Self {
@@ -89,14 +90,20 @@ impl Service {
             session: Arc::default(),
             shutdown: shutdown.clone(),
         };
-        tokio::spawn(sessions(
+        let session_loop = sessions(
             Arc::clone(&database),
             state_pool,
             events.clone(),
             Arc::clone(&service.session),
             Arc::clone(&service.outdated),
             shutdown.subscribe(),
-        ));
+        );
+        tokio::spawn(async move {
+            // Keep the actors through disconnect. Runtime shutdown can cancel
+            // this future before disconnect returns or even before first poll.
+            let _tasks = tasks;
+            session_loop.await;
+        });
         tokio::spawn(statuses(
             Arc::clone(&database),
             Arc::clone(&service.observed),
@@ -259,7 +266,6 @@ async fn sessions(
     // Disconnect sends a command to the download actor. Stopping the SDK
     // in Service::stop races this last command when an old reader exits.
     database.sync.disconnect().await;
-    database.stop_tasks();
 }
 
 async fn behind(http: &reqwest::Client, state_pool: &SqlitePool) -> bool {
