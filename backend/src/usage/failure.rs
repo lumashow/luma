@@ -101,6 +101,22 @@ const REASONS: &[(&str, &[&str])] = &[
     ),
     ("proxy", &["proxyerror", "cannot connect to proxy"]),
     (
+        "rate_limited",
+        &["http error 429", "429 client error", "too many requests"],
+    ),
+    (
+        "download_refused",
+        &[
+            "http error 4",
+            "http error 5",
+            " client error",
+            " server error",
+        ],
+    ),
+    // After a refusal, which is why nothing came; before what a connection
+    // says when it breaks part way through the file.
+    ("download_unfinished", &["did not finish downloading"]),
+    (
         "offline",
         &[
             "could not reach",
@@ -115,19 +131,6 @@ const REASONS: &[(&str, &[&str])] = &[
             "error sending request",
             "connection refused",
             "connection reset",
-        ],
-    ),
-    (
-        "rate_limited",
-        &["http error 429", "429 client error", "too many requests"],
-    ),
-    (
-        "download_refused",
-        &[
-            "http error 4",
-            "http error 5",
-            " client error",
-            " server error",
         ],
     ),
     ("timeout", &["timed out", "timeout"]),
@@ -372,6 +375,26 @@ mod tests {
             (
                 "Stem worker (exit code: 0xc000001d) exited unsuccessfully",
                 "unsupported_cpu",
+            ),
+            (
+                "Python worker failed: The beat model did not finish downloading (73.0 of 81.1 MB): the connection closed early",
+                "download_unfinished",
+            ),
+            (
+                "Stem worker (exit status: 1) failed: The stem model did not finish downloading (84.1 of 84.1 MB): the file is damaged",
+                "download_unfinished",
+            ),
+            (
+                "Python worker failed: The beat model did not finish downloading (73.0 of 81.1 MB): [Errno 54] Connection reset by peer",
+                "download_unfinished",
+            ),
+            (
+                "Python worker failed: The beat model did not finish downloading (0.0 of 81.1 MB): HTTP Error 404: Not Found",
+                "download_refused",
+            ),
+            (
+                "Python worker failed: The beat model did not finish downloading (73.0 of 81.1 MB): [Errno 28] No space left on device",
+                "disk_full",
             ),
             (
                 "sign_in: Could not reach Supabase: this library is offline",
