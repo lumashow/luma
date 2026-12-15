@@ -14,6 +14,10 @@ pub const CONTENT_MIN: f32 = 480.0;
 pub const SEAM_WIDTH: f32 = 4.0;
 const STAGE_FLOOR: f32 = 140.0;
 const BODY_FLOOR: f32 = 200.0;
+const EFFECT_WIDTH_KEY: &str = "effect-controls-width";
+const EFFECT_MIN: f32 = 240.;
+const EFFECT_DEFAULT: f32 = 264.;
+const EFFECT_STAGE_MIN: f32 = 216.;
 const DECK_WIDTH_KEY: &str = "deck-panel-width";
 const DECK_DEFAULT: f32 = 860.0;
 const DECK_MIN: f32 = 480.0;
@@ -26,6 +30,7 @@ pub struct Panes {
     score_stage: SplitFraction,
     live_stage: Option<f32>,
     deck: Stored<Option<f32>>,
+    effects: Stored<Option<f32>>,
     /// Only the toggle slides the panel; every other change of its width
     /// lands at once.
     slide: Option<Slide>,
@@ -45,6 +50,7 @@ impl Default for Panes {
             score_stage: SplitFraction::new(0.65, 300.0, 240.0),
             live_stage: None,
             deck: Stored::new(DECK_WIDTH_KEY),
+            effects: Stored::new(EFFECT_WIDTH_KEY),
             slide: None,
         }
     }
@@ -63,11 +69,16 @@ fn panes_mut(s: &mut Luma) -> &mut Panes {
 }
 
 pub fn load(s: &mut Luma) {
-    let read = s.library.get_session_item(DECK_WIDTH_KEY);
-    s.spawn(read, |s, stored, _| match stored {
-        Ok(stored) => panes_mut(s).deck = Stored::read(DECK_WIDTH_KEY, stored.as_deref()),
-        Err(error) => log::warn!("[panes] could not read the deck panel width: {error}"),
-    });
+    for (key, pane) in [
+        (DECK_WIDTH_KEY, Panel::Deck),
+        (EFFECT_WIDTH_KEY, Panel::Effects),
+    ] {
+        let read = s.library.get_session_item(key);
+        s.spawn(read, move |s, stored, _| match stored {
+            Ok(stored) => *pane.storage()(s) = Stored::read(key, stored.as_deref()),
+            Err(error) => log::warn!("could not read {key}: {error}"),
+        });
+    }
 }
 
 pub fn page_width(window_width: f32) -> f32 {
@@ -210,40 +221,92 @@ pub fn stage_grip(height: f32, live: bool, available: f32) -> El {
     .agent_node(Role::Slider, "Stage height")
 }
 
-pub fn deck_width(s: &Luma, room: f32) -> f32 {
-    let wanted = panes(s).deck.value().unwrap_or(DECK_DEFAULT);
-    wanted.clamp(DECK_MIN, deck_ceiling(room))
+#[derive(Clone, Copy)]
+pub enum Panel {
+    Deck,
+    Effects,
 }
 
-fn deck_ceiling(room: f32) -> f32 {
-    (room - SEAM_WIDTH - DECK_STAGE_MIN)
-        .min(DECK_MAX)
-        .max(DECK_MIN)
+impl Panel {
+    fn storage(self) -> fn(&mut Luma) -> &mut Stored<Option<f32>> {
+        match self {
+            Self::Deck => |s| &mut panes_mut(s).deck,
+            Self::Effects => |s| &mut panes_mut(s).effects,
+        }
+    }
+
+    fn bounds(self, room: f32) -> [f32; 2] {
+        match self {
+            Self::Deck => [
+                DECK_MIN,
+                (room - SEAM_WIDTH - DECK_STAGE_MIN).clamp(DECK_MIN, DECK_MAX),
+            ],
+            Self::Effects => [
+                EFFECT_MIN,
+                (room - SEAM_WIDTH - EFFECT_STAGE_MIN).max(EFFECT_MIN),
+            ],
+        }
+    }
+
+    pub fn resolve(self, s: &Luma, room: f32) -> f32 {
+        let wanted = match self {
+            Self::Deck => panes(s).deck.value().unwrap_or(DECK_DEFAULT),
+            Self::Effects => panes(s).effects.value().unwrap_or(EFFECT_DEFAULT),
+        };
+        let [min, max] = self.bounds(room);
+        wanted.clamp(min, max)
+    }
+
+    pub fn grip(self, width: f32, room: f32) -> El {
+        let (key, label, at) = match self {
+            Self::Deck => ("deck-seam", "Deck panel width", width + SEAM_WIDTH / 2.),
+            Self::Effects => (
+                "effect-controls-seam",
+                "Effect controls width",
+                room - width - SEAM_WIDTH / 2.,
+            ),
+        };
+        pane::resize_handle(
+            key,
+            Seam::Vertical,
+            at,
+            glass::glass_hover(),
+            move |s: &mut Luma, drag: &Drag, _: &mut Tx| {
+                let Some(at) = follow(drag, at, drag.x, drag.start_x) else {
+                    return;
+                };
+                let from_edge = match self {
+                    Self::Deck => at,
+                    Self::Effects => room - at,
+                };
+                let [min, max] = self.bounds(room);
+                let width = (from_edge - SEAM_WIDTH / 2.).round().clamp(min, max);
+                s.store_session(self.storage(), Some(width));
+            },
+            move |s: &mut Luma, _: &mut Tx| s.store_session(self.storage(), None),
+        )
+        .agent_node(Role::Slider, label)
+    }
 }
 
-pub fn deck_grip(width: f32, room: f32) -> El {
-    pane::resize_handle(
-        "deck-seam",
-        Seam::Vertical,
-        width + SEAM_WIDTH / 2.0,
-        glass::glass_hover(),
-        move |s: &mut Luma, drag: &Drag, _: &mut Tx| {
-            let Some(at) = follow(drag, width + SEAM_WIDTH / 2.0, drag.x, drag.start_x) else {
-                return;
-            };
-            let width = (at - SEAM_WIDTH / 2.0)
-                .clamp(DECK_MIN, deck_ceiling(room))
-                .round();
-            s.store_session(|s| &mut panes_mut(s).deck, Some(width));
-        },
-        |s: &mut Luma, _: &mut Tx| s.store_session(|s| &mut panes_mut(s).deck, None),
-    )
-    .agent_node(Role::Slider, "Deck panel width")
+pub fn effects_fit(room: f32) -> bool {
+    room >= EFFECT_MIN + SEAM_WIDTH + EFFECT_STAGE_MIN
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resizing_controls_keeps_the_visualizer_visible() {
+        for room in [CONTENT_MIN, 800., 1200.] {
+            assert!(effects_fit(room));
+            let [min, max] = Panel::Effects.bounds(room);
+            assert!(min <= max);
+            assert!(room - max - SEAM_WIDTH >= EFFECT_STAGE_MIN);
+        }
+        assert!(!effects_fit(EFFECT_MIN + SEAM_WIDTH));
+    }
 
     #[test]
     fn the_split_keeps_both_floors() {

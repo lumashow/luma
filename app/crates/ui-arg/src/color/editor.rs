@@ -1,3 +1,4 @@
+use std::cell::LazyCell;
 use std::rc::Rc;
 
 use luma_ui_base::node::{AgentNode, NodeFlags, Role};
@@ -6,6 +7,7 @@ use luma_ui_base::{
 };
 use luma_ui_float::float::{self, Dismiss};
 use rune::{El, Tx, el, row, text};
+use rune_kit::{ColorPicker, Hsv, Kit};
 
 use super::picker::{PICKER_WIDTH, luma_xy_picker};
 use super::{Chroma, ColorArg, ColorMode, Hex, MODES, in_srgb, mode_index, paint};
@@ -20,6 +22,30 @@ fn percent(value: f32) -> f64 {
     (f64::from(value) * 1000.).round() / 10.
 }
 
+thread_local! {
+    static KIT: LazyCell<Kit> = LazyCell::new(|| Kit::neutral(true));
+}
+
+#[derive(Clone, Copy)]
+enum Picker {
+    Spectrum(Hsv),
+    Xy(Chroma),
+}
+
+impl Picker {
+    fn spectrum(rgb: [f32; 3]) -> Self {
+        Self::Spectrum(Hsv::from_color(paint(rgb, 1.)))
+    }
+
+    fn from_rgb(rgb: [f32; 3]) -> Self {
+        if in_srgb(rgb) {
+            Self::spectrum(rgb)
+        } else {
+            Self::Xy(Chroma::of_light(rgb))
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct ColorArgEditor {
     rgb_only: bool,
@@ -27,7 +53,7 @@ pub struct ColorArgEditor {
     value: ColorArg,
     /// Collapses to `value.rgb` on every edit but never re-derives from it
     /// while editing: see the module docs.
-    chroma: Chroma,
+    picker: Picker,
     mode_menu_open: bool,
     picker_open: bool,
     opacity: Option<f32>,
@@ -51,7 +77,7 @@ impl ColorArgEditor {
             rgb_only: false,
             id,
             value,
-            chroma: Chroma::of_light(value.rgb),
+            picker: Picker::from_rgb(value.rgb),
             mode_menu_open: false,
             picker_open: false,
             opacity: None,
@@ -98,7 +124,7 @@ impl ColorArgEditor {
             return;
         }
         self.value = value;
-        self.chroma = Chroma::of_light(value.rgb);
+        self.picker = Picker::from_rgb(value.rgb);
         self.sync_fields();
     }
 
@@ -199,19 +225,52 @@ impl<S: 'static> ColorEditorView<'_, S> {
     fn picker_plate(&self) -> El {
         let editor = self.editor;
         let (lens, commit) = (self.lens.clone(), self.committer());
-        let picker = luma_xy_picker(
-            editor.id.clone(),
-            editor.chroma,
-            move |s: &mut S, chroma, tx| {
-                let e = lens(s);
-                e.chroma = chroma;
-                let value = ColorArg {
-                    rgb: chroma.light(),
-                    ..e.value
-                };
-                commit(s, value, tx);
-            },
-        );
+        let xy = matches!(editor.picker, Picker::Xy(_));
+        let mut modes = float::segmented().w(rpx(PICKER_WIDTH));
+        for (name, is_xy) in [("Color", false), ("CIE xy", true)] {
+            let lens = self.lens.clone();
+            modes = modes.child(
+                float::segment(name, xy == is_xy, format!("{}:{name}", editor.id)).on_press(
+                    move |s: &mut S| {
+                        let e = lens(s);
+                        if xy != is_xy {
+                            e.picker = if is_xy {
+                                Picker::Xy(Chroma::of_light(e.value.rgb))
+                            } else {
+                                Picker::spectrum(e.value.rgb)
+                            };
+                        }
+                    },
+                ),
+            );
+        }
+        let picker = match editor.picker {
+            Picker::Spectrum(hsv) => KIT.with(|kit| {
+                ColorPicker::new(hsv)
+                    .size(rpx(PICKER_WIDTH), rpx(132.))
+                    .on_change(move |s: &mut S, hsv, tx| {
+                        let e = lens(s);
+                        e.picker = Picker::Spectrum(hsv);
+                        let rgb =
+                            luma_patterns::color_space::from_srgb(hsv.to_srgb().map(f64::from))
+                                .map(|x| x as f32);
+                        let value = ColorArg { rgb, ..e.value };
+                        commit(s, value, tx);
+                    })
+                    .build(kit)
+            }),
+            Picker::Xy(chroma) => {
+                luma_xy_picker(editor.id.clone(), chroma, move |s: &mut S, chroma, tx| {
+                    let e = lens(s);
+                    e.picker = Picker::Xy(chroma);
+                    let value = ColorArg {
+                        rgb: chroma.light(),
+                        ..e.value
+                    };
+                    commit(s, value, tx);
+                })
+            }
+        };
         let (lens, commit) = (self.lens.clone(), self.committer());
         let hex_lens = self.lens.clone();
         let hex = editor
@@ -220,7 +279,7 @@ impl<S: 'static> ColorEditorView<'_, S> {
             .on_commit(move |s: &mut S, hex: Hex, tx| {
                 let rgb = hex.light();
                 let e = lens(s);
-                e.chroma = Chroma::of_light(rgb);
+                e.picker = Picker::from_rgb(rgb);
                 let value = ColorArg { rgb, ..e.value };
                 commit(s, value, tx);
             })
@@ -230,13 +289,16 @@ impl<S: 'static> ColorEditorView<'_, S> {
                 .font(fonts::sans(rpx(11.), fonts::REGULAR))
                 .color(ladder::foreground_alpha(0.5))
         };
-        let mut hex_side = row().items_center().gap(rpx(4.)).child(hex);
-        // The hex is the nearest sRGB color, not this one.
-        if !in_srgb(editor.value.rgb) {
-            hex_side = hex_side.child(
-                small("Outside sRGB").agent_node(Role::Text, format!("{} outside srgb", editor.id)),
-            );
-        }
+        let hex_side = row()
+            .items_center()
+            .gap(rpx(6.))
+            .child(
+                el().size(rpx(22.), rpx(22.))
+                    .radius(rpx(radius::CHIP))
+                    .fill(paint(editor.value.rgb, 1.))
+                    .border_all(1., glass::hairline(0.12)),
+            )
+            .child(hex);
         let mut fields = row()
             .items_center()
             .justify_between()
@@ -265,10 +327,17 @@ impl<S: 'static> ColorEditorView<'_, S> {
             );
         }
         let mut plate = float::popover_card()
-            .gap(rpx(6.))
-            .padding(rpx(8.))
+            .gap(rpx(12.))
+            .padding(rpx(12.))
+            .child(modes)
             .child(picker)
             .child(fields);
+        if !in_srgb(editor.value.rgb) {
+            plate = plate.child(
+                small("Outside sRGB · nearest hex shown")
+                    .agent_node(Role::Text, format!("{} outside srgb", editor.id)),
+            );
+        }
         if let ColorMode::Mix(amount) = editor.value.mode {
             let (lens, commit) = (self.lens.clone(), self.committer());
             plate = plate.child(float::scrub(
@@ -324,5 +393,26 @@ impl<S: 'static> ColorEditorView<'_, S> {
             ));
         }
         cell
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn picker_preserves_display_and_wide_gamut_colors() {
+        let hex = Hex([28, 147, 210]);
+        let Picker::Spectrum(hsv) = Picker::from_rgb(hex.light()) else {
+            panic!("a display color should open the hue picker");
+        };
+        assert_eq!(hsv.to_srgb8(), hex.0);
+        let green = [0., 1., 0.];
+        let Picker::Xy(xy) = Picker::from_rgb(green) else {
+            panic!("a Rec. 2020 primary would clip in the hue picker");
+        };
+        for (actual, expected) in xy.light().into_iter().zip(green) {
+            assert!((actual - expected).abs() < 1e-5);
+        }
     }
 }

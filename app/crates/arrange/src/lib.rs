@@ -57,6 +57,7 @@ use editor::Editor;
 pub use song_tabs::strip as song_tabs;
 
 pub struct Arrange {
+    inspector_hidden: bool,
     pub(crate) editors: HashMap<Target, Editor>,
     pub(crate) held: Vec<Target>,
     pub(crate) switcher: score_switcher::Switcher,
@@ -70,6 +71,7 @@ pub struct Arrange {
 impl Default for Arrange {
     fn default() -> Self {
         Self {
+            inspector_hidden: false,
             editors: HashMap::new(),
             held: Vec::new(),
             switcher: score_switcher::Switcher::default(),
@@ -255,4 +257,22 @@ fn affects_rig(tables: &[String]) -> bool {
         let name = table.as_str();
         name == "laser_limits" || luma_lib::database::local::venue_graph::RIG_TABLES.contains(&name)
     })
+}
+
+pub fn effect_controls(s: &Luma) -> Option<El> {
+    let editor = active(s)?;
+    if arrange_ref(s).inspector_hidden
+        || !editor.score.editable
+        || editor.clip_graph_shown()
+        || editor.adjusting_grid()
+    {
+        return None;
+    }
+    let host = sheet_host::host(&editor.target());
+    Some(luma_arrange_sheet::inspector(host, s, |s, tx| {
+        if let Some(target) = active_target(s) {
+            luma_arrange_sheet::flush_now(&sheet_host::host(&target), s, tx);
+            with_active(s, |editor| editor.graph_open = true);
+        }
+    }))
 }

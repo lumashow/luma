@@ -139,6 +139,7 @@ impl Host for TrackHost {
         _tx: &mut Tx,
     ) -> sheet::Live {
         let library = luma_patterns::standard_library();
+        let mut previews = Vec::new();
         let mut refused = None;
         let changed = crate::edit_tab(s, &self.target, |editor| {
             if editor.selected.is_empty() {
@@ -156,6 +157,7 @@ impl Host for TrackHost {
                 match sheet::edited(&library, &clip.id, core, &mut *edit) {
                     Ok(Some(edited)) => {
                         *core = Arc::new(edited);
+                        previews.push(clip.id.clone());
                         clip.refresh();
                         changed = true;
                     }
@@ -172,6 +174,9 @@ impl Host for TrackHost {
             changed
         })
         .unwrap_or_default();
+        if changed {
+            crate::preview::refresh_for(s, self.target.clone(), previews);
+        }
         sheet::Live { changed, refused }
     }
 

@@ -1112,6 +1112,8 @@ def _graph_changes(old, new):
                 for wire in _wires(value):
                     readers.setdefault(wire, name)
     notes = [f"-node {id}" for id in sorted(before.keys() - after.keys())]
+    if old.get("effect_controls") != new.get("effect_controls"):
+        notes.append("effect controls changed")
     notes += [f"+node {id}" for id in sorted(after.keys() - before.keys())]
     for id in sorted(before.keys() & after.keys()):
         a, b = before[id], after[id]

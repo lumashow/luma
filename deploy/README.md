@@ -239,6 +239,9 @@ after it. A new migration adds its line here.
 - `20261215051000_graph_write_format.sql` — deploy before publishing the
   format 7 reader. Applies the active reader minimum to incoming clip,
   Perform and draft graphs. Server only. No row changes or format bump.
+- `20261215062500_effect_controls.sql` — activate format 7 only after both
+  stable and nightly publish format 7 readers. Deploy before shipping the
+  Effect Controls editor. Server only. No row changes.
 
 `row_model.sql` drops the old sync schema first and builds the row model, so
 the folder starts there and runs on a project that has been reset. On an

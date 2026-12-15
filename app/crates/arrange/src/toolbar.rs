@@ -46,6 +46,18 @@ pub(crate) fn bar(s: &Luma, editor: &Editor) -> El {
             1 => "1 pattern".to_string(),
             count => format!("{count} patterns"),
         }));
+    if editable && !editor.adjusting_grid() {
+        bar = bar.child(
+            luma_ui::button("Controls", Enabled::Yes)
+                .key("arrange/toggle-controls")
+                .on_press_tx(|s: &mut Luma, _| {
+                    let hidden = crate::arrange_ref(s).inspector_hidden;
+                    crate::arrange(s).inspector_hidden = !s.shell.visualizer_hidden && !hidden;
+                    s.shell.visualizer_hidden = false;
+                })
+                .named("Toggle effect controls"),
+        );
+    }
     if !editable {
         let title = editor.score_title();
         bar = bar

@@ -16,7 +16,9 @@ mod add;
 mod browser;
 mod canvas;
 pub mod edit;
+mod effects;
 mod graph;
+pub use effects::inspector;
 mod graph_view;
 pub mod picker;
 mod place;
@@ -116,6 +118,7 @@ pub struct Live {
 
 /// Owned by its host, one per body.
 pub struct State {
+    folded: std::collections::BTreeSet<String>,
     groups: Groups,
     built: Option<Built>,
     browser: browser::State,
@@ -134,6 +137,7 @@ pub struct State {
 impl Default for State {
     fn default() -> Self {
         Self {
+            folded: Default::default(),
             groups: Groups::NotAsked,
             built: None,
             browser: browser::State::default(),
@@ -213,6 +217,7 @@ impl Groups {
 /// The color editor's two menus are its own.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Menu {
+    Effect,
     Blend,
     Source(usize),
 }
@@ -308,6 +313,7 @@ pub fn sync(host: &HostRef, s: &mut Luma, tx: &mut Tx) {
         };
         with_sheet(host, s, |sheet| {
             sheet.open = None;
+            sheet.folded.clear();
             sheet.last.clear();
             sheet.error = None;
             sheet.canvas = canvas::State::default();
@@ -465,6 +471,7 @@ pub fn edited(
 ) -> Result<Option<p::Clip>, String> {
     let mut edited = body.clone();
     edit(&mut edited);
+    edited.graph.prune_controls();
     if edited == *body {
         return Ok(None);
     }

@@ -1,7 +1,7 @@
 use std::rc::Rc;
 
 use luma_ui_base::node::{AgentNode, NodeFlags, Role};
-use luma_ui_base::{fonts, ladder, rpx};
+use luma_ui_base::{fonts, glass, ladder, radius, rpx};
 use luma_ui_text::TextInput;
 use luma_ui_text::text_input::Event;
 use rune::{Cursor, Drag, El, Phase, Tx, el, text};
@@ -179,6 +179,16 @@ impl<S: 'static, T: DraftValue> NumberField<'_, S, T> {
     }
 
     pub fn build(self) -> El {
+        self.build_at_width(None)
+    }
+
+    /// A right-aligned reading beside a separate label. Only show the field
+    /// surface while pointing at or editing the number.
+    pub fn inline(self, max_width: f32) -> El {
+        self.build_at_width(Some(max_width))
+    }
+
+    fn build_at_width(self, inline: Option<f32>) -> El {
         let field = self.field;
         let reading = format!("{} = {}", field.id, field.input.text());
         // While there is a draft, Enter and Escape are the field's. A clean
@@ -205,10 +215,50 @@ impl<S: 'static, T: DraftValue> NumberField<'_, S, T> {
                 _ => {}
             })
             .build();
-        let mut boxed = luma_ui_text::field().key(format!("{}:box", field.id));
+        let unit = match (field.unit, field.text()) {
+            (Some("beats"), "1" | "-1") => Some("beat"),
+            (Some("points"), "1") => Some("point"),
+            (other, _) => other,
+        };
+        let unit_font = fonts::sans(rpx(11.), fonts::REGULAR);
+        let width = inline.map_or_else(
+            || rpx(field.width),
+            |limit| {
+                let digits = field.input.measured_text_width();
+                let suffix = unit.map_or(0., |u| rune::text::advance(u, unit_font) + rpx(4.));
+                // Reserve the caret and both insets. Long drafts scroll inside the input.
+                (digits.ceil() + suffix + rpx(16.))
+                    .max(rpx(32.))
+                    .min(rpx(limit))
+            },
+        );
+        let mut boxed = if inline.is_some() && !field.is_focused() {
+            rune::row()
+                .center_y()
+                .h(luma_ui_base::CONTROL_HEIGHT)
+                .px(rpx(6.))
+                .radius(radius::ROW)
+                .hover_fill(glass::glass_hover())
+        } else if inline.is_some() {
+            luma_ui_text::field().px(rpx(6.))
+        } else {
+            luma_ui_text::field()
+        }
+        .key(format!("{}:box", field.id));
+        let input = if inline.is_some() {
+            // Rune scrolls a long draft from its leading edge to follow the caret.
+            let align = if field.is_focused() {
+                rune::Align::Start
+            } else {
+                rune::Align::End
+            };
+            input.align(align).select_all_on_focus(true)
+        } else {
+            input
+        };
         boxed = match &self.label {
             None => boxed
-                .w(rpx(field.width))
+                .w(width)
                 .gap(rpx(4.))
                 .child(el().grow(1.).min_w(0.).child(input)),
             // The label keeps its words; the value takes the rest of the box.
@@ -228,11 +278,29 @@ impl<S: 'static, T: DraftValue> NumberField<'_, S, T> {
                         .child(input.align(rune::Align::End).select_all_on_focus(true)),
                 ),
         };
-        if let Some(unit) = field.unit {
+        if let Some(unit) = unit {
             boxed = boxed.child(
                 text(unit)
-                    .font(fonts::sans(rpx(11.), fonts::REGULAR))
+                    .font(unit_font)
                     .color(ladder::foreground_alpha(0.45)),
+            );
+        }
+        // The first click anywhere on an inline reading (including its unit)
+        // selects the value for replacement. Further clicks position the caret.
+        if inline.is_some() && !field.is_focused() {
+            let key = format!("{}:field", field.id);
+            let lens = self.lens.clone();
+            boxed = boxed.child(
+                el().key(format!("{}:reading", field.id))
+                    .pin(Some(0.), Some(0.), Some(0.), Some(0.))
+                    .cursor(Cursor::Pointer)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        let input = &mut lens(s).input;
+                        input.focus();
+                        let end = input.text().len();
+                        input.edit_mut().set_selection(0, end);
+                        tx.focus(key.clone(), false)
+                    }),
             );
         }
         // The whole box, gaps and unit too, scrubs and takes a click; the

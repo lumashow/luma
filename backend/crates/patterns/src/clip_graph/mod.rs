@@ -1,6 +1,8 @@
 mod check;
 pub(crate) mod clock_table;
 mod definitions;
+mod effects;
+pub use effects::{EffectControl, Snap};
 pub mod grid;
 mod heads;
 pub(crate) mod kernels;
@@ -159,6 +161,8 @@ pub struct ClipGraph {
     /// Executable changes still require a known graph version and node types.
     #[serde(flatten)]
     extensions: BTreeMap<String, serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub effect_controls: Vec<EffectControl>,
 }
 
 impl Default for ClipGraph {
@@ -167,6 +171,7 @@ impl Default for ClipGraph {
             version: VERSION,
             extensions: BTreeMap::new(),
             nodes: BTreeMap::new(),
+            effect_controls: Vec::new(),
         }
     }
 }
@@ -463,6 +468,7 @@ impl ClipGraph {
             version: VERSION,
             extensions: BTreeMap::new(),
             nodes: nodes.into_iter().collect(),
+            effect_controls: Vec::new(),
         }
     }
 

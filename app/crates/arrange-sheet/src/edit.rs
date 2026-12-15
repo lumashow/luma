@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 
 use luma_patterns as p;
-use p::clip_graph::{definition, ClipGraph, Input, InputType, Kind, Node, Produces, Unit};
+use p::clip_graph::{ClipGraph, Input, InputType, Kind, Node, Produces, Unit, definition};
 
 pub fn label(graph: &ClipGraph, id: &str) -> String {
     let split = id.find(|c: char| c.is_ascii_digit()).unwrap_or(id.len());
@@ -32,11 +32,7 @@ pub fn suffix(unit: Option<Unit>) -> Option<&'static str> {
 }
 
 pub fn scale(unit: Option<Unit>) -> f64 {
-    if unit == Some(Unit::Share) {
-        100.
-    } else {
-        1.
-    }
+    if unit == Some(Unit::Share) { 100. } else { 1. }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -143,36 +139,8 @@ fn landing(graph: &ClipGraph, id: &str) -> Option<Spec> {
     None
 }
 
-/// It is the node reference's "Empty" column. `None` where empty means
-/// something no value says: best fit, uniform, one fixture, same as every.
 pub fn empty(graph: &ClipGraph, id: &str, input: &str) -> Option<Input> {
-    let node = graph.nodes.get(id)?;
-    let vector = node.setting("kind") == Some("vector");
-    Some(match (node.kind, input) {
-        (Kind::Color | Kind::Laser, "color") => Input::Color([1., 1., 1.]),
-        (Kind::Color | Kind::Aim | Kind::Strobe | Kind::Laser, "alpha")
-        | (Kind::Color | Kind::Laser, "brightness") => Input::Number(1.),
-        (Kind::Aim, "direction") => Input::Vector([0., 0.766, -0.643]),
-        (Kind::Aim, "target") => Input::Vector([0., 0., 0.]),
-        (Kind::Aim, "yaw" | "pitch") => Input::Number(0.),
-        (Kind::Strobe, "hz") => Input::Number(10.),
-        (Kind::Laser, "count") => Input::Number(p::laser::DEFAULT_COUNT as f64),
-        (Kind::Laser, "x" | "y" | "rotation") => Input::Number(0.),
-        (Kind::Laser, "size") => Input::Number(1.),
-        (Kind::Time, "delay" | "phase") | (Kind::Space, "at" | "shift") => Input::Number(0.),
-        (Kind::Space, "centre") => Input::Vector([0.5; 3]),
-        (Kind::Space, "scale") => Input::Number(1.),
-        (Kind::Mirror, "at") => Input::Number(0.5),
-        (Kind::Random, "glide" | "contrast") => Input::Number(0.),
-        (Kind::Audio, "low_hz") => Input::Number(p::empty_band().0),
-        (Kind::Audio, "high_hz") => Input::Number(p::empty_band().1),
-        (Kind::Curve, "shape") => Input::Points(preset_curve("Ramp up")),
-        (Kind::Curve, "low") if !vector => Input::Number(0.),
-        (Kind::Curve, "high") if !vector => Input::Number(1.),
-        (Kind::Mask, "soft" | "low") => Input::Number(0.),
-        (Kind::Mask, "high") => Input::Number(1.),
-        _ => return None,
-    })
+    graph.editable_default(id, input)
 }
 
 pub fn empty_note(node: &Node, input: &str) -> &'static str {
@@ -296,6 +264,7 @@ pub fn prune(graph: &mut ClipGraph) {
     };
     let keep = upstream(graph, &root);
     graph.nodes.retain(|id, _| keep.contains(id));
+    graph.prune_controls();
 }
 
 /// Clips of one shape are edited together.
@@ -303,7 +272,8 @@ pub fn shape(graph: &ClipGraph) -> String {
     signature(graph, false)
 }
 
-/// An input that gains or loses its value is a new widget.
+/// A literal replacing an editable default keeps its widget, including
+/// an open picker or a draft that is still being edited.
 pub fn layout(graph: &ClipGraph) -> String {
     signature(graph, true)
 }
@@ -328,7 +298,9 @@ fn signature(graph: &ClipGraph, values: bool) -> String {
                     }
                     out.push(']');
                 }
-                _ if values => out.push_str(&format!(" {name}")),
+                _ if values && empty(graph, id, name).is_none() => {
+                    out.push_str(&format!(" {name}"))
+                }
                 _ => {}
             }
         }
@@ -641,6 +613,11 @@ pub fn rename(graph: &mut ClipGraph, from: &str, to: &str) -> Result<(), String>
         return Err(format!("No node is named {from}"));
     };
     renamed.nodes.insert(to.to_owned(), node);
+    for c in &mut renamed.effect_controls {
+        if c.node == from {
+            c.node = to.to_owned();
+        }
+    }
     for node in renamed.nodes.values_mut() {
         for input in node.inputs.values_mut() {
             let items = match input {
@@ -1123,6 +1100,21 @@ mod tests {
     }
 
     #[test]
+    fn picking_a_first_color_keeps_the_picker_but_wiring_it_changes_layout() {
+        let mut graph = wash();
+        let before = layout(&graph);
+        set_input(
+            &mut graph,
+            "color1",
+            "color",
+            Some(Input::Color([0.2, 0.3, 0.4])),
+        );
+        assert_eq!(layout(&graph), before);
+        attach(&mut graph, "color1", "color", Kind::Control).unwrap();
+        assert_ne!(layout(&graph), before);
+    }
+
+    #[test]
     fn a_new_control_on_a_color_input_is_a_live_color() {
         let mut graph = wash();
         attach(&mut graph, "color1", "color", Kind::Control).expect("a control feeds a color");
@@ -1141,6 +1133,26 @@ mod tests {
         let speed = wired(&graph, &time, "every");
         assert_eq!(graph.nodes[&wired(&graph, &speed, "x")].kind, Kind::Control);
         assert!(graph.check().is_ok(), "{:?}", graph.check());
+    }
+
+    #[test]
+    fn exposed_values_follow_renames_and_drop_when_wired() {
+        let mut graph = p::presets().clip("Wash").unwrap().graph.clone();
+        rename(&mut graph, "color1", "wash").unwrap();
+        assert!(
+            graph
+                .effect_controls
+                .iter()
+                .any(|c| c.node == "wash" && c.input == "brightness")
+        );
+        promote(&mut graph, "wash", "brightness", Kind::Time);
+        assert!(
+            graph
+                .effect_controls
+                .iter()
+                .all(|c| c.input != "brightness")
+        );
+        graph.check().unwrap();
     }
 
     #[test]

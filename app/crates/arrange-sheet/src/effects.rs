@@ -1,0 +1,413 @@
+//! Arrange's effect inspector shares fields and edits with the graph canvas.
+use crate::{
+    HostRef, Menu, State, edit, graph, graph_live, graph_view, sentence_case, sync, view,
+    with_sheet,
+};
+use luma_core::Luma;
+use luma_patterns::clip_graph::{ClipGraph, EffectControl, Input, Unit, definition, grid};
+use luma_ui::icons::IconName;
+use luma_ui::{
+    Enabled, float, fonts, glass, ladder,
+    node::{AgentNode as _, Role},
+    slider,
+};
+use rune::{El, Phase, Tx, col, row};
+
+pub fn inspector(host: HostRef, s: &Luma, open: impl Fn(&mut Luma, &mut Tx) + 'static) -> El {
+    let mut panel = col()
+        .key("effect-controls")
+        .w_full()
+        .h_full()
+        .min_h(0.)
+        .fill(ladder::background())
+        .px(12.)
+        .py(10.)
+        .gap(10.);
+    let count = host.count(s);
+    let subject = host.subject(s).filter(|_| count == 1);
+    let title = subject.as_ref().map_or("Effect controls", |v| v.name);
+    let mut header = row().w_full().items_center().gap(6.).child(
+        view::words(title, 14., fonts::MEDIUM, ladder::foreground())
+            .grow(1.)
+            .min_w(0.)
+            .truncate(),
+    );
+    if subject.is_some() {
+        let toggle = host.clone();
+        header = header.child(
+            luma_ui::icon_button(IconName::Gear, Enabled::Yes)
+                .key("effect-options")
+                .on_press_tx(move |s: &mut Luma, _| view::toggle_menu(&toggle, s, Menu::Effect))
+                .el()
+                .agent_node(Role::Button, "Effect options"),
+        );
+        if host
+            .sheet(s)
+            .is_some_and(|sheet| sheet.open == Some(Menu::Effect))
+        {
+            let (close, choose) = (host.clone(), host.clone());
+            let menu = float::popover_card().padding(4.).child(
+                luma_ui::button("Edit graph", Enabled::Yes)
+                    .key("edit-effect-graph")
+                    .on_press_tx(move |s: &mut Luma, tx| {
+                        with_sheet(&choose, s, |sheet| sheet.open = None);
+                        open(s, tx);
+                    })
+                    .el()
+                    .agent_node(Role::Button, "Edit graph"),
+            );
+            float::mount(float::anchored_below_end(
+                "effect-options-menu",
+                "effect-options",
+                float::Dismiss::on_press_out(move |s: &mut Luma, _| {
+                    with_sheet(&close, s, |sheet| sheet.open = None)
+                }),
+                menu,
+            ));
+        }
+    }
+    panel = panel.child(header);
+    let Some(subject) = subject else {
+        return panel.child(luma_ui::caption(if count > 1 {
+            "Select one effect to edit its controls"
+        } else {
+            "Select an effect to edit its controls"
+        }));
+    };
+    let graph = subject.graph;
+    if graph.effect_controls.is_empty() {
+        let prompt = format!(
+            "Create Effect Controls for the clip {:?} (id {}). Expose useful parameters with natural labels and ranges. Keep the effect's values, wiring and appearance unchanged.",
+            subject.name, subject.id
+        );
+        return panel
+            .child(luma_ui::caption("This effect has no controls yet."))
+            .child(
+                luma_ui::button("Generate controls", Enabled::Yes)
+                    .key("generate-effect-controls")
+                    .on_press_tx(move |s: &mut Luma, tx| {
+                        s.emit(luma_core::Event::SuggestToAgent(prompt.clone()), tx);
+                    })
+                    .el()
+                    .agent_node(Role::Button, "Generate controls"),
+            );
+    }
+    if crate::stale(&host, s) {
+        s.handle().update_if(move |s, tx| {
+            sync(&host, s, tx);
+            true
+        });
+        return panel;
+    }
+    let Some(sheet) = host.sheet(s) else {
+        return panel;
+    };
+    let Some(fields) = sheet.built.as_ref().and_then(|b| b.controls.as_ref()) else {
+        return panel;
+    };
+    let mut list = col()
+        .key(format!("effects/{}", subject.id))
+        .w_full()
+        .grow(1.)
+        .min_h(0.)
+        .gap(9.)
+        .pb(12.);
+    let mut sections = vec![None];
+    for c in &graph.effect_controls {
+        if !sections.contains(&c.section.as_deref()) {
+            sections.push(c.section.as_deref())
+        }
+    }
+    for section in sections {
+        if let Some(name) = section {
+            let folded = sheet.folded.contains(name);
+            let (h, n) = (host.clone(), name.to_owned());
+            let icon = if folded {
+                IconName::ChevronRight
+            } else {
+                IconName::ChevronDown
+            };
+            list = list.child(
+                row()
+                    .mt(3.)
+                    .w_full()
+                    .items_center()
+                    .gap(6.)
+                    .h(luma_ui::CONTROL_HEIGHT)
+                    .cursor(rune::Cursor::Pointer)
+                    .radius(luma_ui::radius::ROW)
+                    .hover_fill(glass::glass_hover())
+                    .child(icon.el(12.).color(ladder::muted_foreground()))
+                    .child(view::words(name, 12., fonts::MEDIUM, ladder::foreground()).truncate())
+                    .child(rune::el().grow(1.).h(1.).fill(ladder::trim()))
+                    .key(format!("effects/section/{name}"))
+                    .on_press_tx(move |s: &mut Luma, _| {
+                        with_sheet(&h, s, |sheet| {
+                            if !sheet.folded.remove(&n) {
+                                sheet.folded.insert(n.clone());
+                            }
+                        })
+                    })
+                    .agent_node(Role::Button, name.to_owned()),
+            );
+            if folded {
+                continue;
+            }
+        }
+        for c in graph
+            .effect_controls
+            .iter()
+            .filter(|c| c.section.as_deref() == section)
+        {
+            let key = (c.node.clone(), c.input.clone());
+            if let Some(field) = fields.fields.get(&key) {
+                if let graph::Field::Number(number) = field {
+                    let reading =
+                        graph_view::number_editor(&host, graph, &c.node, &c.input, number)
+                            .inline(88.);
+                    let mut group = col().w_full().gap(3.).child(
+                        row()
+                            .w_full()
+                            .items_center()
+                            .gap(6.)
+                            .child(graph_view::label_text(&c.label).grow(1.).min_w(0.))
+                            .child(reading),
+                    );
+                    if let Some(scale) = Scale::new(c, graph) {
+                        if let Some(Input::Number(value)) = edit::shown(graph, &c.node, &c.input) {
+                            group = group.child(slider(&host, subject.id, c, value, scale));
+                        }
+                    }
+                    list = list.child(group);
+                } else {
+                    list = list.child(graph_view::control_field(
+                        &host, s, graph, &c.node, &c.input, &c.label, field,
+                    ));
+                }
+            } else if let Some(control) = choice(&host, sheet, graph, c) {
+                list = list.child(control);
+            }
+        }
+    }
+    if let Some(err) = &sheet.error {
+        panel = panel.child(luma_ui::caption(err.clone()))
+    }
+    panel
+        .child(list.scroll(Default::default()))
+        .agent_node(Role::Card, "Effect controls")
+}
+
+fn choice(host: &HostRef, sheet: &State, graph: &ClipGraph, c: &EffectControl) -> Option<El> {
+    let node = graph.nodes.get(&c.node)?;
+    let setting = definition(node.kind).setting(&c.input)?;
+    let options = setting.options;
+    let current = node.setting(&c.input).unwrap_or(setting.default);
+    let (h, id, name) = (host.clone(), c.node.clone(), c.input.clone());
+    let set = move |s: &mut Luma, i: usize, tx: &mut Tx| {
+        with_sheet(&h, s, |sheet| sheet.open = None);
+        graph_live(&h, s, tx, |g| edit::set_setting(g, &id, &name, options[i]));
+    };
+    let key = format!("effects/{}/{}", c.node, c.input);
+    let title = graph_view::label_text(&c.label);
+    if options == ["no", "yes"] {
+        let on = current == "yes";
+        return Some(
+            row()
+                .key(key)
+                .w_full()
+                .items_center()
+                .child(title.grow(1.))
+                .child(float::switch(if on { 1. } else { 0. }))
+                .on_press_tx(move |s: &mut Luma, tx| set(s, usize::from(!on), tx))
+                .agent_node(Role::Button, c.label.clone()),
+        );
+    }
+    let control = if options.len() <= 3 {
+        let mut track = float::segmented().w_full();
+        for (i, option) in options.iter().enumerate() {
+            let pick = set.clone();
+            track = track.child(
+                float::segment(
+                    sentence_case(option),
+                    current == *option,
+                    format!("{key}/{option}"),
+                )
+                .on_press_tx(move |s: &mut Luma, tx| pick(s, i, tx))
+                .agent_node(Role::Button, sentence_case(option)),
+            );
+        }
+        track
+    } else {
+        let names: Vec<_> = options.iter().map(|v| sentence_case(v)).collect();
+        let menu = Menu::Source(graph::menu_key(&c.node, &c.input));
+        let toggle = host.clone();
+        luma_ui::arg::select::luma_arg_select(
+            key,
+            &sentence_case(current),
+            &names.iter().map(String::as_str).collect::<Vec<_>>(),
+            view::menu_visibility(sheet, menu),
+            move |s: &mut Luma, _| view::toggle_menu(&toggle, s, menu),
+            set,
+        )
+    };
+    if options.len() > 3 {
+        Some(
+            row()
+                .w_full()
+                .gap(8.)
+                .items_center()
+                .child(title.grow(1.).min_w(0.))
+                .child(control),
+        )
+    } else {
+        Some(col().gap(4.).w_full().child(title).child(control))
+    }
+}
+
+struct Scale {
+    lo: f64,
+    hi: f64,
+    ticks: Vec<f64>,
+    step: Option<f64>,
+}
+
+impl Scale {
+    fn new(c: &EffectControl, g: &ClipGraph) -> Option<Self> {
+        let spec = edit::spec(g, &c.node, &c.input)?;
+        let mut ticks = c.ticks.clone().unwrap_or_default();
+        let musical = c.snap.is_some()
+            || (spec.unit == Some(Unit::Beats)
+                && c.input != "delay"
+                && c.step.is_none()
+                && ticks.is_empty());
+        let [lo, hi] = if let (Some(&lo), Some(&hi)) = (ticks.first(), ticks.last()) {
+            [lo, hi]
+        } else if let Some(range) = c.range {
+            range
+        } else if musical {
+            [grid::SMALLEST_BEAT, 16.]
+        } else if spec.range[1] - spec.range[0] <= 1000. {
+            spec.range
+        } else {
+            return None;
+        };
+        if musical && lo > 0. {
+            ticks.push(lo);
+            ticks.extend(
+                (-5..=20)
+                    .map(|i| 2f64.powi(i))
+                    .filter(|&v| v > lo && v < hi),
+            );
+            ticks.push(hi);
+        }
+        Some(Self {
+            lo,
+            hi,
+            ticks,
+            step: c.step.or((spec.unit == Some(Unit::Points)).then_some(1.)),
+        })
+    }
+
+    fn fraction(&self, v: f64) -> f64 {
+        if self.ticks.is_empty() {
+            return ((v - self.lo) / (self.hi - self.lo)).clamp(0., 1.);
+        }
+        let n = self.ticks.len() - 1;
+        let i = self.ticks.partition_point(|&x| x < v).clamp(1, n);
+        let a = self.ticks[i - 1];
+        ((i - 1) as f64 + ((v - a) / (self.ticks[i] - a)).clamp(0., 1.)) / n as f64
+    }
+
+    fn value(&self, t: f64, fine: bool) -> f64 {
+        let t = t.clamp(0., 1.);
+        if !self.ticks.is_empty() {
+            let x = t * (self.ticks.len() - 1) as f64;
+            if !fine {
+                return self.ticks[x.round() as usize];
+            }
+            let i = (x as usize).min(self.ticks.len() - 2);
+            return self.ticks[i] + (x - i as f64) * (self.ticks[i + 1] - self.ticks[i]);
+        }
+        let offset = t * (self.hi - self.lo);
+        (self.lo
+            + self
+                .step
+                .map_or(offset, |step| (offset / step).round() * step))
+        .min(self.hi)
+    }
+}
+
+fn slider(host: &HostRef, clip: &str, c: &EffectControl, current: f64, scale: Scale) -> El {
+    let (host, id, input, clip) = (
+        host.clone(),
+        c.node.clone(),
+        c.input.clone(),
+        clip.to_owned(),
+    );
+    slider::detent_fader(
+        scale.fraction(current) as f32,
+        scale.ticks.len(),
+        ladder::accent(),
+    )
+    .key(format!("effects/{}/{}", c.node, c.input))
+    .w_full()
+    .h(18.)
+    .cursor(rune::Cursor::Pointer)
+    .on_drag(move |s: &mut Luma, d: &mut rune::Drag, tx: &mut Tx| {
+        if host.count(s) != 1 || host.subject(s).is_none_or(|sub| sub.id != clip) {
+            return;
+        }
+        if d.phase == Phase::Down {
+            crate::flush_now(&host, s, tx);
+        }
+        if d.phase == Phase::Up {
+            crate::flush_now(&host, s, tx);
+            return;
+        }
+        let Some(subject) = host.subject(s) else {
+            return;
+        };
+        let Some(node) = subject.graph.nodes.get(&id) else {
+            return;
+        };
+        let v = grid::snap(
+            node.kind,
+            &input,
+            scale.value(
+                f64::from(slider::detent_fraction(d.x, d.w)),
+                tx.mods().shift,
+            ),
+        );
+        let first = host.sheet(s).is_some_and(|sheet| !sheet.owes_write());
+        let result = host.live(
+            s,
+            first,
+            &mut |clip| edit::set_input(&mut clip.graph, &id, &input, Some(Input::Number(v))),
+            tx,
+        );
+        with_sheet(&host, s, |sheet| {
+            sheet.burst |= result.changed;
+            sheet.error = result.refused;
+        });
+        sync(&host, s, tx);
+    })
+    .agent_node(Role::Slider, c.label.clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn uneven_ticks_have_equal_travel_and_fine_drag_interpolates() {
+        let scale = Scale {
+            lo: 0.25,
+            hi: 4.,
+            ticks: vec![0.25, 1., 4.],
+            step: None,
+        };
+        assert_eq!(scale.value(0.5, false), 1.);
+        assert_eq!(scale.value(0.68, false), 1.);
+        assert_eq!(scale.value(0.75, true), 2.5);
+        assert_eq!(scale.fraction(2.5), 0.75);
+    }
+}
