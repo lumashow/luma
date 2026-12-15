@@ -39,6 +39,16 @@ impl Resolved {
     }
 }
 
+/// With a new beat grid every strip needs fresh timing. Otherwise a strip
+/// depends only on its own clip. Keep its old pixels until the new ones land.
+fn preview_changes(previous: Option<&p::Score>, next: &p::Score) -> Vec<ClipId> {
+    next.clips
+        .iter()
+        .filter(|(id, clip)| previous.and_then(|score| score.clips.get(*id)) != Some(*clip))
+        .map(|(id, _)| ClipId::from(id.as_str()))
+        .collect()
+}
+
 impl Editor {
     pub(crate) fn install_contents(&mut self, resolved: Resolved) -> Result<(), String> {
         let Resolved {
@@ -48,11 +58,13 @@ impl Editor {
         } = resolved;
         self.clips = clips?.into();
         self.beats = beats.map(Rc::new);
+        self.previews
+            .retain(|id, _| score.clips.contains_key(id.as_ref()));
+        self.preview_failed
+            .retain(|id| score.clips.contains_key(id.as_ref()));
         self.graph_score = Some(score);
         // Someone else's score is shown split and left as it is stored.
         self.dirty = split && self.score.editable;
-        self.previews.clear();
-        self.preview_failed.clear();
         self.composited = Some(self.clips.clone());
         Ok(())
     }
@@ -215,12 +227,7 @@ pub(crate) fn commit(s: &mut Luma, target: Target, _tx: &mut Tx) {
             };
             // The timeline pictures the clips as the editor holds them, which
             // a failed write leaves in place for the next one to send.
-            previews = candidate
-                .clips
-                .iter()
-                .filter(|(id, clip)| base.clips.get(*id) != Some(*clip))
-                .map(|(id, _)| ClipId::from(id.as_str()))
-                .collect();
+            previews = preview_changes(Some(base), &candidate);
             match result {
                 Ok(()) => {
                     editor
@@ -323,6 +330,10 @@ pub(crate) fn reload(s: &mut Luma, target: Target, _tx: &mut Tx) {
                         // Keep the actual installed baseline so the rig
                         // recompiles changed clips.
                         let composited = editor.composited.clone();
+                        let updates = preview_changes(
+                            editor.graph_score.as_ref().filter(|_| !regridded),
+                            &resolved.contents.score,
+                        );
                         if let Err(error) = editor.install_contents(resolved) {
                             failed = Some(error);
                             return;
@@ -344,8 +355,7 @@ pub(crate) fn reload(s: &mut Luma, target: Target, _tx: &mut Tx) {
                             .selected
                             .retain(|id| clips.iter().any(|clip| &clip.id == id));
                         editor.clipboard = None;
-                        editor.previews.clear();
-                        previews = editor.clips.iter().map(|clip| clip.id.clone()).collect();
+                        previews = updates;
                     }
                     Err(error) => {
                         if adjusted {
@@ -376,4 +386,43 @@ pub(crate) fn reload(s: &mut Luma, target: Target, _tx: &mut Tx) {
             }
         },
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reload_refreshes_only_added_or_changed_clips_until_the_grid_changes() {
+        let mut base = p::Score::default();
+        for id in ["same", "edit", "gone"] {
+            base.clips.insert(
+                id.into(),
+                p::Clip {
+                    name: id.into(),
+                    label: None,
+                    start: 0.,
+                    duration: 4.,
+                    seed: 0,
+                    selection: p::Selection::all(),
+                    z_index: 0,
+                    blend_mode: p::BlendMode::Replace,
+                    graph: Default::default(),
+                },
+            );
+        }
+        let mut next = base.clone();
+        next.clips.get_mut("edit").unwrap().duration = 8.;
+        let added = next.clips.remove("gone").unwrap();
+        next.clips.insert("added".into(), added);
+        assert_eq!(
+            preview_changes(Some(&base), &next),
+            ["added", "edit"].map(ClipId::from)
+        );
+        assert_eq!(
+            preview_changes(None, &next),
+            ["added", "edit", "same"].map(ClipId::from)
+        );
+        assert!(preview_changes(Some(&next), &next).is_empty());
+    }
 }
