@@ -15,7 +15,7 @@ use std::rc::Rc;
 use rune::{El, Tx, text};
 
 use crate::float::{self, Dismiss, RowState};
-use luma_ui_base::node::{AgentNode as _, Role};
+use luma_ui_base::node::{AgentNode as _, Label, Role};
 use luma_ui_base::{fonts, ladder, rpx};
 
 /// Two tones and no more: every other distinction a row could want to draw
@@ -33,7 +33,7 @@ type Act<S> = Rc<dyn Fn(&mut S, &mut Tx)>;
 
 enum Entry<S> {
     Item {
-        label: String,
+        label: Label,
         tone: Tone,
         act: Act<S>,
     },
@@ -58,13 +58,13 @@ impl<S: 'static> ContextMenu<S> {
         }
     }
 
-    pub fn item(self, label: impl Into<String>, act: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
+    pub fn item(self, label: impl Into<Label>, act: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
         self.push(label, Tone::Normal, act)
     }
 
     pub fn destructive(
         self,
-        label: impl Into<String>,
+        label: impl Into<Label>,
         act: impl Fn(&mut S, &mut Tx) + 'static,
     ) -> Self {
         self.push(label, Tone::Destructive, act)
@@ -77,7 +77,7 @@ impl<S: 'static> ContextMenu<S> {
 
     fn push(
         mut self,
-        label: impl Into<String>,
+        label: impl Into<Label>,
         tone: Tone,
         act: impl Fn(&mut S, &mut Tx) + 'static,
     ) -> Self {
@@ -128,14 +128,14 @@ pub const MENU_LABEL: &str = "Context menu";
 /// of one row does not read as a panel.
 const MIN_WIDTH: f32 = 176.0;
 
-fn row<S: 'static>(menu: &str, label: String, tone: Tone, act: Act<S>, close: Act<S>) -> El {
+fn row<S: 'static>(menu: &str, label: Label, tone: Tone, act: Act<S>, close: Act<S>) -> El {
     let color = match tone {
         Tone::Normal => ladder::foreground(),
         Tone::Destructive => ladder::danger(),
     };
-    float::menu_row(RowState::Rest, format!("{menu}:{label}"))
+    float::menu_row(RowState::Rest, format!("{menu}:{}", label.text()))
         .child(
-            text(label.clone())
+            text(label.text())
                 .font(fonts::sans(rpx(13.0), fonts::REGULAR))
                 .color(color)
                 .grow(1.0)

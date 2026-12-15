@@ -24,7 +24,7 @@ pub fn luma_arg_select<S: 'static>(
     let trigger = float::picker_chip(value, options)
         .key(id.clone())
         .on_press_tx(move |s: &mut S, tx: &mut Tx| on_toggle(s, tx))
-        .agent_node(Role::Select, value);
+        .agent_node(Role::Select, value.to_owned());
     if visibility.into().is_open() {
         // The menu is a float, and floats size like floats: a comfortable
         // minimum, not the trigger's width.
@@ -47,7 +47,7 @@ pub fn luma_arg_select<S: 'static>(
                         )
                         .child(float::check(state == RowState::Selected))
                         .on_press_tx(move |s: &mut S, tx: &mut Tx| on_pick(s, index, tx))
-                        .agent_node(Role::Button, *option),
+                        .agent_node(Role::Button, (*option).to_owned()),
                 )
             },
         );

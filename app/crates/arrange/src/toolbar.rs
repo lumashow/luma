@@ -99,11 +99,11 @@ pub(crate) fn bar(s: &Luma, editor: &Editor) -> El {
 }
 
 pub(crate) trait Named {
-    fn named(self, label: impl Into<String>) -> El;
+    fn named(self, label: impl Into<luma_ui::node::Label>) -> El;
 }
 
 impl Named for luma_ui::button::Control {
-    fn named(self, label: impl Into<String>) -> El {
+    fn named(self, label: impl Into<luma_ui::node::Label>) -> El {
         let disabled = self.enabled() == Enabled::No;
         self.el()
             .agent_node(Role::Button, label)

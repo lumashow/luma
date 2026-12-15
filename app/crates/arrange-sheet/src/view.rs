@@ -199,7 +199,7 @@ fn name_field(host: &HostRef, built: &Built) -> El {
     el().w(NAME_W).child(field).agent_node(Role::Input, "Name")
 }
 
-fn labelled(label: &str, control: El) -> El {
+fn labelled(label: &'static str, control: El) -> El {
     row()
         .items_center()
         .gap(8.)

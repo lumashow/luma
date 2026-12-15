@@ -269,7 +269,7 @@ fn work_row(line: &str, muted: bool) -> El {
         .items_center()
         .gap(8.0)
         .child(small(line, glass::ink(ink)).grow(1.0).shrink().truncate())
-        .agent_node(Role::Row, line)
+        .agent_node(Role::Row, line.to_owned())
 }
 
 fn small(words: impl Into<String>, ink: Color) -> El {

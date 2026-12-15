@@ -1316,7 +1316,7 @@ fn help_text(words: &str) -> El {
 }
 
 /// A boolean setting: the whole row presses, and the box sits at its end.
-fn checkbox(key: &'static str, label: &str, checked: bool, help: Option<&str>) -> Row {
+fn checkbox(key: &'static str, label: &'static str, checked: bool, help: Option<&str>) -> Row {
     let Row { words, element } = setting(label, help, luma_ui::float::checkbox(checked));
     let element = element
         .key(format!("settings/{key}"))
@@ -1370,7 +1370,7 @@ fn readonly_value(value: &str, placeholder: &str) -> El {
                 .color(ink)
                 .truncate(),
         )
-        .agent_node(Role::Input, shown)
+        .agent_node(Role::Input, shown.to_owned())
         .agent_disabled(true)
 }
 
