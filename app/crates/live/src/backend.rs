@@ -734,7 +734,7 @@ fn read_set(s: &mut Luma, target: &Target, open: bool) {
                 s.report_failure(what, error);
             }
             if let Some(layout) = generated {
-                let save = s.library.save_perform_layout(target.venue(), layout);
+                let save = s.library.keep_generated_layout(target.venue(), layout);
                 after_request(s, "The layout was not saved", save);
             }
         },

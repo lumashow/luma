@@ -43,9 +43,8 @@ mod machine;
 
 use failure::Failure;
 
-/// How many events wait behind a send. Past
-/// it the oldest is dropped: a machine that is offline for a week must not
-/// grow a week of events.
+/// How many events wait behind a send. Past it the oldest is dropped: a
+/// machine that is offline for a week must not grow a week of events.
 const QUEUE_CAP: usize = 256;
 /// The most one request carries.
 const BATCH: usize = 64;
@@ -417,6 +416,15 @@ impl Event {
             .with("engine", Value::Fixed(engine))
             .with("about", Value::Fixed(about))
             .with("reason", Value::Fixed(reason))
+    }
+
+    /// The person stopped the turn before the agent was done.
+    #[must_use]
+    pub fn agent_turn_stopped(engine: &'static str, about: &'static str, took: Duration) -> Self {
+        Self::new("agent_turn_stopped")
+            .with("engine", Value::Fixed(engine))
+            .with("about", Value::Fixed(about))
+            .with("seconds", count(took.as_secs()))
     }
 
     /// A Python cell of the agent's came to an end: `ok`, or `interrupted`.
@@ -948,17 +956,31 @@ impl Usage {
         (Self { tx: Some(tx) }, taken)
     }
 
+    /// [`Self::armed`] for this process, with its warnings and errors counted
+    /// from here on; `None` where the build carries no project to send to.
+    pub(crate) fn arm(pool: SqlitePool, storage: PathBuf) -> Option<(Self, Pump)> {
+        let (usage, pump) = Self::armed(pool, storage, Arc::new(PostHog::configured()?));
+        log::count_into(&usage);
+        Some((usage, pump))
+    }
+
     /// A handle and the pump that sends what it records. Nothing leaves until
     /// the pump runs, and events recorded before then wait in the channel.
+    /// The run counts as begun here, so one that dies before its first frame
+    /// is told by the next.
     #[must_use]
     pub fn armed(pool: SqlitePool, storage: PathBuf, sink: Arc<dyn Sink>) -> (Self, Pump) {
         let (tx, rx) = mpsc::channel(QUEUE_CAP);
+        let running = storage.join(RUNNING_FILE);
+        let cut_off = std::fs::read_to_string(&running).ok();
+        let _ = std::fs::write(&running, crate::VERSION);
         (
             Self { tx: Some(tx) },
             Pump {
                 rx,
                 pool,
                 storage,
+                cut_off,
                 sink,
                 flush_every: FLUSH_EVERY,
             },
@@ -1003,10 +1025,11 @@ impl Usage {
     }
 
     /// The switch was set. The setting row is the caller's to write; this
-    /// tells the pump, which starts or stops.
-    pub fn answered(&self, on: bool) {
+    /// tells the pump, which starts or stops. Unlike an event it waits for
+    /// room, so a full channel cannot lose it.
+    pub async fn answered(&self, on: bool) {
         if let Some(tx) = &self.tx {
-            let _ = tx.try_send(Message::Answer(on));
+            let _ = tx.send(Message::Answer(on)).await;
         }
     }
 }
@@ -1017,30 +1040,21 @@ pub struct Pump {
     rx: mpsc::Receiver<Message>,
     pool: SqlitePool,
     storage: PathBuf,
+    /// The version of the run before this one, if it ended without quitting.
+    cut_off: Option<String>,
     sink: Arc<dyn Sink>,
     flush_every: Duration,
 }
 
 impl Pump {
     pub async fn run(mut self) {
-        let rows = db::get_all_settings(&self.pool).await.unwrap_or_default();
-        let on = rows
-            .get(key::USAGE_DATA)
-            .is_none_or(|value| value == "true");
-        let from = match (on, rows.get(INSTALL_ID)) {
-            (false, _) => None,
-            (true, Some(install)) => Some(Sender::new(install.clone())),
-            (true, None) => Some(Sender::new(self.new_install().await)),
-        };
-        let mut state = State::new(from);
+        let mut state = State::new(self.sender().await);
         let mut inputs = VecDeque::new();
-        let running = self.storage.join(RUNNING_FILE);
-        if let Ok(version) = std::fs::read_to_string(&running) {
+        if let Some(version) = self.cut_off.take() {
             inputs.push_back(Input::Record(Stamped::now(Event::ended_without_quitting(
                 &version,
             ))));
         }
-        let _ = std::fs::write(&running, crate::VERSION);
         inputs.extend(self.noted());
 
         let (sent_tx, mut sent_rx) = mpsc::channel::<()>(1);
@@ -1051,7 +1065,10 @@ impl Pump {
                 None => tokio::select! {
                     message = self.rx.recv() => match message {
                         Some(Message::Record(event)) => Input::Record(Stamped::now(event)),
-                        Some(Message::Answer(true)) => Input::Allow(Sender::new(self.install().await)),
+                        Some(Message::Answer(true)) => match self.sender().await {
+                            Some(from) => Input::Allow(from),
+                            None => continue,
+                        },
                         Some(Message::Answer(false)) => Input::Refuse,
                         // Read at the next flush: a panic that takes the
                         // process with it must still be on disk then.
@@ -1060,7 +1077,7 @@ impl Pump {
                             continue;
                         }
                         Some(Message::Leave(left)) => {
-                            let _ = std::fs::remove_file(&running);
+                            let _ = std::fs::remove_file(self.storage.join(RUNNING_FILE));
                             for effect in step(&mut state, Input::Leave) {
                                 if let Effect::Send(batch) = effect {
                                     self.sink.send(batch).await;
@@ -1116,23 +1133,27 @@ impl Pump {
             .collect()
     }
 
-    /// The stored install id, or a new one.
-    async fn install(&self) -> String {
-        match db::get_all_settings(&self.pool).await {
-            Ok(mut rows) => match rows.remove(INSTALL_ID) {
-                Some(install) => install,
-                None => self.new_install().await,
-            },
-            Err(_) => self.new_install().await,
+    /// Whom to send as: the stored install, or a new one. `None` with the
+    /// switch off, and when the library cannot say whether it is.
+    async fn sender(&self) -> Option<Sender> {
+        let mut rows = match db::get_all_settings(&self.pool).await {
+            Ok(rows) => rows,
+            Err(error) => {
+                ::log::warn!("[usage] nothing is sent, the switch could not be read: {error}");
+                return None;
+            }
+        };
+        if rows.get(key::USAGE_DATA).is_some_and(|on| on != "true") {
+            return None;
         }
-    }
-
-    async fn new_install(&self) -> String {
+        if let Some(install) = rows.remove(INSTALL_ID) {
+            return Some(Sender::new(install));
+        }
         let install = uuid::Uuid::new_v4().to_string();
         if let Err(error) = db::update_setting(&self.pool, INSTALL_ID, &install).await {
             ::log::debug!("[usage] {error}");
         }
-        install
+        Some(Sender::new(install))
     }
 }
 
@@ -1147,7 +1168,9 @@ pub fn note_crash(storage: &Path, file: &str, line: u32) {
 }
 
 /// Leave why the library did not open, for the first launch that opens it.
+/// That says how this run ended, so it is not also one that was cut off.
 pub fn note_library_not_opened(storage: &Path, error: &str) {
+    let _ = std::fs::remove_file(storage.join(RUNNING_FILE));
     note(
         storage,
         &json!({ "reason": Failure::read(error).reason, "version": crate::VERSION }),
@@ -1225,6 +1248,7 @@ mod tests {
             Event::agent_message_sent("claude", "score", false),
             Event::agent_turn_finished("claude", "score", Duration::from_secs(90)),
             Event::agent_turn_failed("claude", "score", "provider_status"),
+            Event::agent_turn_stopped("claude", "score", Duration::from_secs(9)),
             Event::cell_finished("ok"),
             Event::cell_raised(text),
             Event::cell_lost(text),
@@ -1564,7 +1588,8 @@ mod tests {
         }
         // Nothing runs the pump, as before the first frame or with the
         // runtime stalled. Recording returns, and what does not fit is gone.
-        let (usage, pump) = Usage::armed(library().await, PathBuf::new(), Arc::new(Never));
+        let storage = tempfile::tempdir().unwrap();
+        let (usage, pump) = Usage::armed(library().await, storage.path().into(), Arc::new(Never));
         for _ in 0..QUEUE_CAP * 40 {
             usage.record(Event::action_used("luma::PlayPause"));
         }
@@ -1622,9 +1647,9 @@ mod tests {
 
         // What is recorded while it is off never leaves, and turning it on
         // again is a new install.
-        usage.answered(false);
+        usage.answered(false).await;
         usage.record(Event::sign_in_started());
-        usage.answered(true);
+        usage.answered(true).await;
         usage.record(Event::screen_viewed("live"));
         let second = until(&mut batches, "screen_viewed").await;
         assert_eq!(names(&second), ["screen_viewed"]);
@@ -1647,11 +1672,58 @@ mod tests {
         let running = tokio::spawn(pump.run());
 
         usage.record(Event::sign_in_started());
-        usage.answered(true);
+        // Answered once the pump has read the switch and that event.
+        usage.leave().await;
+        db::update_setting(&pool, key::USAGE_DATA, "true")
+            .await
+            .unwrap();
+        usage.answered(true).await;
         usage.record(Event::screen_viewed("live"));
         let sent = until(&mut batches, "screen_viewed").await;
         assert_eq!(names(&sent), ["screen_viewed"]);
         running.abort();
+    }
+
+    #[tokio::test]
+    async fn a_switch_that_cannot_be_read_is_off() {
+        let pool = library().await;
+        let storage = tempfile::tempdir().unwrap();
+        let (kept, mut batches) = mpsc::unbounded_channel();
+        let (usage, mut pump) =
+            Usage::armed(pool.clone(), storage.path().into(), Arc::new(Kept(kept)));
+        pump.flush_every = Duration::ZERO;
+        pool.close().await;
+        let running = tokio::spawn(pump.run());
+        usage.record(Event::sign_in_started());
+        usage.leave().await;
+        assert!(batches.try_recv().is_err());
+        running.abort();
+    }
+
+    #[tokio::test]
+    async fn switching_off_is_heard_behind_a_full_channel() {
+        let pool = library().await;
+        let storage = tempfile::tempdir().unwrap();
+        let (kept, mut batches) = mpsc::unbounded_channel();
+        let (usage, mut pump) = Usage::armed(pool, storage.path().into(), Arc::new(Kept(kept)));
+        pump.flush_every = Duration::ZERO;
+        for _ in 0..QUEUE_CAP {
+            usage.record(Event::sign_in_started());
+        }
+        let off = usage.answered(false);
+        tokio::pin!(off);
+        assert!(futures_util::poll!(&mut off).is_pending(), "it waits");
+        let running = tokio::spawn(pump.run());
+        off.await;
+        usage.record(Event::screen_viewed("live"));
+        usage.leave().await;
+        running.abort();
+        let _ = running.await;
+        let mut sent = Vec::new();
+        while let Ok(batch) = batches.try_recv() {
+            sent.push(batch);
+        }
+        assert!(!names(&sent).contains(&"screen_viewed"));
     }
 
     /// One run of the app over `storage`, from launch until `during` returns.
@@ -1698,6 +1770,16 @@ mod tests {
                 "venue_opened",
                 "screen_viewed"
             ]
+        );
+        // One that dies before its first frame never runs the pump.
+        drop(Usage::armed(
+            pool.clone(),
+            storage.path().into(),
+            Arc::new(Kept(mpsc::unbounded_channel().0)),
+        ));
+        assert_eq!(
+            run(&pool, storage.path(), quit).await,
+            ["ended_without_quitting", "venue_opened", "screen_viewed"]
         );
     }
 

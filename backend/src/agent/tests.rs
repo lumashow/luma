@@ -48,10 +48,15 @@ impl Fixture {
 }
 
 async fn fixture() -> Fixture {
+    fixture_counting(crate::usage::Usage::off()).await
+}
+
+async fn fixture_counting(usage: crate::usage::Usage) -> Fixture {
     let dir = tempfile::tempdir().expect("tempdir");
-    let services = crate::test_support::signed_in(dir.path(), dir.path().join("fixtures"))
-        .await
-        .into_shared();
+    let mut services =
+        crate::test_support::signed_in(dir.path(), dir.path().join("fixtures")).await;
+    services.usage = usage;
+    let services = services.into_shared();
 
     sqlx::query(
         "INSERT INTO venues (id, uid, name) VALUES ('venue-1', ?1, 'Venue');
@@ -945,7 +950,8 @@ async fn a_live_turn_runs_a_tool_and_answers_from_its_result() {
 
 #[tokio::test]
 async fn dropping_the_stream_stops_the_turn() {
-    let fixture = fixture().await;
+    let (usage, mut counted) = crate::usage::Usage::kept();
+    let fixture = fixture_counting(usage).await;
     let service = agent(&fixture, tool_then_reply());
     let mut stream = service.turn(&fixture.thread_id, "go".to_string().into());
     let _ = stream.next().await;
@@ -962,6 +968,8 @@ async fn dropping_the_stream_stops_the_turn() {
         rows.iter().all(|row| row.role == "user"),
         "a cancelled turn must not persist an assistant row"
     );
+    let counted: Vec<_> = counted().iter().map(crate::usage::Event::name).collect();
+    assert_eq!(counted, ["agent_message_sent", "agent_turn_stopped"]);
 }
 
 /// The `python` tool is attributed to the durable *user* row, never to the

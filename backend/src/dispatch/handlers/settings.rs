@@ -28,7 +28,7 @@ pub async fn set_setting(
     crate::settings::write(&services.db.0, &key, &value).await?;
     let on = value == "true";
     match key.as_str() {
-        crate::settings::key::USAGE_DATA => services.usage.answered(on),
+        crate::settings::key::USAGE_DATA => services.usage.answered(on).await,
         crate::settings::key::DMX_OUTPUT_ENABLED if on => {
             services.usage.record(Event::output_enabled("dmx"));
         }

@@ -79,14 +79,8 @@ fn edits(command: &str) -> Option<&'static str> {
         | "reprocess_track"
         | "adjust_track_beat_grid"
         | "set_track_beat_validation" => "library",
-        "perform_start"
-        | "perform_stop"
-        | "perform_open_set"
-        | "perform_press"
-        | "perform_control"
-        | "perform_set_bpm"
-        | "perform_judge_light"
-        | "perform_add_busk_page"
+        // Building the set, not playing it.
+        "perform_add_busk_page"
         | "save_perform_pattern"
         | "delete_perform_pattern"
         | "save_perform_layout"

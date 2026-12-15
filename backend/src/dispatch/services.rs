@@ -202,22 +202,17 @@ impl AppServices {
         self
     }
 
-    /// Arm anonymous usage data, where the build carries a project to send it
-    /// to, and count the process's warnings and errors with it. Nothing leaves
-    /// before [`Self::start_usage`].
+    /// Record anonymous usage data through `usage`. Nothing leaves before
+    /// [`Self::start_usage`] runs `pump`.
     #[must_use]
-    pub(crate) fn with_usage(mut self) -> Self {
-        if let Some(sink) = crate::usage::PostHog::configured() {
-            let (usage, pump) = crate::usage::Usage::armed(
-                self.db.0.clone(),
-                self.storage.path().to_path_buf(),
-                Arc::new(sink),
-            );
-            crate::usage::log::count_into(&usage);
-            self.workers = self.workers.with_usage(usage.clone());
-            self.usage = usage;
-            self.usage_pump = std::sync::Mutex::new(Some(pump));
-        }
+    pub(crate) fn with_usage(
+        mut self,
+        usage: crate::usage::Usage,
+        pump: crate::usage::Pump,
+    ) -> Self {
+        self.workers = self.workers.with_usage(usage.clone());
+        self.usage = usage;
+        self.usage_pump = std::sync::Mutex::new(Some(pump));
         self
     }
 

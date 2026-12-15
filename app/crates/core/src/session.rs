@@ -94,7 +94,25 @@ impl Luma {
         });
     }
 
-    pub fn flush_session(&mut self) -> Vec<impl std::future::Future<Output = ()> + Send + use<>> {
+    /// The way out of the app, for a quit and a restart into an update alike:
+    /// every area finishes what it owes, the session is saved and usage data
+    /// hears that the app did quit. Then `go` ends it.
+    pub fn wind_down(&mut self, tx: &mut Tx, go: impl FnOnce(&mut Tx) + Send + 'static) {
+        self.emit(crate::events::Event::Quitting, tx);
+        let writes = self.flush_session();
+        let usage = self.library.leave_usage();
+        self.spawn(
+            async move {
+                for write in writes {
+                    write.await;
+                }
+                usage.await;
+            },
+            |_, (), tx| go(tx),
+        );
+    }
+
+    fn flush_session(&mut self) -> Vec<impl std::future::Future<Output = ()> + Send + use<>> {
         std::mem::take(&mut self.unsaved_session)
             .into_iter()
             .map(|(key, json)| {

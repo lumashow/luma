@@ -13,6 +13,7 @@ use crate::database::local::state::init_state_db_at;
 use crate::dispatch::AppServices;
 use crate::events::Events;
 use crate::storage::StorageRoot;
+use crate::usage::Usage;
 
 pub enum Identity {
     /// Trust this principal without a verified session. Only for a disposable
@@ -45,8 +46,8 @@ pub struct Boot {
     pub output: bool,
     /// Let the persisted audio setting open the machine's audio device.
     pub audio: bool,
-    /// Send anonymous usage data ([`crate::usage`]) once the person has
-    /// agreed. Only the released desktop app with the cloud on says yes.
+    /// Send anonymous usage data ([`crate::usage`]) unless the person turned
+    /// it off. Only the released desktop app with the cloud on says yes.
     pub usage: bool,
 }
 
@@ -76,9 +77,6 @@ pub async fn open(boot: Boot) -> Result<Booted, String> {
         usage,
     } = boot;
 
-    // Every host finds the bundled ffmpeg from the executable's own location;
-    // without this one falls through to system PATH and fails at spawn time.
-    crate::runtime::ffmpeg::init_headless();
     // The login shell answers on its own thread long before an agent turn
     // needs a user-installed CLI.
     crate::runtime::user_path::prefetch();
@@ -92,6 +90,13 @@ pub async fn open(boot: Boot) -> Result<Booted, String> {
     } else {
         (init_app_db_at(storage.path()).await?, None)
     };
+    // As soon as there is a library, so what fails from here on is counted.
+    let usage = usage
+        .then(|| Usage::arm(db.0.clone(), storage.path().to_path_buf()))
+        .flatten();
+    // Every host finds the bundled ffmpeg from the executable's own location;
+    // without this one falls through to system PATH and fails at spawn time.
+    crate::runtime::ffmpeg::init_headless();
     let state_db = init_state_db_at(storage.path()).await?;
 
     // Until admission is armed every `auth_visible_*` view is empty, so a
@@ -153,8 +158,8 @@ pub async fn open(boot: Boot) -> Result<Booted, String> {
     if audio {
         services = services.with_audio_device();
     }
-    if usage {
-        services = services.with_usage();
+    if let Some((usage, pump)) = usage {
+        services = services.with_usage(usage, pump);
     }
 
     // Two subsystems keep their own copy of the settings they read and are

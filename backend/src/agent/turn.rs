@@ -255,6 +255,28 @@ struct TurnSetup<'a> {
     cache_retention: CacheRetention,
 }
 
+/// Counts how a turn ended when it goes out of scope. Stop drops the turn's
+/// future where it stands, so one dropped with no ending was stopped.
+struct CountedTurn {
+    usage: crate::usage::Usage,
+    engine: &'static str,
+    about: &'static str,
+    started: std::time::Instant,
+    ended: Option<Result<(), &'static str>>,
+}
+
+impl Drop for CountedTurn {
+    fn drop(&mut self) {
+        use crate::usage::Event;
+        let took = self.started.elapsed();
+        self.usage.record(match self.ended {
+            Some(Ok(())) => Event::agent_turn_finished(self.engine, self.about, took),
+            Some(Err(reason)) => Event::agent_turn_failed(self.engine, self.about, reason),
+            None => Event::agent_turn_stopped(self.engine, self.about, took),
+        });
+    }
+}
+
 impl Turn {
     async fn close_open(&self) -> Result<(), String> {
         let pool = &self.service.services().db().0;
@@ -304,12 +326,15 @@ impl Turn {
                 engine, about, subagent,
             ));
         }
-        let started = std::time::Instant::now();
+        let mut counted = CountedTurn {
+            usage,
+            engine,
+            about,
+            started: std::time::Instant::now(),
+            ended: None,
+        };
         let turned = self.take_turn(prompt).await;
-        usage.record(match &turned {
-            Ok(()) => crate::usage::Event::agent_turn_finished(engine, about, started.elapsed()),
-            Err(error) => crate::usage::Event::agent_turn_failed(engine, about, error.kind()),
-        });
+        counted.ended = Some(turned.as_ref().map_err(AgentError::kind).copied());
         turned
     }
 
