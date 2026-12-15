@@ -660,6 +660,7 @@ class ClipBuilderTests(unittest.TestCase):
                 for name in set(sections):
                     self.assertGreaterEqual(sections.count(name), 2, name)
                 for control in controls:
+                    self.assertNotEqual(control["input"], "alpha")
                     self.assertNotIn(control.get("section", "").strip().casefold(),
                                      {"selection", "effect", "compositing", "timing"})
 

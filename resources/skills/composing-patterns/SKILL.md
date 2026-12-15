@@ -107,7 +107,12 @@ graph to `edit.update_clip(clip, graph=...)`.
   side (`1 - fade`, `0.5 * pill`). A list such as `[a, b]` is an error.
 - **Brightness is the pattern; alpha is opacity.** Put the chase, pulse or
   cut on `brightness` (or strobe `rate`). `alpha` mixes the whole clip with
-  the light below: use it for a fade in or out of the clip.
+  the light below. Leave output `alpha` to Compositing. Use fades for
+  transitions. For example, `alpha=curve(time(), [[0, 0], [0.25, 1], [0.75, 1], [1, 0]])`
+  fades in over the first quarter and out over the last. Give that curve
+  its own unlooped `time()` and use it only for opacity so the timeline
+  and Inspector can edit the fades. For custom automation such as a
+  repeating flash, expose the driving parameter (like Period) when useful.
 - **Settings are not wired.** `kind`, `wrap`, `base` and `by` are plain words.
 - **`edit.check()` and `edit.apply()` take no arguments.** `edit.diff()` prints
   a short plan; `edit.diff(full=True)` gives the raw clips.
