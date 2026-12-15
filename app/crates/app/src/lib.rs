@@ -1,6 +1,7 @@
 use luma_core::{Library, Luma};
 use rune::{App, AppSpec};
 
+pub mod analytics;
 mod areas;
 mod chrome;
 mod confirm;
@@ -8,6 +9,7 @@ mod keys;
 mod menus;
 mod pages;
 mod panes;
+pub mod product_logs;
 mod quit;
 mod seat;
 mod shell;

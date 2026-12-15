@@ -36,20 +36,29 @@ luma_lib.workspace = true
 env_logger = { version = "0.11", default-features = false, features = ["humantime"] }
 log = "0.4"
 chrono = "0.4"
+posthog = "1"
+# PostHog Logs export (src/product_logs.rs)
+opentelemetry = { version = "0.31", features = ["logs"] }
+opentelemetry_sdk = { version = "0.31", features = ["logs"] }
+opentelemetry-otlp = { version = "0.31", features = ["logs", "http-proto", "reqwest-blocking-client"] }
 # sample-library
 luma-patterns = { path = "../../../backend/crates/patterns", optional = true }
 sqlx = { version = "0.9.0-alpha.1", features = ["runtime-tokio", "sqlite"], optional = true }
-tokio = { version = "1", features = ["rt-multi-thread"], optional = true }
+# PostHog's async client runs on its own small runtime (src/analytics.rs);
+# sample-library shares it.
+tokio = { version = "1", features = ["rt-multi-thread", "time"] }
 base64 = { version = "0.21", optional = true }
 sha2 = { version = "0.10", optional = true }
-serde_json = { version = "1", optional = true }
+# Person properties for PostHog's `$identify` (src/analytics.rs); sample-library
+# and luma-perf share it.
+serde_json = "1"
 # luma-perf: the stage renderer's GPU timings, and the SIGINT that stops an
 # attached profiler.
 luma-render = { workspace = true, optional = true }
 libc = { version = "0.2", optional = true }
 
 [features]
-sample = ["dep:luma-patterns", "dep:sqlx", "dep:tokio", "dep:base64", "dep:sha2", "dep:serde_json"]
-perf = ["dep:luma-render", "dep:libc", "dep:serde_json"]
+sample = ["dep:luma-patterns", "dep:sqlx", "dep:base64", "dep:sha2"]
+perf = ["dep:luma-render", "dep:libc"]
 # Subsecond live function-body hot patching under `rune dev`.
 hot = ["rune/hot"]

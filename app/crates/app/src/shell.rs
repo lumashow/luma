@@ -27,8 +27,37 @@ pub const AREA: Area = Area::new("shell")
     })
     .on_action(on_action)
     .on_event(|s, event, _| {
-        if let Event::OpenVenue(venue) = event {
-            s.venues.name(&venue.id, &venue.name);
+        match event {
+            Event::OpenVenue(venue) => {
+                s.venues.name(&venue.id, &venue.name);
+            }
+            // Every way in (launch, refresh, sign-in) emits `SignedIn`, and
+            // every way out (sign-out, expired or revoked session) emits
+            // `SignedOut`: the one boundary where who the user is changes.
+            Event::SignedIn => {
+                if let Some(account) = s.library.account() {
+                    crate::analytics::identify(&account.id, account.email.as_deref());
+                    crate::product_logs::info("user session started", &[]);
+                }
+            }
+            Event::SignedOut => {
+                crate::product_logs::info("user session ended", &[]);
+                crate::analytics::reset();
+            }
+            // The user's own request; the session ends later, so the id is
+            // still known here.
+            Event::SignOut => crate::analytics::track("user_signed_out", &[]),
+            Event::ExportShow(source) => crate::analytics::track(
+                "show_export_opened",
+                &[("duration_seconds", source.duration.into())],
+            ),
+            Event::ShowTrackImport => crate::analytics::track("track_import_opened", &[]),
+            Event::ConnectDecks(kind) => crate::analytics::track(
+                "deck_source_connect_requested",
+                &[("source", format!("{kind:?}").into())],
+            ),
+            Event::PlayVirtual(_) => crate::analytics::track("virtual_track_played", &[]),
+            _ => {}
         }
     })
     .on_frame(|s, clock, tx| {
@@ -148,6 +177,7 @@ pub fn show_mode(s: &mut Luma, mode: Mode, tx: &mut Tx) {
     };
     s.shell.settings_open = false;
     s.workspace.set_mode(mode);
+    crate::analytics::track("mode_changed", &[("mode", mode.label().to_lowercase().into())]);
     if s.workspace.active().is_none() {
         let target = match mode {
             Mode::Rig => Target::Venue { venue },

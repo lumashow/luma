@@ -21,6 +21,10 @@ fn main() {
         .format_timestamp_millis()
         .init();
 
+    luma_app::analytics::init();
+    luma_app::product_logs::init();
+    luma_app::product_logs::info("luma app started", &[]);
+
     luma_core::runtime::Runtime::default().install();
 
     let library = match Library::open_desktop() {
@@ -38,4 +42,7 @@ fn main() {
     #[cfg(target_os = "linux")]
     rune::fast_exit(luma_settings::exec_installed_update);
     luma_app::app(library).run();
+    luma_app::product_logs::info("luma app shutting down", &[]);
+    luma_app::analytics::shutdown();
+    luma_app::product_logs::shutdown();
 }
