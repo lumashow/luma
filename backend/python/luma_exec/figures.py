@@ -87,7 +87,8 @@ class FigureSink:
 
         if produced > MAX_FIGURES:
             warnings.append(
-                f"{produced} figures were produced; only the first {MAX_FIGURES} were kept"
+                f"{produced} figures were produced; only the first {MAX_FIGURES} were kept. "
+                "To see more, draw them as subplots of one figure or spread them over cells"
             )
         return figures[:MAX_FIGURES], warnings
 

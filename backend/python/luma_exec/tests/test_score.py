@@ -233,6 +233,24 @@ class ScoreTests(unittest.TestCase):
         self.assertEqual([(p["startTime"], p["endTime"]) for p in sent],
                          [(track.seconds_at("1.2"), track.seconds_at("2")), (1.75, 3.0)])
 
+    def test_laser_inspection_from_the_start_of_the_audio_is_never_negative(self):
+        # On this grid, second 0 converted to beats and back is a hair below
+        # zero, and the host refuses a window that starts below zero.
+        beats = [0.1, 0.4, 0.7, 1.0, 1.3, 1.6]
+        track = GraphTrack({"id": "track", "title": "Test", "revision": "base", "editable": True,
+                            "beat_origin_s": 0.7, "duration_s": 1.6, "document": {"clips": {}}},
+                           nodes=[], features={"beats": beats, "downbeats": [0.7]},
+                           host_call=lambda method, payload: self.calls.append((method, payload)) or {"ok": True})
+        self.calls = []
+        edit = track.edit()
+        edit._candidate["clips"]["laser"] = {
+            "start": 0.0, "duration": 2.0, "selection": {"all": True},
+            "graph": {"nodes": {"out": {"kind": "laser"}}, "edges": []}}
+        edit.check()
+        edit.inspect_lasers(seconds=(0, 1.5))
+        sent = [payload for method, payload in self.calls if method == "track.laser_inspect"]
+        self.assertEqual([payload["startTime"] for payload in sent], [0.0, 0.0])
+
     def test_manifest_refresh_keeps_live_track_and_revokes_departed_scope(self):
         from luma_exec.bindings import build_namespace, reconcile_facades
         from luma_exec.track import TrackClosedError
@@ -413,6 +431,14 @@ class ScoreTests(unittest.TestCase):
         self.assertEqual(out.getvalue(), "window: clamped to the end of the track: 3.500 s\n")
         with self.assertRaises(TrackError):
             track.window(at=("1.3.3.4", "1.4"))
+
+    def test_a_clips_selection_places_another_clip_on_the_same_fixtures(self):
+        edit = self.track().edit()
+        source = edit.add_clip(color(), name="Wash", at=("1", "2"), selection="front | rear")
+        copied = edit.add_clip(color(), name="Wash", at=("2", "3"), selection=source.selection)
+        self.assertEqual(copied.selection, source.selection)
+        clips = edit.candidate["clips"]
+        self.assertEqual(clips[copied.id]["selection"], clips[source.id]["selection"])
 
     def test_update_sets_selection_and_source_is_independent(self):
         track = self.track()

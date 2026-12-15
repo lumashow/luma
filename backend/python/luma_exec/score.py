@@ -84,7 +84,9 @@ class Clip:
     and edit.remove_clip("drop") find a clip by its label or its id.
     at is the clip's range as two positions, such as ("17.1.1", "21.1.1").
     The range includes its start and excludes its end; at=clip.at places
-    another clip on the same range. This is a read-only value. Use
+    another clip on the same range. selection is the text add_clip takes,
+    such as "all" or "front_wash | back_movers", so selection=clip.selection
+    targets the same fixtures. This is a read-only value. Use
     edit.update_clip(clip, ...) to change it. clip.graph.source() is Python
     that rebuilds the graph. The stored JSON spells z and blend as z_index
     and blend_mode, and stores start and duration in beats, where 0 is 1.1.1.
@@ -92,7 +94,7 @@ class Clip:
     id: str
     name: str
     at: tuple
-    selection: object
+    selection: str
     seed: int
     z: int
     blend: str
@@ -104,7 +106,7 @@ class Clip:
         name = value.get("name", "")
         start, end = value["start"], value["start"] + value["duration"]
         return cls(id, name, (bars.format(start), bars.format(end)),
-                   _freeze(value.get("selection", {"expression": "all"})), value["seed"],
+                   (value.get("selection") or {}).get("expression", "all"), value["seed"],
                    value.get("z_index", 0), value.get("blend_mode", "replace"),
                    Graph.from_json(value.get("graph") or {}, name=name or None),
                    value.get("label"))
@@ -781,12 +783,15 @@ def _has_laser(document):
                for node in ((clip.get("graph") or {}).get("nodes") or {}).values())
 
 
+def _window_seconds(track, start_beat, end_beat):
+    """[start, end) beats as the seconds a host render takes. Seconds to beats
+    and back leaves 0 a hair below zero, which the host refuses."""
+    return max(0.0, float(track._seconds_at(start_beat))), float(track._seconds_at(end_beat))
+
+
 def _laser_inspect(track, document, start_beat, end_beat, samples=None):
-    payload = {
-        "candidate": document,
-        "startTime": float(track._seconds_at(start_beat)),
-        "endTime": float(track._seconds_at(end_beat)),
-    }
+    start, end = _window_seconds(track, start_beat, end_beat)
+    payload = {"candidate": document, "startTime": start, "endTime": end}
     if samples is not None:
         payload["samples"] = int(samples)
     return track._call("track.laser_inspect", payload)
@@ -1179,8 +1184,7 @@ class Window(_ImmutableSnapshot):
         self._track = track
         self._document = copy.deepcopy(document)
         start, end = span
-        # Seconds to beats and back leaves 0 a hair below zero, which the host refuses.
-        self.start_s, self.end_s = max(0.0, track._seconds_at(start)), track._seconds_at(end)
+        self.start_s, self.end_s = _window_seconds(track, start, end)
         if track.duration_s > 0 and self.end_s > track.duration_s:
             if self.start_s >= track.duration_s:
                 raise TrackError(f"window starts at {self.start_s:.3f} s, after the track ends at {track.duration_s:.3f} s")
@@ -1200,7 +1204,8 @@ class Window(_ImmutableSnapshot):
         return self._track._call("track.score_render", {"candidate": copy.deepcopy(self._document),
                                                        "startTime": self.start_s, "endTime": self.end_s})
 
-    def filmstrip(self, frames=8, *, at=None, view="front", width=480, height=270):
+    def filmstrip(self, frames=8, *, at=None, view="front", width=480, height=270,
+                  house=None, sun=None, grid=False):
         """The stage at several moments of this range, as one picture.
 
         frames moments, evenly spaced from the start of the range, so 8
@@ -1209,7 +1214,8 @@ class Window(_ImmutableSnapshot):
         with this window's score playing, labelled with its position. The
         same range gives the same moments on any rig, so a reference's strip
         and an edit's strip read side by side. view is one of the venue's
-        views. At most 16 frames.
+        views; house=, sun= and grid= light and draw each frame as
+        luma.venue.render does. At most 16 frames.
         """
         import matplotlib.pyplot as plt
         from matplotlib.image import imread
@@ -1231,7 +1237,7 @@ class Window(_ImmutableSnapshot):
         for beat in beats:
             response = track._call("venue.render", {
                 "view": str(view), "t": track._seconds_at(beat), "width": int(width), "height": int(height),
-                "edit": copy.deepcopy(self._document)})
+                "edit": copy.deepcopy(self._document), "house": house, "sun": sun, "grid": bool(grid)})
             path = store.workspace / str(response["artifactRel"])
             shots.append((track.bars.format(beat), imread(path)))
             # The strip is the figure; its frames are not figures of their own.

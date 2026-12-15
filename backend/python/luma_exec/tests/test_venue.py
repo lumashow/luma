@@ -310,6 +310,7 @@ class VenueRenderTests(unittest.TestCase):
                         "highlight": None,
                         "house": None,
                         "sun": None,
+                        "grid": False,
                         "camera": None,
                         "focus": None,
                     },

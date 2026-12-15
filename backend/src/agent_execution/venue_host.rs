@@ -149,7 +149,11 @@ impl VenueHost {
                 time,
                 state,
                 size: (width, height),
-                bare: false,
+                floor: if request.grid {
+                    Floor::Grid
+                } else {
+                    Floor::Plain
+                },
             },
         )
         .await
@@ -164,7 +168,7 @@ impl VenueHost {
             time,
             state,
             size: (width, height),
-            bare,
+            floor,
         } = shot;
         let (mut scene, definitions) = geometry.scene();
         // The look the operator's stage uses, so a still is what they see:
@@ -172,13 +176,8 @@ impl VenueHost {
         if let Ok(settings) = crate::settings::load_settings(&self.pool).await {
             scene.render.look = luma_render::scene_desc::Look::stored(&settings.stage_look);
         }
-        if bare {
-            // A draft is looked at for its shape. The floor and its grid are
-            // the *room's* furniture, and a component being previewed is not in
-            // a room yet.
-            scene.render.show_grid = false;
-            scene.render.show_floor = false;
-        }
+        scene.render.show_floor = floor != Floor::None;
+        scene.render.show_grid = floor == Floor::Grid;
         let booth = geometry.booth();
         let (camera, visible) = lens.camera(&scene, &definitions, booth, (width, height));
         let lasers = geometry.lasers.clone();
@@ -1237,7 +1236,7 @@ impl VenueHost {
                 time: 0.0,
                 state: None,
                 size: (width, height),
-                bare: true,
+                floor: Floor::None,
             },
         )
         .await
@@ -1836,9 +1835,19 @@ struct Shoot {
     time: f32,
     state: Option<UniverseState>,
     size: (u32, u32),
-    /// Draw the piece and nothing else — no floor, no grid. What a draft is
-    /// previewed through.
-    bare: bool,
+    floor: Floor,
+}
+
+/// What the picture stands on.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Floor {
+    /// Nothing: a draft is looked at for its shape, and the floor is the
+    /// *room's* furniture, which a component being previewed is not in yet.
+    None,
+    /// The room's floor, so every pixel goes to the rig and the light.
+    Plain,
+    /// The floor with a grid over it, for reading distances.
+    Grid,
 }
 
 enum Lens {
@@ -2243,4 +2252,8 @@ struct RenderRequest {
     /// is. The same camera setting as [`Self::house`], and exclusive with it —
     /// one frame has one sky.
     sun: Option<f64>,
+    /// Draw a grid over the floor. Off unless asked for: it reads distances,
+    /// and otherwise only draws lines over the light.
+    #[serde(default)]
+    grid: bool,
 }

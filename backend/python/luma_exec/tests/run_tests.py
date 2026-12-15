@@ -225,6 +225,18 @@ def test_figures_are_captured_and_closed():
 
 
 @test
+def test_matplotlib_imported_by_a_cell_reads_the_dark_defaults_cleanly():
+    # A cell's own import bypasses the preloaded proxy, so the defaults come
+    # from the matplotlibrc the worker writes.
+    client = fresh()
+    result = ok(client.execute(
+        "import matplotlib as mpl_direct\nmpl_direct.rcParams['figure.facecolor']"))
+    assert result["repr"] == "'#272727'", result
+    assert "does not look like a color" not in result["stderr"], result["stderr"]
+    assert not any("color" in w for w in result["warnings"]), result["warnings"]
+
+
+@test
 def test_figure_cap_per_cell():
     client = shared()
     result = ok(client.execute("for _ in range(11):\n    plt.figure(figsize=(1, 1))"))
