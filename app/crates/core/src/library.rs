@@ -46,6 +46,7 @@ mod settings;
 mod sources;
 mod stage;
 mod tracks;
+mod usage;
 mod venues;
 
 pub use account::Account;

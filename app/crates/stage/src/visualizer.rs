@@ -14,6 +14,7 @@ mod telemetry;
 #[cfg(test)]
 mod test_support;
 pub(crate) mod tour;
+mod usage;
 mod view_panel;
 mod viewport;
 
@@ -240,6 +241,7 @@ struct Stage {
     /// paint closure notices the hitch but has no `Library`; `body` has one and
     /// runs every frame, so it drains this.
     pending_hitch: Option<Vec<FrameSample>>,
+    told: usage::Told,
     /// The inputs of the last submitted frame, with the settle countdown the
     /// renderer still needs on them; `None` while inputs keep changing.
     idle: Option<(IdleKey, u32)>,

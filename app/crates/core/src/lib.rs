@@ -11,11 +11,11 @@ pub mod keymap;
 pub mod library;
 pub mod live_links;
 pub mod preview;
-pub mod stage_links;
 pub mod runtime;
 pub mod session;
 pub mod shell;
 pub mod songs;
+pub mod stage_links;
 pub mod tasks;
 pub mod workspace;
 
@@ -135,7 +135,12 @@ impl Luma {
 
     pub fn act(&mut self, action: Action, tx: &mut Tx) -> bool {
         let hooks = self.hooks.clone();
-        hooks.iter().any(|area| (area.on_action)(self, action, tx))
+        let taken = hooks.iter().any(|area| (area.on_action)(self, action, tx));
+        if taken {
+            self.library
+                .usage(luma_lib::usage::Event::action_used(action.name()));
+        }
+        taken
     }
 
     pub fn emit(&mut self, event: Event, tx: &mut Tx) {

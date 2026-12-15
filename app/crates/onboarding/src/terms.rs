@@ -14,7 +14,7 @@ use crate::{me, me_mut, pick_agent};
 
 /// Raise it when the text changes in a way people should be asked about
 /// again.
-pub(crate) const VERSION: i32 = 3;
+pub(crate) const VERSION: i32 = 4;
 
 pub(crate) const PENDING: &str = "terms_pending";
 
@@ -118,6 +118,7 @@ const SECTIONS: &[(&str, &[&str])] = &[
         "Your data",
         &[
             "Luma collects the email address you sign in with, the content you make and upload, and the technical records needed to run and sync the service.",
+            "Unless you turn it off in Settings, the app also sends anonymous usage data: which screens you open and which controls you use, crashes, and what hardware it runs on. It carries no email address and none of your files, and it names nothing you made.",
             concat!(
                 "Luma does not sell your data. You can ask for your account and data to be deleted by writing to ",
                 contact!(),

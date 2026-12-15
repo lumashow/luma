@@ -15,7 +15,7 @@ use crate::panes::{self, Panes, SEAM_WIDTH};
 use crate::quit::{self, QuitSync};
 use crate::seat::{self, Seat};
 use crate::status::{self, Status};
-use crate::{chrome, confirm, pages, status_bar};
+use crate::{chrome, confirm, pages, status_bar, usage};
 
 /// Listed last so an area can take a verb first (Live asking before it is left).
 pub const AREA: Area = Area::new("shell")
@@ -24,15 +24,18 @@ pub const AREA: Area = Area::new("shell")
         s.insert_area(QuitSync::default());
         s.insert_area(Seat::default());
         s.insert_area(Panes::default());
+        s.insert_area(usage::Usage::default());
     })
     .on_action(on_action)
     .on_event(|s, event, _| {
         if let Event::OpenVenue(venue) = event {
             s.venues.name(&venue.id, &venue.name);
+            s.library.usage(luma_lib::usage::Event::venue_opened());
         }
     })
     .on_frame(|s, clock, tx| {
         seat::take_focus(s, clock, tx);
+        usage::frame(s);
         panes::frame(s, clock, tx)
     });
 
@@ -226,7 +229,12 @@ pub fn view(s: &Luma, cx: &mut Cx<Luma>) -> El {
         status_bar::bar(s, cx)
     };
     // Rune fades and springs by default; the shell lands every change at once.
-    let mut root = col().key(context::ROOT).w_full().h_full().instant_changes();
+    let mut root = col()
+        .key(context::ROOT)
+        .w_full()
+        .h_full()
+        .instant_changes()
+        .on_any_press(usage::pressed);
     // Under a fullscreen stage that has grown over the window the regions
     // are not drawn: their controls are not
     // there to be pressed or found.
@@ -389,7 +397,9 @@ fn overlay_plane(s: &Luma, overlay: &Overlay, cx: &mut Cx<Luma>) -> El {
     let card = match overlay {
         Overlay::Confirm(question) => confirm::card(question),
         Overlay::Area(area) => (area.view)(s, cx),
-    };
+    }
+    // The root's observer does not see a press inside a modal card.
+    .on_any_press(usage::pressed);
     // A running export is closed by its own Cancel, never by a stray click,
     // and the venue picker stays until a venue is open: with none, there is
     // nothing behind it to go back to.

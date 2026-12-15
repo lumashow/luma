@@ -61,8 +61,8 @@ pub mod key {
     pub const AGENT_SELECTION: &str = "agent_selection";
     pub const AUTO_UPDATE: &str = "auto_update";
     pub const UPDATE_CHANNEL: &str = "update_channel";
-    /// Whether anonymous usage data is sent ([`crate::usage`]). No row means
-    /// the person has not been shown the notice, and nothing is sent.
+    /// Whether anonymous usage data is sent ([`crate::usage`]). On until the
+    /// person turns it off.
     pub const USAGE_DATA: &str = "usage_data";
 }
 
@@ -159,11 +159,10 @@ pub struct AppSettings {
     /// synced: each machine chooses.
     #[serde(default)]
     pub update_channel: Option<String>,
-    /// Whether anonymous usage data is sent; `None` until the person has
-    /// answered the notice, and nothing is sent before that. A fact about
-    /// this install, so it is not synced.
-    #[serde(default)]
-    pub usage_data: Option<bool>,
+    /// Whether anonymous usage data is sent. A fact about this install, so
+    /// it is not synced.
+    #[serde(default = "enabled")]
+    pub usage_data: bool,
     /// Whether this process sends usage data at all. Off in a debug build
     /// and with the cloud off, where the switch changes nothing.
     #[serde(default)]
@@ -273,7 +272,7 @@ impl Default for AppSettings {
             agent_api_keys: api_key_statuses(&Default::default()),
             auto_update: true,
             update_channel: None,
-            usage_data: None,
+            usage_data: true,
             usage_armed: false,
         }
     }
@@ -338,7 +337,7 @@ pub async fn load_settings(pool: &SqlitePool) -> Result<AppSettings, String> {
         agent_api_keys: api_key_statuses(&map),
         auto_update: flag(key::AUTO_UPDATE, defaults.auto_update),
         update_channel: update_channel(&map),
-        usage_data: map.get(key::USAGE_DATA).map(|value| value == "true"),
+        usage_data: flag(key::USAGE_DATA, defaults.usage_data),
         usage_armed: false,
     })
 }

@@ -12,9 +12,8 @@
 //!
 //! Nothing is sent from a host that did not arm it
 //! ([`crate::boot::Boot::usage`]): a debug build, a run with the cloud off,
-//! the CLI and the tests. Armed, nothing is sent until the person has
-//! answered the notice ([`crate::settings::key::USAGE_DATA`]); events
-//! recorded before that wait in memory and are sent or dropped by the answer.
+//! the CLI and the tests. Armed, it is sent unless the person turned it off
+//! in Settings ([`crate::settings::key::USAGE_DATA`]); the terms say so.
 //!
 //! [`Usage::record`] never waits: it is a `try_send` on a bounded channel. A
 //! batch that fails or times out is dropped, not retried.
@@ -32,7 +31,9 @@ use tokio::sync::mpsc;
 use crate::database::local::settings as db;
 use crate::settings::key;
 
-/// How many events wait, held for an answer or queued behind a send. Past
+mod machine;
+
+/// How many events wait behind a send. Past
 /// it the oldest is dropped: a machine that is offline for a week must not
 /// grow a week of events.
 const QUEUE_CAP: usize = 256;
@@ -61,7 +62,8 @@ pub enum Value {
 }
 
 /// Text the machine reports about itself, cut to a short run of plain
-/// characters. Only [`Event::app_opened`] and [`Event::crashed`] take one.
+/// characters. Only [`Event::app_opened`], [`Event::stage_opened`] and
+/// [`Event::crashed`] take one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Device(String);
 
@@ -72,7 +74,7 @@ impl Device {
     pub fn new(text: &str) -> Self {
         let kept: String = text
             .chars()
-            .filter(|c| c.is_ascii_alphanumeric() || " ._()+-/".contains(*c))
+            .filter(|c| c.is_ascii_alphanumeric() || " .,_()+-/".contains(*c))
             .take(Self::MAX)
             .collect();
         Self(kept.trim().to_owned())
@@ -84,35 +86,59 @@ impl Device {
     }
 }
 
-/// What the machine is, coarsely: enough to say which hardware the stage is
-/// slow on, and nothing that names the machine or its owner.
+/// What the machine is, coarsely: enough to say which hardware the app runs
+/// on, and nothing that names the machine or its owner.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Hardware {
     pub os_version: Device,
     /// The computer's model where the system names one (`Mac14,7`).
     pub model: Option<Device>,
-    pub gpu: Device,
-    /// `metal`, `vulkan`, `dx12`, `gl`.
-    pub gpu_backend: &'static str,
-    /// `integrated`, `discrete`, `virtual`, `cpu`, `other`.
-    pub gpu_kind: &'static str,
     pub cpu_cores: u32,
+    /// Whole gigabytes; 0 where it could not be read.
     pub ram_gb: u32,
-    pub display_width: u32,
-    pub display_height: u32,
-    /// The display's scale factor, in hundredths.
+    /// The display the window opened on, in physical pixels.
+    pub display: (u32, u32),
+    /// That display's scale factor, in hundredths.
     pub display_scale: u32,
-    pub display_hz: u32,
 }
 
-/// One session's stage frame rate, as ranges.
+impl Hardware {
+    /// Read this machine. A few system calls and, on Linux, two small files:
+    /// call it off the UI thread.
+    #[must_use]
+    pub fn read(display: (u32, u32), display_scale: f64) -> Self {
+        Self {
+            os_version: machine::os_version(),
+            model: machine::model(),
+            cpu_cores: std::thread::available_parallelism()
+                .map_or(0, |cores| u32::try_from(cores.get()).unwrap_or(0)),
+            ram_gb: machine::ram_gb(),
+            display,
+            display_scale: (display_scale * 100.0).round() as u32,
+        }
+    }
+}
+
+/// The graphics adapter the stage draws on, as the driver names it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Gpu {
+    pub name: Device,
+    /// `metal`, `vulkan`, `dx12`, `gl`, `other`.
+    pub backend: &'static str,
+    /// `integrated`, `discrete`, `virtual`, `cpu`, `other`.
+    pub kind: &'static str,
+}
+
+/// How fast the stage has been drawing, as ranges.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FrameRate {
+    /// The median and 95th-percentile spacing of frames that reached the
+    /// screen.
     pub median_ms: f64,
-    /// The share of frames slower than 30 a second, 0..=1.
-    pub slow_share: f64,
+    pub p95_ms: f64,
     pub quality: &'static str,
     pub render_scale: u32,
+    /// The size the stage rendered at, in physical pixels.
     pub width: u32,
     pub height: u32,
 }
@@ -122,23 +148,39 @@ pub struct FrameRate {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Event {
     name: &'static str,
-    /// Sent the first time on this install and never again.
-    once: bool,
+    once: Once,
     props: Vec<(&'static str, Value)>,
+}
+
+/// How often an event of one name is recorded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Once {
+    No,
+    /// The first time each time the app runs.
+    Run,
+    /// The first time on this install, remembered across runs.
+    Install,
 }
 
 impl Event {
     fn new(name: &'static str) -> Self {
         Self {
             name,
-            once: false,
+            once: Once::No,
             props: Vec::new(),
         }
     }
 
     fn first(name: &'static str) -> Self {
         Self {
-            once: true,
+            once: Once::Install,
+            ..Self::new(name)
+        }
+    }
+
+    fn first_this_run(name: &'static str) -> Self {
+        Self {
+            once: Once::Run,
             ..Self::new(name)
         }
     }
@@ -157,19 +199,24 @@ impl Event {
     pub fn app_opened(hardware: Hardware) -> Self {
         let mut event = Self::new("app_opened")
             .with("os_version", Value::Device(hardware.os_version))
-            .with("gpu", Value::Device(hardware.gpu))
-            .with("gpu_backend", Value::Fixed(hardware.gpu_backend))
-            .with("gpu_kind", Value::Fixed(hardware.gpu_kind))
             .with("cpu_cores", Value::Count(hardware.cpu_cores))
             .with("ram_gb", Value::Count(hardware.ram_gb))
-            .with("display_width", Value::Count(hardware.display_width))
-            .with("display_height", Value::Count(hardware.display_height))
-            .with("display_scale", Value::Count(hardware.display_scale))
-            .with("display_hz", Value::Count(hardware.display_hz));
+            .with("display_width", Value::Count(hardware.display.0))
+            .with("display_height", Value::Count(hardware.display.1))
+            .with("display_scale", Value::Count(hardware.display_scale));
         if let Some(model) = hardware.model {
             event = event.with("model", Value::Device(model));
         }
         event
+    }
+
+    /// The stage drew for the first time this run, on this adapter.
+    #[must_use]
+    pub fn stage_opened(gpu: Gpu) -> Self {
+        Self::first_this_run("stage_opened")
+            .with("gpu", Value::Device(gpu.name))
+            .with("gpu_backend", Value::Fixed(gpu.backend))
+            .with("gpu_kind", Value::Fixed(gpu.kind))
     }
 
     #[must_use]
@@ -189,9 +236,15 @@ impl Event {
             .with("reason", Value::Fixed(reason))
     }
 
+    /// A venue was made: the demo one, or an empty one to build.
     #[must_use]
-    pub fn venue_opened(demo: bool) -> Self {
-        Self::first("venue_opened").with("demo", Value::Flag(demo))
+    pub fn venue_created(demo: bool) -> Self {
+        Self::first("venue_created").with("demo", Value::Flag(demo))
+    }
+
+    #[must_use]
+    pub fn venue_opened() -> Self {
+        Self::first("venue_opened")
     }
 
     #[must_use]
@@ -239,9 +292,9 @@ impl Event {
 
     #[must_use]
     pub fn frame_rate(rate: FrameRate) -> Self {
-        Self::new("frame_rate")
+        Self::first_this_run("frame_rate")
             .with("fps", Value::Fixed(fps_range(rate.median_ms)))
-            .with("slow_frames", Value::Fixed(share_range(rate.slow_share)))
+            .with("fps_p95", Value::Fixed(fps_range(rate.p95_ms)))
             .with("quality", Value::Fixed(rate.quality))
             .with("render_scale", Value::Count(rate.render_scale))
             .with(
@@ -299,16 +352,8 @@ fn fps_range(median_ms: f64) -> &'static str {
         fps if fps < 30.0 => "20_to_30",
         fps if fps < 45.0 => "30_to_45",
         fps if fps < 58.0 => "45_to_58",
-        _ => "58_up",
-    }
-}
-
-fn share_range(share: f64) -> &'static str {
-    match share {
-        share if share < 0.01 => "under_1_percent",
-        share if share < 0.05 => "1_to_5_percent",
-        share if share < 0.25 => "5_to_25_percent",
-        _ => "25_percent_up",
+        fps if fps < 90.0 => "58_to_90",
+        _ => "90_up",
     }
 }
 
@@ -350,8 +395,6 @@ pub struct Batch {
 enum Mode {
     /// Switched off: nothing is kept.
     Off,
-    /// The notice has not been answered: events wait, and nothing is sent.
-    Held(VecDeque<Stamped>),
     On {
         install: String,
         queue: VecDeque<Stamped>,
@@ -362,11 +405,24 @@ enum Mode {
     },
 }
 
+impl Mode {
+    fn on(install: String) -> Self {
+        Self::On {
+            install,
+            queue: VecDeque::new(),
+            sending: false,
+            waking: false,
+        }
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct State {
     mode: Mode,
     /// The once-per-install events already recorded.
     seen: BTreeSet<String>,
+    /// The once-a-run events already recorded by this run. Never stored.
+    seen_this_run: BTreeSet<&'static str>,
 }
 
 #[derive(Debug)]
@@ -402,24 +458,13 @@ fn push(queue: &mut VecDeque<Stamped>, event: Stamped) {
 }
 
 impl State {
-    pub(crate) fn new(
-        answer: Option<bool>,
-        install: Option<String>,
-        seen: BTreeSet<String>,
-    ) -> Self {
-        let mode = match (answer, install) {
-            (None, _) => Mode::Held(VecDeque::new()),
-            (Some(true), Some(install)) => Mode::On {
-                install,
-                queue: VecDeque::new(),
-                sending: false,
-                waking: false,
-            },
-            // On with no id cannot send; `Allow` supplies one.
-            (Some(true), None) => Mode::Held(VecDeque::new()),
-            (Some(false), _) => Mode::Off,
-        };
-        Self { mode, seen }
+    /// On under `install`, or off without one.
+    pub(crate) fn new(install: Option<String>, seen: BTreeSet<String>) -> Self {
+        Self {
+            mode: install.map_or(Mode::Off, Mode::on),
+            seen,
+            seen_this_run: BTreeSet::new(),
+        }
     }
 }
 
@@ -429,12 +474,16 @@ pub(crate) fn step(state: &mut State, input: Input) -> Vec<Effect> {
         Input::Record(stamped) => {
             let once = stamped.event.once;
             let name = stamped.event.name;
-            if once && state.seen.contains(name) {
+            let recorded = match once {
+                Once::No => false,
+                Once::Run => state.seen_this_run.contains(name),
+                Once::Install => state.seen.contains(name),
+            };
+            if recorded {
                 return effects;
             }
             match &mut state.mode {
                 Mode::Off => return effects,
-                Mode::Held(held) => push(held, stamped),
                 Mode::On {
                     queue,
                     sending,
@@ -442,7 +491,7 @@ pub(crate) fn step(state: &mut State, input: Input) -> Vec<Effect> {
                     ..
                 } => {
                     push(queue, stamped);
-                    if once {
+                    if once == Once::Install {
                         effects.push(Effect::Remember(name));
                     }
                     if !*sending && !*waking {
@@ -451,35 +500,20 @@ pub(crate) fn step(state: &mut State, input: Input) -> Vec<Effect> {
                     }
                 }
             }
-            if once {
-                state.seen.insert(name.to_owned());
+            match once {
+                Once::No => {}
+                Once::Run => {
+                    state.seen_this_run.insert(name);
+                }
+                Once::Install => {
+                    state.seen.insert(name.to_owned());
+                }
             }
         }
         Input::Allow { install } => {
-            let queue = match std::mem::replace(&mut state.mode, Mode::Off) {
-                Mode::Held(held) => held,
-                Mode::Off => VecDeque::new(),
-                on @ Mode::On { .. } => {
-                    state.mode = on;
-                    return effects;
-                }
-            };
-            effects.extend(
-                queue
-                    .iter()
-                    .filter(|stamped| stamped.event.once)
-                    .map(|stamped| Effect::Remember(stamped.event.name)),
-            );
-            let waking = !queue.is_empty();
-            if waking {
-                effects.push(Effect::Wake);
+            if state.mode == Mode::Off {
+                state.mode = Mode::on(install);
             }
-            state.mode = Mode::On {
-                install,
-                queue,
-                sending: false,
-                waking,
-            };
         }
         Input::Refuse => {
             state.mode = Mode::Off;
@@ -658,14 +692,17 @@ impl Usage {
     }
 
     /// Never waits. With the channel full the event is dropped.
+    /// `RUST_LOG=luma_lib::usage=debug` prints every event, sent or not,
+    /// which is how a development build shows what a release would send.
     pub fn record(&self, event: Event) {
+        log::debug!("[usage] {} {:?}", event.name, event.props);
         if let Some(tx) = &self.tx {
             let _ = tx.try_send(Message::Record(event));
         }
     }
 
     /// The switch was set. The setting row is the caller's to write; this
-    /// tells the pump, which sends or drops what it was holding.
+    /// tells the pump, which starts or stops.
     pub fn answered(&self, on: bool) {
         if let Some(tx) = &self.tx {
             let _ = tx.try_send(Message::Answer(on));
@@ -686,7 +723,9 @@ pub struct Pump {
 impl Pump {
     pub async fn run(mut self) {
         let rows = db::get_all_settings(&self.pool).await.unwrap_or_default();
-        let answer = rows.get(key::USAGE_DATA).map(|value| value == "true");
+        let on = rows
+            .get(key::USAGE_DATA)
+            .is_none_or(|value| value == "true");
         let seen = rows
             .get(SEEN)
             .map(|joined| {
@@ -697,13 +736,13 @@ impl Pump {
                     .collect()
             })
             .unwrap_or_default();
-        let mut state = State::new(answer, rows.get(INSTALL_ID).cloned(), seen);
+        let install = match (on, rows.get(INSTALL_ID)) {
+            (false, _) => None,
+            (true, Some(install)) => Some(install.clone()),
+            (true, None) => Some(self.new_install().await),
+        };
+        let mut state = State::new(install, seen);
         let mut inputs = VecDeque::new();
-        if answer == Some(true) && !rows.contains_key(INSTALL_ID) {
-            inputs.push_back(Input::Allow {
-                install: self.new_install().await,
-            });
-        }
         if let Some(crash) = take_crash(&self.storage) {
             inputs.push_back(Input::Record(Stamped {
                 event: crash,
@@ -807,15 +846,10 @@ mod tests {
         Hardware {
             os_version: Device::new(text),
             model: Some(Device::new(text)),
-            gpu: Device::new(text),
-            gpu_backend: "metal",
-            gpu_kind: "integrated",
             cpu_cores: 8,
             ram_gb: 16,
-            display_width: 3024,
-            display_height: 1964,
+            display: (3024, 1964),
             display_scale: 200,
-            display_hz: 120,
         }
     }
 
@@ -823,10 +857,16 @@ mod tests {
     fn every_event(text: &str) -> Vec<Event> {
         vec![
             Event::app_opened(hardware(text)),
+            Event::stage_opened(Gpu {
+                name: Device::new(text),
+                backend: "metal",
+                kind: "integrated",
+            }),
             Event::sign_in_started(),
             Event::sign_in_finished(),
             Event::sign_in_failed("verify", "wrong_code"),
-            Event::venue_opened(true),
+            Event::venue_created(true),
+            Event::venue_opened(),
             Event::import_started("file"),
             Event::import_finished("file"),
             Event::import_failed("file"),
@@ -837,7 +877,7 @@ mod tests {
             Event::output_enabled("dmx"),
             Event::frame_rate(FrameRate {
                 median_ms: 16.6,
-                slow_share: 0.02,
+                p95_ms: 22.0,
                 quality: "high",
                 render_scale: 100,
                 width: 1920,
@@ -859,7 +899,7 @@ mod tests {
     }
 
     fn on() -> State {
-        State::new(Some(true), Some("install".into()), BTreeSet::new())
+        State::new(Some("install".into()), BTreeSet::new())
     }
 
     fn sent(effects: &[Effect]) -> Vec<&Batch> {
@@ -886,8 +926,20 @@ mod tests {
     }
 
     #[test]
+    fn this_machine_reads_as_plain_short_text() {
+        let hardware = Hardware::read((2560, 1440), 2.0);
+        assert!(hardware.cpu_cores > 0);
+        assert_eq!(hardware.display_scale, 200);
+        assert!(!hardware.os_version.as_str().is_empty());
+        if cfg!(any(target_os = "macos", target_os = "linux")) {
+            assert!(hardware.ram_gb > 0);
+            assert_ne!(hardware.os_version.as_str(), "unknown");
+        }
+    }
+
+    #[test]
     fn switched_off_nothing_is_kept_or_sent() {
-        let mut state = State::new(Some(false), Some("install".into()), BTreeSet::new());
+        let mut state = State::new(None, BTreeSet::new());
         let mut inputs: Vec<Input> = every_event("gpu")
             .into_iter()
             .map(|event| Input::Record(stamped(event)))
@@ -898,54 +950,26 @@ mod tests {
     }
 
     #[test]
-    fn nothing_is_sent_before_the_notice_is_answered() {
-        let mut state = State::new(None, None, BTreeSet::new());
-        let batches = drive(
-            &mut state,
-            vec![
-                Input::Record(stamped(Event::sign_in_started())),
-                Input::Flush,
-            ],
-        );
-        assert!(batches.is_empty());
-
-        // Yes sends what waited, under the id the answer came with.
-        let batches = drive(
-            &mut state,
-            vec![
-                Input::Allow {
-                    install: "fresh".into(),
-                },
-                Input::Flush,
-            ],
-        );
-        assert_eq!(batches.len(), 1);
-        assert_eq!(batches[0].install, "fresh");
-        assert_eq!(batches[0].events, vec![stamped(Event::sign_in_started())]);
-    }
-
-    #[test]
-    fn refusing_drops_what_waited_and_forgets_the_install() {
-        let mut state = State::new(None, None, BTreeSet::new());
+    fn switching_off_drops_what_waited_and_forgets_the_install() {
+        let mut state = on();
         step(&mut state, Input::Record(stamped(Event::sign_in_started())));
-        let effects = step(&mut state, Input::Refuse);
-        assert_eq!(effects, vec![Effect::Forget]);
-        // Turning it on later starts empty, under a new id.
+        assert_eq!(step(&mut state, Input::Refuse), vec![Effect::Forget]);
+        assert!(drive(&mut state, vec![Input::Flush]).is_empty());
+
+        // Turning it on later starts empty, under the id that came with it.
         let batches = drive(
             &mut state,
             vec![
                 Input::Allow {
                     install: "second".into(),
                 },
+                Input::Record(stamped(Event::sign_in_finished())),
                 Input::Flush,
             ],
         );
-        assert!(batches.is_empty());
-
-        let mut state = on();
-        step(&mut state, Input::Record(stamped(Event::sign_in_started())));
-        assert_eq!(step(&mut state, Input::Refuse), vec![Effect::Forget]);
-        assert!(drive(&mut state, vec![Input::Flush]).is_empty());
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].install, "second");
+        assert_eq!(batches[0].events, vec![stamped(Event::sign_in_finished())]);
     }
 
     #[test]
@@ -957,7 +981,7 @@ mod tests {
                     continue;
                 };
                 assert!(
-                    matches!(event.name, "app_opened" | "crashed"),
+                    matches!(event.name, "app_opened" | "stage_opened" | "crashed"),
                     "{} carries machine text in {key}",
                     event.name
                 );
@@ -965,7 +989,7 @@ mod tests {
                 assert!(text.len() <= Device::MAX);
                 assert!(
                     text.chars()
-                        .all(|c| c.is_ascii_alphanumeric() || " ._()+-/".contains(c)),
+                        .all(|c| c.is_ascii_alphanumeric() || " .,_()+-/".contains(c)),
                     "{key} kept {text:?}"
                 );
                 assert!(!text.contains('@') && !text.contains('\n'));
@@ -1059,12 +1083,34 @@ mod tests {
 
         // And not again by a later run that loaded what was remembered.
         let mut next = State::new(
-            Some(true),
             Some("install".into()),
             BTreeSet::from(["clip_created".to_owned()]),
         );
         step(&mut next, Input::Record(stamped(Event::clip_created())));
         assert!(drive(&mut next, vec![Input::Flush]).is_empty());
+    }
+
+    #[test]
+    fn a_once_a_run_event_is_not_remembered_for_the_next_run() {
+        let gpu = || Gpu {
+            name: Device::new("Apple M2"),
+            backend: "metal",
+            kind: "integrated",
+        };
+        let mut state = on();
+        let effects = step(
+            &mut state,
+            Input::Record(stamped(Event::stage_opened(gpu()))),
+        );
+        assert!(!effects.iter().any(|e| matches!(e, Effect::Remember(_))));
+        step(
+            &mut state,
+            Input::Record(stamped(Event::stage_opened(gpu()))),
+        );
+        let batches = drive(&mut state, vec![Input::Flush]);
+        assert_eq!(batches[0].events.len(), 1);
+        // What is stored for the next run does not hold it.
+        assert!(state.seen.is_empty());
     }
 
     #[test]
@@ -1140,16 +1186,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_pump_sends_after_a_yes_and_forgets_the_install_on_a_no() {
+    async fn the_pump_sends_until_switched_off_and_is_a_new_install_after() {
         let pool = library().await;
         let (kept, mut batches) = mpsc::unbounded_channel();
         let (usage, mut pump) = Usage::armed(pool.clone(), PathBuf::new(), Arc::new(Kept(kept)));
         pump.flush_every = Duration::ZERO;
         let running = tokio::spawn(pump.run());
 
-        // Recorded before the answer, sent only once it is yes.
+        // Nobody has touched the switch: it is on.
         usage.record(Event::sign_in_started());
-        usage.answered(true);
         usage.record(Event::sign_in_finished());
         let first = until(&mut batches, "sign_in_finished").await;
         assert_eq!(names(&first), ["sign_in_started", "sign_in_finished"]);
@@ -1165,6 +1210,25 @@ mod tests {
         let second = until(&mut batches, "screen_viewed").await;
         assert_eq!(names(&second), ["screen_viewed"]);
         assert_ne!(second[0].install, install);
+        running.abort();
+    }
+
+    #[tokio::test]
+    async fn a_pump_started_with_the_switch_off_sends_nothing_and_makes_no_install() {
+        let pool = library().await;
+        db::update_setting(&pool, key::USAGE_DATA, "false")
+            .await
+            .unwrap();
+        let (kept, mut batches) = mpsc::unbounded_channel();
+        let (usage, mut pump) = Usage::armed(pool.clone(), PathBuf::new(), Arc::new(Kept(kept)));
+        pump.flush_every = Duration::ZERO;
+        let running = tokio::spawn(pump.run());
+
+        usage.record(Event::sign_in_started());
+        usage.answered(true);
+        usage.record(Event::screen_viewed("live"));
+        let sent = until(&mut batches, "screen_viewed").await;
+        assert_eq!(names(&sent), ["screen_viewed"]);
         running.abort();
     }
 }

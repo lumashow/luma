@@ -35,6 +35,17 @@ fn main() {
             std::process::exit(1);
         }
     };
+    // A panic leaves its file and line for the next launch to report, and
+    // nothing else: the message can quote what a person opened.
+    if let Some(storage) = library.crash_notes() {
+        let report = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |panic| {
+            if let Some(at) = panic.location() {
+                luma_lib::usage::note_crash(&storage, at.file(), at.line());
+            }
+            report(panic);
+        }));
+    }
     #[cfg(target_os = "linux")]
     rune::fast_exit(luma_settings::exec_installed_update);
     luma_app::app(library).run();

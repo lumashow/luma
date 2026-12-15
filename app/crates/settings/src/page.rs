@@ -760,6 +760,18 @@ fn general(values: &AppSettings) -> Vec<Section> {
             ],
             None,
         ),
+        section(
+            "Privacy",
+            vec![checkbox(
+                key::USAGE_DATA,
+                "Send anonymous usage data",
+                values.usage_data,
+                Some(
+                    "Screens and controls you use, crashes and hardware. Never your email, files or names.",
+                ),
+            )],
+            (!values.usage_armed).then_some("This build sends nothing."),
+        ),
     ]
 }
 
