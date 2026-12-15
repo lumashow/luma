@@ -295,12 +295,6 @@ async fn the_perform_set_saves_lists_changes_and_deletes() {
     assert_eq!(saved.venue_id, venue, "stored in the venue it was saved to");
     assert_eq!(saved.seed, u64::MAX, "a full u64 seed survives");
 
-    let mut extended = saved.clone();
-    let mut graph = json!(extended.graph);
-    graph["effect_controls"] = json!(["Speed"]);
-    extended.graph = serde_json::from_value(graph).unwrap();
-    assert!(save(&services, &venue, &extended).await.is_err());
-
     let mut changed = PerformPattern {
         name: "Front wash".into(),
         ..saved.clone()

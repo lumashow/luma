@@ -1843,6 +1843,60 @@ async fn a_refused_write_is_one_rejection_and_reads_not_saved() {
     a.close().await;
 }
 
+/// Even a writer ahead of the server may only send graphs the oldest
+/// admitted reader understands. Exercise every place a graph can sync.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the PowerSync test containers; see deploy/test-stack/run.py"]
+async fn synced_graph_fields_follow_the_server_reader_minimum() {
+    use serde_json::json;
+    let containers = Containers::from_env().expect("test stack environment");
+    let directory = tempfile::tempdir().unwrap();
+    let a = device(&directory.path().join("a"), &containers, USER).await;
+    let (venue, score) = (unique("venue"), unique("score"));
+    seed(&a.sql, USER, &venue, &score, &[("one", 0.0)]).await;
+    wait_for_upload(&a.sql).await;
+    let clip = clip_id(&a.sql, &score, "one").await;
+    let server: i32 = sqlx::query_scalar("select public.data_format()")
+        .fetch_one(&admin(&containers).await)
+        .await
+        .unwrap();
+    for extended in [false, true] {
+        let mut graph = json!({"version":5,"nodes":{}});
+        if extended {
+            graph["effect_controls"] = json!([{"name":"Speed"}]);
+        }
+        let draft = json!({"clips":{"one":{"graph":graph}}}).to_string();
+        for operation in [
+            json!({"table":"clips","op":"PATCH","id":clip,"data":{"graph_json":graph.to_string()}}),
+            json!({"table":"perform_patterns","op":"PUT","id":id(),"data":{
+                "uid":USER,"venue_id":venue,"selection_json":"{\"all\":true}",
+                "blend_mode":"replace","seed":"1","graph_json":graph.to_string()}}),
+            json!({"table":"drafts","op":"PUT","id":id(),"data":{
+                "uid":USER,"score_id":score,"base_json":draft,"state_json":"{}"}}),
+            json!({"table":"drafts","op":"PUT","id":id(),"data":{
+                "uid":USER,"score_id":score,"base_json":"{}","state_json":draft}}),
+        ] {
+            let (status, body) = try_rest(
+                &containers,
+                USER,
+                reqwest::Method::POST,
+                "/rpc/upload_transaction",
+                Some(&json!({"operations":[operation]})),
+            )
+            .await;
+            if extended && server < 7 {
+                assert!(
+                    status.is_client_error() && body.contains("23514"),
+                    "{operation}: {status} {body}"
+                );
+            } else {
+                assert!(status.is_success(), "{operation}: {status} {body}");
+            }
+        }
+    }
+    a.close().await;
+}
+
 /// A build behind the server's data format is turned away at both ends: its
 /// writes are refused with a 426 on every synced table, and it does not open
 /// a sync stream, so nothing it would misread reaches it. The status says an

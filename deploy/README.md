@@ -236,6 +236,10 @@ after it. A new migration adds its line here.
   a new client leaves uploads queued until the RPC is available. Server only;
   the local-only rejection archive has its own SQLite migration
 
+- `20261215051000_graph_write_format.sql` — deploy before publishing the
+  format 7 reader. Applies the active reader minimum to incoming clip,
+  Perform and draft graphs. Server only. No row changes or format bump.
+
 `row_model.sql` drops the old sync schema first and builds the row model, so
 the folder starts there and runs on a project that has been reset. On an
 empty project run the first push by hand: the release would refuse the

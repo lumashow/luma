@@ -169,9 +169,8 @@ impl Service {
         .map_err(|error| error.to_string())
     }
 
-    /// Stop the tasks, the SDK's own among them. Dropping the last `Service`
-    /// stops the watchers too, but the SDK's tasks wait for every handle to
-    /// the database, so a host that quits calls this.
+    /// Signal the watchers to exit. The session owns the SDK tasks until
+    /// disconnect finishes or the runtime cancels the session.
     pub fn stop(&self) {
         let _ = self.shutdown.send(true);
     }

@@ -49,15 +49,6 @@ pub async fn save(
         venue_id: access.venue_id().to_owned(),
         ..pattern
     };
-    let stored: Option<String> =
-        sqlx::query_scalar("SELECT graph_json FROM perform_patterns WHERE venue_id = ? AND id = ?")
-            .bind(&pattern.venue_id)
-            .bind(&pattern.id)
-            .fetch_optional(&mut *access.connection())
-            .await
-            .map_err(|error| error.to_string())?;
-    let graph = stored.as_deref().map(from_json).transpose()?;
-    pattern.graph.check_editor_fields(graph.as_ref())?;
     let uid = access.principal().to_owned();
     let done = sqlx::query(
         "INSERT INTO perform_patterns (id, uid, venue_id, name, selection_json, z_index,
