@@ -173,18 +173,21 @@ _trim_heap = _make_trim_heap()
 
 
 def _write_matplotlibrc() -> None:
-    """Seed `$MPLCONFIGDIR/matplotlibrc` with dark defaults without importing matplotlib."""
+    """Write `$MPLCONFIGDIR/matplotlibrc` with dark defaults without importing
+    matplotlib, so a cell that imports it directly gets them too.
+
+    `#` starts a comment in that file, so a hex color is double-quoted.
+    """
     cfg_dir = os.environ.get("MPLCONFIGDIR")
     if not cfg_dir:
         return
+    lines = ["backend: Agg"]
+    for key, value in MATPLOTLIB_DARK_RC.items():
+        lines.append(f'{key}: "{value}"' if value.startswith("#") else f"{key}: {value}")
     try:
         target_dir = Path(cfg_dir)
         target_dir.mkdir(parents=True, exist_ok=True)
-        rc_path = target_dir / "matplotlibrc"
-        if not rc_path.exists():
-            lines = ["backend: Agg"]
-            lines.extend(f"{key}: {value}" for key, value in MATPLOTLIB_DARK_RC.items())
-            rc_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        (target_dir / "matplotlibrc").write_text("\n".join(lines) + "\n", encoding="utf-8")
     except OSError:
         pass
 

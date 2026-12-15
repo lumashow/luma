@@ -1467,6 +1467,7 @@ class Venue:
         only: Any = None,
         house: float | None = None,
         sun: float | None = None,
+        grid: bool = False,
         camera: Any = None,
         focus: Any = None,
     ) -> StageImage:
@@ -1483,14 +1484,14 @@ class Venue:
             v.render(edit=edit, t=32)  # full composite
 
         `view` is one of `luma.venue.views`. `t` is absolute track time in
-        seconds, from 0 to the track's end. The room is drawn under its own environment — see
-        `environment()` — with a ground grid over the floor, so the hardware
-        stays legible next to whatever the score is doing at `t`.
+        seconds, from 0 to the track's end. The room is drawn under its own
+        environment — see `environment()`. `grid=True` draws a grid over the
+        floor for reading distances; it is off so the pixels go to the rig.
 
         `house` (0 to 1) and `sun` (-90 to 90 degrees) light *this frame only*.
-        They are a camera setting, not an edit: pass `house=0.2` to see the rig
-        in a dim room, or `sun=10` to see it in daylight, and the venue is
-        exactly as it was afterwards.
+        They are a camera setting, not an edit: pass `house=1` to see the room
+        with the house lights up, `house=0.2` for a dim room, or `sun=30` for
+        daylight, and the venue is exactly as it was afterwards.
         Pass one or the other — a frame has one sky. `environment()` is the way
         to change the room itself.
 
@@ -1536,6 +1537,7 @@ class Venue:
             "highlight": None if highlight is None else _targets("highlight", highlight),
             "house": None if house is None else _finite("house", house),
             "sun": None if sun is None else _finite("sun", sun),
+            "grid": bool(grid),
             "camera": None if camera is None else _camera(camera),
             "focus": None if focus is None else _targets("focus", focus),
         }
