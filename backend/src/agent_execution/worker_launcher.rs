@@ -125,10 +125,11 @@ pub fn base_command(
         // stage renderer beside it pays for.
         .env("OPENBLAS_NUM_THREADS", "1")
         .env("OMP_NUM_THREADS", "1")
-        .env("MKL_NUM_THREADS", "1")
-        // Cap glibc per-thread malloc arenas so concurrent workers return freed
-        // audio/MERT scratch buffers to the OS instead of retaining 100+ MB each.
-        .env("MALLOC_ARENA_MAX", "2");
+        .env("MKL_NUM_THREADS", "1");
+    // Cap glibc per-thread malloc arenas so concurrent workers return freed
+    // audio/MERT scratch buffers to the OS instead of retaining 100+ MB each.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    cmd.env("MALLOC_ARENA_MAX", "2");
     for (key, value) in &policy.env {
         cmd.env(key, value);
     }
