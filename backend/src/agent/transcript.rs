@@ -143,6 +143,12 @@ pub enum AgentChatPart {
         data: Value,
     },
     StepStart,
+    /// `data-turn-failed` on the wire: the turn writing this row ended here,
+    /// and `reason` is the one line the reader is told. Builds from before
+    /// this part keep it as [`AgentChatPart::Unknown`] and show nothing.
+    Failed {
+        reason: String,
+    },
     Unknown(Value),
 }
 
@@ -222,6 +228,10 @@ impl AgentChatPart {
             AgentChatPart::StepStart => {
                 map.insert("type".into(), "step-start".into());
             }
+            AgentChatPart::Failed { reason } => {
+                map.insert("type".into(), "data-turn-failed".into());
+                map.insert("text".into(), reason.clone().into());
+            }
             AgentChatPart::Unknown(value) => return value.clone(),
         }
         Value::Object(map)
@@ -257,6 +267,9 @@ impl AgentChatPart {
                 data: object.get("data").cloned().unwrap_or(Value::Null),
             },
             "step-start" => AgentChatPart::StepStart,
+            "data-turn-failed" => AgentChatPart::Failed {
+                reason: string("text").unwrap_or_default(),
+            },
             "dynamic-tool" => AgentChatPart::Tool(ToolPart {
                 name: string("toolName"),
                 dynamic: true,
@@ -339,6 +352,27 @@ impl AgentChatMessage {
             .join("\n")
     }
 
+    /// Why the turn writing this row failed, while nothing has been written
+    /// after the failure: a resumed row keeps the part and stops ending in it.
+    #[must_use]
+    pub fn failure(&self) -> Option<&str> {
+        match self.parts.last() {
+            Some(AgentChatPart::Failed { reason }) => Some(reason),
+            _ => None,
+        }
+    }
+
+    /// Whether the row gives its reader nothing: no words and no tool call.
+    /// Reasoning does not count, since a reply is what was said.
+    #[must_use]
+    pub fn is_silent(&self) -> bool {
+        !self.parts.iter().any(|part| match part {
+            AgentChatPart::Text { text } => !text.trim().is_empty(),
+            AgentChatPart::Tool(_) | AgentChatPart::Unknown(_) => true,
+            _ => false,
+        })
+    }
+
     pub fn parse_parts(parts: &Value) -> Result<Vec<AgentChatPart>, String> {
         parts
             .as_array()
@@ -378,6 +412,15 @@ impl Transcript {
     #[must_use]
     pub fn head_message_id(&self) -> Option<String> {
         self.messages.last().map(|message| message.id.clone())
+    }
+
+    /// Why the last turn failed, when the thread still ends there.
+    #[must_use]
+    pub fn failure(&self) -> Option<&str> {
+        self.messages
+            .last()
+            .filter(|message| message.role == Role::Assistant)
+            .and_then(AgentChatMessage::failure)
     }
 
     /// What the most recent model request cost, or [`None`] in a conversation
@@ -690,6 +733,24 @@ pub fn apply(transcript: &mut Transcript, event: &TurnEvent) -> Applied {
                 ..Applied::default()
             }
         }
+        TurnEvent::MessageFailed { id, reason } => {
+            let Some(row) = transcript
+                .messages
+                .iter()
+                .rposition(|message| message.id == *id)
+            else {
+                return Applied::default();
+            };
+            let message = &mut transcript.messages[row];
+            message.parts.push(AgentChatPart::Failed {
+                reason: reason.clone(),
+            });
+            Applied {
+                row: Some(row),
+                part: Some(message.parts.len() - 1),
+                appended: None,
+            }
+        }
         // Live-only or host-only: a subagent milestone and a wait for Python
         // setup are not transcript, and the other two are notifications
         // to the editor.
@@ -726,7 +787,7 @@ pub const INTERRUPTED: &str = "Interrupted: Luma stopped before this tool call r
 impl Transcript {
     /// Whether the last turn stopped part way: a prompt nobody answered, or an
     /// assistant row whose last step asked for tools, or that has a step
-    /// without an end, or a call without a result.
+    /// without an end, or a call without a result, or that a failure cut off.
     ///
     /// Read from the rows alone, so a thread reopened after a quit answers the
     /// same as the turn that was writing it. Rows written before steps were
@@ -759,6 +820,7 @@ impl Transcript {
                     _ => None,
                 });
                 open_call
+                    || last.failure().is_some()
                     || matches!((step_start, step_end), (Some(start), end) if end.is_none_or(|end| end < start))
                     || stop == Some(super::model::StopReason::ToolUse.as_str())
             }
@@ -1453,6 +1515,51 @@ mod tests {
         };
         assert_eq!(reread.worked_ms(), Some(4200));
         assert_eq!(transcript.requests().count(), 1, "no step was added");
+    }
+
+    #[test]
+    fn a_failure_stays_on_its_row_and_leaves_the_turn_resumable() {
+        let mut transcript = Transcript {
+            messages: vec![assistant(vec![AgentChatPart::StepStart])],
+        };
+        assert!(transcript.messages[0].is_silent());
+        apply(
+            &mut transcript,
+            &TurnEvent::MessageFailed {
+                id: "a1".into(),
+                reason: "No key.".into(),
+            },
+        );
+        assert_eq!(transcript.failure(), Some("No key."));
+        assert!(transcript.unfinished(), "{transcript:#?}");
+
+        let stored = transcript.messages[0].parts_json();
+        assert_eq!(
+            stored[1],
+            json!({ "type": "data-turn-failed", "text": "No key." })
+        );
+        assert_eq!(
+            AgentChatMessage::parse_parts(&stored).unwrap(),
+            transcript.messages[0].parts,
+            "the reason survives the parts column"
+        );
+
+        // A resume writes on after the failure, and the row ends as any other.
+        for event in [
+            TurnEvent::StepStarted,
+            TurnEvent::TextDelta { text: "Hi".into() },
+            TurnEvent::MessageEnded {
+                id: "a1".into(),
+                stop_reason: StopReason::EndTurn,
+                usage: Usage::default(),
+                worked_ms: 1,
+            },
+        ] {
+            apply(&mut transcript, &event);
+        }
+        assert_eq!(transcript.failure(), None);
+        assert!(!transcript.unfinished(), "{transcript:#?}");
+        assert!(!transcript.messages[0].is_silent());
     }
 
     #[test]

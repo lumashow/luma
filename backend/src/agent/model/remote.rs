@@ -83,6 +83,14 @@ pub fn is_wire_id(value: &str) -> bool {
     part(creator) && part(model)
 }
 
+/// Whether `id` is one of OpenRouter's `:batch` rows. Its Batch API runs
+/// those, hours later and with `stream: true` refused, so no turn can call
+/// one. The model list carries them beside the rows a turn can run.
+#[must_use]
+pub fn is_batch_only(provider: Provider, id: &str) -> bool {
+    provider == Provider::OpenRouter && id.ends_with(":batch")
+}
+
 pub async fn fetch(provider: Provider) -> Result<Vec<RemoteModel>, ModelError> {
     let url = url(provider).ok_or_else(|| ModelError::Unknown(provider.as_str().into()))?;
     let response = reqwest::Client::new()
@@ -122,7 +130,7 @@ pub fn parse(provider: Provider, body: &Value) -> Vec<RemoteModel> {
             Provider::OpenRouter => openrouter(entry),
             Provider::VercelAiGateway => vercel(entry),
         })
-        .filter(|model| is_wire_id(&model.id))
+        .filter(|model| is_wire_id(&model.id) && !is_batch_only(provider, &model.id))
         .collect();
     models.sort_by(|a, b| b.released.cmp(&a.released));
     models
@@ -256,6 +264,10 @@ pub async fn ensure(provider: Provider, value: &str, cache: &Path) -> Result<Mod
     if url(provider).is_none() || !is_wire_id(value) {
         return Err(ModelError::Unknown(value.to_string()));
     }
+    // A thread may name one from a list read before they were left out.
+    if is_batch_only(provider, value) {
+        return Err(ModelError::BatchOnly(value.to_string()));
+    }
     let listed = read_cache(cache)
         .await
         .and_then(|models| models.into_iter().find(|model| model.id == value));
@@ -286,7 +298,11 @@ mod tests {
             { "id": "openrouter/auto", "name": "Auto Router", "created": 1,
               "pricing": { "prompt": "-1", "completion": "-1" },
               "supported_parameters": ["tools"] },
-            { "id": "acme/no-tools", "name": "No Tools", "supported_parameters": ["temperature"] }
+            { "id": "acme/no-tools", "name": "No Tools", "supported_parameters": ["temperature"] },
+            { "id": "moonshotai/kimi-k3:batch", "name": "MoonshotAI: Kimi K3 (batch)",
+              "created": 1_784_215_858, "context_length": 1_048_576,
+              "pricing": { "prompt": "0.00000094", "completion": "0.00000474" },
+              "supported_parameters": ["reasoning", "tools"] }
         ]})
     }
 
@@ -424,6 +440,13 @@ mod tests {
         assert!(ensure(Provider::OpenRouter, "not a model", &path)
             .await
             .is_err());
+        assert!(
+            matches!(
+                ensure(Provider::OpenRouter, "moonshotai/kimi-k3:batch", &path).await,
+                Err(ModelError::BatchOnly(_))
+            ),
+            "a batch row cannot answer a turn"
+        );
         assert_eq!(
             ensure(Provider::OpenRouter, "moonshotai/kimi-k3-fast", &path)
                 .await

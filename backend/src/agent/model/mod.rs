@@ -549,6 +549,10 @@ pub enum ModelError {
     Unknown(String),
     #[error("no provider routes model '{0}'")]
     Unroutable(&'static str),
+    /// One of OpenRouter's `:batch` rows: its Batch API runs them, hours
+    /// later and without a stream, so a turn has no way to call one.
+    #[error("'{0}' runs only through OpenRouter's Batch API")]
+    BatchOnly(String),
     #[error("{0}")]
     Transport(String),
     #[error("{provider} returned {status}: {body}")]
@@ -562,6 +566,92 @@ pub enum ModelError {
         provider: &'static str,
         detail: String,
     },
+}
+
+impl ModelError {
+    /// The one line the person who sent the prompt is told: what went wrong
+    /// and, where there is one, what to do about it. [`fmt::Display`] keeps
+    /// the status and the whole body, which is what a log wants.
+    #[must_use]
+    pub fn reason(&self) -> String {
+        let label = |provider: &str| {
+            Provider::parse(provider).map_or_else(|| provider.to_string(), |p| p.label().into())
+        };
+        match self {
+            ModelError::NotConfigured(provider, _) => format!(
+                "{} needs an API key. Add one in Settings, then send again.",
+                label(provider)
+            ),
+            ModelError::Unknown(model) => {
+                format!("Luma can't run the model '{model}'. Pick another model.")
+            }
+            ModelError::Unroutable(model) => {
+                format!("No provider serves the model '{model}'. Pick another model.")
+            }
+            ModelError::BatchOnly(model) => format!(
+                "'{model}' only runs as an OpenRouter batch job, which a chat can't use. Pick another model."
+            ),
+            ModelError::Transport(detail) => {
+                format!("Couldn't reach the model provider: {}", one_line(detail))
+            }
+            ModelError::Status {
+                provider,
+                status,
+                body,
+            } => {
+                let label = label(provider);
+                match (status, said(body)) {
+                    (401, _) => format!("{label} rejected the API key. Check it in Settings."),
+                    (_, Some(said)) => format!("{label}: {said}"),
+                    // An error frame inside a stream that began with 200.
+                    (200, None) => format!("{label} ended the reply with an error."),
+                    (status, None) => format!("{label} returned HTTP {status}."),
+                }
+            }
+            ModelError::Protocol { provider, .. } => {
+                format!("{} sent a reply Luma couldn't read.", label(provider))
+            }
+        }
+    }
+}
+
+/// What an error body says, in the shapes the gateways use: `error.message`
+/// around an HTTP failure, a bare `message` on an error frame in a stream.
+/// OpenRouter words an upstream's failure "Provider returned error" and puts
+/// the upstream's own words in `metadata.raw`, so those are preferred.
+fn said(body: &str) -> Option<String> {
+    let value: Value = serde_json::from_str(body).ok()?;
+    let error = match value.get("error") {
+        Some(error) if !error.is_null() => error,
+        _ => &value,
+    };
+    let upstream = error
+        .pointer("/metadata/raw")
+        .and_then(Value::as_str)
+        .map(|raw| said(raw).unwrap_or_else(|| raw.to_string()));
+    upstream
+        .or_else(|| {
+            error
+                .get("message")
+                .or(Some(error))
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
+        .map(|text| one_line(&text))
+        .filter(|text| !text.is_empty())
+}
+
+/// Whitespace runs become one space, and a long text is cut: a reason is read
+/// in a chat row, not a log.
+fn one_line(text: &str) -> String {
+    const MAX_CHARS: usize = 200;
+    let joined = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if joined.chars().count() <= MAX_CHARS {
+        return joined;
+    }
+    let mut cut: String = joined.chars().take(MAX_CHARS).collect();
+    cut.push('…');
+    cut
 }
 
 /// Resolve a provider's key: environment first (headless, CI, tests), then the
@@ -650,6 +740,66 @@ mod tests {
                 spec.context_window
             );
         }
+    }
+
+    /// What each gateway failure tells the reader: the provider by its name,
+    /// the provider's own words where it gave any, and never the raw body.
+    #[test]
+    fn a_failure_reads_as_one_plain_line() {
+        let status = |status, body: &str| ModelError::Status {
+            provider: Provider::OpenRouter.as_str(),
+            status,
+            body: body.into(),
+        };
+        let cases = [
+            (
+                ModelError::NotConfigured("openrouter", "LUMA_OPENROUTER_API_KEY"),
+                "OpenRouter needs an API key. Add one in Settings, then send again.",
+            ),
+            (
+                status(401, r#"{"error":{"message":"No auth credentials found","code":401}}"#),
+                "OpenRouter rejected the API key. Check it in Settings.",
+            ),
+            (
+                status(
+                    404,
+                    r#"{"error":{"message":"No endpoints found matching your data policy.","code":404}}"#,
+                ),
+                "OpenRouter: No endpoints found matching your data policy.",
+            ),
+            (
+                status(
+                    400,
+                    r#"{"error":{"message":"Provider returned error","code":400,
+                        "metadata":{"raw":"{\"error\":{\"message\":\"max_tokens is too large\"}}"}}}"#,
+                ),
+                "OpenRouter: max_tokens is too large",
+            ),
+            // An error frame inside a stream carries the error object alone.
+            (
+                status(200, r#"{"message":"Rate limit\n exceeded","code":429}"#),
+                "OpenRouter: Rate limit exceeded",
+            ),
+            (status(200, "{}"), "OpenRouter ended the reply with an error."),
+            (status(502, "<html>Bad gateway</html>"), "OpenRouter returned HTTP 502."),
+            (
+                ModelError::Status {
+                    provider: Provider::VercelAiGateway.as_str(),
+                    status: 429,
+                    body: r#"{"type":"error","error":{"type":"rate_limit_error","message":"Slow down"}}"#
+                        .into(),
+                },
+                "Vercel AI Gateway: Slow down",
+            ),
+        ];
+        for (error, reason) in cases {
+            assert_eq!(error.reason(), reason, "{error}");
+        }
+        let long = status(
+            400,
+            &format!(r#"{{"error":{{"message":"{}"}}}}"#, "x".repeat(900)),
+        );
+        assert!(long.reason().chars().count() < 250, "{}", long.reason());
     }
 
     #[test]

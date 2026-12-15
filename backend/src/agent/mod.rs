@@ -552,6 +552,14 @@ pub enum TurnEvent {
         #[serde(default)]
         worked_ms: u64,
     },
+    /// The turn failed, and the assistant row `id` now ends with `reason`,
+    /// durably: a thread reopened later still says why it stopped. Sent just
+    /// before a failed [`TurnEvent::TurnEnded`], and only when the reason
+    /// could be written to the thread.
+    MessageFailed {
+        id: String,
+        reason: String,
+    },
     TurnEnded {
         outcome: TurnOutcome,
     },
@@ -570,6 +578,19 @@ pub enum AgentError {
     /// was running. Never rebased implicitly.
     #[error("transcript head moved; reload before continuing")]
     HeadMoved,
+}
+
+impl AgentError {
+    /// The one line a reader is told when a turn fails. The other variants
+    /// are already sentences; a provider's failure is reworded from its
+    /// status and body ([`ModelError::reason`]).
+    #[must_use]
+    pub fn reason(&self) -> String {
+        match self {
+            AgentError::Model(error) => error.reason(),
+            other => other.to_string(),
+        }
+    }
 }
 
 impl From<AgentError> for crate::error::CommandError {

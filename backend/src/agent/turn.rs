@@ -11,6 +11,10 @@
 //! and [`Transcript::unfinished`] reads the rest back. Steering joins at the
 //! engine's next step and is placed with [`TurnEvent::Steered`].
 //!
+//! A turn that fails once its prompt is durable closes the row it was writing
+//! with the reason on it ([`TurnEvent::MessageFailed`]), so the thread says
+//! why it stopped after a restart and still reads as unfinished.
+//!
 //! The editor is told its document moved by comparing a stamp across the
 //! turn: the score's `updated_at`, or the Perform set's rows' (see
 //! [`Document::stamp`]), which is exactly what a save touches and nothing else
@@ -85,16 +89,9 @@ pub(super) async fn run(
     let outcome = match turn.drive(prompt).await {
         Ok(()) => TurnOutcome::Completed,
         Err(error) => {
-            // The row the failure cut off is written as far as it got, so the
-            // thread reads as unfinished and a resume continues from there.
-            if let Err(close) = turn.close_open().await {
-                log::warn!(
-                    "[agent] thread {} kept its open row: {close}",
-                    turn.thread_id
-                );
-            }
+            log::warn!("[agent] thread {} turn failed: {error}", turn.thread_id);
             TurnOutcome::Failed {
-                message: error.to_string(),
+                message: error.reason(),
             }
         }
     };
@@ -256,19 +253,6 @@ struct TurnSetup<'a> {
 }
 
 impl Turn {
-    async fn close_open(&self) -> Result<(), String> {
-        let pool = &self.service.services().db().0;
-        let principal = self.principal.as_str();
-        let Some(open) = db::open_message(pool, &self.thread_id, principal).await? else {
-            return Ok(());
-        };
-        if db::close_message(pool, &self.thread_id, open, principal).await? {
-            Ok(())
-        } else {
-            Err("the transcript moved on".into())
-        }
-    }
-
     /// Fold the event into the transcript, then hand it to the host. The two
     /// stay in lockstep because rehydration reads the same transcript.
     fn emit(&mut self, event: TurnEvent) -> Applied {
@@ -286,7 +270,7 @@ impl Turn {
             Some(&self.principal),
         )?;
 
-        let mut detail = db::get_thread(&pool, &self.thread_id, &self.principal)
+        let detail = db::get_thread(&pool, &self.thread_id, &self.principal)
             .await
             .map_err(AgentError::Storage)?;
         self.claim = engine::claim::Claim::acquire(
@@ -310,10 +294,40 @@ impl Turn {
             Some(prompt) => Some(self.with_hand_edits(prompt).await),
             None => None,
         };
-        let mut turn_message_id = match &prompt {
+        let turn_message_id = match &prompt {
             Some(prompt) => self.append_user(prompt).await?,
             None => self.prepare_resume(&mut resume_row).await?,
         };
+        // From here the thread holds the prompt, so a failure has a row to
+        // be written on. One before this point reaches the host alone.
+        let answered = self
+            .answer(
+                &lease,
+                detail,
+                turn_message_id,
+                resume_row,
+                resume_head,
+                prompt.is_some(),
+            )
+            .await;
+        if let Err(error) = &answered {
+            self.record_failure(error).await;
+        }
+        answered
+    }
+
+    /// Everything after the prompt is durable: resolve what runs the turn,
+    /// then write assistant rows until nothing is left to answer.
+    async fn answer(
+        &mut self,
+        lease: &engine::state::RunLease,
+        mut detail: crate::models::agent_threads::AgentThreadDetail,
+        mut turn_message_id: String,
+        mut resume_row: Option<String>,
+        resume_head: Option<String>,
+        prompted: bool,
+    ) -> Result<(), AgentError> {
+        let pool = self.service.services().db().0.clone();
         detail.thread = super::context::execution_thread(&pool, &self.thread_id, &self.principal)
             .await
             .map_err(AgentError::Invalid)?;
@@ -383,7 +397,7 @@ impl Turn {
                         // to continuation() quietly — `?` fails the turn.
                         // A resumed turn hydrates everything: it sends no
                         // new message of its own.
-                        let cut = if prompt.is_some() {
+                        let cut = if prompted {
                             turn_message_id.as_str()
                         } else {
                             ""
@@ -408,7 +422,7 @@ impl Turn {
         };
         let mut setup = TurnSetup {
             execution: &execution,
-            lease: &lease,
+            lease,
             resume,
             system,
             registry: &registry,
@@ -431,7 +445,7 @@ impl Turn {
         .await
         .map_err(AgentError::Storage)?;
 
-        let mut resuming = prompt.is_none();
+        let mut resuming = !prompted;
         loop {
             self.spend.turns += 1;
             let opened = std::time::Instant::now();
@@ -441,6 +455,11 @@ impl Turn {
             resuming = false;
             self.close_row(&setup, &assistant_id, stop_reason, usage, opened.elapsed())
                 .await?;
+            // An engine that ends its run having said nothing has not
+            // answered: the row is closed as it stands and the turn fails.
+            if self.row(&assistant_id)?.is_silent() {
+                return Err(AgentError::Invalid(silent_reason(stop_reason).into()));
+            }
             if let Some(session) = self.native_session.take() {
                 setup.resume = Some(session);
             }
@@ -493,6 +512,44 @@ impl Turn {
             .find(|message| message.role == Role::User)
             .map(|message| message.id.clone())
             .ok_or_else(|| AgentError::Invalid("the unfinished turn has no prompt".into()))
+    }
+
+    /// Write why the turn failed onto the thread: on the assistant row the
+    /// failure cut off, or on a row of its own when nothing was written yet.
+    /// The row is closed, so the reason syncs and outlives a restart. The
+    /// host hears of it only once it is durable; a reason that could not be
+    /// written still reaches the host in [`TurnEvent::TurnEnded`].
+    async fn record_failure(&mut self, error: &AgentError) {
+        // Another writer has the thread: its rows are not this turn's to
+        // extend.
+        if matches!(error, AgentError::HeadMoved) {
+            return;
+        }
+        let id = match self.transcript.messages.last() {
+            Some(last) if last.role == Role::Assistant => last.id.clone(),
+            _ => {
+                let id = uuid::Uuid::new_v4().to_string();
+                self.emit(TurnEvent::MessageStarted {
+                    id: id.clone(),
+                    role: Role::Assistant,
+                });
+                id
+            }
+        };
+        let failed = TurnEvent::MessageFailed {
+            id: id.clone(),
+            reason: error.reason(),
+        };
+        transcript::apply(&mut self.transcript, &failed);
+        match self.commit_row(&id, true).await {
+            Ok(()) => {
+                let _ = self.events.send(failed);
+            }
+            Err(unwritten) => log::warn!(
+                "[agent] thread {} could not record why its turn failed: {unwritten}",
+                self.thread_id
+            ),
+        }
     }
 
     /// Make `row_id` in the database say what it says in the transcript: in
@@ -973,9 +1030,7 @@ impl Turn {
                     .services()
                     .storage()
                     .model_catalog_path(provider.as_str());
-                model::remote::ensure(provider, model, &cache)
-                    .await
-                    .map_err(|_| AgentError::Invalid(format!("unknown API model '{model}'")))?;
+                model::remote::ensure(provider, model, &cache).await?;
             }
             let key = match engine {
                 Engine::Api => crate::settings::key::AGENT_MODEL.to_string(),
@@ -1309,6 +1364,15 @@ impl Turn {
             model,
             duration_ms: u64::try_from(since.elapsed().as_millis()).unwrap_or(u64::MAX),
         });
+    }
+}
+
+/// What the reader is told when a run ends with nothing said.
+fn silent_reason(stop_reason: StopReason) -> &'static str {
+    match stop_reason {
+        StopReason::MaxTokens => "The model ran out of output before it answered.",
+        StopReason::Refusal => "The model declined to answer.",
+        _ => "The model sent back an empty reply.",
     }
 }
 
