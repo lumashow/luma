@@ -128,6 +128,15 @@ mod windows {
     use std::ffi::OsStr;
     use std::path::PathBuf;
 
+    // Keep both directories even before they exist. Luma caches the search
+    // path at startup and can install a CLI later in the same session.
+    pub(super) fn install_dirs(native: Option<PathBuf>, roaming: Option<PathBuf>) -> Vec<PathBuf> {
+        native
+            .into_iter()
+            .chain(roaming.map(|dir| dir.join("npm")))
+            .collect()
+    }
+
     /// What `CreateProcess` starts, alone or through `cmd.exe`.
     const LAUNCHABLE: [&str; 4] = ["com", "exe", "bat", "cmd"];
 
@@ -172,6 +181,23 @@ mod windows {
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(&path, "").unwrap();
             path
+        }
+
+        #[test]
+        fn npm_shims_are_found_after_startup_without_shadowing_path() {
+            let dir = tempfile::tempdir().unwrap();
+            let bin = dir.path().join("bin");
+            let roaming = dir.path().join("Roaming");
+            let path = super::super::compose(
+                Some(bin.as_os_str()),
+                None,
+                install_dirs(None, Some(roaming.clone())),
+            );
+            let shim = file(roaming.join("npm/codex.cmd"));
+            let find = || find_with("codex", &path, Some(OsStr::new(".EXE;.CMD")));
+            assert_eq!(find(), Some(shim));
+            let preferred = file(bin.join("codex.exe"));
+            assert_eq!(find(), Some(preferred));
         }
 
         #[test]
@@ -290,18 +316,23 @@ fn compose(own: Option<&OsStr>, login: Option<&OsStr>, known: Vec<PathBuf>) -> O
     std::env::join_paths(dirs).unwrap_or_default()
 }
 
+/// A desktop launch can inherit a PATH missing npm's global prefix.
+#[cfg(windows)]
+fn known_dirs(home: Option<&Path>) -> Vec<PathBuf> {
+    windows::install_dirs(
+        home.map(|home| home.join(".local").join("bin")),
+        dirs::config_dir(),
+    )
+}
+
 /// Where the common installers put CLIs, for when the login shell gave
 /// nothing: native installers, bun, volta, npm's global prefix, pnpm, nvm's
-/// node versions (newest first) and Homebrew. Missing ones are skipped, but
-/// for the native installers' `~/.local/bin`, the one directory Windows gets:
-/// the installer there does not put it on PATH.
+/// node versions (newest first) and Homebrew.
+#[cfg(unix)]
 fn known_dirs(home: Option<&Path>) -> Vec<PathBuf> {
     // The native installers' directory stays even before it exists: the
     // search path is taken once, and a CLI Luma installs lands there.
     let native = home.map(|home| home.join(".local").join("bin"));
-    if cfg!(windows) {
-        return native.into_iter().collect();
-    }
     let mut dirs = Vec::new();
     if let Some(home) = home {
         for dir in [
@@ -330,6 +361,7 @@ fn known_dirs(home: Option<&Path>) -> Vec<PathBuf> {
 }
 
 /// `…/v22.13.0/bin` as `(22, 13, 0)`, so `v22` sorts above `v9`.
+#[cfg(unix)]
 fn node_version(bin: &Path) -> Vec<u64> {
     bin.parent()
         .and_then(Path::file_name)
@@ -937,11 +969,10 @@ mod tests {
     fn windows_searches_the_native_installers_directory_before_it_exists() {
         let home = tempfile::tempdir().unwrap();
         let native = home.path().join(".local").join("bin");
-        assert_eq!(known_dirs(Some(home.path())), [native.clone()]);
+        let path = compose(None, None, known_dirs(Some(home.path())));
         let exe = native.join("claude.exe");
         std::fs::create_dir_all(&native).unwrap();
         std::fs::write(&exe, "").unwrap();
-        let path = compose(None, None, known_dirs(Some(home.path())));
         let found = windows::find_with("claude", &path, Some(OsStr::new(".EXE")));
         assert_eq!(found, Some(exe));
     }
