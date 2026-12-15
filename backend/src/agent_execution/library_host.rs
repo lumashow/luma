@@ -29,7 +29,7 @@ use crate::models::agent_threads::{AgentThread, ThreadRoute};
 use crate::models::background::step_doing;
 use crate::models::tracks::TrackBrowserRow;
 use crate::preprocessing::worker_environment::WorkerEnvironment;
-use crate::preprocessing::{failures, AnalysisTaskGroup};
+use crate::preprocessing::{failures, listening, AnalysisTaskGroup};
 use crate::services::catalog;
 use crate::services::tracks::{ImportRequest, Importer};
 use crate::storage::StorageRoot;
@@ -85,7 +85,8 @@ impl Here {
 }
 
 /// How far a song's analysis is. Bars, stems and features are what a song's
-/// chat listens with, so a show is not started on a song before `Ready`.
+/// chat listens with, so a show is not started on a song before `Ready`. A
+/// song analysed before and running again is `Ready`: it keeps what it had.
 #[derive(Serialize, Clone, Debug, PartialEq, Eq)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub(crate) enum Analysis {
@@ -105,8 +106,9 @@ pub(crate) enum Analysis {
 }
 
 impl Analysis {
-    /// `running` is the steps in flight on the song, `None` when no batch
-    /// holds it; `failed` is its steps held back after a failure.
+    /// `running` is the steps in flight on a song not heard yet
+    /// ([`listening::unheard`]), `None` when no batch holds it or it has been;
+    /// `failed` is its steps held back after a failure.
     pub(crate) fn of(running: Option<&[&str]>, has_grid: bool, failed: &[String]) -> Self {
         match running {
             Some(running) => Self::Analysing {
@@ -255,6 +257,14 @@ impl LibraryHost {
         drop(access);
 
         let activity = self.import.tasks.activity().snapshot();
+        let in_flight: Vec<&str> = activity
+            .tracks
+            .iter()
+            .map(|track| track.track_id.as_str())
+            .collect();
+        let unheard = listening::unheard(&self.pool, &in_flight)
+            .await
+            .map_err(internal)?;
         let mut failed: HashMap<String, Vec<String>> = HashMap::new();
         for step in failures::all_held_back(&self.pool)
             .await
@@ -271,7 +281,7 @@ impl LibraryHost {
                 let running = activity
                     .tracks
                     .iter()
-                    .find(|track| track.track_id == row.id)
+                    .find(|track| track.track_id == row.id && unheard.contains(&row.id))
                     .map(|track| track.running.as_slice());
                 let analysis = Analysis::of(
                     running,
@@ -311,7 +321,12 @@ impl LibraryHost {
             .iter()
             .find(|track| track.track_id == track_id)
         {
-            return Ok(Analysis::of(Some(&track.running), false, &[]));
+            let unheard = listening::unheard(&self.pool, &[track_id])
+                .await
+                .map_err(internal)?;
+            if !unheard.is_empty() {
+                return Ok(Analysis::of(Some(&track.running), false, &[]));
+            }
         }
         let failed: Vec<String> = failures::held_back(&self.pool, track_id)
             .await

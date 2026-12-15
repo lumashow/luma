@@ -376,10 +376,56 @@ fn every_chat_with_a_venue_can_reach_the_library() {
     assert_eq!(at(&child), Some(Here::Delegated));
 }
 
+/// What a finished analysis leaves, as far as whether it is there.
+async fn analysed(library: &Library, id: &str) {
+    let pool = &library.services.db.0;
+    for sql in [
+        "INSERT INTO track_beats (id, track_id, uid, beats_json, downbeats_json, bpm, beats_per_bar)
+         VALUES ('grid-' || ?1, ?1, ?2, '[0.5,1.0]', '[0.5]', 120.0, 4)",
+        "INSERT INTO track_mert (track_id, file_path) VALUES (?1, 'm.npy')",
+        "INSERT INTO track_drum_onsets (track_id, uid, onsets_json) VALUES (?1, ?2, '{}')",
+        "INSERT INTO track_bar_classifications (track_id, uid, classifications_json, tag_order_json)
+         VALUES (?1, ?2, '[]', '[]')",
+    ] {
+        sqlx::query(sql).bind(id).bind(TEST_OWNER).execute(pool).await.unwrap();
+    }
+    for stem in ["drums", "bass", "vocals", "other"] {
+        sqlx::query(
+            "INSERT INTO track_stems (track_id, uid, stem_name, file_path)
+             VALUES (?1, ?2, ?3, ?3)",
+        )
+        .bind(id)
+        .bind(TEST_OWNER)
+        .bind(stem)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn only_a_song_never_analysed_before_waits_for_its_analysis() {
+    let library = Library::new().await;
+    library.song("new", "New").await;
+    library.song("again", "Again").await;
+    analysed(&library, "again").await;
+    let activity = library.services.analysis_tasks.activity().clone();
+    let _batch = activity.batch(&["new".to_string(), "again".to_string()]);
+    let host = library.host(Here::Venue);
+
+    let songs = host.call("library.songs", json!({})).await.unwrap();
+    assert_eq!(listed(&songs, "new")["analysis"]["state"], "analysing");
+    assert_eq!(listed(&songs, "again")["analysis"]["state"], "ready");
+    let again = host
+        .call("library.song", json!({ "id": "again", "wait_s": 5 }))
+        .await
+        .unwrap();
+    assert_eq!(again["waited_s"], 0.0);
+}
+
 #[test]
-fn a_song_is_ready_only_once_nothing_runs_on_it() {
+fn a_song_is_ready_once_nothing_it_needs_is_to_come() {
     let failed = ["stems".to_string()];
-    // A reanalysis: the old grid is still there, and the song is not ready.
     assert!(matches!(
         Analysis::of(Some(&["stems"]), true, &[]),
         Analysis::Analysing { .. }
