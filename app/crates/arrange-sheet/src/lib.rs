@@ -482,6 +482,7 @@ fn resync(host: &HostRef, s: &mut Luma) {
                 f64::MAX
             };
             let field = luma_ui::arg::number::DraftedNumber::new(p.label(), value, 0., max, 100.)
+                .with_text_size(12.)
                 .with_unit(unit);
             built.properties.push((p, field, unit));
         }

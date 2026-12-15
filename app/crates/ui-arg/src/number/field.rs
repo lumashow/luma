@@ -47,6 +47,12 @@ impl<T: DraftValue> DraftedNumber<T> {
     }
 
     #[must_use]
+    pub fn with_text_size(mut self, size: f32) -> Self {
+        self.input.set_text_size(size);
+        self
+    }
+
+    #[must_use]
     pub fn with_decimals(mut self, decimals: usize) -> Self {
         self.decimals = decimals;
         self.input.set_text(self.shown());

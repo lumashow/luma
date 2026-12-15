@@ -651,6 +651,15 @@ class ClipBuilderTests(unittest.TestCase):
         with self.assertRaisesRegex(ClipError, "unknown clip preset"):
             preset("Nothing")
 
+    def test_preset_controls_leave_the_inspector_headings_to_the_app(self):
+        for record in json.loads(SHIPPED.read_text())["clips"]:
+            with self.subTest(record["name"]):
+                controls = record["graph"].get("effect_controls")
+                self.assertTrue(controls)
+                for control in controls:
+                    self.assertNotIn(control.get("section", "").strip().casefold(),
+                                     {"selection", "effect", "compositing", "timing"})
+
     @unittest.skipUnless(shipped_version() == {5}, "presets.json is not version 5 yet (the patterns crate ships it)")
     def test_every_shipped_preset_round_trips_through_source(self):
         shipped = json.loads(SHIPPED.read_text())

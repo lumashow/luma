@@ -167,14 +167,16 @@ pub fn inspector(host: HostRef, s: &Luma, open: impl Fn(&mut Luma, &mut Tx) + 's
         }
     }
 
-    list = section(list, &host, sheet, "Effect", effect);
     list = section(
         list,
         &host,
         sheet,
-        "Fixtures",
-        property_row("Selection", view::selection_select(&host, s, sheet)),
+        "Selection",
+        row()
+            .w_full()
+            .child(view::selection_select(&host, s, sheet)),
     );
+    list = section(list, &host, sheet, "Effect", effect);
     let mut timing = col().w_full().gap(5.);
     let mut compositing = col().w_full().gap(5.).child(property_row(
         "Blend",
@@ -237,8 +239,8 @@ pub fn inspector(host: HostRef, s: &Luma, open: impl Fn(&mut Luma, &mut Tx) + 's
             timing = timing.child(line);
         }
     }
-    list = section(list, &host, sheet, "Clip timing", timing);
     list = section(list, &host, sheet, "Compositing", compositing);
+    list = section(list, &host, sheet, "Timing", timing);
     if let Some(err) = &sheet.error {
         panel = panel.child(luma_ui::caption(err.clone()))
     }
