@@ -1,0 +1,33 @@
+name: Windows agent discovery
+
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/windows-agents.yml"
+      - "backend/src/runtime/user_path.rs"
+      - "backend/src/agent/engine/process.rs"
+      - "backend/src/agent/engine/install.rs"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-agents-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  discovery:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+      - name: Use native Perl for OpenSSL and LLVM for bindgen
+        run: |
+          "C:\Strawberry\perl\bin" >> $env:GITHUB_PATH
+          "LIBCLANG_PATH=C:\Program Files\LLVM\bin" >> $env:GITHUB_ENV
+      - name: Test CLI discovery and launch
+        run: >-
+          cargo test --locked --manifest-path backend/Cargo.toml -p luma --lib
+          --config 'profile.dev.package."*".opt-level=0'
+          runtime::user_path:: agent::engine::process::windows_tests::

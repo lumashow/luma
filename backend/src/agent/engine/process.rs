@@ -219,10 +219,9 @@ fn command_in(
     };
     eprintln!("[agent] {} is {}", cli.label, executable.display());
     let mut command = crate::runtime::command::async_command(&executable);
-    command.current_dir(cwd);
+    command.current_dir(cwd).env("PATH", search_path);
     #[cfg(unix)]
     {
-        command.env("PATH", search_path);
         command.stdin(Stdio::null());
         // Detach into its own session (no controlling TTY) so a CLI touching
         // /dev/tty or termios can never SIGTTIN/SIGTTOU-stop Luma's process group.
@@ -269,6 +268,37 @@ mod shim_tests {
 #[cfg(all(test, windows))]
 mod windows_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_windows_shim_can_run_a_helper_on_the_discovered_path() {
+        let root = tempfile::tempdir().unwrap();
+        let bin = root.path().join("agent bin");
+        let tools = root.path().join("node bin");
+        std::fs::create_dir(&bin).unwrap();
+        std::fs::create_dir(&tools).unwrap();
+        std::fs::write(bin.join("agent.cmd"), "@luma-test-node.cmd\r\n").unwrap();
+        std::fs::write(tools.join("luma-test-node.cmd"), "@echo 1.2.3\r\n").unwrap();
+        let path = std::env::join_paths([bin, tools]).unwrap();
+        let mut command = command_in(
+            Cli {
+                name: "agent",
+                label: "Test agent",
+                npm_native: None,
+            },
+            root.path(),
+            None,
+            &path,
+            Vec::new(),
+        )
+        .unwrap();
+        let output = command.arg("--version").output().await.unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "1.2.3");
+    }
 
     #[test]
     fn a_missing_cli_still_offers_installation() {

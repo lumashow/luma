@@ -96,7 +96,6 @@ pub async fn install(service: Service, cwd: &std::path::Path) -> Result<(), Agen
         .envs(crate::runtime::user_path::child_env_defaults())
         .stdin(std::process::Stdio::null())
         .kill_on_drop(true);
-    #[cfg(unix)]
     command.env("PATH", crate::runtime::user_path::search_path());
     eprintln!("[agent] installing {label}: {}", method.text());
     let output = tokio::time::timeout(DEADLINE, command.output())

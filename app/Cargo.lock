@@ -3340,6 +3340,7 @@ dependencies = [
  "uuid",
  "webrtc-dtls",
  "webrtc-util",
+ "windows-registry",
 ]
 
 [[package]]
