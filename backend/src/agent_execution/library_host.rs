@@ -100,8 +100,7 @@ pub(crate) enum Analysis {
     Incomplete {
         failed: Vec<String>,
     },
-    /// Never analysed, and nothing is queued. An import reads so for a
-    /// moment, until its analysis is queued.
+    /// Never analysed, and nothing is queued.
     Missing,
 }
 
@@ -122,9 +121,10 @@ impl Analysis {
         }
     }
 
-    /// Whether waiting longer can change it.
+    /// Whether waiting longer can change it. A song that is missing its
+    /// analysis with none queued gets none by being waited for.
     fn settled(&self) -> bool {
-        matches!(self, Self::Ready | Self::Incomplete { .. })
+        !matches!(self, Self::Analysing { .. })
     }
 }
 
