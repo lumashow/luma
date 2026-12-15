@@ -35,5 +35,7 @@ fn main() {
             std::process::exit(1);
         }
     };
+    #[cfg(target_os = "linux")]
+    rune::fast_exit(luma_settings::exec_installed_update);
     luma_app::app(library).run();
 }
