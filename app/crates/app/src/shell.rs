@@ -28,11 +28,13 @@ pub const AREA: Area = Area::new("shell")
         s.insert_area(usage::Usage::default());
     })
     .on_action(on_action)
-    .on_event(|s, event, _| {
-        if let Event::OpenVenue(venue) = event {
+    .on_event(|s, event, _| match event {
+        Event::OpenVenue(venue) => {
             s.venues.name(&venue.id, &venue.name);
             s.library.usage(luma_lib::usage::Event::venue_opened());
         }
+        Event::SongsImported => status::look_at_background(s),
+        _ => {}
     })
     .on_frame(|s, clock, tx| {
         seat::take_focus(s, clock, tx);

@@ -1,5 +1,5 @@
-use luma_core::Luma;
 use luma_core::library::TrackImportRequest;
+use luma_core::{Event, Luma};
 use luma_lib::models::background::step_label;
 use luma_lib::models::tracks::{
     StageOutcome, TrackAnalysisEvent, TrackImportPhase, TrackImportProgress,
@@ -315,6 +315,7 @@ pub(super) fn begin_track_import(s: &mut Luma, request: TrackImportRequest, tx: 
                 return;
             }
         };
+        s.emit(Event::SongsImported, tx);
         let Some(activity) = activity_of(s, generation) else {
             return;
         };

@@ -28,6 +28,10 @@ pub struct BackgroundJob {
     /// The analysis steps it concerns, by wire name (`stems`, `beat_grid`).
     #[serde(default)]
     pub steps: Vec<String>,
+    /// The track has never been analysed far enough to be listened to
+    /// (`preprocessing::listening`).
+    #[serde(default)]
+    pub unheard: bool,
     pub state: JobState,
 }
 
@@ -158,6 +162,7 @@ mod tests {
             track_id: None,
             track: None,
             steps: Vec::new(),
+            unheard: false,
             state,
         }
     }

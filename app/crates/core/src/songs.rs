@@ -16,8 +16,19 @@ use rune::{AppHandle, El, Image, ImageCache, Pixels, SurfaceFit, el};
 
 use crate::Luma;
 
+/// A song's analysis in flight, as the last look at the background work found
+/// it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InFlight {
+    /// What it is doing, in plain words.
+    pub doing: String,
+    /// It has never been analysed far enough to be listened to.
+    pub unheard: bool,
+}
+
 pub struct Songs {
     rows: Rc<[TrackBrowserRow]>,
+    in_flight: HashMap<String, InFlight>,
     covers: Covers,
 }
 
@@ -25,6 +36,7 @@ impl Songs {
     pub(crate) fn new(app: AppHandle<Luma>) -> Self {
         Self {
             rows: Rc::from(Vec::new()),
+            in_flight: HashMap::new(),
             covers: Covers::new(app),
         }
     }
@@ -41,6 +53,21 @@ impl Songs {
 
     pub fn name(&self, track: &str) -> Option<String> {
         self.get(track).map(name)
+    }
+
+    /// Whether the song is in its first analysis, which its chat cannot listen
+    /// without.
+    pub fn unheard(&self, track: &str) -> bool {
+        self.in_flight.get(track).is_some_and(|song| song.unheard)
+    }
+
+    /// The songs whose analysis moved since the last look: started, went on to
+    /// another step, or ended. Each may have written something an open view
+    /// shows.
+    pub fn analysis_moved(&mut self, now: HashMap<String, InFlight>) -> Vec<String> {
+        let moved = moved(&self.in_flight, &now);
+        self.in_flight = now;
+        moved
     }
 
     /// The library's alone: its song list holds places in these rows, and
@@ -65,6 +92,15 @@ impl Songs {
             None => plate,
         }
     }
+}
+
+fn moved(before: &HashMap<String, InFlight>, now: &HashMap<String, InFlight>) -> Vec<String> {
+    let ended = before.keys().filter(|track| !now.contains_key(*track));
+    let went_on = now
+        .iter()
+        .filter(|(track, song)| before.get(*track) != Some(song))
+        .map(|(track, _)| track);
+    ended.chain(went_on).cloned().collect()
 }
 
 /// What a song is called: its title, or failing that its file's name.
@@ -158,5 +194,33 @@ impl Covers {
             }
             Cover::Loading(_) | Cover::Failed => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn at(songs: &[(&str, &str)]) -> HashMap<String, InFlight> {
+        songs
+            .iter()
+            .map(|(track, doing)| {
+                let song = InFlight {
+                    doing: (*doing).into(),
+                    unheard: true,
+                };
+                ((*track).into(), song)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_song_moves_when_its_analysis_starts_goes_on_or_ends() {
+        let before = at(&[("still", "stems"), ("on", "beats"), ("ended", "stems")]);
+        let now = at(&[("still", "stems"), ("on", "stems"), ("started", "beats")]);
+        let mut songs = moved(&before, &now);
+        songs.sort();
+        assert_eq!(songs, ["ended", "on", "started"]);
+        assert!(moved(&now, &now).is_empty());
     }
 }
