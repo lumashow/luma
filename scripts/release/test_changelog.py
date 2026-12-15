@@ -86,6 +86,34 @@ class ChangelogTest(unittest.TestCase):
             ["Members can edit shared venues", "Clearer sync status"],
         )
 
+    def test_a_squash_merge_keeps_lines_it_buried(self):
+        # GitHub's squash adds a co-author paragraph after the line, and
+        # strings the squashed commits' messages together.
+        self.repo.git(
+            "commit", "-q", "--allow-empty", "-m",
+            "add a (#1)\n\nWhy.\n\nChangelog: Wider stage when arranging\n\n"
+            "Co-authored-by: Test <test@example.com>",
+        )
+        self.repo.git(
+            "commit", "-q", "--allow-empty", "-m",
+            "add b (#2)\n\n* add c\n\nChangelog: Models download reliably\n\n"
+            "* name the failure\n\n---------\n\nCo-authored-by: Test <test@example.com>",
+        )
+        head = self.repo.git("rev-parse", "HEAD").strip()
+        self.assertEqual(
+            self.repo.lines(head, tag="v0.2.0"),
+            ["Models download reliably", "Wider stage when arranging"],
+        )
+
+    def test_only_a_line_that_starts_with_the_key_counts(self):
+        self.repo.git(
+            "commit", "-q", "--allow-empty", "-m",
+            "docs: explain the notes\n\nA commit ends with a line such as\n\n"
+            "    Changelog: Clearer sync status\n\nand the release reads it.",
+        )
+        head = self.repo.git("rev-parse", "HEAD").strip()
+        self.assertEqual(self.repo.lines(head, tag="v0.2.0"), [])
+
     def test_a_nightly_covers_the_commits_since_the_previous_nightly(self):
         self.repo.commit("add a", "Clearer sync status")
         built = self.repo.commit("add b", "Members can edit shared venues")
