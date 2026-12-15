@@ -144,7 +144,7 @@ impl Drop for RunLease {
         // A concurrent fork can briefly inherit this file before exec closes it.
         // Explicit unlock releases ownership without waiting for that child.
         if let Err(error) = self.lock.unlock() {
-            eprintln!("[agent] could not unlock execution: {error}");
+            log::warn!("[agent] could not unlock execution: {error}");
         }
     }
 }

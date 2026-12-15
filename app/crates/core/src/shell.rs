@@ -170,9 +170,20 @@ impl Luma {
         }
     }
 
+    /// Logged as the caller's line, which is the one that says what failed.
+    #[track_caller]
     pub fn report_failure(&mut self, what: impl Into<String>, cause: impl Display) {
         let what = what.into();
-        log::warn!("{what}: {cause}");
+        let caller = std::panic::Location::caller();
+        log::logger().log(
+            &log::Record::builder()
+                .level(log::Level::Warn)
+                .target(luma_lib::usage::log::SHOWN)
+                .file(Some(caller.file()))
+                .line(Some(caller.line()))
+                .args(format_args!("{what}: {cause}"))
+                .build(),
+        );
         self.report(what);
     }
 

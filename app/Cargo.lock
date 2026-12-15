@@ -3534,6 +3534,7 @@ dependencies = [
  "gltf",
  "half",
  "image",
+ "log",
  "luma-fixture",
  "luma-scene",
  "objc2 0.6.5",

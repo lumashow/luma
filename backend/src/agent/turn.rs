@@ -278,29 +278,39 @@ impl Turn {
     }
 
     /// [`Self::take_turn`], counted for [`crate::usage`]: that a message was
-    /// sent, and on which engine and in what broad way a turn failed. Never
-    /// what was asked or answered.
+    /// sent, on which engine and about what part of the app, and how the turn
+    /// ended. Never what was asked or answered.
     async fn drive(&mut self, prompt: Option<UserPrompt>) -> Result<(), AgentError> {
         let usage = self.service.services().usage().clone();
-        let engine = self.engine_key().await;
-        if prompt.is_some() {
-            usage.record(crate::usage::Event::agent_message_sent(engine));
-        }
-        let turned = self.take_turn(prompt).await;
-        if let Err(error) = &turned {
-            usage.record(crate::usage::Event::agent_turn_failed(engine, error.kind()));
-        }
-        turned
-    }
-
-    /// The engine the thread runs on, by its stored name.
-    async fn engine_key(&self) -> &'static str {
         let pool = &self.service.services().db().0;
-        db::get_thread(pool, &self.thread_id, &self.principal)
+        let thread = db::get_thread(pool, &self.thread_id, &self.principal)
             .await
             .ok()
-            .and_then(|detail| Engine::parse(&detail.thread.engine).ok())
-            .map_or("unknown", Engine::key)
+            .map(|detail| detail.thread);
+        let engine = thread
+            .as_ref()
+            .and_then(|thread| Engine::parse(&thread.engine).ok())
+            .map_or("unknown", Engine::key);
+        let about = match thread.as_ref().map(|thread| thread.route()) {
+            Some(Ok(ThreadRoute::Track { .. })) => "score",
+            Some(Ok(ThreadRoute::Venue { .. })) => "venue",
+            Some(Ok(ThreadRoute::Perform { .. })) => "perform",
+            Some(Ok(ThreadRoute::Unbound)) => "unbound",
+            Some(Err(_)) | None => "unknown",
+        };
+        let subagent = thread.is_some_and(|thread| thread.parent_thread_id.is_some());
+        if prompt.is_some() {
+            usage.record(crate::usage::Event::agent_message_sent(
+                engine, about, subagent,
+            ));
+        }
+        let started = std::time::Instant::now();
+        let turned = self.take_turn(prompt).await;
+        usage.record(match &turned {
+            Ok(()) => crate::usage::Event::agent_turn_finished(engine, about, started.elapsed()),
+            Err(error) => crate::usage::Event::agent_turn_failed(engine, about, error.kind()),
+        });
+        turned
     }
 
     /// `None` resumes the thread's unfinished turn instead of asking anew.

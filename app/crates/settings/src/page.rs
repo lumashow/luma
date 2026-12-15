@@ -767,7 +767,7 @@ fn general(values: &AppSettings) -> Vec<Section> {
                 "Send anonymous usage data",
                 values.usage_data,
                 Some(
-                    "Screens and controls you use, crashes and hardware. Never your email, files or names.",
+                    "What you use, what fails and your hardware. Never your email, files or names.",
                 ),
             )],
             (!values.usage_armed).then_some("This build sends nothing."),

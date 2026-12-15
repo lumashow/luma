@@ -87,7 +87,7 @@ impl DeviceContext {
             let lost = lost.clone();
             move |reason, message| {
                 lost.store(true, Ordering::Relaxed);
-                eprintln!("luma device lost ({reason:?}): {message}");
+                log::error!("luma device lost ({reason:?}): {message}");
             }
         });
         let context = Arc::new(Self {

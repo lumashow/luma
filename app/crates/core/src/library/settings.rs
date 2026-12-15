@@ -81,9 +81,14 @@ impl Library {
         Fut: Future<Output = Result<(), CommandError>> + Send + 'static,
     {
         let pending = run(self.services.clone());
+        let usage = self.services.usage().clone();
         let (reply, answer) = tokio::sync::oneshot::channel();
         let queued = self.session_writes.send(SessionWrite {
-            write: Box::pin(async move { pending.await.map_err(refused(command)) }),
+            write: Box::pin(async move {
+                let answer = pending.await.map_err(refused(command));
+                super::usage::count(&usage, command, &answer);
+                answer
+            }),
             reply,
         });
         async move {

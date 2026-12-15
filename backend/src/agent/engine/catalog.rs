@@ -271,7 +271,7 @@ pub async fn refresh_gateway(
             // A cache that cannot be written costs the next open its instant
             // rows, not this one its list.
             if let Err(error) = remote::write_cache(cache, &models).await {
-                eprintln!(
+                log::warn!(
                     "[models] could not save the {} list: {error}",
                     provider.as_str()
                 );

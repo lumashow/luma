@@ -32,7 +32,7 @@ pub fn init_from(dirs: &[PathBuf]) {
                 return Some(candidate);
             }
         }
-        eprintln!("[ffmpeg-env] Bundled ffmpeg not found, will fall back to system PATH");
+        log::warn!("[ffmpeg-env] Bundled ffmpeg not found, will fall back to system PATH");
         None
     });
 }

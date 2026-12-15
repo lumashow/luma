@@ -118,7 +118,7 @@ const SECTIONS: &[(&str, &[&str])] = &[
         "Your data",
         &[
             "Luma collects the email address you sign in with, the content you make and upload, and the technical records needed to run and sync the service.",
-            "Unless you turn it off in Settings, the app also sends anonymous usage data: which screens you open and which controls you use, crashes, and what hardware it runs on. It carries no email address and none of your files, and it names nothing you made.",
+            "Unless you turn it off in Settings, the app also sends anonymous usage data: which screens you open, which controls you use and what kinds of changes you and the agent make, what fails, and what hardware it runs on. It carries no email address and none of your files, and it names nothing you made.",
             concat!(
                 "Luma does not sell your data. You can ask for your account and data to be deleted by writing to ",
                 contact!(),

@@ -709,7 +709,7 @@ impl AgentService {
                 // A copy that cannot be saved costs the next launch its
                 // instant rows, not this read its list.
                 if let Err(error) = engine::catalog::save_choices(&cache, &models).await {
-                    eprintln!(
+                    log::warn!(
                         "[models] could not save the {} list: {error}",
                         service.label()
                     );

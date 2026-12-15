@@ -449,7 +449,7 @@ async fn discard(ctx: &ToolContext<'_>, child_thread_id: &str) {
         .execute(&mut *connection)
         .await
     {
-        eprintln!("[subagent] could not close {child_thread_id}'s draft: {error}");
+        log::warn!("[subagent] could not close {child_thread_id}'s draft: {error}");
     }
 }
 

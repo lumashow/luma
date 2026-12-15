@@ -1330,7 +1330,7 @@ async fn get_current_auth_with(
     let refreshed_json = match server.refresh(refresh_token).await {
         Ok(json) => json,
         Err(RefreshError::Revoked(detail)) => {
-            eprintln!("[auth] {detail}");
+            log::warn!("[auth] {detail}");
             remember_revoked(&snapshot);
             return Err(AuthError::SessionRevoked);
         }

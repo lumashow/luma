@@ -107,6 +107,7 @@ impl AppServices {
             perform: Arc::clone(&self.perform),
             inputs: Arc::clone(&self.inputs),
             controls: Arc::clone(&self.controls),
+            usage: self.usage.clone(),
         }
     }
 
@@ -202,8 +203,8 @@ impl AppServices {
     }
 
     /// Arm anonymous usage data, where the build carries a project to send it
-    /// to. Nothing leaves before [`Self::start_usage`], and nothing at all
-    /// until the person has answered the notice.
+    /// to, and count the process's warnings and errors with it. Nothing leaves
+    /// before [`Self::start_usage`].
     #[must_use]
     pub(crate) fn with_usage(mut self) -> Self {
         if let Some(sink) = crate::usage::PostHog::configured() {
@@ -212,6 +213,8 @@ impl AppServices {
                 self.storage.path().to_path_buf(),
                 Arc::new(sink),
             );
+            crate::usage::log::count_into(&usage);
+            self.workers = self.workers.with_usage(usage.clone());
             self.usage = usage;
             self.usage_pump = std::sync::Mutex::new(Some(pump));
         }

@@ -60,11 +60,13 @@ fn showing(s: &Luma) -> bool {
 fn leave(s: &mut Luma, tx: &mut Tx) {
     s.emit(Event::Quitting, tx);
     let writes = s.flush_session();
+    let usage = s.library.leave_usage();
     s.spawn(
         async move {
             for write in writes {
                 write.await;
             }
+            usage.await;
         },
         |_, (), tx| tx.close_window(),
     );

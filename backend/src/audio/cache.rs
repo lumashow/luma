@@ -304,7 +304,7 @@ fn load_or_decode_audio(track_path: &Path, track_hash: &str) -> Result<Vec<f32>,
 
     let decoded = decode_track_samples(track_path)?;
     if let Err(err) = write_pcm_file(&cache_file, &decoded, SAMPLE_RATE, 2) {
-        eprintln!(
+        log::warn!(
             "[audio-cache] failed to write cache {}: {}",
             cache_file.display(),
             err

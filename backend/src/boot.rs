@@ -120,7 +120,7 @@ pub async fn open(boot: Boot) -> Result<Booted, String> {
                     (None, None)
                 }
                 Err(error) => {
-                    eprintln!("[luma] the stored session no longer proves anyone: {error}");
+                    log::warn!("[luma] the stored session no longer proves anyone: {error}");
                     auth::arm_write_admission(&db.0, None).await?;
                     (None, Some(error))
                 }
@@ -144,7 +144,7 @@ pub async fn open(boot: Boot) -> Result<Booted, String> {
     if let Some(connections) = connections {
         match crate::sync::service::Service::open(connections, state_pool, events).await {
             Ok(replica) => services = services.with_sync(replica),
-            Err(error) => eprintln!("[luma] record sync did not start: {error}"),
+            Err(error) => log::error!("[luma] record sync did not start: {error}"),
         }
     }
     if output {
@@ -166,7 +166,7 @@ pub async fn open(boot: Boot) -> Result<Booted, String> {
     // Before any turn runs here. Not a boot failure: the rows wait for the
     // next one.
     if let Err(error) = services.recover_open_agent_messages().await {
-        eprintln!("[luma] agent rows in progress were not recovered: {error}");
+        log::warn!("[luma] agent rows in progress were not recovered: {error}");
     }
 
     Ok(Booted {

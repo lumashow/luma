@@ -64,7 +64,7 @@ impl Drop for Claim {
                     .execute(&pool)
                     .await
             {
-                eprintln!("[agent] could not clear the execution claim: {error}");
+                log::warn!("[agent] could not clear the execution claim: {error}");
             }
         });
     }

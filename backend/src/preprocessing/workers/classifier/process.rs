@@ -152,6 +152,7 @@ pub fn classify_bars(
     if !output.status.success() {
         return Err(crate::preprocessing::workers::failed(
             "Classifier worker",
+            output.status,
             &String::from_utf8_lossy(&output.stderr),
         ));
     }

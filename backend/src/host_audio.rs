@@ -812,7 +812,7 @@ impl HostAudioInner {
                             }
                         },
                         |err| {
-                            eprintln!("Audio stream error: {}", err);
+                            log::error!("Audio stream error: {}", err);
                         },
                         None,
                     )

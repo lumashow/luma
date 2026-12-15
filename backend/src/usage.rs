@@ -1,14 +1,20 @@
-//! Anonymous usage data: which steps of the app an install reaches, what
-//! hardware it runs on and where it crashed, sent to PostHog so the people
-//! who build Luma can see where new users stop.
+//! Anonymous usage data: what people do in the app and by which hand, what
+//! hardware it runs on, and everything that fails, sent to PostHog so the
+//! people who build Luma can see where it goes wrong and where people stop.
 //!
 //! What can be sent is this file. An [`Event`] is a fixed name with
 //! properties that are words the code spells ([`Value::Fixed`]), flags and
-//! counts. The only text read from the machine is a [`Device`] string (a GPU
-//! or computer model, an OS version, a source file of Luma's own), and
+//! counts. The only other text is a [`Device`] string (a GPU or computer
+//! model, an OS version, a source file, a Python exception's class), and
 //! nothing a person typed, named or opened fits in any of them. There is no
 //! account id and no email: an install is a random id, forgotten when the
 //! switch goes off.
+//!
+//! Failures arrive four ways. A command the app ran reports its own
+//! ([`Event::command_failed`]); the analysis steps, the Python setup and the
+//! agent's cells say why they failed ([`failure`]); every other warning and
+//! error is counted by the line that logged it ([`log`]); and a panic, or a
+//! process that ended without quitting, is told by the next launch.
 //!
 //! Nothing is sent from a host that did not arm it
 //! ([`crate::boot::Boot::usage`]): a debug build, a run with the cloud off,
@@ -18,7 +24,7 @@
 //! [`Usage::record`] never waits: it is a `try_send` on a bounded channel. A
 //! batch that fails or times out is dropped, not retried.
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -26,12 +32,16 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use serde_json::{json, Map, Value as Json};
 use sqlx::SqlitePool;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 use crate::database::local::settings as db;
 use crate::settings::key;
 
+pub mod failure;
+pub mod log;
 mod machine;
+
+use failure::Failure;
 
 /// How many events wait behind a send. Past
 /// it the oldest is dropped: a machine that is offline for a week must not
@@ -44,15 +54,25 @@ const FLUSH_EVERY: Duration = Duration::from_secs(10);
 /// How long a send may take before its batch is given up.
 const SEND_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// How long quitting waits for the last events to go.
+const LEAVE_TIMEOUT: Duration = Duration::from_secs(1);
+/// How many times a run sends one [`Repeat::Fold`] event. A warning logged on
+/// every frame is the same news the hundredth time.
+const FOLDS_A_RUN: u32 = 100;
+
 /// The random id of this install, made when the switch goes on.
 const INSTALL_ID: &str = "usage_install_id";
-/// The once-per-install events already recorded, comma-joined.
-const SEEN: &str = "usage_seen";
-/// Where a panic leaves its location for the next launch to send.
-const CRASH_FILE: &str = "last-crash.json";
+/// Where what ended a run is left for the pump to send, one JSON object a
+/// line: a panic, or a library that did not open.
+const NOTES_FILE: &str = "last-crash.json";
+/// The most the notes may grow to while nothing reads them.
+const NOTES_CAP: u64 = 8 * 1024;
+/// There while the app runs, holding its version. Found at launch, it means
+/// the last run ended without quitting.
+const RUNNING_FILE: &str = "running";
 
 /// One property's value. There is no variant for arbitrary text.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Value {
     /// A word the code spells: a reason, an engine, a control's fixed label.
     Fixed(&'static str),
@@ -61,10 +81,10 @@ pub enum Value {
     Device(Device),
 }
 
-/// Text the machine reports about itself, cut to a short run of plain
-/// characters. Only [`Event::app_opened`], [`Event::stage_opened`] and
-/// [`Event::crashed`] take one.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Text the machine or a program reports about itself, cut to a short run of
+/// plain characters: a model, a version, a source file, an exception's class,
+/// a method's name.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Device(String);
 
 impl Device {
@@ -145,42 +165,61 @@ pub struct FrameRate {
 
 /// Something that happened, by a fixed name. Built only by the constructors
 /// below, so the list of them is the list of what Luma can send.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Event {
     name: &'static str,
-    once: Once,
+    repeat: Repeat,
     props: Vec<(&'static str, Value)>,
 }
 
-/// How often an event of one name is recorded.
+/// What becomes of an event that happens again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Repeat {
+    /// Each one is sent.
+    Each,
+    /// Only the first of this name in a run is sent.
+    Once,
+    /// Equal ones that wait together leave as one, with how many there were,
+    /// and a run sends it at most [`FOLDS_A_RUN`] times: what a drag, a batch
+    /// or a loop can do many times a second.
+    Fold,
+}
+
+/// Whose hand an edit was: the person's own, or the agent's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Once {
-    No,
-    /// The first time each time the app runs.
-    Run,
-    /// The first time on this install, remembered across runs.
-    Install,
+pub enum By {
+    Person,
+    Agent,
+}
+
+impl By {
+    fn word(self) -> Value {
+        Value::Fixed(match self {
+            Self::Person => "person",
+            Self::Agent => "agent",
+        })
+    }
 }
 
 impl Event {
     fn new(name: &'static str) -> Self {
         Self {
             name,
-            once: Once::No,
+            repeat: Repeat::Each,
             props: Vec::new(),
-        }
-    }
-
-    fn first(name: &'static str) -> Self {
-        Self {
-            once: Once::Install,
-            ..Self::new(name)
         }
     }
 
     fn first_this_run(name: &'static str) -> Self {
         Self {
-            once: Once::Run,
+            repeat: Repeat::Once,
+            ..Self::new(name)
+        }
+    }
+
+    fn folded(name: &'static str) -> Self {
+        Self {
+            repeat: Repeat::Fold,
             ..Self::new(name)
         }
     }
@@ -188,6 +227,19 @@ impl Event {
     fn with(mut self, key: &'static str, value: Value) -> Self {
         self.props.push((key, value));
         self
+    }
+
+    fn because(self, failure: Failure) -> Self {
+        let mut event = self.with("reason", Value::Fixed(failure.reason));
+        if let Some(exception) = failure.exception {
+            event = event.with("exception", Value::Device(exception));
+        }
+        if let Some((file, line)) = failure.raised_at {
+            event = event
+                .with("file", Value::Device(file))
+                .with("line", Value::Count(line));
+        }
+        event
     }
 
     #[must_use]
@@ -239,49 +291,190 @@ impl Event {
     /// A venue was made: the demo one, or an empty one to build.
     #[must_use]
     pub fn venue_created(demo: bool) -> Self {
-        Self::first("venue_created").with("demo", Value::Flag(demo))
+        Self::new("venue_created").with("demo", Value::Flag(demo))
     }
 
     #[must_use]
     pub fn venue_opened() -> Self {
-        Self::first("venue_opened")
+        Self::new("venue_opened")
     }
 
     #[must_use]
-    pub fn import_started(source: &'static str) -> Self {
-        Self::first("import_started").with("source", Value::Fixed(source))
+    pub fn import_started(source: &'static str, songs: usize) -> Self {
+        Self::new("import_started")
+            .with("source", Value::Fixed(source))
+            .with("songs", count(songs))
     }
 
     #[must_use]
-    pub fn import_finished(source: &'static str) -> Self {
-        Self::first("import_finished").with("source", Value::Fixed(source))
+    pub fn import_finished(source: &'static str, songs: usize, refused: usize) -> Self {
+        Self::new("import_finished")
+            .with("source", Value::Fixed(source))
+            .with("songs", count(songs))
+            .with("refused", count(refused))
+    }
+
+    /// The whole import failed, rather than songs in it.
+    #[must_use]
+    pub fn import_failed(source: &'static str, error: &str) -> Self {
+        Self::new("import_failed")
+            .with("source", Value::Fixed(source))
+            .because(Failure::read(error))
+    }
+
+    /// One song was turned away: `refusal` is what the person is told, the
+    /// reason is what `error` says.
+    #[must_use]
+    pub fn song_refused(source: &'static str, refusal: &'static str, error: &str) -> Self {
+        Self::folded("song_refused")
+            .with("source", Value::Fixed(source))
+            .with("refusal", Value::Fixed(refusal))
+            .because(Failure::read(error))
+    }
+
+    /// An import's analysis ran to its end; `failed` is how many of its songs
+    /// are missing a step.
+    #[must_use]
+    pub fn analysis_finished(songs: usize, failed: usize) -> Self {
+        Self::new("analysis_finished")
+            .with("songs", count(songs))
+            .with("failed", count(failed))
+    }
+
+    /// One analysis step worked on one song.
+    #[must_use]
+    pub fn step_finished(step: &'static str, took: Duration) -> Self {
+        Self::folded("step_finished")
+            .with("step", Value::Fixed(step))
+            .with("took", Value::Fixed(took_range(took)))
+    }
+
+    /// One analysis step failed on one song. `error` is the whole report, the
+    /// worker's traceback included.
+    #[must_use]
+    pub fn step_failed(step: &'static str, error: &str, took: Duration) -> Self {
+        Self::folded("step_failed")
+            .with("step", Value::Fixed(step))
+            .with("took", Value::Fixed(took_range(took)))
+            .because(Failure::read(error))
+    }
+
+    /// The Python packages are being installed: a first launch, or an update
+    /// that changed them. `torch` is the PyTorch build this machine gets.
+    #[must_use]
+    pub fn python_setup_started(torch: &'static str) -> Self {
+        Self::new("python_setup_started").with("torch", Value::Fixed(torch))
     }
 
     #[must_use]
-    pub fn import_failed(source: &'static str) -> Self {
-        Self::first("import_failed").with("source", Value::Fixed(source))
+    pub fn python_setup_finished(torch: &'static str, took: Duration) -> Self {
+        Self::new("python_setup_finished")
+            .with("torch", Value::Fixed(torch))
+            .with("seconds", count(took.as_secs()))
     }
 
     #[must_use]
-    pub fn analysis_finished() -> Self {
-        Self::first("analysis_finished")
+    pub fn python_setup_failed(step: &'static str, error: &str) -> Self {
+        Self::new("python_setup_failed")
+            .with("step", Value::Fixed(step))
+            .because(Failure::read(error))
+    }
+
+    /// The GPU build of PyTorch did not install, so this machine analyses on
+    /// its processor.
+    #[must_use]
+    pub fn torch_fell_back(torch: &'static str, error: &str) -> Self {
+        Self::new("torch_fell_back")
+            .with("torch", Value::Fixed(torch))
+            .because(Failure::read(error))
+    }
+
+    /// `about` is what the chat is for: a score, a venue, the Perform set.
+    /// `subagent` is a chat the agent started itself.
+    #[must_use]
+    pub fn agent_message_sent(engine: &'static str, about: &'static str, subagent: bool) -> Self {
+        Self::new("agent_message_sent")
+            .with("engine", Value::Fixed(engine))
+            .with("about", Value::Fixed(about))
+            .with("subagent", Value::Flag(subagent))
     }
 
     #[must_use]
-    pub fn agent_message_sent(engine: &'static str) -> Self {
-        Self::first("agent_message_sent").with("engine", Value::Fixed(engine))
+    pub fn agent_turn_finished(engine: &'static str, about: &'static str, took: Duration) -> Self {
+        Self::new("agent_turn_finished")
+            .with("engine", Value::Fixed(engine))
+            .with("about", Value::Fixed(about))
+            .with("seconds", count(took.as_secs()))
     }
 
     #[must_use]
-    pub fn agent_turn_failed(engine: &'static str, reason: &'static str) -> Self {
+    pub fn agent_turn_failed(
+        engine: &'static str,
+        about: &'static str,
+        reason: &'static str,
+    ) -> Self {
         Self::new("agent_turn_failed")
             .with("engine", Value::Fixed(engine))
+            .with("about", Value::Fixed(about))
             .with("reason", Value::Fixed(reason))
+    }
+
+    /// A Python cell of the agent's came to an end: `ok`, or `interrupted`.
+    #[must_use]
+    pub fn cell_finished(outcome: &'static str) -> Self {
+        Self::folded("cell_finished").with("outcome", Value::Fixed(outcome))
+    }
+
+    /// The agent's own code raised.
+    #[must_use]
+    pub fn cell_raised(traceback: &str) -> Self {
+        Self::cell_finished("error").with(
+            "exception",
+            Value::Fixed(failure::cell_exception(traceback)),
+        )
+    }
+
+    /// Python itself failed under a cell: it died, hung or never started.
+    #[must_use]
+    pub fn cell_lost(error: &str) -> Self {
+        Self::cell_finished("failed").because(Failure::read(error))
+    }
+
+    /// Something in the library was changed. `area` is the part of the app it
+    /// belongs to and `what` the command that did it.
+    #[must_use]
+    pub fn edited(by: By, area: &'static str, what: &'static str) -> Self {
+        Self::folded("edited")
+            .with("by", by.word())
+            .with("area", Value::Fixed(area))
+            .with("what", Value::Fixed(what))
+    }
+
+    /// A command did not do what it was asked. `what` and `kind` are the
+    /// code's names for the command and the way it failed.
+    #[must_use]
+    pub fn command_failed(by: By, what: &str, kind: &str, error: &str) -> Self {
+        Self::folded("command_failed")
+            .with("by", by.word())
+            .with("what", Value::Device(Device::new(what)))
+            .with("kind", Value::Device(Device::new(kind)))
+            .with("reason", Value::Fixed(Failure::read(error).reason))
+    }
+
+    /// A warning or an error was logged at this line of the source. `shown`
+    /// is one the person was told about.
+    #[must_use]
+    pub fn problem(level: &'static str, file: &str, line: u32, shown: bool) -> Self {
+        Self::folded("problem")
+            .with("level", Value::Fixed(level))
+            .with("file", Value::Device(Device::new(&source_file(file))))
+            .with("line", Value::Count(line))
+            .with("shown", Value::Flag(shown))
     }
 
     #[must_use]
     pub fn clip_created() -> Self {
-        Self::first("clip_created")
+        Self::folded("clip_created")
     }
 
     /// `kind` is `dmx` or `laser`.
@@ -314,6 +507,22 @@ impl Event {
             .with("crashed_version", Value::Device(Device::new(version)))
     }
 
+    /// The last run ended without quitting: a crash below Rust (a driver, a
+    /// native library), a kill, or the power.
+    #[must_use]
+    pub fn ended_without_quitting(version: &str) -> Self {
+        Self::new("ended_without_quitting")
+            .with("crashed_version", Value::Device(Device::new(version)))
+    }
+
+    /// An earlier launch could not open the library, so the app did not start.
+    #[must_use]
+    pub fn library_not_opened(reason: &str, version: &str) -> Self {
+        Self::new("library_not_opened")
+            .with("reason", Value::Device(Device::new(reason)))
+            .with("crashed_version", Value::Device(Device::new(version)))
+    }
+
     /// A screen came up: a workspace mode, a settings tab, a dialog.
     #[must_use]
     pub fn screen_viewed(screen: &'static str) -> Self {
@@ -338,6 +547,20 @@ impl Event {
             event = event.with("label", Value::Fixed(label));
         }
         event
+    }
+}
+
+fn count(n: impl TryInto<u32>) -> Value {
+    Value::Count(n.try_into().unwrap_or(u32::MAX))
+}
+
+fn took_range(took: Duration) -> &'static str {
+    match took.as_secs() {
+        0..10 => "under_10s",
+        10..30 => "10s_to_30s",
+        30..120 => "30s_to_2m",
+        120..600 => "2m_to_10m",
+        _ => "10m_up",
     }
 }
 
@@ -377,17 +600,47 @@ fn source_file(path: &str) -> String {
     parts[start..].join("/")
 }
 
-/// An event and when it happened.
+/// An event, when it first happened and how many equal ones it stands for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Stamped {
     pub event: Event,
     pub at: DateTime<Utc>,
+    pub count: u32,
+}
+
+impl Stamped {
+    fn now(event: Event) -> Self {
+        Self {
+            event,
+            at: Utc::now(),
+            count: 1,
+        }
+    }
+}
+
+/// Who a batch is from: an install, and one run of the app on it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Sender {
+    pub install: String,
+    /// New with every launch and every time the switch goes on, so it never
+    /// ties two installs together. PostHog groups a visit by it, and takes
+    /// only a version 7 UUID.
+    pub run: String,
+}
+
+impl Sender {
+    fn new(install: String) -> Self {
+        Self {
+            install,
+            run: uuid::Uuid::now_v7().to_string(),
+        }
+    }
 }
 
 /// What one request carries.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Batch {
-    pub install: String,
+    pub from: Sender,
     pub events: Vec<Stamped>,
 }
 
@@ -396,7 +649,7 @@ enum Mode {
     /// Switched off: nothing is kept.
     Off,
     On {
-        install: String,
+        from: Sender,
         queue: VecDeque<Stamped>,
         /// A batch is out and has not come back.
         sending: bool,
@@ -406,9 +659,9 @@ enum Mode {
 }
 
 impl Mode {
-    fn on(install: String) -> Self {
+    fn on(from: Sender) -> Self {
         Self::On {
-            install,
+            from,
             queue: VecDeque::new(),
             sending: false,
             waking: false,
@@ -419,24 +672,24 @@ impl Mode {
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct State {
     mode: Mode,
-    /// The once-per-install events already recorded.
-    seen: BTreeSet<String>,
-    /// The once-a-run events already recorded by this run. Never stored.
-    seen_this_run: BTreeSet<&'static str>,
+    /// The [`Repeat::Once`] events this run has recorded.
+    seen: BTreeSet<&'static str>,
+    /// How often this run has queued each [`Repeat::Fold`] event.
+    folds: HashMap<Event, u32>,
 }
 
 #[derive(Debug)]
 pub(crate) enum Input {
     Record(Stamped),
-    /// The switch is on, for this install id.
-    Allow {
-        install: String,
-    },
+    /// The switch is on, for this install.
+    Allow(Sender),
     Refuse,
     /// The flush timer fired.
     Flush,
     /// The batch that was out came back, delivered or not.
     Sent,
+    /// The app is quitting: what waits goes now or never.
+    Leave,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -444,8 +697,6 @@ pub(crate) enum Effect {
     Send(Batch),
     /// Feed [`Input::Flush`] back after [`FLUSH_EVERY`].
     Wake,
-    /// Persist that this once-per-install event has been recorded.
-    Remember(&'static str),
     /// Delete the install id.
     Forget,
 }
@@ -458,12 +709,12 @@ fn push(queue: &mut VecDeque<Stamped>, event: Stamped) {
 }
 
 impl State {
-    /// On under `install`, or off without one.
-    pub(crate) fn new(install: Option<String>, seen: BTreeSet<String>) -> Self {
+    /// On as `from`, or off without one.
+    pub(crate) fn new(from: Option<Sender>) -> Self {
         Self {
-            mode: install.map_or(Mode::Off, Mode::on),
-            seen,
-            seen_this_run: BTreeSet::new(),
+            mode: from.map_or(Mode::Off, Mode::on),
+            seen: BTreeSet::new(),
+            folds: HashMap::new(),
         }
     }
 }
@@ -472,47 +723,43 @@ pub(crate) fn step(state: &mut State, input: Input) -> Vec<Effect> {
     let mut effects = Vec::new();
     match input {
         Input::Record(stamped) => {
-            let once = stamped.event.once;
-            let name = stamped.event.name;
-            let recorded = match once {
-                Once::No => false,
-                Once::Run => state.seen_this_run.contains(name),
-                Once::Install => state.seen.contains(name),
-            };
-            if recorded {
+            let Mode::On {
+                queue,
+                sending,
+                waking,
+                ..
+            } = &mut state.mode
+            else {
                 return effects;
-            }
-            match &mut state.mode {
-                Mode::Off => return effects,
-                Mode::On {
-                    queue,
-                    sending,
-                    waking,
-                    ..
-                } => {
-                    push(queue, stamped);
-                    if once == Once::Install {
-                        effects.push(Effect::Remember(name));
-                    }
-                    if !*sending && !*waking {
-                        *waking = true;
-                        effects.push(Effect::Wake);
+            };
+            match stamped.event.repeat {
+                Repeat::Each => {}
+                Repeat::Once => {
+                    if !state.seen.insert(stamped.event.name) {
+                        return effects;
                     }
                 }
+                Repeat::Fold => {
+                    if let Some(waiting) = queue.iter_mut().find(|w| w.event == stamped.event) {
+                        waiting.count = waiting.count.saturating_add(stamped.count);
+                        return effects;
+                    }
+                    let folds = state.folds.entry(stamped.event.clone()).or_default();
+                    if *folds == FOLDS_A_RUN {
+                        return effects;
+                    }
+                    *folds += 1;
+                }
             }
-            match once {
-                Once::No => {}
-                Once::Run => {
-                    state.seen_this_run.insert(name);
-                }
-                Once::Install => {
-                    state.seen.insert(name.to_owned());
-                }
+            push(queue, stamped);
+            if !*sending && !*waking {
+                *waking = true;
+                effects.push(Effect::Wake);
             }
         }
-        Input::Allow { install } => {
+        Input::Allow(from) => {
             if state.mode == Mode::Off {
-                state.mode = Mode::on(install);
+                state.mode = Mode::on(from);
             }
         }
         Input::Refuse => {
@@ -521,7 +768,7 @@ pub(crate) fn step(state: &mut State, input: Input) -> Vec<Effect> {
         }
         Input::Flush => {
             if let Mode::On {
-                install,
+                from,
                 queue,
                 sending,
                 waking,
@@ -532,8 +779,18 @@ pub(crate) fn step(state: &mut State, input: Input) -> Vec<Effect> {
                     let take = queue.len().min(BATCH);
                     *sending = true;
                     effects.push(Effect::Send(Batch {
-                        install: install.clone(),
+                        from: from.clone(),
                         events: queue.drain(..take).collect(),
+                    }));
+                }
+            }
+        }
+        Input::Leave => {
+            if let Mode::On { from, queue, .. } = &mut state.mode {
+                if !queue.is_empty() {
+                    effects.push(Effect::Send(Batch {
+                        from: from.clone(),
+                        events: queue.drain(..).collect(),
                     }));
                 }
             }
@@ -584,6 +841,7 @@ fn body(project_key: &str, batch: &Batch) -> Json {
             properties.insert("$process_person_profile".into(), json!(false));
             properties.insert("$geoip_disable".into(), json!(true));
             properties.insert("$lib".into(), json!("luma"));
+            properties.insert("$session_id".into(), json!(batch.from.run));
             properties.insert("app_version".into(), json!(crate::VERSION));
             properties.insert("channel".into(), json!(channel()));
             properties.insert("os".into(), json!(std::env::consts::OS));
@@ -597,9 +855,12 @@ fn body(project_key: &str, batch: &Batch) -> Json {
                 };
                 properties.insert((*key).into(), value);
             }
+            if stamped.event.repeat == Repeat::Fold {
+                properties.insert("count".into(), json!(stamped.count));
+            }
             json!({
                 "event": stamped.event.name,
-                "distinct_id": batch.install,
+                "distinct_id": batch.from.install,
                 "timestamp": stamped.at.to_rfc3339(),
                 "properties": properties,
             })
@@ -643,19 +904,23 @@ impl Sink for PostHog {
             .post(&self.url)
             .json(&body(self.project_key, &batch));
         if let Err(error) = request.send().await {
-            log::debug!("[usage] a batch was not delivered: {error}");
+            ::log::debug!("[usage] a batch was not delivered: {error}");
         }
     }
 }
 
+#[derive(Debug)]
 enum Message {
     Record(Event),
     Answer(bool),
+    /// A note was left ([`note_crash`]).
+    Noted,
+    Leave(oneshot::Sender<()>),
 }
 
 /// The handle every caller records through. Cloning it is cheap; an unarmed
 /// one does nothing.
-#[derive(Clone, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Usage {
     tx: Option<mpsc::Sender<Message>>,
 }
@@ -666,6 +931,21 @@ impl Usage {
     #[must_use]
     pub fn off() -> Self {
         Self::default()
+    }
+
+    /// A handle whose events the test takes back with the second half.
+    #[cfg(test)]
+    pub(crate) fn kept() -> (Self, impl FnMut() -> Vec<Event>) {
+        let (tx, mut rx) = mpsc::channel(QUEUE_CAP);
+        let taken = move || {
+            std::iter::from_fn(|| rx.try_recv().ok())
+                .filter_map(|message| match message {
+                    Message::Record(event) => Some(event),
+                    _ => None,
+                })
+                .collect()
+        };
+        (Self { tx: Some(tx) }, taken)
     }
 
     /// A handle and the pump that sends what it records. Nothing leaves until
@@ -695,10 +975,31 @@ impl Usage {
     /// `RUST_LOG=luma_lib::usage=debug` prints every event, sent or not,
     /// which is how a development build shows what a release would send.
     pub fn record(&self, event: Event) {
-        log::debug!("[usage] {} {:?}", event.name, event.props);
+        ::log::debug!("[usage] {} {:?}", event.name, event.props);
         if let Some(tx) = &self.tx {
             let _ = tx.try_send(Message::Record(event));
         }
+    }
+
+    /// Something this process outlived was noted ([`note_crash`]): send it
+    /// now rather than at the next launch.
+    pub fn noted(&self) {
+        if let Some(tx) = &self.tx {
+            let _ = tx.try_send(Message::Noted);
+        }
+    }
+
+    /// The app is quitting: send what waits, and say that it did quit. Gives
+    /// up after [`LEAVE_TIMEOUT`], so no network holds a quit up.
+    pub async fn leave(&self) {
+        let Some(tx) = &self.tx else { return };
+        let (left, gone) = oneshot::channel();
+        let leaving = async {
+            if tx.send(Message::Leave(left)).await.is_ok() {
+                let _ = gone.await;
+            }
+        };
+        let _ = tokio::time::timeout(LEAVE_TIMEOUT, leaving).await;
     }
 
     /// The switch was set. The setting row is the caller's to write; this
@@ -726,29 +1027,21 @@ impl Pump {
         let on = rows
             .get(key::USAGE_DATA)
             .is_none_or(|value| value == "true");
-        let seen = rows
-            .get(SEEN)
-            .map(|joined| {
-                joined
-                    .split(',')
-                    .filter(|name| !name.is_empty())
-                    .map(str::to_owned)
-                    .collect()
-            })
-            .unwrap_or_default();
-        let install = match (on, rows.get(INSTALL_ID)) {
+        let from = match (on, rows.get(INSTALL_ID)) {
             (false, _) => None,
-            (true, Some(install)) => Some(install.clone()),
-            (true, None) => Some(self.new_install().await),
+            (true, Some(install)) => Some(Sender::new(install.clone())),
+            (true, None) => Some(Sender::new(self.new_install().await)),
         };
-        let mut state = State::new(install, seen);
+        let mut state = State::new(from);
         let mut inputs = VecDeque::new();
-        if let Some(crash) = take_crash(&self.storage) {
-            inputs.push_back(Input::Record(Stamped {
-                event: crash,
-                at: Utc::now(),
-            }));
+        let running = self.storage.join(RUNNING_FILE);
+        if let Ok(version) = std::fs::read_to_string(&running) {
+            inputs.push_back(Input::Record(Stamped::now(Event::ended_without_quitting(
+                &version,
+            ))));
         }
+        let _ = std::fs::write(&running, crate::VERSION);
+        inputs.extend(self.noted());
 
         let (sent_tx, mut sent_rx) = mpsc::channel::<()>(1);
         let mut wake: Option<tokio::time::Instant> = None;
@@ -757,15 +1050,33 @@ impl Pump {
                 Some(input) => input,
                 None => tokio::select! {
                     message = self.rx.recv() => match message {
-                        Some(Message::Record(event)) => Input::Record(Stamped { event, at: Utc::now() }),
-                        Some(Message::Answer(true)) => Input::Allow { install: self.install().await },
+                        Some(Message::Record(event)) => Input::Record(Stamped::now(event)),
+                        Some(Message::Answer(true)) => Input::Allow(Sender::new(self.install().await)),
                         Some(Message::Answer(false)) => Input::Refuse,
+                        // Read at the next flush: a panic that takes the
+                        // process with it must still be on disk then.
+                        Some(Message::Noted) => {
+                            wake.get_or_insert(tokio::time::Instant::now() + self.flush_every);
+                            continue;
+                        }
+                        Some(Message::Leave(left)) => {
+                            let _ = std::fs::remove_file(&running);
+                            for effect in step(&mut state, Input::Leave) {
+                                if let Effect::Send(batch) = effect {
+                                    self.sink.send(batch).await;
+                                }
+                            }
+                            let _ = left.send(());
+                            continue;
+                        }
                         // Every handle is gone: the process is leaving.
                         None => return,
                     },
                     () = async { tokio::time::sleep_until(wake.unwrap_or_else(tokio::time::Instant::now)).await }, if wake.is_some() => {
                         wake = None;
-                        Input::Flush
+                        inputs.extend(self.noted());
+                        inputs.push_back(Input::Flush);
+                        continue;
                     }
                     Some(()) = sent_rx.recv() => Input::Sent,
                 },
@@ -781,20 +1092,28 @@ impl Pump {
                         });
                     }
                     Effect::Wake => wake = Some(tokio::time::Instant::now() + self.flush_every),
-                    Effect::Remember(_) => {
-                        let joined = state.seen.iter().cloned().collect::<Vec<_>>().join(",");
-                        if let Err(error) = db::update_setting(&self.pool, SEEN, &joined).await {
-                            log::debug!("[usage] {error}");
-                        }
-                    }
                     Effect::Forget => {
                         if let Err(error) = db::delete_setting(&self.pool, INSTALL_ID).await {
-                            log::debug!("[usage] {error}");
+                            ::log::debug!("[usage] {error}");
                         }
                     }
                 }
             }
         }
+    }
+
+    /// What was noted since the last look, oldest first. The file is removed
+    /// whether or not it could be read, so each note is sent once.
+    fn noted(&self) -> Vec<Input> {
+        let path = self.storage.join(NOTES_FILE);
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            return Vec::new();
+        };
+        let _ = std::fs::remove_file(&path);
+        text.lines()
+            .filter_map(read_note)
+            .map(|event| Input::Record(Stamped::now(event)))
+            .collect()
     }
 
     /// The stored install id, or a new one.
@@ -811,30 +1130,55 @@ impl Pump {
     async fn new_install(&self) -> String {
         let install = uuid::Uuid::new_v4().to_string();
         if let Err(error) = db::update_setting(&self.pool, INSTALL_ID, &install).await {
-            log::debug!("[usage] {error}");
+            ::log::debug!("[usage] {error}");
         }
         install
     }
 }
 
-/// Leave where a panic was raised for the next launch to send. Called from a
-/// panic hook: it allocates little and writes one small file.
+/// Leave where a panic was raised for the pump to send: this run's if the
+/// process lives, the next launch's if not. Called from a panic hook: it
+/// allocates little and appends one line.
 pub fn note_crash(storage: &Path, file: &str, line: u32) {
-    let note = json!({ "file": source_file(file), "line": line, "version": crate::VERSION });
-    let _ = std::fs::write(storage.join(CRASH_FILE), note.to_string());
+    note(
+        storage,
+        &json!({ "file": source_file(file), "line": line, "version": crate::VERSION }),
+    );
 }
 
-/// The crash the last run left, if any. The file is removed whether or not
-/// it could be read, so one crash is reported once.
-fn take_crash(storage: &Path) -> Option<Event> {
-    let path = storage.join(CRASH_FILE);
-    let text = std::fs::read_to_string(&path).ok()?;
-    let _ = std::fs::remove_file(&path);
-    let note: Json = serde_json::from_str(&text).ok()?;
+/// Leave why the library did not open, for the first launch that opens it.
+pub fn note_library_not_opened(storage: &Path, error: &str) {
+    note(
+        storage,
+        &json!({ "reason": Failure::read(error).reason, "version": crate::VERSION }),
+    );
+}
+
+fn note(storage: &Path, note: &Json) {
+    use std::io::Write as _;
+    let path = storage.join(NOTES_FILE);
+    if std::fs::metadata(&path).is_ok_and(|file| file.len() > NOTES_CAP) {
+        return;
+    }
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path);
+    if let Ok(mut file) = file {
+        let _ = file.write_all(format!("{note}\n").as_bytes());
+    }
+}
+
+fn read_note(line: &str) -> Option<Event> {
+    let note: Json = serde_json::from_str(line).ok()?;
+    let version = note.get("version")?.as_str()?;
+    if let Some(reason) = note.get("reason") {
+        return Some(Event::library_not_opened(reason.as_str()?, version));
+    }
     Some(Event::crashed(
         note.get("file")?.as_str()?,
         u32::try_from(note.get("line")?.as_u64()?).ok()?,
-        note.get("version")?.as_str()?,
+        version,
     ))
 }
 
@@ -867,12 +1211,27 @@ mod tests {
             Event::sign_in_failed("verify", "wrong_code"),
             Event::venue_created(true),
             Event::venue_opened(),
-            Event::import_started("file"),
-            Event::import_finished("file"),
-            Event::import_failed("file"),
-            Event::analysis_finished(),
-            Event::agent_message_sent("claude"),
-            Event::agent_turn_failed("claude", "provider_status"),
+            Event::import_started("file", 3),
+            Event::import_finished("file", 2, 1),
+            Event::import_failed("file", text),
+            Event::song_refused("file", "unreadable", text),
+            Event::analysis_finished(2, 1),
+            Event::step_finished("stems", Duration::from_secs(40)),
+            Event::step_failed("stems", text, Duration::from_secs(4)),
+            Event::python_setup_started("cu128"),
+            Event::python_setup_finished("cu128", Duration::from_secs(200)),
+            Event::python_setup_failed("torch", text),
+            Event::torch_fell_back("cu128", text),
+            Event::agent_message_sent("claude", "score", false),
+            Event::agent_turn_finished("claude", "score", Duration::from_secs(90)),
+            Event::agent_turn_failed("claude", "score", "provider_status"),
+            Event::cell_finished("ok"),
+            Event::cell_raised(text),
+            Event::cell_lost(text),
+            Event::edited(By::Person, "stage", "attach"),
+            Event::edited(By::Agent, "score", "score_apply"),
+            Event::command_failed(By::Person, "attach", "invalid", text),
+            Event::problem("warning", text, 7, true),
             Event::clip_created(),
             Event::output_enabled("dmx"),
             Event::frame_rate(FrameRate {
@@ -884,6 +1243,8 @@ mod tests {
                 height: 1080,
             }),
             Event::crashed(text, 42, text),
+            Event::ended_without_quitting(text),
+            Event::library_not_opened(text, text),
             Event::screen_viewed("arrange"),
             Event::action_used("luma::PlayPause"),
             Event::clicked("button", Some("Back"), "settings"),
@@ -895,11 +1256,16 @@ mod tests {
         Stamped {
             event,
             at: DateTime::<Utc>::UNIX_EPOCH,
+            count: 1,
         }
     }
 
+    fn sender(install: &str) -> Sender {
+        Sender::new(install.into())
+    }
+
     fn on() -> State {
-        State::new(Some("install".into()), BTreeSet::new())
+        State::new(Some(sender("install")))
     }
 
     fn sent(effects: &[Effect]) -> Vec<&Batch> {
@@ -939,7 +1305,7 @@ mod tests {
 
     #[test]
     fn switched_off_nothing_is_kept_or_sent() {
-        let mut state = State::new(None, BTreeSet::new());
+        let mut state = State::new(None);
         let mut inputs: Vec<Input> = every_event("gpu")
             .into_iter()
             .map(|event| Input::Record(stamped(event)))
@@ -960,31 +1326,49 @@ mod tests {
         let batches = drive(
             &mut state,
             vec![
-                Input::Allow {
-                    install: "second".into(),
-                },
+                Input::Allow(sender("second")),
                 Input::Record(stamped(Event::sign_in_finished())),
                 Input::Flush,
             ],
         );
         assert_eq!(batches.len(), 1);
-        assert_eq!(batches[0].install, "second");
+        assert_eq!(batches[0].from.install, "second");
         assert_eq!(batches[0].events, vec![stamped(Event::sign_in_finished())]);
     }
 
     #[test]
-    fn only_the_machine_describes_itself_in_text() {
+    fn nothing_a_person_named_survives_in_an_event() {
+        // What a failed import, a torch traceback and a pip log can quote.
+        let hostile = "Could not read /Users/julian/Music/Halcyon Hall.mp3\n\
+            Traceback (most recent call last):\n  \
+              File \"/Users/julian/luma/stems.py\", line 3, in main\n\
+            RuntimeError: julian@example.com has no Halcyon Hall\n";
+        let failing = [
+            Event::import_failed("file", hostile),
+            Event::song_refused("file", "unreadable", hostile),
+            Event::step_failed("stems", hostile, Duration::ZERO),
+            Event::python_setup_failed("torch", hostile),
+            Event::torch_fell_back("cu128", hostile),
+            Event::cell_raised(hostile),
+            Event::cell_lost(hostile),
+            Event::command_failed(By::Person, "attach", "invalid", hostile),
+        ];
+        for event in failing {
+            let told = format!("{:?}", event.props).to_lowercase();
+            for named in ["julian", "halcyon", "music", "example"] {
+                assert!(!told.contains(named), "{} tells {told}", event.name);
+            }
+        }
+    }
+
+    #[test]
+    fn text_is_always_short_and_plain() {
         let hostile = "Julian's MacBook\n/Users/julian/Music/Halcyon Hall — set.mp3 <b>\"x\"</b> julian@example.com";
         for event in every_event(hostile) {
             for (key, value) in &event.props {
                 let Value::Device(device) = value else {
                     continue;
                 };
-                assert!(
-                    matches!(event.name, "app_opened" | "stage_opened" | "crashed"),
-                    "{} carries machine text in {key}",
-                    event.name
-                );
                 let text = device.as_str();
                 assert!(text.len() <= Device::MAX);
                 assert!(
@@ -992,7 +1376,6 @@ mod tests {
                         .all(|c| c.is_ascii_alphanumeric() || " .,_()+-/".contains(c)),
                     "{key} kept {text:?}"
                 );
-                assert!(!text.contains('@') && !text.contains('\n'));
             }
         }
     }
@@ -1073,50 +1456,83 @@ mod tests {
     }
 
     #[test]
-    fn a_first_time_event_is_sent_once_per_install() {
+    fn a_once_a_run_event_is_sent_once() {
+        let opened = || {
+            Event::stage_opened(Gpu {
+                name: Device::new("Apple M2"),
+                backend: "metal",
+                kind: "integrated",
+            })
+        };
         let mut state = on();
-        let effects = step(&mut state, Input::Record(stamped(Event::clip_created())));
-        assert!(effects.contains(&Effect::Remember("clip_created")));
-        step(&mut state, Input::Record(stamped(Event::clip_created())));
+        step(&mut state, Input::Record(stamped(opened())));
+        step(&mut state, Input::Record(stamped(opened())));
         let batches = drive(&mut state, vec![Input::Flush]);
         assert_eq!(batches[0].events.len(), 1);
-
-        // And not again by a later run that loaded what was remembered.
-        let mut next = State::new(
-            Some("install".into()),
-            BTreeSet::from(["clip_created".to_owned()]),
-        );
-        step(&mut next, Input::Record(stamped(Event::clip_created())));
-        assert!(drive(&mut next, vec![Input::Flush]).is_empty());
     }
 
     #[test]
-    fn a_once_a_run_event_is_not_remembered_for_the_next_run() {
-        let gpu = || Gpu {
-            name: Device::new("Apple M2"),
-            backend: "metal",
-            kind: "integrated",
-        };
+    fn equal_failures_waiting_together_leave_as_one_with_their_count() {
+        let failed = |step| Event::step_failed(step, "out of memory", Duration::ZERO);
         let mut state = on();
-        let effects = step(
-            &mut state,
-            Input::Record(stamped(Event::stage_opened(gpu()))),
-        );
-        assert!(!effects.iter().any(|e| matches!(e, Effect::Remember(_))));
-        step(
-            &mut state,
-            Input::Record(stamped(Event::stage_opened(gpu()))),
-        );
+        for step_name in ["stems", "stems", "mert", "stems"] {
+            step(&mut state, Input::Record(stamped(failed(step_name))));
+        }
+        // Clicks are a path through the app: each one stays.
+        for _ in 0..2 {
+            let click = Event::clicked("button", Some("Back"), "settings");
+            step(&mut state, Input::Record(stamped(click)));
+        }
         let batches = drive(&mut state, vec![Input::Flush]);
-        assert_eq!(batches[0].events.len(), 1);
-        // What is stored for the next run does not hold it.
-        assert!(state.seen.is_empty());
+        let counts: Vec<_> = batches[0]
+            .events
+            .iter()
+            .map(|s| (s.event.name, s.count))
+            .collect();
+        assert_eq!(
+            counts,
+            [
+                ("step_failed", 3),
+                ("step_failed", 1),
+                ("clicked", 1),
+                ("clicked", 1)
+            ]
+        );
+    }
+
+    #[test]
+    fn a_warning_that_never_stops_is_not_sent_forever() {
+        let warning = || Event::problem("warning", "render/src/frame.rs", 9, false);
+        let mut state = on();
+        let mut batches = 0;
+        for _ in 0..FOLDS_A_RUN * 3 {
+            let inputs = vec![Input::Record(stamped(warning())), Input::Flush, Input::Sent];
+            batches += drive(&mut state, inputs).len();
+        }
+        assert_eq!(batches, FOLDS_A_RUN as usize);
+        // Another failure is still news.
+        let other = Event::problem("warning", "render/src/frame.rs", 10, false);
+        let inputs = vec![Input::Record(stamped(other)), Input::Flush];
+        assert_eq!(drive(&mut state, inputs).len(), 1);
+    }
+
+    #[test]
+    fn quitting_sends_all_that_waits_even_behind_a_stuck_batch() {
+        let mut state = on();
+        step(&mut state, Input::Record(stamped(Event::sign_in_started())));
+        step(&mut state, Input::Flush);
+        for _ in 0..BATCH * 2 {
+            step(&mut state, Input::Record(stamped(Event::venue_opened())));
+        }
+        let batches = drive(&mut state, vec![Input::Leave]);
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].events.len(), BATCH * 2);
     }
 
     #[test]
     fn every_event_tells_posthog_to_keep_no_person_and_no_place() {
         let batch = Batch {
-            install: "install".into(),
+            from: sender("install"),
             events: every_event("gpu").into_iter().map(stamped).collect(),
         };
         let body = body("phc_test", &batch);
@@ -1124,6 +1540,7 @@ mod tests {
             assert_eq!(event["distinct_id"], "install");
             assert_eq!(event["properties"]["$process_person_profile"], false);
             assert_eq!(event["properties"]["$geoip_disable"], true);
+            assert_eq!(event["properties"]["$session_id"], batch.from.run);
         }
     }
 
@@ -1188,8 +1605,10 @@ mod tests {
     #[tokio::test]
     async fn the_pump_sends_until_switched_off_and_is_a_new_install_after() {
         let pool = library().await;
+        let storage = tempfile::tempdir().unwrap();
         let (kept, mut batches) = mpsc::unbounded_channel();
-        let (usage, mut pump) = Usage::armed(pool.clone(), PathBuf::new(), Arc::new(Kept(kept)));
+        let (usage, mut pump) =
+            Usage::armed(pool.clone(), storage.path().into(), Arc::new(Kept(kept)));
         pump.flush_every = Duration::ZERO;
         let running = tokio::spawn(pump.run());
 
@@ -1199,7 +1618,7 @@ mod tests {
         let first = until(&mut batches, "sign_in_finished").await;
         assert_eq!(names(&first), ["sign_in_started", "sign_in_finished"]);
         let install = db::get_all_settings(&pool).await.unwrap()[INSTALL_ID].clone();
-        assert!(first.iter().all(|batch| batch.install == install));
+        assert!(first.iter().all(|batch| batch.from.install == install));
 
         // What is recorded while it is off never leaves, and turning it on
         // again is a new install.
@@ -1209,7 +1628,8 @@ mod tests {
         usage.record(Event::screen_viewed("live"));
         let second = until(&mut batches, "screen_viewed").await;
         assert_eq!(names(&second), ["screen_viewed"]);
-        assert_ne!(second[0].install, install);
+        assert_ne!(second[0].from.install, install);
+        assert_ne!(second[0].from.run, first[0].from.run);
         running.abort();
     }
 
@@ -1219,8 +1639,10 @@ mod tests {
         db::update_setting(&pool, key::USAGE_DATA, "false")
             .await
             .unwrap();
+        let storage = tempfile::tempdir().unwrap();
         let (kept, mut batches) = mpsc::unbounded_channel();
-        let (usage, mut pump) = Usage::armed(pool.clone(), PathBuf::new(), Arc::new(Kept(kept)));
+        let (usage, mut pump) =
+            Usage::armed(pool.clone(), storage.path().into(), Arc::new(Kept(kept)));
         pump.flush_every = Duration::ZERO;
         let running = tokio::spawn(pump.run());
 
@@ -1229,6 +1651,69 @@ mod tests {
         usage.record(Event::screen_viewed("live"));
         let sent = until(&mut batches, "screen_viewed").await;
         assert_eq!(names(&sent), ["screen_viewed"]);
+        running.abort();
+    }
+
+    /// One run of the app over `storage`, from launch until `during` returns.
+    async fn run(
+        pool: &SqlitePool,
+        storage: &Path,
+        during: impl AsyncFnOnce(&Usage),
+    ) -> Vec<&'static str> {
+        let (kept, mut batches) = mpsc::unbounded_channel();
+        let (usage, mut pump) = Usage::armed(pool.clone(), storage.into(), Arc::new(Kept(kept)));
+        pump.flush_every = Duration::ZERO;
+        let running = tokio::spawn(pump.run());
+        usage.record(Event::venue_opened());
+        let mut got = until(&mut batches, "venue_opened").await;
+        during(&usage).await;
+        running.abort();
+        let _ = running.await;
+        while let Ok(batch) = batches.try_recv() {
+            got.push(batch);
+        }
+        names(&got)
+    }
+
+    #[tokio::test]
+    async fn a_run_that_did_not_quit_is_told_by_the_next() {
+        let pool = library().await;
+        let storage = tempfile::tempdir().unwrap();
+        let quit = async |usage: &Usage| {
+            usage.record(Event::screen_viewed("live"));
+            usage.leave().await;
+        };
+        // Quitting sends what was recorded just before it.
+        let first = run(&pool, storage.path(), quit).await;
+        assert_eq!(first, ["venue_opened", "screen_viewed"]);
+        // It did quit, so the next run has nothing to tell; that one is cut
+        // off, after a panic.
+        let panic = async |_: &Usage| note_crash(storage.path(), "/b/render/src/lib.rs", 3);
+        assert_eq!(run(&pool, storage.path(), panic).await, ["venue_opened"]);
+        assert_eq!(
+            run(&pool, storage.path(), quit).await,
+            [
+                "ended_without_quitting",
+                "crashed",
+                "venue_opened",
+                "screen_viewed"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_panic_the_app_survives_is_sent_by_the_same_run() {
+        let pool = library().await;
+        let storage = tempfile::tempdir().unwrap();
+        let (kept, mut batches) = mpsc::unbounded_channel();
+        let (usage, mut pump) = Usage::armed(pool, storage.path().into(), Arc::new(Kept(kept)));
+        pump.flush_every = Duration::ZERO;
+        let running = tokio::spawn(pump.run());
+        note_crash(storage.path(), "/b/render/src/lib.rs", 3);
+        note_library_not_opened(storage.path(), "database is locked");
+        usage.noted();
+        let sent = until(&mut batches, "library_not_opened").await;
+        assert_eq!(names(&sent), ["crashed", "library_not_opened"]);
         running.abort();
     }
 }

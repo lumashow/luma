@@ -14,6 +14,8 @@ pub mod n2n;
 pub mod roots;
 pub mod stems;
 
+use std::process::ExitStatus;
+
 use serde::Deserialize;
 use sqlx::SqlitePool;
 
@@ -28,12 +30,21 @@ use crate::database::local::tracks as tracks_db;
 /// failure record keeps all of it for whoever has to find where the worker
 /// broke, and the import list and the agent show only the first line (see
 /// [`failures::headline`](crate::preprocessing::failures::headline)).
-pub(crate) fn failed(worker: &str, stderr: &str) -> String {
+///
+/// A worker that gives up by itself exits with 1. Any other end (a signal, a
+/// Windows exception code) is named beside the worker: it is often all there
+/// is to say that the system killed it for its memory, or that a library in it
+/// crashed.
+pub(crate) fn failed(worker: &str, status: ExitStatus, stderr: &str) -> String {
     #[derive(Deserialize)]
     struct Said {
         error: String,
     }
 
+    let worker = match status.code() {
+        Some(1) => worker.to_owned(),
+        _ => format!("{worker} ({status})"),
+    };
     let stderr = stderr.trim();
     // A progress bar redraws its line with carriage returns, so only the text
     // after the last one was still on screen.
@@ -98,6 +109,27 @@ pub async fn track_bar_boundaries(
 mod tests {
     use super::{build_bar_boundaries, failed};
     use crate::preprocessing::failures::headline;
+    use std::process::ExitStatus;
+
+    /// What the system reports of a process that exited with `code`.
+    fn exited(code: u8) -> ExitStatus {
+        #[cfg(unix)]
+        return std::os::unix::process::ExitStatusExt::from_raw(i32::from(code) << 8);
+        #[cfg(windows)]
+        return std::os::windows::process::ExitStatusExt::from_raw(u32::from(code));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_worker_the_system_killed_says_so() {
+        let killed = std::os::unix::process::ExitStatusExt::from_raw(9);
+        let error = failed("Stem worker", killed, "");
+        assert!(error.contains("signal: 9"), "{error}");
+        assert_eq!(
+            crate::usage::failure::Failure::read(&error).reason,
+            "out_of_memory"
+        );
+    }
 
     #[test]
     fn a_failed_worker_leads_with_its_last_word_and_keeps_its_traceback() {
@@ -107,7 +139,7 @@ mod tests {
                         File \"mert_worker.py\", line 152, in main\n\
                       TypeError: 'NoneType' object is not subscriptable\n\
                       {\"error\": \"'NoneType' object is not subscriptable\"}\n";
-        let error = failed("MERT worker", stderr);
+        let error = failed("MERT worker", exited(1), stderr);
         assert_eq!(
             headline(&error),
             "MERT worker failed: 'NoneType' object is not subscriptable"
@@ -124,7 +156,7 @@ mod tests {
                         File \"genre_worker.py\", line 530, in main\n\
                       RuntimeError: no ONNX model found\n";
         assert_eq!(
-            headline(&failed("Genre worker", stderr)),
+            headline(&failed("Genre worker", exited(1), stderr)),
             "Genre worker failed: RuntimeError: no ONNX model found"
         );
     }
@@ -134,12 +166,13 @@ mod tests {
         assert_eq!(
             failed(
                 "n2n worker",
+                exited(1),
                 "{\"error\": \"MERT cache does not exist: /c.npy\"}\n"
             ),
             "n2n worker failed: MERT cache does not exist: /c.npy"
         );
         assert_eq!(
-            failed("n2n worker", "\n"),
+            failed("n2n worker", exited(1), "\n"),
             "n2n worker exited unsuccessfully"
         );
     }

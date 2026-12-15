@@ -1,10 +1,12 @@
 use crate::runtime::command::command;
+use crate::usage::{Event, Usage};
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
+use std::time::Instant;
 use tokio::sync::watch;
 
 const PY_MIN_VERSION: (u32, u32) = (3, 12);
@@ -97,6 +99,8 @@ const TORCHVISION_DEFAULT_VERSION: &'static str = "0.21.0";
 struct TorchInstall {
     packages: Vec<String>,
     index_url: Option<String>,
+    /// Which build it is: PyTorch's own default, or a CUDA tier.
+    build: &'static str,
     /// Stable label for the requirements hash.
     label: String,
 }
@@ -110,6 +114,7 @@ impl TorchInstall {
                 format!("torchvision=={TORCHVISION_DEFAULT_VERSION}"),
             ],
             index_url: None,
+            build: "default",
             label: format!("default-{TORCH_DEFAULT_VERSION}-tv{TORCHVISION_DEFAULT_VERSION}"),
         }
     }
@@ -127,6 +132,7 @@ impl TorchInstall {
                 "https://download.pytorch.org/whl/{}",
                 tier.index_tag
             )),
+            build: tier.index_tag,
             label: format!("{}-{v}-tv{tv}", tier.index_tag),
         }
     }
@@ -395,16 +401,18 @@ impl BackgroundSetup {
 pub fn setup_python_env_background(
     cache_dir: PathBuf,
     resource_dir: Option<PathBuf>,
+    usage: Usage,
 ) -> BackgroundSetup {
     crate::runtime::ffmpeg::init_headless();
     let (state, receiver) = watch::channel(PythonSetup::Running);
     let setup = BackgroundSetup::new(cache_dir.clone(), receiver);
     let preloading = setup.preloading.clone();
     std::thread::spawn(move || {
-        let python = match ensure_python_env(&cache_dir, resource_dir.as_deref()) {
+        let python = match ensure_python_env(&cache_dir, resource_dir.as_deref(), &usage) {
             Ok(python) => python,
-            Err(error) => {
+            Err(SetupFailure { step, error }) => {
                 log::error!("Python setup failed: {error}");
+                usage.record(Event::python_setup_failed(step, &error));
                 state.send_replace(PythonSetup::failed(&error));
                 return;
             }
@@ -415,14 +423,17 @@ pub fn setup_python_env_background(
             ensure_python_resource_dir_at(&cache_dir, resource_dir.as_deref(), "luma_exec")
         {
             log::error!("Deploying luma_exec failed: {error}");
+            usage.record(Event::python_setup_failed("luma_exec", &error));
         }
         preloading.store(true, std::sync::atomic::Ordering::Relaxed);
         state.send_replace(PythonSetup::Ready);
         if let Err(error) = crate::agent_execution::headless_env::warm_kernel_cache(&cache_dir) {
             log::warn!("warming the agent kernel cache failed: {error}");
+            usage.record(Event::python_setup_failed("kernel_cache", &error));
         }
         if let Err(error) = preload_model_weights(&cache_dir, &python) {
             log::warn!("model-weights preload failed: {error}");
+            usage.record(Event::python_setup_failed("model_weights", &error));
         }
         preloading.store(false, std::sync::atomic::Ordering::Relaxed);
     });
@@ -457,10 +468,26 @@ fn preload_model_weights(cache_dir: &Path, python_path: &Path) -> Result<(), Str
     Ok(())
 }
 
-fn ensure_python_env(cache_dir: &Path, resource_dir: Option<&Path>) -> Result<PathBuf, String> {
+/// The step of the setup that failed, and all it said.
+struct SetupFailure {
+    step: &'static str,
+    error: String,
+}
+
+fn at(step: &'static str) -> impl Fn(String) -> SetupFailure {
+    move |error| SetupFailure { step, error }
+}
+
+fn ensure_python_env(
+    cache_dir: &Path,
+    resource_dir: Option<&Path>,
+    usage: &Usage,
+) -> Result<PathBuf, SetupFailure> {
     // Serialize setup, but never cache a path from a different host's directory.
     static SETUP: Mutex<()> = Mutex::new(());
-    let _guard = SETUP.lock().map_err(|_| "Python setup lock poisoned")?;
+    let _guard = SETUP
+        .lock()
+        .map_err(|_| at("lock")("Python setup lock poisoned".into()))?;
     let env_dir = venv_dir(cache_dir);
 
     let mut python_path = find_venv_python(&env_dir);
@@ -479,22 +506,26 @@ fn ensure_python_env(cache_dir: &Path, resource_dir: Option<&Path>) -> Result<Pa
     }
 
     if python_path.is_none() {
-        create_virtual_env(resource_dir, &env_dir)?;
+        create_virtual_env(resource_dir, &env_dir).map_err(at("venv"))?;
         python_path = find_venv_python(&env_dir);
     }
 
     let python_path = python_path.ok_or_else(|| {
-        format!(
+        at("venv")(format!(
             "Virtual environment at {} missing python binary",
             env_dir.display()
-        )
+        ))
     })?;
 
-    install_requirements(&python_path, &env_dir)?;
+    install_requirements(&python_path, &env_dir, usage)?;
     Ok(python_path)
 }
 
-fn install_requirements(python_path: &Path, env_dir: &Path) -> Result<(), String> {
+fn install_requirements(
+    python_path: &Path,
+    env_dir: &Path,
+    usage: &Usage,
+) -> Result<(), SetupFailure> {
     let torch_plan = resolve_torch_install();
     let hash = requirements_hash(&torch_plan);
     let marker = env_dir.join(REQUIREMENTS_MARKER);
@@ -505,10 +536,13 @@ fn install_requirements(python_path: &Path, env_dir: &Path) -> Result<(), String
             }
         }
     }
+    usage.record(Event::python_setup_started(torch_plan.build));
+    let started = Instant::now();
 
     if let Some(parent) = marker.parent() {
         fs::create_dir_all(parent)
-            .map_err(|e| format!("Failed to prepare env dir {}: {}", parent.display(), e))?;
+            .map_err(|e| format!("Failed to prepare env dir {}: {}", parent.display(), e))
+            .map_err(at("files"))?;
     }
 
     // Write requirements files to the env directory, stripping any
@@ -520,23 +554,25 @@ fn install_requirements(python_path: &Path, env_dir: &Path) -> Result<(), String
         let path = env_dir.join(relative_path);
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)
-                .map_err(|e| format!("Failed to prepare env dir {}: {}", parent.display(), e))?;
+                .map_err(|e| format!("Failed to prepare env dir {}: {}", parent.display(), e))
+                .map_err(at("files"))?;
         }
         let filtered = filter_requirements(relative_path, contents);
         fs::write(&path, filtered).map_err(|e| {
-            format!(
+            at("files")(format!(
                 "Failed to write requirements file {}: {}",
                 path.display(),
                 e
-            )
+            ))
         })?;
-        requirement_paths.push(path);
+        requirement_paths.push((*relative_path, path));
     }
 
     run_command(
         pip_install(python_path).args(["--upgrade", "pip"]),
         "upgrade pip",
-    )?;
+    )
+    .map_err(at("pip"))?;
 
     // Step 1: Install torch + torchaudio from the resolved wheel index.
     // These are deliberately absent from the requirements files so pip never
@@ -555,31 +591,38 @@ fn install_requirements(python_path: &Path, env_dir: &Path) -> Result<(), String
             );
 
             if let Err(err) = result {
-                eprintln!(
-                    "[python-env] CUDA install failed, falling back to CPU: {}",
-                    err
-                );
+                log::warn!("[python-env] CUDA install failed, falling back to CPU: {err}");
+                usage.record(Event::torch_fell_back(torch_plan.build, &err));
                 run_command(
                     pip_install(python_path).args(&pkg_args),
                     "install PyTorch (CPU fallback)",
-                )?;
+                )
+                .map_err(at("torch"))?;
             }
         } else {
-            run_command(pip_install(python_path).args(&pkg_args), "install PyTorch")?;
+            run_command(pip_install(python_path).args(&pkg_args), "install PyTorch")
+                .map_err(at("torch"))?;
         }
     }
 
-    for requirements_path in &requirement_paths {
+    for (requirements, requirements_path) in &requirement_paths {
         run_command(
             pip_install(python_path).arg("-r").arg(requirements_path),
             &format!(
                 "install python requirements from {}",
                 requirements_path.display()
             ),
-        )?;
+        )
+        .map_err(at(requirements))?;
     }
 
-    fs::write(&marker, hash).map_err(|e| format!("Failed to write requirements marker: {}", e))?;
+    fs::write(&marker, hash)
+        .map_err(|e| format!("Failed to write requirements marker: {}", e))
+        .map_err(at("files"))?;
+    usage.record(Event::python_setup_finished(
+        torch_plan.build,
+        started.elapsed(),
+    ));
     Ok(())
 }
 
@@ -904,7 +947,7 @@ fn resolve_bundled_python(resource_dir: Option<&Path>) -> Option<PathBuf> {
         }
     }
 
-    eprintln!("[python-env] ERROR: Bundled Python not found!");
+    log::error!("[python-env] ERROR: Bundled Python not found!");
     None
 }
 
