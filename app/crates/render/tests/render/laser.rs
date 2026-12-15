@@ -665,6 +665,66 @@ fn a_beam_lights_the_floor_where_it_lands() {
     );
 }
 
+/// A sheet that only grazes the floor lands as one stripe: the beam's width
+/// spread over the slant, brightest along the line and fading off either
+/// side, with no dark seam through it and no rows of the map's texels
+/// across it. Down a column of the picture the stripe is one lit run that
+/// rises to its peak and falls once.
+#[test]
+fn a_sheet_grazing_the_floor_lands_as_one_stripe() {
+    const SIDE: (u32, u32) = (640, 400);
+    let forward = Vec3::new(0.0, 1.0, -0.01).normalize();
+    let right = Vec3::X;
+    let scan = LaserScan {
+        origin: Vec3::new(0.0, 0.0, 0.1),
+        forward,
+        right,
+        up: right.cross(forward).normalize(),
+        ..projector(sheet())
+    };
+    let mut renderer = Renderer::new().unwrap();
+    let mut clear = staged(
+        0.0,
+        CameraPose {
+            position: [4.0, 3.0, 2.0],
+            target: [0.0, 0.0, -10.0],
+        },
+        Vec::new(),
+        vec![scan],
+    );
+    let pixels = renderer.render(&clear, SIDE.0, SIDE.1, 1).unwrap();
+    crate::common::capture("grazing-sheet", &pixels, SIDE.0, SIDE.1);
+    clear.lasers.clear();
+    let dark = renderer.render(&clear, SIDE.0, SIDE.1, 1).unwrap();
+    let row = (SIDE.0 * 4) as usize;
+    let column = |pixels: &[u8]| -> Vec<f64> {
+        (0..SIDE.1 as usize)
+            .map(|y| {
+                let p = &pixels[y * row + SIDE.0 as usize * 2..][..4];
+                f64::from(p[0]) + f64::from(p[1]) + f64::from(p[2])
+            })
+            .collect()
+    };
+    let lit: Vec<f64> = column(&pixels)
+        .iter()
+        .zip(column(&dark))
+        .map(|(lit, dark)| lit - dark)
+        .collect();
+    let peak = lit.iter().copied().fold(0.0, f64::max);
+    assert!(peak > 60.0, "the stripe shows: {peak}");
+    let runs = lit
+        .windows(2)
+        .filter(|w| w[0] <= peak * 0.2 && w[1] > peak * 0.2)
+        .count();
+    assert_eq!(runs, 1, "one stripe down the column: {lit:?}");
+    // Rising to the peak and falling from it, give or take a pixel's noise.
+    let top = lit.iter().position(|&v| v == peak).unwrap();
+    let noise = peak * 0.1;
+    let rises = lit[..=top].windows(2).all(|w| w[1] >= w[0] - noise);
+    let falls = lit[top..].windows(2).all(|w| w[1] <= w[0] + noise);
+    assert!(rises && falls, "one smooth stripe: {lit:?}");
+}
+
 /// A projector's optics scatter a little of its light out of the beams, and
 /// that lights what is round the box. In clean air, with its beams fanned
 /// up into the open so none lands in view, the floor in front of it is
