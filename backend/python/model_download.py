@@ -13,11 +13,10 @@ import hashlib
 import http.client
 import pathlib
 import sys
+import tempfile
 import time
 import urllib.request
 from dataclasses import dataclass
-
-from filelock import FileLock
 
 ATTEMPTS = 5
 CHUNK = 1 << 20
@@ -69,36 +68,36 @@ def fetch(checkpoint: Checkpoint, folder: pathlib.Path, pause=time.sleep) -> pat
     `pause` waits the given seconds between two attempts.
     """
     path = folder / checkpoint.file_name
-    partial = folder / f"{checkpoint.file_name}.part"
+    if _is_whole(path, checkpoint):
+        return path
     folder.mkdir(parents=True, exist_ok=True)
-    # Several songs are analysed at once: the first worker downloads, and the
-    # others wait and find the file.
-    with FileLock(folder / f"{checkpoint.file_name}.lock"):
-        if _is_whole(path, checkpoint):
-            return path
-        if path.exists():
-            # Most likely the start of the file, cut short: go on from there.
-            path.replace(partial)
+    # Several workers may download at once, each into a directory of its own.
+    with tempfile.TemporaryDirectory(prefix="luma-", dir=folder) as scratch:
+        partial = pathlib.Path(scratch) / checkpoint.file_name
         for attempt in range(ATTEMPTS):
             if attempt:
                 pause(2 ** (attempt - 1))
-            print(f"[model_download] {checkpoint.url}", file=sys.stderr, flush=True)
-            cause = None
+            cause = "the connection closed early"
             try:
                 _receive(checkpoint, partial)
             except (OSError, http.client.HTTPException) as error:
                 cause = error
             if _is_whole(partial, checkpoint):
-                partial.replace(path)
+                # Windows refuses to replace a file another worker has open.
+                if not _is_whole(path, checkpoint):
+                    partial.replace(path)
                 return path
-        got = partial.stat().st_size if partial.exists() else 0
-        partial.unlink(missing_ok=True)
-        if cause is None:
-            cause = "the file is damaged" if got >= checkpoint.size else "the connection closed early"
-        raise ModelDownloadError(
-            f"The {checkpoint.title} model did not finish downloading "
-            f"({got / 1e6:.1f} of {checkpoint.size / 1e6:.1f} MB): {cause}"
-        )
+            got = partial.stat().st_size if partial.exists() else 0
+            if got >= checkpoint.size:
+                cause = "the file is damaged"
+            print(
+                f"[model_download] {checkpoint.url}: {got} of {checkpoint.size} bytes: {cause}",
+                file=sys.stderr,
+                flush=True,
+            )
+    # No byte count: the scheduler pauses a step whose error repeats word for
+    # word on several songs.
+    raise ModelDownloadError(f"The {checkpoint.title} model did not finish downloading: {cause}")
 
 
 def _is_whole(path: pathlib.Path, checkpoint: Checkpoint) -> bool:

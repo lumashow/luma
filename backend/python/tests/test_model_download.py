@@ -2,7 +2,7 @@
 """A model download that gets cut short is finished, or leaves nothing behind.
 
 The files come from a server on this machine that can close a connection part
-way through the file, as a bad network does. Needs only filelock.
+way through the file, as a bad network does.
 
     python3 backend/python/tests/test_model_download.py
 """
@@ -95,7 +95,7 @@ class ModelDownloads(unittest.TestCase):
         self.assertEqual(self.files(), [self.path.name])
 
     def files(self):
-        return sorted(p.name for p in self.folder.iterdir() if p.suffix != ".lock")
+        return sorted(p.name for p in self.folder.iterdir())
 
     def test_a_cut_download_goes_on_from_where_it_stopped(self):
         server = self.serve(cuts=[200_000, 50_000])
@@ -126,34 +126,36 @@ class ModelDownloads(unittest.TestCase):
             self.fetch(self.serve(body=bytes(len(MODEL))))
         self.assertEqual(self.files(), [])
 
-    def test_a_cached_file_that_was_cut_short_is_finished(self):
-        self.cache(MODEL[:270_000])
-        server = self.serve()
-        self.fetch(server)
-        self.assert_model_in_place()
-        self.assertEqual(sum(server.sent), len(MODEL) - 270_000)
+    def test_the_error_reads_the_same_wherever_the_download_stopped(self):
+        errors = set()
+        for cut in (100_000, 270_000):
+            with self.assertRaises(ModelDownloadError) as failed:
+                self.fetch(self.serve(always_cut=cut, resumes=False))
+            errors.add(str(failed.exception))
+        self.assertEqual(len(errors), 1, errors)
 
-    def test_a_damaged_cached_file_is_replaced(self):
-        for damaged in (bytes(270_000), bytes(len(MODEL)), MODEL + b"more"):
-            with self.subTest(size=len(damaged)):
-                self.cache(damaged)
+    def test_a_broken_cached_file_is_replaced(self):
+        for broken in (MODEL[:270_000], bytes(len(MODEL)), MODEL + b"more"):
+            with self.subTest(size=len(broken)):
+                self.cache(broken)
                 self.fetch(self.serve())
                 self.assert_model_in_place()
 
     def test_a_whole_cached_file_is_used_without_a_connection(self):
         self.cache(MODEL)
         server = self.serve()
+        self.folder.chmod(0o500)
+        self.addCleanup(self.folder.chmod, 0o700)
         self.assertEqual(self.fetch(server), self.path)
         self.assert_model_in_place()
         self.assertEqual(server.sent, [])
 
-    def test_workers_that_start_together_share_one_download(self):
+    def test_workers_that_start_together_all_get_the_model(self):
         server = self.serve()
         with concurrent.futures.ThreadPoolExecutor(4) as workers:
             for path in workers.map(lambda _: self.fetch(server), range(4)):
                 self.assertEqual(path, self.path)
         self.assert_model_in_place()
-        self.assertEqual(server.sent, [len(MODEL)])
 
 
 if __name__ == "__main__":

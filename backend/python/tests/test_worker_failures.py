@@ -3,8 +3,7 @@
 
 The app saves a worker's stderr as the step's error, so the traceback is what
 says where a failure came from. Each case runs a worker with its heavy
-libraries replaced by stand-ins in which one call fails. Needs only numpy
-and filelock.
+libraries replaced by stand-ins in which one call fails. Needs only numpy.
 
     python3 backend/python/tests/test_worker_failures.py
 """

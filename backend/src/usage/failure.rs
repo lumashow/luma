@@ -377,23 +377,23 @@ mod tests {
                 "unsupported_cpu",
             ),
             (
-                "Python worker failed: The beat model did not finish downloading (73.0 of 81.1 MB): the connection closed early",
+                "Python worker failed: The beat model did not finish downloading: the connection closed early",
                 "download_unfinished",
             ),
             (
-                "Stem worker (exit status: 1) failed: The stem model did not finish downloading (84.1 of 84.1 MB): the file is damaged",
+                "Stem worker (exit status: 1) failed: The stem model did not finish downloading: the file is damaged",
                 "download_unfinished",
             ),
             (
-                "Python worker failed: The beat model did not finish downloading (73.0 of 81.1 MB): [Errno 54] Connection reset by peer",
+                "Python worker failed: The beat model did not finish downloading: [Errno 54] Connection reset by peer",
                 "download_unfinished",
             ),
             (
-                "Python worker failed: The beat model did not finish downloading (0.0 of 81.1 MB): HTTP Error 404: Not Found",
+                "Python worker failed: The beat model did not finish downloading: HTTP Error 404: Not Found",
                 "download_refused",
             ),
             (
-                "Python worker failed: The beat model did not finish downloading (73.0 of 81.1 MB): [Errno 28] No space left on device",
+                "Python worker failed: The beat model did not finish downloading: [Errno 28] No space left on device",
                 "disk_full",
             ),
             (
