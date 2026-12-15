@@ -56,10 +56,6 @@ const MENU_GAP: f32 = 6.0;
 
 const DRIFT: f32 = 2.0;
 
-/// The opacity a float enters from: it rises out of a ghost of itself rather
-/// than from nothing, and leaves all the way.
-const ENTER_OPACITY: f32 = 0.3;
-
 /// Which way it opens is not a parameter: Rune flips a float that
 /// does not fit to the other side, so the window edge decides and a menu near
 /// the bottom stays attached to its control instead of sliding over it.
@@ -229,7 +225,7 @@ fn lift(side: Side) -> Transition {
     };
     Transition {
         insertion: Effect {
-            opacity: ENTER_OPACITY,
+            // Fading the whole card blends the sharp scene back through its blur.
             offset: toward,
             ..Effect::IDENTITY
         },
