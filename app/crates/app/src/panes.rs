@@ -14,6 +14,11 @@ pub const CONTENT_MIN: f32 = 480.0;
 pub const SEAM_WIDTH: f32 = 4.0;
 const STAGE_FLOOR: f32 = 140.0;
 const BODY_FLOOR: f32 = 200.0;
+/// A score's stage keeps the shape of a wide shot: its height follows its
+/// width, and the timeline under it takes the rest.
+const SCORE_ASPECT: f32 = 2.0;
+const SCORE_STAGE_FLOOR: f32 = 300.0;
+const SCORE_BODY_FLOOR: f32 = 240.0;
 const EFFECT_WIDTH_KEY: &str = "effect-controls-width";
 const EFFECT_MIN: f32 = 240.;
 const EFFECT_DEFAULT: f32 = 264.;
@@ -27,7 +32,8 @@ const DECK_STAGE_MIN: f32 = 320.0;
 pub struct Panes {
     agent: SplitFraction,
     stage: SplitFraction,
-    score_stage: SplitFraction,
+    /// The width-to-height ratio the seam was dragged to.
+    score_aspect: Option<f32>,
     live_stage: Option<f32>,
     deck: Stored<Option<f32>>,
     effects: Stored<Option<f32>>,
@@ -47,7 +53,7 @@ impl Default for Panes {
         Self {
             agent: agent_split(),
             stage: SplitFraction::new(0.5, STAGE_FLOOR, BODY_FLOOR),
-            score_stage: SplitFraction::new(0.65, 300.0, 240.0),
+            score_aspect: None,
             live_stage: None,
             deck: Stored::new(DECK_WIDTH_KEY),
             effects: Stored::new(EFFECT_WIDTH_KEY),
@@ -163,21 +169,28 @@ pub fn content_height(window_height: f32) -> f32 {
         - pane::HANDLE_WIDTH
 }
 
-pub fn stage_height(s: &Luma, live_controls: Option<f32>, available: f32) -> f32 {
+pub fn stage_height(s: &Luma, live_controls: Option<f32>, stage_width: f32, available: f32) -> f32 {
     let panes = panes(s);
     match live_controls {
         Some(controls) => live_stage_height(panes.live_stage, controls, available),
-        None => stage_split(s).resolve(available).0,
+        None if scoring(s) => score_stage_height(
+            panes.score_aspect.unwrap_or(SCORE_ASPECT),
+            stage_width,
+            available,
+        ),
+        None => panes.stage.resolve(available).0,
     }
 }
 
-fn stage_split(s: &Luma) -> &SplitFraction {
-    let panes = panes(s);
-    if scoring(s) {
-        &panes.score_stage
-    } else {
-        &panes.stage
-    }
+fn score_stage_height(aspect: f32, stage_width: f32, available: f32) -> f32 {
+    clamp_score_stage(stage_width / aspect, available)
+}
+
+fn clamp_score_stage(height: f32, available: f32) -> f32 {
+    height.clamp(
+        SCORE_STAGE_FLOOR,
+        (available - SCORE_BODY_FLOOR).max(SCORE_STAGE_FLOOR),
+    )
 }
 
 fn scoring(s: &Luma) -> bool {
@@ -192,7 +205,7 @@ fn live_stage_height(dragged: Option<f32>, controls: f32, available: f32) -> f32
         .clamp(STAGE_FLOOR, (available - BODY_FLOOR).max(STAGE_FLOOR))
 }
 
-pub fn stage_grip(height: f32, live: bool, available: f32) -> El {
+pub fn stage_grip(height: f32, stage_width: f32, live: bool, available: f32) -> El {
     pane::resize_handle(
         "visualizer-seam",
         Seam::Horizontal,
@@ -206,7 +219,10 @@ pub fn stage_grip(height: f32, live: bool, available: f32) -> El {
             if live {
                 panes_mut(s).live_stage = Some(offset);
             } else if scoring(s) {
-                panes_mut(s).score_stage.drag_to(offset, available);
+                // Kept as a shape, so the stage holds it as the window or
+                // a panel beside it resizes.
+                let height = clamp_score_stage(offset, available);
+                panes_mut(s).score_aspect = Some(stage_width / height);
             } else {
                 panes_mut(s).stage.drag_to(offset, available);
             }
@@ -215,7 +231,7 @@ pub fn stage_grip(height: f32, live: bool, available: f32) -> El {
             let panes = panes_mut(s);
             panes.live_stage = None;
             panes.stage.reset();
-            panes.score_stage.reset();
+            panes.score_aspect = None;
         },
     )
     .agent_node(Role::Slider, "Stage height")
@@ -306,6 +322,20 @@ mod tests {
             assert!(room - max - SEAM_WIDTH >= EFFECT_STAGE_MIN);
         }
         assert!(!effects_fit(EFFECT_MIN + SEAM_WIDTH));
+    }
+
+    #[test]
+    fn a_score_stage_keeps_its_shape_and_leaves_the_timeline_room() {
+        let available = 1000.;
+        let narrow = score_stage_height(SCORE_ASPECT, 800., available);
+        let wide = score_stage_height(SCORE_ASPECT, 1100., available);
+        assert!(wide > narrow);
+        assert!((800. / narrow - 1100. / wide).abs() < 0.001);
+        for width in [200., 800., 4000.] {
+            let height = score_stage_height(SCORE_ASPECT, width, available);
+            assert!(height >= SCORE_STAGE_FLOOR);
+            assert!(available - height >= SCORE_BODY_FLOOR);
+        }
     }
 
     #[test]

@@ -380,7 +380,19 @@ fn content(s: &Luma, cx: &mut Cx<Luma>) -> El {
         let (width, height) = cx.window_size();
         let available = panes::content_height(height);
         let live_controls = pages::live_controls_height(s);
-        let stage_height = panes::stage_height(s, live_controls, available);
+        let room =
+            panes::page_width(width) - panes::agent_width(s, width).map_or(0., |w| w + SEAM_WIDTH);
+        let decks = pages::deck_panel(s, cx);
+        let inspecting = s.workspace.mode() == Mode::Arrange && panes::effects_fit(room);
+        // Measured with the inspector's seat whether or not it is open, so
+        // opening it or adjusting the grid does not move the timeline.
+        let beside = match (&decks, inspecting) {
+            (Some(_), _) => Some(panes::Panel::Deck),
+            (None, true) => Some(panes::Panel::Effects),
+            (None, false) => None,
+        };
+        let stage_width = beside.map_or(room, |panel| room - panel.resolve(s, room) - SEAM_WIDTH);
+        let stage_height = panes::stage_height(s, live_controls, stage_width, available);
         let mut band = row().key("stage-band").w_full().h(stage_height);
         let visualizer = col()
             .key(context::VISUALIZER)
@@ -388,10 +400,8 @@ fn content(s: &Luma, cx: &mut Cx<Luma>) -> El {
             .min_w(0.0)
             .h_full()
             .child(stage);
-        let room =
-            panes::page_width(width) - panes::agent_width(s, width).map_or(0., |w| w + SEAM_WIDTH);
         let trim = || el().w(SEAM_WIDTH).h_full().fill(glass::window_trim());
-        if let Some(decks) = pages::deck_panel(s, cx) {
+        if let Some(decks) = decks {
             let panel = panes::Panel::Deck;
             let deck_width = panel.resolve(s, room);
             band = band
@@ -401,7 +411,7 @@ fn content(s: &Luma, cx: &mut Cx<Luma>) -> El {
                 .child(panel.grip(deck_width, room));
         } else {
             band = band.child(visualizer);
-            if s.workspace.mode() == Mode::Arrange && panes::effects_fit(room) {
+            if inspecting {
                 if let Some(controls) = luma_arrange::effect_controls(s) {
                     let panel = panes::Panel::Effects;
                     let width = panel.resolve(s, room);
@@ -422,6 +432,7 @@ fn content(s: &Luma, cx: &mut Cx<Luma>) -> El {
         );
         grip = Some(panes::stage_grip(
             stage_height,
+            stage_width,
             live_controls.is_some(),
             available,
         ));
