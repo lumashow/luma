@@ -531,8 +531,14 @@ class ClipBuilderTests(unittest.TestCase):
         self.assertEqual(run(graph.source()).json(), graph.json())
         with self.assertRaises(ClipError):
             graph.with_editor_fields({"nodes": {}})
-        with self.assertRaises(ClipError):
-            Graph.from_json(dict(stored, version=999))
+
+    def test_older_graphs_rebuild_but_future_or_invalid_versions_are_refused(self):
+        for version in (1, 3, 4):
+            with self.subTest(version=version):
+                self.assertEqual(Graph.from_json(dict(CHASE_JSON, version=version)).json(), CHASE_JSON)
+        for version in (999, 0, -1, True, "5", None):
+            with self.subTest(version=version), self.assertRaises(ClipError):
+                Graph.from_json(dict(CHASE_JSON, version=version))
 
     def test_json_round_trips_through_from_json(self):
         for name, code in CATALOG.items():

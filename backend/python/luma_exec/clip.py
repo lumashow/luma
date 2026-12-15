@@ -1012,8 +1012,11 @@ class Graph:
         data = _plain(data) or {}
         if not isinstance(data, dict):
             raise ClipError(f"graph: expected a graph object with nodes; got {data!r}")
-        if data.get("version", VERSION) != VERSION:
-            raise ClipError(f"graph: unsupported version {data['version']!r}")
+        # Older records are rebuilt by the builders. Never rewrite a future
+        # graph as the current version and silently change its meaning.
+        version = data.get("version", VERSION)
+        if type(version) is not int or not 1 <= version <= VERSION:
+            raise ClipError(f"graph: unsupported version {version!r}")
         stored = data.get("nodes") or {}
         extensions = {k: v for k, v in data.items() if k not in ("nodes", "version")}
         if not stored:
