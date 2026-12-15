@@ -597,6 +597,7 @@ impl ClipGraph {
         if let Some(node) = self.nodes.get_mut(&output) {
             node.inputs.insert("alpha".into(), alpha);
         }
+        self.prune_controls();
         self
     }
 

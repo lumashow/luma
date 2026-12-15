@@ -953,6 +953,21 @@ fn of_several_buttons_on_alpha_the_first_by_id_is_the_pad() {
 }
 
 #[test]
+fn adding_a_pad_preserves_only_controls_that_still_edit_literals() {
+    let mut wash = graph(json!({"wash":{"kind":"color","inputs":{"alpha":0.5}}}));
+    wash.effect_controls = serde_json::from_value(json!([
+        {"node":"wash","input":"alpha","label":"Opacity"},
+        {"node":"wash","input":"color","label":"Color"}
+    ]))
+    .unwrap();
+    wash.check().unwrap();
+    let padded = wash.with_pad();
+    padded.check().unwrap();
+    assert_eq!(padded.effect_controls.len(), 1);
+    assert_eq!(padded.effect_controls[0].input, "color");
+}
+
+#[test]
 fn with_pad_wires_a_toggle_into_alpha_and_keeps_what_alpha_held() {
     let wash = presets().clip("Wash").unwrap().graph.clone();
     assert_eq!(wash.pad(), None);
