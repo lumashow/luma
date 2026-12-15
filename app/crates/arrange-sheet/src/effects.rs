@@ -13,6 +13,10 @@ use luma_ui::{
 };
 use rune::{El, Phase, Tx, col, row};
 
+const CHEVRON: f32 = 12.;
+const HEADER_GAP: f32 = 6.;
+const INDENT: f32 = CHEVRON + HEADER_GAP;
+
 pub fn inspector(host: HostRef, s: &Luma, open: impl Fn(&mut Luma, &mut Tx) + 'static) -> El {
     let mut panel = col()
         .key("effect-controls")
@@ -116,7 +120,10 @@ pub fn inspector(host: HostRef, s: &Luma, open: impl Fn(&mut Luma, &mut Tx) + 's
                     .agent_node(Role::Button, "Generate controls"),
             );
     }
-    let mut sections = vec![None];
+    let mut sections = Vec::new();
+    if graph.effect_controls.iter().any(|c| c.section.is_none()) {
+        sections.push(None);
+    }
     for c in &graph.effect_controls {
         if !sections.contains(&c.section.as_deref()) {
             sections.push(c.section.as_deref())
@@ -131,6 +138,7 @@ pub fn inspector(host: HostRef, s: &Luma, open: impl Fn(&mut Luma, &mut Tx) + 's
                 continue;
             }
         }
+        let mut controls = col().w_full().gap(9.);
         for c in graph
             .effect_controls
             .iter()
@@ -155,16 +163,21 @@ pub fn inspector(host: HostRef, s: &Luma, open: impl Fn(&mut Luma, &mut Tx) + 's
                     {
                         group = group.child(slider(&host, subject.id, c, value, scale));
                     }
-                    effect = effect.child(group);
+                    controls = controls.child(group);
                 } else {
-                    effect = effect.child(graph_view::control_field(
+                    controls = controls.child(graph_view::control_field(
                         &host, s, graph, &c.node, &c.input, &c.label, field,
                     ));
                 }
             } else if let Some(control) = choice(&host, sheet, graph, c) {
-                effect = effect.child(control);
+                controls = controls.child(control);
             }
         }
+        effect = effect.child(if section.is_some() {
+            controls.pl(INDENT)
+        } else {
+            controls
+        });
     }
 
     list = section(
@@ -281,7 +294,11 @@ fn property_row(label: &str, value: El) -> El {
 
 fn section(list: El, host: &HostRef, sheet: &State, name: &str, body: El) -> El {
     let (list, folded) = section_header(list, host, sheet, name, name.to_owned());
-    if folded { list } else { list.child(body) }
+    if folded {
+        list
+    } else {
+        list.child(body.pl(INDENT))
+    }
 }
 
 fn section_header(list: El, host: &HostRef, sheet: &State, name: &str, key: String) -> (El, bool) {
@@ -298,12 +315,12 @@ fn section_header(list: El, host: &HostRef, sheet: &State, name: &str, key: Stri
             .mt(3.)
             .w_full()
             .items_center()
-            .gap(6.)
+            .gap(HEADER_GAP)
             .h(luma_ui::CONTROL_HEIGHT)
             .cursor(rune::Cursor::Pointer)
             .radius(luma_ui::radius::ROW)
             .hover_fill(glass::glass_hover())
-            .child(icon.el(12.).color(ladder::muted_foreground()))
+            .child(icon.el(CHEVRON).color(ladder::muted_foreground()))
             .child(
                 view::words(
                     name,
