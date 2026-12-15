@@ -4,6 +4,7 @@ mod comments;
 pub mod composer;
 mod history;
 mod model_picker;
+mod outbox;
 mod panel;
 pub mod python_cell;
 pub mod running;
@@ -383,6 +384,19 @@ fn on_event(s: &mut Luma, event: &Event, tx: &mut Tx) {
                 for panel in chat.panels.values_mut() {
                     panel.relayout(*compact_turns);
                 }
+            }
+        }
+        Event::AnalysisMoved(tracks) => {
+            let waiting: Vec<PanelKey> = chat(s)
+                .panels
+                .keys()
+                .filter(|key| {
+                    matches!(key, PanelKey::Body(Target::Score { track, .. }) if tracks.contains(track))
+                })
+                .cloned()
+                .collect();
+            for key in waiting {
+                panel::flush(s, &key, tx);
             }
         }
         Event::ReplicaChanged(tables) => {

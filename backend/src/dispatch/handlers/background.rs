@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use crate::dispatch::AppServices;
 use crate::error::CommandError;
 use crate::models::background::{step_doing, BackgroundJob, BackgroundWork, JobKind, JobState};
-use crate::preprocessing::failures;
+use crate::preprocessing::{failures, listening};
 use crate::runtime::python::PythonSetup;
 
 /// What the app is computing in the background right now: Python setup and its
@@ -48,6 +48,12 @@ pub async fn background_work(services: &AppServices) -> Result<BackgroundWork, C
             .chain(held.iter().map(|step| step.track_id.as_str())),
     )
     .await?;
+    let in_flight: Vec<&str> = activity
+        .tracks
+        .iter()
+        .map(|track| track.track_id.as_str())
+        .collect();
+    let unheard = listening::unheard(&services.db.0, &in_flight).await?;
     let name = |track_id: &str| names.get(track_id).cloned();
 
     let mut tracks: Vec<BackgroundJob> = activity
@@ -67,6 +73,7 @@ pub async fn background_work(services: &AppServices) -> Result<BackgroundWork, C
                     .iter()
                     .map(|step| (*step).to_owned())
                     .collect(),
+                unheard: unheard.contains(&track.track_id),
                 ..job(JobKind::Analysis, &what, state)
             }
         })
@@ -112,6 +119,7 @@ fn job(kind: JobKind, what: &str, state: JobState) -> BackgroundJob {
         track_id: None,
         track: None,
         steps: Vec::new(),
+        unheard: false,
         state,
     }
 }

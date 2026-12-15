@@ -5,6 +5,8 @@ use crate::workspace::Target;
 #[derive(Clone, Debug)]
 pub enum Event {
     ReplicaChanged(Vec<String>),
+    /// Analysis went a step further on these songs, by track id, or ended.
+    AnalysisMoved(Vec<String>),
     Closed(Target),
     VenueFocused(Option<String>),
     SignedIn,
@@ -44,6 +46,8 @@ pub enum Event {
         score: String,
         name: String,
     },
+    /// New songs are in the library, their analysis queued.
+    SongsImported,
     ShowTrackImport,
     ShowSources,
     RevealSong(String),

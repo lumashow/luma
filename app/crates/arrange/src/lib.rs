@@ -205,6 +205,21 @@ fn on_event(s: &mut Luma, event: &Event, tx: &mut Tx) {
             }
             reload_all(s, tx);
         }
+        // The beat grid comes out of an analysis that may still be running
+        // when the song is opened.
+        Event::AnalysisMoved(tracks) => {
+            let targets: Vec<Target> = arrange_ref(s)
+                .editors
+                .keys()
+                .filter(|target| {
+                    matches!(target, Target::Score { track, .. } if tracks.contains(track))
+                })
+                .cloned()
+                .collect();
+            for target in targets {
+                document::reload(s, target, tx);
+            }
+        }
         Event::VenueWritten { venue } => invalidate_composites(s, Some(venue)),
         Event::ScoreRenamed { score, name } => {
             for editor in arrange(s).editors.values_mut() {
