@@ -21,31 +21,59 @@ const REASONS: [(&str, Option<BeatValidationReason>); 5] = [
 
 pub(crate) fn bar(s: &Luma, editor: &Editor) -> El {
     let editable = editor.score.editable;
-    let mut bar = row()
-        .key("arrange/toolbar")
-        .flex_wrap()
-        .items_center()
-        .gap(12.)
-        .px(16.)
-        .py(8.)
-        .child(readout(editor))
-        .child(crate::score_switcher::trigger(s, editor))
-        .child(
-            luma_ui::button("Add pattern", (editable && !editor.adjusting_grid()).into())
-                .key("arrange/add-pattern")
-                .on_press_tx(|s: &mut Luma, tx| crate::insertion::add_pattern(s, tx))
-                .named("Add pattern"),
-        )
-        .child(
-            luma_ui::button("Export show", editor.exportable().into())
-                .key("arrange/export-show")
-                .on_press_tx(export)
-                .named("Export show"),
-        )
-        .child(luma_ui::caption(match editor.clips.len() {
-            1 => "1 pattern".to_string(),
-            count => format!("{count} patterns"),
-        }));
+    let mut bar =
+        row()
+            .key("arrange/toolbar")
+            .flex_wrap()
+            .items_center()
+            .gap(12.)
+            .px(16.)
+            .py(8.)
+            .child(readout(editor))
+            .child(crate::score_switcher::trigger(s, editor))
+            .child(
+                luma_ui::button("Add pattern", (editable && !editor.adjusting_grid()).into())
+                    .key("arrange/add-pattern")
+                    .on_press_tx(|s: &mut Luma, tx| crate::insertion::add_pattern(s, tx))
+                    .named("Add pattern"),
+            )
+            .child(
+                luma_ui::button("Export show", editor.exportable().into())
+                    .key("arrange/export-show")
+                    .on_press_tx(export)
+                    .named("Export show"),
+            )
+            .child(row().w(104.).items_center().justify_center().child(
+                if editor.audition.active() {
+                    luma_ui::button("Clear solo/mute", Enabled::Yes)
+                        .map(|button| button.px(6.))
+                        .key("arrange/clear-audition")
+                        .on_press_tx(|s: &mut Luma, _| {
+                            crate::with_active(s, |editor| {
+                                editor.audition = Default::default();
+                                editor.invalidate_composite();
+                            });
+                        })
+                        .named("Clear solo and mute")
+                } else {
+                    luma_ui::caption(match editor.clips.len() {
+                        1 => "1 pattern".to_string(),
+                        count => format!("{count} patterns"),
+                    })
+                },
+            ));
+    if editable && !editor.adjusting_grid() {
+        bar = bar.child(
+            luma_ui::button("Inspector", Enabled::Yes)
+                .key("arrange/toggle-controls")
+                .on_press_tx(|s: &mut Luma, _| {
+                    let hidden = crate::arrange_ref(s).inspector_hidden;
+                    crate::arrange(s).inspector_hidden = !s.shell.visualizer_hidden && !hidden;
+                    s.shell.visualizer_hidden = false;
+                })
+                .named("Toggle inspector"),
+        );
+    }
     if !editable {
         let title = editor.score_title();
         bar = bar
@@ -83,7 +111,9 @@ pub(crate) fn bar(s: &Luma, editor: &Editor) -> El {
             editor.selected.len()
         )));
     }
-    if let Some(cursor) = editor.cursor {
+    if let Some(cursor) = editor.cursor
+        && !cursor.span().is_some_and(|span| editor.looping(span))
+    {
         readouts = readouts.child(luma_ui::caption(match cursor.span() {
             Some((from, to)) => format!("Cursor {from:.2}-{to:.2}"),
             None => format!("Cursor {:.2}", cursor.start),
@@ -327,5 +357,81 @@ fn save_beat_validation(
         if let Err(error) = result {
             s.report_failure("Could not save the beat check", error);
         }
+    });
+}
+
+pub(crate) fn inspector_footer(editor: &Editor) -> El {
+    let [id] = editor.selected.as_slice() else {
+        return el();
+    };
+    let Some(clip) = editor.clips.iter().find(|c| c.id == *id) else {
+        return el();
+    };
+    let mut footer = row().key("inspector/actions").w_full().gap(6.);
+    for (action, label, glyph, active) in [
+        (
+            QuickAction::Loop,
+            "Loop",
+            IconName::ArrowDottedRotateAnticlockwise,
+            editor.looping((clip.start, clip.end)),
+        ),
+        (
+            QuickAction::Solo,
+            "Solo",
+            IconName::Focus,
+            editor.audition.solo.as_ref() == Some(id),
+        ),
+        (
+            QuickAction::Mute,
+            "Mute",
+            IconName::EyeSlash,
+            editor.audition.muted.contains(id),
+        ),
+    ] {
+        let mut button = luma_ui::chip::chip_plate(Enabled::Yes)
+            .w(0.)
+            .grow(1.)
+            .h(28.)
+            .justify_center();
+        if active {
+            button = button
+                .fill(ladder::accent().alpha(0.48))
+                .hover_fill(ladder::accent().alpha(0.62));
+        }
+        footer = footer.child(
+            button
+                .key(format!("inspector/{label}"))
+                .child(glyph.el(14.).color(ladder::foreground()))
+                .child(luma_ui::chip::chip_label(label))
+                .on_press_tx(move |s: &mut Luma, _| quick_action(s, action))
+                .agent_node(Role::Button, label),
+        );
+    }
+    footer
+}
+
+#[derive(Clone, Copy)]
+enum QuickAction {
+    Loop,
+    Solo,
+    Mute,
+}
+
+fn quick_action(s: &mut Luma, action: QuickAction) {
+    if matches!(action, QuickAction::Loop) {
+        crate::with_active(s, Editor::sync_cursor);
+        crate::commands::toggle_loop_region(s);
+        return;
+    }
+    crate::with_active(s, |editor| {
+        let [id] = editor.selected.as_slice() else {
+            return;
+        };
+        if matches!(action, QuickAction::Solo) {
+            editor.audition.toggle_solo(id.clone());
+        } else {
+            editor.audition.toggle_mute(id.clone());
+        }
+        editor.invalidate_composite();
     });
 }

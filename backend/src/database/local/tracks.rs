@@ -1475,8 +1475,9 @@ mod tests {
         )
         .await
         .unwrap();
-        let graph =
-            serde_json::json!({"version": 5, "nodes": {}, "effect_controls": [{"name":"Speed"}]});
+        let graph = serde_json::json!({"version":5, "nodes":{"wash":{"kind":"color"}},
+                "effect_controls":[{"node":"wash","input":"color","label":"Color"}],
+                "future_controls":[{"name":"Speed"}]});
         sqlx::query(
             "INSERT INTO clips (id, uid, score_id, graph_json, graph, start, duration, seed, selection_json, blend_mode)
              VALUES ('original', 'alice', ?, ?, '', 0, 4, '0', '{\"all\":true}', 'replace')",

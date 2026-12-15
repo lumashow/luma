@@ -32,7 +32,7 @@ pub fn check(graph: &ClipGraph) -> Result<()> {
     for id in &ids {
         axes(graph, id, &mut memo)?;
     }
-    Ok(())
+    graph.check_controls()
 }
 
 /// [`check`] and then rule 6: the clip's name, blend mode and time range.

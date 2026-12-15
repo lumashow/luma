@@ -428,6 +428,7 @@ fn effect(preset: &ClipPreset, selection: &Selection, below: bool) -> Effect {
     let mut graph = preset.graph.clone().with_pad();
     let color = live_color(&mut graph);
     let speed = speed(&mut graph);
+    graph.prune_controls();
     let blend = if below {
         BlendMode::Below
     } else {

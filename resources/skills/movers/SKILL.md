@@ -117,22 +117,32 @@ A sound that pans: a wave that travels the same way.
 
 ```python
 fan = aim(spread=30)                 # opens from the middle of the rig
+fan.expose(fan.output, "spread", label="Spread")
 
 cross = aim(spread=-35)
+cross.expose(cross.output, "spread", label="Cross angle")
 
 opening = curve(time(), [[0, 0, "ease-out"], [1, 1]], low=0, high=45)
 blossom = aim(spread=opening)
+blossom.expose(opening, "low", label="Start angle")
+blossom.expose(opening, "high", label="Open angle")
 
 swirl = aim(spread=40, twist=25)
+swirl.expose(swirl.output, "spread", label="Spread")
+swirl.expose(swirl.output, "twist", label="Twist")
 
 D = (0, 0.5, -0.87)                  # out over the crowd and down
 lag = curve(space(), "Ramp up", high=216)
 nod = curve(time(every=4, phase=lag), "Sine", low=-20, high=20)
 wave = aim(direction=D, pitch=nod)   # place with blend="offset"
+wave.expose(nod, "low", label="Lower angle")
+wave.expose(nod, "high", label="Upper angle")
 
 turn = curve(space(kind="angle"), "Ramp up", high=360)
 tip = curve(time(every=4, phase=turn), "Sine", low=55, high=125)
 ring_wave = aim(spread=tip)          # a ring, whichever way it faces
+ring_wave.expose(tip, "low", label="Inner angle")
+ring_wave.expose(tip, "high", label="Outer angle")
 ```
 
 `effect-catalog` has more: Scissor, Circle, Figure-8, Pinwheel, Ballyhoo,
@@ -146,10 +156,14 @@ phrase, is worth more than any amount of the beams moving. The beams stay
 where they are; a second clip on `multiply` decides which are lit.
 
 ```python
-edit.add_clip(color(color="#ff2010"), name="Beams", at=drop, selection="beams")
+beams = color(color="#ff2010")
+beams.expose(beams.output, "color", label="Color")
+edit.add_clip(beams, name="Beams", at=drop, selection="beams")
 
 run = space(shift=curve(time(every=2), "Ramp up", low=-0.3, high=1), scale=0.3)
-edit.add_clip(color(brightness=curve(run, "Soft")), name="Run down the beams",
+chase = color(brightness=curve(run, "Soft"))
+chase.expose(run, "scale", label="Width")
+edit.add_clip(chase, name="Run down the beams",
               at=drop, selection="beams", blend="multiply")
 ```
 

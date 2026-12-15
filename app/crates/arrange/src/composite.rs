@@ -8,12 +8,79 @@
 //! Which *document* is installed is not this reconcile's question: a score
 //! switch is the stage's.
 
+use std::collections::HashSet;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use luma_arrange_doc::Clip;
+use luma_arrange_doc::{Clip, ClipId};
 use luma_core::Luma;
 use luma_core::workspace::Target;
+
+/// Local playback filters. Saved documents, agent context and exports always use the full score.
+#[derive(Clone, Default)]
+pub(crate) struct Audition {
+    pub(crate) solo: Option<ClipId>,
+    pub(crate) muted: HashSet<ClipId>,
+}
+
+impl Audition {
+    pub(crate) fn active(&self) -> bool {
+        self.solo.is_some() || !self.muted.is_empty()
+    }
+
+    pub(crate) fn retain(&mut self, clips: &[Clip]) {
+        let exists = |id: &ClipId| clips.iter().any(|c| c.id == *id);
+        if self.solo.as_ref().is_some_and(|id| !exists(id)) {
+            self.solo = None;
+        }
+        self.muted.retain(exists);
+    }
+
+    pub(crate) fn toggle_solo(&mut self, id: ClipId) {
+        self.muted.remove(&id);
+        self.solo = (self.solo.as_ref() != Some(&id)).then_some(id);
+    }
+
+    pub(crate) fn toggle_mute(&mut self, id: ClipId) {
+        if self.solo.as_ref() == Some(&id) {
+            self.solo = None;
+        }
+        if !self.muted.remove(&id) {
+            self.muted.insert(id);
+        }
+    }
+
+    /// Keep the beam visible when isolating movement or a strobe, and
+    /// preserve the programmed direction when isolating light.
+    pub(crate) fn includes(&self, clip: &Clip, solo: Option<&Clip>) -> bool {
+        !self.muted.contains(&clip.id)
+            && solo.is_none_or(|focus| {
+                focus.id == clip.id
+                    || matches!(
+                        (focus.output.as_ref(), clip.output.as_ref()),
+                        ("aim", "color") | ("color", "aim") | ("strobe", "aim" | "color")
+                    )
+            })
+    }
+
+    pub(crate) fn focus<'a>(&self, clips: &'a [Clip]) -> Option<&'a Clip> {
+        let id = self.solo.as_ref()?;
+        clips.iter().find(|c| c.id == *id)
+    }
+}
+
+impl crate::Editor {
+    pub(crate) fn invalidate_composite(&mut self) {
+        for last in [&mut self.composited, &mut self.compositing_sent]
+            .into_iter()
+            .flatten()
+        {
+            if !last.is_empty() {
+                *last = Rc::from([]);
+            }
+        }
+    }
+}
 
 pub(crate) fn sync(s: &mut Luma, target: &Target) {
     // Only the score currently on screen owns the rig; a background tab or an
@@ -36,7 +103,7 @@ pub(crate) fn sync(s: &mut Luma, target: &Target) {
         return;
     }
     let score = editor.score.id.clone();
-    let candidate = match editor.graph_candidate() {
+    let mut candidate = match editor.graph_candidate() {
         Ok(score) => score,
         Err(error) => {
             editor.composited = Some(editor.clips.clone());
@@ -44,6 +111,14 @@ pub(crate) fn sync(s: &mut Luma, target: &Target) {
             return;
         }
     };
+    if editor.audition.active() {
+        let solo = editor.audition.focus(&editor.clips);
+        for clip in editor.clips.iter() {
+            if !editor.audition.includes(clip, solo) {
+                candidate.clips.remove(clip.id.as_ref());
+            }
+        }
+    }
     editor.compositing = true;
     editor.compositing_sent = Some(editor.clips.clone());
     let pending = s.library.composite_score_document(&score, candidate);
@@ -117,6 +192,43 @@ mod tests {
             blend: BlendMode::Replace,
             core: None,
         }
+    }
+
+    #[test]
+    fn solo_keeps_supporting_layers_and_respects_mutes() {
+        let mut clips = [
+            clip("wash", 0.),
+            clip("second", 0.),
+            clip("fan", 0.),
+            clip("flash", 0.),
+        ];
+        clips[2].output = "aim".into();
+        clips[3].output = "strobe".into();
+        let mut mix = super::Audition::default();
+        let playing = |mix: &super::Audition| {
+            let solo = mix.focus(&clips);
+            clips.each_ref().map(|c| mix.includes(c, solo))
+        };
+        mix.toggle_mute("second".into());
+        mix.toggle_solo("fan".into());
+        assert_eq!(playing(&mix), [true, false, true, false]);
+        mix.toggle_solo("flash".into());
+        assert_eq!(playing(&mix), [true, false, true, true]);
+        mix.toggle_solo("second".into());
+        assert_eq!(playing(&mix), [false, true, true, false]);
+        mix.toggle_mute("second".into());
+        assert_eq!(playing(&mix), [true, false, true, true]);
+        mix.toggle_mute("second".into());
+        assert!(!mix.active());
+    }
+
+    #[test]
+    fn removing_filtered_clips_restores_the_mix() {
+        let mut mix = super::Audition::default();
+        mix.toggle_mute("wash".into());
+        mix.toggle_solo("fan".into());
+        mix.retain(&[clip("other", 0.)]);
+        assert!(!mix.active());
     }
 
     #[test]

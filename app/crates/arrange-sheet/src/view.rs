@@ -1,17 +1,17 @@
 use luma_core::Luma;
 use luma_patterns::clip_graph::Kind;
+use luma_ui::Borders as _;
 use luma_ui::float::{self, MenuVisibility, RowState};
 use luma_ui::icons::IconName;
 use luma_ui::ladder;
 use luma_ui::node::{AgentNode as _, Role};
 use luma_ui::text_input::Event as FieldEvent;
-use luma_ui::Borders as _;
-use luma_ui::{fonts, Enabled};
-use rune::{col, el, row, text, Color, Cx, El, Tx};
+use luma_ui::{Enabled, fonts};
+use rune::{Color, Cx, El, Tx, col, el, row, text};
 
 use crate::{
-    blend_modes, browser, graph_view, name_of, rename_subject, sheet_of, stale, sync, with_sheet,
-    Built, HostRef, Menu, State,
+    Built, HostRef, Menu, State, blend_modes, browser, graph_view, name_of, rename_subject,
+    sheet_of, stale, sync, with_sheet,
 };
 
 const NAME_W: f32 = 140.;
@@ -210,7 +210,7 @@ fn labelled(label: &str, control: El) -> El {
 
 /// A selection is the union of the groups ticked in the fixture picker, so
 /// the control reads it and opens the picker: nothing is typed here.
-fn selection_select(host: &HostRef, s: &Luma, sheet: &State) -> El {
+pub(crate) fn selection_select(host: &HostRef, s: &Luma, sheet: &State) -> El {
     let shown = host
         .subject(s)
         .map_or_else(String::new, |subject| sheet.groups.shown(subject.selection));
@@ -233,7 +233,7 @@ pub(crate) fn toggle_menu(host: &HostRef, s: &mut Luma, menu: Menu) {
     });
 }
 
-fn blend_select(host: &HostRef, sheet: &State, built: &Built) -> El {
+pub(crate) fn blend_select(host: &HostRef, sheet: &State, built: &Built) -> El {
     let modes = blend_modes(built.output.map_or("color", Kind::name));
     let names: Vec<&str> = modes.iter().map(|mode| mode.label()).collect();
     let open = MenuVisibility::from(sheet.open == Some(Menu::Blend));

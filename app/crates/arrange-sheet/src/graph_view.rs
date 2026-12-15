@@ -578,7 +578,7 @@ fn output_row(port: El, signal: Signal) -> El {
         )
 }
 
-fn label_text(label: &str) -> El {
+pub(crate) fn label_text(label: &str) -> El {
     words(label, LABEL, fonts::REGULAR, ladder::foreground_alpha(0.78)).truncate()
 }
 
@@ -1872,34 +1872,55 @@ fn number_commit(
     }
 }
 
-fn field_element(cx: &Ctx, id: &str, key: &str, label: &str, field: &Field) -> El {
-    let host = cx.host;
+pub(crate) fn number_editor<'a>(
+    host: &HostRef,
+    graph: &ClipGraph,
+    id: &str,
+    key: &str,
+    number: &'a luma_ui::arg::number::DraftedNumber,
+) -> luma_ui::arg::number::NumberField<'a, Luma, f64> {
     let input = key.split('#').next().unwrap_or(key).to_owned();
     let item = key
         .split_once('#')
         .and_then(|(_, index)| index.parse::<usize>().ok());
-    let spec = edit::spec(cx.graph, id, &input);
+    let spec = edit::spec(graph, id, &input);
     let scale = spec.map_or(1., |spec| edit::scale(spec.unit));
-    let step = scrub_step(spec.and_then(|spec| edit::suffix(spec.unit)));
+    let lens = lens_field(
+        host,
+        id,
+        key,
+        |field| match field {
+            Field::Number(number) => Some(number),
+            _ => None,
+        },
+        |spares| &mut spares.number,
+    );
+    number
+        .view(lens)
+        .on_commit(number_commit(host, id, &input, item, scale))
+}
+
+fn field_element(cx: &Ctx, id: &str, key: &str, label: &str, field: &Field) -> El {
+    control_field(cx.host, cx.s, cx.graph, id, key, label, field)
+}
+
+pub(crate) fn control_field(
+    host: &HostRef,
+    s: &Luma,
+    graph: &ClipGraph,
+    id: &str,
+    key: &str,
+    label: &str,
+    field: &Field,
+) -> El {
+    let input = key.split('#').next().unwrap_or(key).to_owned();
     let at = id.to_owned();
+    let spec = edit::spec(graph, id, &input);
+    let step = scrub_step(spec.and_then(|spec| edit::suffix(spec.unit)));
     match field {
-        Field::Number(number) => {
-            let lens = lens_field(
-                host,
-                id,
-                key,
-                |field| match field {
-                    Field::Number(number) => Some(number),
-                    _ => None,
-                },
-                |spares| &mut spares.number,
-            );
-            number
-                .view(lens)
-                .labelled(label, step)
-                .on_commit(number_commit(host, id, &input, item, scale))
-                .build()
-        }
+        Field::Number(number) => number_editor(host, graph, id, key, number)
+            .labelled(label, step)
+            .build(),
         Field::Vector(parts) => {
             let boxes = parts.iter().enumerate().zip(["U", "V", "Z"]).fold(
                 row().w_full().gap(VECTOR_GAP),
@@ -1978,18 +1999,17 @@ fn field_element(cx: &Ctx, id: &str, key: &str, label: &str, field: &Field) -> E
                 |spares| &mut spares.strip,
             );
             let mut view = curve.view(lens);
-            if let Some(subject) = cx.host.subject(cx.s) {
+            if let Some(subject) = host.subject(s) {
                 match coordinate(subject.graph, id).map(|(_, kind)| kind) {
                     Some(Kind::Time) => {
-                        let clock = cx
-                            .host
-                            .beats(cx.s)
+                        let clock = host
+                            .beats(s)
                             .and_then(|beats| clock_of(subject.graph, &beats, id));
                         view = view.over_time(clock);
                     }
                     Some(Kind::Space) => {
-                        let heads = cx.host.beats(cx.s).and_then(|beats| {
-                            let cells = cx.sheet.heads.cells.clone()?;
+                        let heads = host.beats(s).and_then(|beats| {
+                            let cells = host.sheet(s)?.heads.cells.clone()?;
                             heads_of(subject.graph, subject.seed, &beats, &cells, id)
                         });
                         view = view.across_space(heads);

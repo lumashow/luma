@@ -13,7 +13,7 @@ use rune::{Color, Drag, El, Phase, Pixels, Shape, Tx, canvas_with, col, el};
 
 use super::{Chroma, Light, paint};
 
-pub(crate) const PICKER_WIDTH: f32 = 192.;
+pub(crate) const PICKER_WIDTH: f32 = 220.;
 const LEVEL_HEIGHT: f32 = 12.;
 /// The chromaticities the diagram spans, from 0.
 const SPAN: [f64; 2] = [0.75, 0.85];

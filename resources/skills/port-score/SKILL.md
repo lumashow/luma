@@ -59,7 +59,8 @@ port. `roles()` says which group played each part.
 Give each role in the reference a carrier in this room. These are design
 calls, and they are yours to make:
 
-- **A like-for-like group** (a wash for a wash): reuse the graph,
+- **A like-for-like group** (a wash for a wash): reuse the graph.
+  If it lacks controls, expose useful inputs before adding the clip.
   `edit.add_clip(clip.graph, name=clip.name, at=clip.at, selection="house_pars")`.
 - **A different kind of light**: keep the gesture, rebuild the graph. A laser
   fan that sweeps the room becomes a chase along the pars. A pixel chase on

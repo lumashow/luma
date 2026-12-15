@@ -7,6 +7,7 @@ use rune::{El, Icon};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum IconName {
+    ArrowDottedRotateAnticlockwise,
     ArrowDown,
     ArrowLeft,
     ArrowRight,
@@ -20,8 +21,10 @@ pub enum IconName {
     ChevronUp,
     Close,
     Copy,
+    EyeSlash,
     Expand,
     Folder,
+    Focus,
     Gear,
     Info,
     Keyboard,
@@ -52,6 +55,7 @@ pub enum IconName {
 impl IconName {
     pub fn svg(self) -> &'static Icon {
         match self {
+            Self::ArrowDottedRotateAnticlockwise => &ARROW_DOTTED_ROTATE_ANTICLOCKWISE,
             Self::ArrowDown => &ARROW_DOWN,
             Self::ArrowLeft => &ARROW_LEFT,
             Self::ArrowRight => &ARROW_RIGHT,
@@ -65,8 +69,10 @@ impl IconName {
             Self::ChevronUp => &CHEVRON_UP,
             Self::Close => &CLOSE,
             Self::Copy => &COPY,
+            Self::EyeSlash => &EYE_SLASH,
             Self::Expand => &EXPAND,
             Self::Folder => &FOLDER,
+            Self::Focus => &FOCUS,
             Self::Gear => &GEAR,
             Self::Info => &INFO,
             Self::Keyboard => &KEYBOARD,
@@ -156,6 +162,7 @@ macro_rules! nucleo {
 }
 
 nucleo! {
+    ARROW_DOTTED_ROTATE_ANTICLOCKWISE = "arrow-dotted-rotate-anticlockwise";
     ARROW_DOWN = "arrow-down";
     ARROW_LEFT = "arrow-left";
     ARROW_RIGHT = "arrow-right";
@@ -169,8 +176,10 @@ nucleo! {
     CHEVRON_UP = "chevron-up";
     CLOSE = "xmark";
     COPY = "copy";
+    EYE_SLASH = "eye-slash";
     EXPAND = "expand";
     FOLDER = "folder";
+    FOCUS = "focus";
     GEAR = "gear";
     INFO = "circle-info";
     KEYBOARD = "keyboard";

@@ -1464,7 +1464,9 @@ projector.path
 import io
 import matplotlib.image as image
 edit = luma.track.edit()
-edit.add_clip(laser(count=5, size=1), name="Fan", seconds=(0, 4), selection="lasers")
+fan = laser(count=5, size=1)
+fan.expose(fan.output, "size", label="Size")
+edit.add_clip(fan, name="Fan", seconds=(0, 4), selection="lasers")
 def light(shot):
     pixels = image.imread(io.BytesIO(shot.read_bytes()))[..., :3]
     return int((pixels.max(axis=-1) > 0.95).sum())

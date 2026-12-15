@@ -1861,9 +1861,9 @@ async fn synced_graph_fields_follow_the_server_reader_minimum() {
         .await
         .unwrap();
     for extended in [false, true] {
-        let mut graph = json!({"version":5,"nodes":{}});
+        let mut graph = json!({"version":5,"nodes":{"wash":{"kind":"color"}}});
         if extended {
-            graph["effect_controls"] = json!([{"name":"Speed"}]);
+            graph["effect_controls"] = json!([{"node":"wash","input":"color","label":"Color"}]);
         }
         let draft = json!({"clips":{"one":{"graph":graph}}}).to_string();
         for operation in [
@@ -1919,8 +1919,8 @@ async fn a_build_behind_the_servers_format_neither_writes_nor_reads() {
         .expect("the server's format");
     assert_eq!(
         i64::from(server),
-        6,
-        "publishing the format-seven reader must leave format-six clients online"
+        FORMAT,
+        "Effect Controls require the active format-seven reader"
     );
     let guarded: Vec<String> = sqlx::query_scalar(
         "select event_object_table::text from information_schema.triggers

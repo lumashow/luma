@@ -28,7 +28,7 @@ fn clip(graph: ClipGraph) -> Clip {
 fn graph_edits_preserve_unrecognized_editor_fields() {
     let extra = json!([{"node":"wash","input":"alpha","range":[0,1]}]);
     let mut stored = json!({"version":5,"nodes":{"wash":{"kind":"color"}},
-        "effect_controls":extra, "future":{"nested":[true,null]}});
+        "future_controls":extra, "future":{"nested":[true,null]}});
     let mut graph = ClipGraph::from_json(&stored.to_string()).unwrap();
     graph
         .nodes
@@ -38,7 +38,7 @@ fn graph_edits_preserve_unrecognized_editor_fields() {
         .insert("alpha".into(), Input::Number(0.6));
     graph.check().unwrap();
     let saved = serde_json::to_value(graph).unwrap();
-    assert_eq!(saved["effect_controls"], extra);
+    assert_eq!(saved["future_controls"], extra);
     assert_eq!(saved["future"], stored["future"]);
     assert_eq!(saved["nodes"]["wash"]["inputs"]["alpha"], 0.6);
     stored["version"] = json!(999);
@@ -950,6 +950,21 @@ fn of_several_buttons_on_alpha_the_first_by_id_is_the_pad() {
         "math1": {"kind": "math", "inputs": {"values": [{"node": "curve1"}, {"node": "curve2"}]}},
         "color1": {"kind": "color", "inputs": {"alpha": {"node": "math1"}}}}));
     assert_eq!(pad.as_deref(), Some("a"));
+}
+
+#[test]
+fn adding_a_pad_preserves_only_controls_that_still_edit_literals() {
+    let mut wash = graph(json!({"wash":{"kind":"color","inputs":{"alpha":0.5}}}));
+    wash.effect_controls = serde_json::from_value(json!([
+        {"node":"wash","input":"alpha","label":"Opacity"},
+        {"node":"wash","input":"color","label":"Color"}
+    ]))
+    .unwrap();
+    wash.check().unwrap();
+    let padded = wash.with_pad();
+    padded.check().unwrap();
+    assert_eq!(padded.effect_controls.len(), 1);
+    assert_eq!(padded.effect_controls[0].input, "color");
 }
 
 #[test]

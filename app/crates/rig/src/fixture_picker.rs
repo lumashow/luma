@@ -520,11 +520,12 @@ fn rows(state: &FixturePicker) -> El {
     let search = state
         .search
         .view(|s: &mut Luma| {
-            &mut rig(s)
-                .picker
+            // Blur can arrive after Escape or Apply has closed the picker.
+            let rig = rig(s);
+            rig.picker
                 .as_mut()
-                .expect("the picker's field is drawn only while it is open")
-                .search
+                .map(|picker| &mut picker.search)
+                .unwrap_or(&mut rig.spare)
         })
         .key(SEARCH_KEY)
         .on_key(key)

@@ -82,6 +82,12 @@ impl Editor {
         self.replace_clips(snapshot.clips.to_vec());
     }
 
+    pub(crate) fn looping(&self, span: (f64, f64)) -> bool {
+        self.loop_region.is_some_and(|running| {
+            (span.0 - running.0).abs() <= LOOP_EPSILON && (span.1 - running.1).abs() <= LOOP_EPSILON
+        })
+    }
+
     /// One key does both, and which one it does is a comparison rather than a
     /// mode: a cursor with no range has no loop to describe, and a cursor
     /// describing the loop already running is a request to stop it.
@@ -90,13 +96,7 @@ impl Editor {
             .cursor
             .and_then(Cursor::span)
             .filter(|(from, to)| to - from > LOOP_EPSILON);
-        let same = matches!(
-            (asked, self.loop_region),
-            (Some(asked), Some(running))
-                if (asked.0 - running.0).abs() <= LOOP_EPSILON
-                    && (asked.1 - running.1).abs() <= LOOP_EPSILON
-        );
-        self.loop_region = asked.filter(|_| !same);
+        self.loop_region = asked.filter(|span| !self.looping(*span));
         self.loop_region
     }
 
