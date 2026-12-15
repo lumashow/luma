@@ -39,7 +39,7 @@ into a value. There are two ways to move:
   `space.shift` or `space.scale`: the shape slides or grows along the heads
   with its own ease (a chase, a bounce, a bloom, a meter).
 
-To make a region, put a curve with a jump over space. To combine two
+To make a region, use `mask(space(), start=0.25, end=0.75)`. To combine two
 patterns, multiply them: `brightness=cut * bloom * fade`.
 
 A node's id is the variable you assign it to: `move = curve(t, "Ramp up")`
@@ -65,14 +65,9 @@ a Python name of at most 32 characters that is not a builder name (`time`,
 
 Units: share (0–1), beats, degrees, metres, hz, uvz (a vector), rgb.
 
-Points: `x` goes from 0 to 1 and increases. Two points can have the same `x`:
-that is a jump. At the jump's `x` the curve reads the value after the jump,
-as a shader's `step`: each piece covers [a, b), at 0 and 1 too. So
-`[[0, 0], [0, 1], [1, 1], [1, 0]]` is 1 from 0 up to 1 (1 itself is 0),
-and `[[0, 1], [0, 0], [1, 0]]` is 1 below 0 only.
-`[[0, 1], [0.5, 1], [0.5, 0], [1, 0]]` is on below 0.5 and off from 0.5.
-A front lights a head once it has reached it when x = front − place and
-the curve steps up at 0 (`"Step up"`).
+Curve points have strictly increasing `x` values from 0 to 1. Use `"hold"`
+for steps, or gate a coordinate with `mask`. For example, `mask(place)`
+is 1 in [0, 1) and 0 outside. Use `mask(place, start=0)` to light all values at or above zero.
 `v` is 0–1. A curve has 2–256 points. The ease says how the value moves to the next point: `linear`
 (no ease), `hold`, `ease-in`, `ease-out`, `ease-in-out`, `sine-in`,
 `sine-out`, `sine-in-out`, or a local cubic Bézier `[x1, y1, x2, y2]`
@@ -416,10 +411,9 @@ error, and so is `a * b` with a and b on two overlapping clocks.
 
 ## Presets
 
-Curves (`v` 0–1): On, Ramp up, Ramp down, Step up, Step down, Triangle, Soft, Comet, Spike,
+Curves (`v` 0–1): On, Ramp up, Ramp down, Triangle, Soft, Comet, Spike,
 Drop, Swell, Fade in, Fade out, Square, Sine, Cosine, Double sine, Steps 2,
-Steps 3, Steps 4, Steps 8. "Step up" is `[[0, 0], [0, 1], [1, 1]]`: 0 below
-x = 0, then 1. "Step down" is its reverse. Gradients: Rainbow, Warm, Cool, Fire, Ocean,
+Steps 3, Steps 4, Steps 8. Gradients: Rainbow, Warm, Cool, Fire, Ocean,
 Sunset, B/W. Bands: sub, low, mid, high, the same bands as `luma.music`. Read the exact values from `luma.presets.curves`,
 `luma.presets.gradients` and `luma.presets.bands`. Clip presets are in
 `luma.presets.clips`; `preset("Chase")` gives a copy with its name.

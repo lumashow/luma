@@ -3,6 +3,7 @@
     t = time(every=2)
     place = space(shift=curve(t, "Ramp up", low=-0.2, high=1), scale=0.2)
     graph = color(brightness=mask(place))
+    graph.expose(t, "every", label="Period")
     edit.add_clip(graph, name="Chase", at=("9", "13"), selection="bars")
 
 Every builder is a bare function. It returns one node. A node goes into an
@@ -47,6 +48,7 @@ import keyword
 import math
 import re
 import sys
+from contextlib import contextmanager
 from dataclasses import dataclass
 from types import MappingProxyType
 
@@ -896,9 +898,12 @@ class Graph:
     graph.blend    the preset blend mode, when it came from a preset
     graph.json()   the stored JSON
     graph.source() Python that rebuilds this graph
+    graph.expose(node, input, label=...) adds a control. Use graph.output for
+        the output node, e.g. fan.expose(fan.output, "spread", label="Spread").
+    with graph.section(title): groups the controls exposed in the block.
     """
 
-    __slots__ = ("_output", "_nodes", "_ids", "_extensions", "name", "blend")
+    __slots__ = ("_output", "_nodes", "_ids", "name", "blend", "_extensions", "_controls", "_section")
 
     def __init__(self, output, name=None, blend=None):
         names = {}
@@ -907,6 +912,8 @@ class Graph:
             output, names = _flatten(output, names)
         nodes = _reachable(output) if output is not None else []
         object.__setattr__(self, "_extensions", {})
+        object.__setattr__(self, "_controls", [])
+        object.__setattr__(self, "_section", None)
         object.__setattr__(self, "_output", output)
         object.__setattr__(self, "_nodes", nodes)
         object.__setattr__(self, "_ids", _assign_ids(nodes, names))
@@ -915,6 +922,42 @@ class Graph:
 
     def __setattr__(self, name, value):
         raise AttributeError("a graph is immutable; build a new one")
+
+    @contextmanager
+    def section(self, title):
+        """Group the following exposed controls under one collapsible heading."""
+        if self._section is not None or not isinstance(title, str) or not title.strip():
+            raise ClipError("section needs a nonempty title and cannot be nested")
+        object.__setattr__(self, "_section", title)
+        try:
+            yield self
+        finally:
+            object.__setattr__(self, "_section", None)
+
+    def expose(self, node, input, *, label, range=None, step=None, ticks=None, snap=None, section=None):
+        """Expose a literal input or setting by builder node or stored id. Returns this graph."""
+        if isinstance(node, Graph):
+            raise ClipError("expose: pass graph.output for the output node, or an input node or stored id")
+        if isinstance(node, Node):
+            node = next((self._ids[id(n)] for n in self._nodes if n._seq == node._seq), None)
+        elif isinstance(node, NodeRecord) and node == self.output:
+            node = self._ids[id(self._output)]
+        if node not in self._ids.values():
+            raise ClipError(f"expose: {node!r} is not a node in this graph")
+        if section is not None and self._section is not None:
+            raise ClipError("use section= or a section block, not both")
+        if sum(v is not None for v in (step, ticks, snap)) > 1:
+            raise ClipError("choose one of step, ticks or snap")
+        c = dict(node=node, input=input, label=label, section=section or self._section,
+                 range=range, step=step, ticks=ticks, snap=snap)
+        c = _plain({key: v for key, v in c.items() if v is not None})
+        for i, old in enumerate(self._controls):
+            if (old["node"], old["input"]) == (node, input):
+                self._controls[i] = c
+                break
+        else:
+            self._controls.append(c)
+        return self
 
     def json(self):
         nodes = {}
@@ -926,7 +969,10 @@ class Graph:
             if node._at is not None:
                 record["at"] = copy.deepcopy(node._at)
             nodes[self._ids[id(node)]] = record
-        return {"version": VERSION, "nodes": nodes, **copy.deepcopy(self._extensions)}
+        data = {"version": VERSION, "nodes": nodes, **copy.deepcopy(self._extensions)}
+        if self._controls:
+            data["effect_controls"] = copy.deepcopy(self._controls)
+        return data
 
     @property
     def nodes(self):
@@ -985,6 +1031,9 @@ class Graph:
             if not moved:
                 if self._extensions:
                     lines[-1] += f".with_editor_fields({self._extensions!r})"
+                for c in self._controls:
+                    args = ", ".join(f"{k}={v!r}" for k, v in c.items())
+                    lines[-1] += f".expose({args})"
                 return "\n".join(lines)
             # Running the code would number these differently: give them a line.
             inline -= moved
@@ -1018,10 +1067,11 @@ class Graph:
         if type(version) is not int or not 1 <= version <= VERSION:
             raise ClipError(f"graph: unsupported version {version!r}")
         stored = data.get("nodes") or {}
-        extensions = {k: v for k, v in data.items() if k not in ("nodes", "version")}
+        extensions = {k: v for k, v in data.items() if k not in ("nodes", "version", "effect_controls")}
         if not stored:
             graph = cls(None, name=name, blend=blend)
             object.__setattr__(graph, "_extensions", extensions)
+            graph._controls.extend(data.get("effect_controls", []))
             return graph
 
         def wire(value):
@@ -1076,6 +1126,7 @@ class Graph:
             raise ClipError(f"graph: expected one output node; got {names}. Example: one clip per output")
         graph = cls(outputs[0], name=name, blend=blend)
         object.__setattr__(graph, "_extensions", extensions)
+        graph._controls.extend(data.get("effect_controls", []))
         missing = set(stored) - {graph._ids[id(node)] for node in graph._nodes}
         if missing:
             raise ClipError(f"graph: expected every node to reach the output; {', '.join(sorted(missing))} does not")
@@ -1085,7 +1136,8 @@ class Graph:
         return isinstance(other, Graph) and self.json() == other.json()
 
     def __hash__(self):
-        return hash(repr(self.json()))
+        # Inspector declarations can change, the underlying nodes cannot.
+        return hash(tuple(sorted(self._ids.values())))
 
     def __repr__(self):
         if self._output is None:

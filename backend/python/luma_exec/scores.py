@@ -88,7 +88,7 @@ class Reference(GraphTrack):
     group of that rig is made of and which looks it carries. Beyond those it
     reads as `luma.track` does: `clips`, each clip's `graph` and
     `graph.source()`, `window(...)` with `timeline()`, `output.heatmap()` and
-    `filmstrip()`, and `review()`. A clip's graph goes straight into
+    `filmstrip()`, and `review()`. Expose useful controls on older graphs before calling
     `edit.add_clip(clip.graph, name=clip.name, at=clip.at, selection=...)` on
     the open track. Positions are on this score's own track's bars, which are
     the open track's when it is the same song (`same_track`). `venue` is its

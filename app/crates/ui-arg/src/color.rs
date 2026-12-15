@@ -20,8 +20,8 @@
 //!
 //! An rgb here is a light color in the pattern engine's working space:
 //! linear Rec. 2020, each channel `0..=1` ([`luma_patterns::color_space`]).
-//! The picker is a CIE 1931 xy diagram, as lighting desks have it, with a
-//! level beside it: its triangle is Rec. 2020's gamut, so every stored color
+//! The hue picker uses display sRGB. Wide-gamut colors open in the CIE 1931
+//! xy diagram with a level strip. Its triangle covers Rec. 2020 so every color
 //! is reachable, including the deep reds, greens and cyans sRGB cannot show.
 //! The level is the peak channel, encoded with the sRGB transfer curve so its
 //! steps look even. Hex stays sRGB, the form people

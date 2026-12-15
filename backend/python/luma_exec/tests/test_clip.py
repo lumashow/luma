@@ -117,7 +117,7 @@ def close(a, b):
 
 def normal(graph):
     """Stored JSON with an absent inputs map written as empty."""
-    return {"version": graph["version"], "nodes": {
+    return {**graph, "nodes": {
         key: dict(node, inputs=node.get("inputs", {})) for key, node in graph["nodes"].items()}}
 
 D = (0, 0.766, -0.643)
@@ -235,6 +235,30 @@ def maths(graph):
 class ClipBuilderTests(unittest.TestCase):
     def setUp(self):
         clip_module.install_presets(PRESETS)
+
+    def test_control_order_and_source_round_trip(self):
+        clock = time(every=2)
+        path = space(shift=curve(clock, "Ramp up"))
+        effect = color(brightness=mask(path))
+        before = effect.json()
+        effect.expose(effect.output, "color", label="Color")
+        with effect.section("Timing"):
+            effect.expose(clock, "every", label="Period", range=(1/8, 8), snap="musical")
+        effect.expose(path, "wrap", label="Repeat")
+        stored = effect.json()
+        self.assertEqual(stored["nodes"], before["nodes"])
+        self.assertNotIn("effect_controls", before)
+        self.assertEqual([c.get("section") for c in stored["effect_controls"]], [None, "Timing", None])
+        self.assertEqual(run(Graph.from_json(stored).source()).json(), stored)
+        with self.assertRaises(ClipError):
+            effect.expose(time(every=2), "every", label="Wrong node")
+
+    def test_exposing_the_graph_points_to_its_output_node(self):
+        fan = aim(spread=20)
+        with self.assertRaisesRegex(ClipError, "graph[.]output"):
+            fan.expose(fan, "spread", label="Spread")
+        fan.expose(fan.output, "spread", label="Spread")
+        self.assertEqual(run(fan.source()).json(), fan.json())
 
     def test_chase_builds_the_preset_json(self):
         t = time(every=2)
@@ -523,11 +547,11 @@ class ClipBuilderTests(unittest.TestCase):
         self.assertIn("0.25", run("t = time(every=0.25); color(brightness=curve(t, 'Drop'))").source())
 
     def test_unknown_editor_fields_survive_without_sharing_mutable_data(self):
-        stored = dict(CHASE_JSON, effect_controls=[{"name": "Speed", "ticks": [1, 2]}])
+        stored = dict(CHASE_JSON, future_controls=[{"name": "Speed", "ticks": [1, 2]}])
         graph = Graph.from_json(stored)
-        stored["effect_controls"].clear()
-        graph.json()["effect_controls"][0]["ticks"].append(4)
-        self.assertEqual(graph.json()["effect_controls"], [{"name": "Speed", "ticks": [1, 2]}])
+        stored["future_controls"].clear()
+        graph.json()["future_controls"][0]["ticks"].append(4)
+        self.assertEqual(graph.json()["future_controls"], [{"name": "Speed", "ticks": [1, 2]}])
         self.assertEqual(run(graph.source()).json(), graph.json())
         with self.assertRaises(ClipError):
             graph.with_editor_fields({"nodes": {}})
@@ -627,6 +651,19 @@ class ClipBuilderTests(unittest.TestCase):
         with self.assertRaisesRegex(ClipError, "unknown clip preset"):
             preset("Nothing")
 
+    def test_preset_controls_leave_the_inspector_headings_to_the_app(self):
+        for record in json.loads(SHIPPED.read_text())["clips"]:
+            with self.subTest(record["name"]):
+                controls = record["graph"].get("effect_controls")
+                self.assertTrue(controls)
+                sections = [c["section"] for c in controls if "section" in c]
+                for name in set(sections):
+                    self.assertGreaterEqual(sections.count(name), 2, name)
+                for control in controls:
+                    self.assertNotEqual(control["input"], "alpha")
+                    self.assertNotIn(control.get("section", "").strip().casefold(),
+                                     {"selection", "effect", "compositing", "timing"})
+
     @unittest.skipUnless(shipped_version() == {5}, "presets.json is not version 5 yet (the patterns crate ships it)")
     def test_every_shipped_preset_round_trips_through_source(self):
         shipped = json.loads(SHIPPED.read_text())
@@ -643,7 +680,11 @@ class ClipBuilderTests(unittest.TestCase):
                 if name in clip_module._PRESETS["clips"]:
                     with self.subTest(f"catalog {name}"):
                         # presets.json rounds hex colors to 9 places.
-                        self.assertTrue(close(run(code).json(), preset(name).json()), name)
+                        built = run(code)
+                        expected = preset(name).json()
+                        for control_spec in expected["effect_controls"]:
+                            built.expose(**control_spec)
+                        self.assertTrue(close(built.json(), expected), name)
         finally:
             clip_module.install_presets(PRESETS)
 

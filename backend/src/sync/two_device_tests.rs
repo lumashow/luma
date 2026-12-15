@@ -1473,6 +1473,217 @@ async fn a_stranger_reaches_nothing_of_a_shared_venue() {
     b.close().await;
 }
 
+/// One operation, sent the way the app sends a local transaction.
+async fn upload(
+    containers: &Containers,
+    user: &str,
+    operation: serde_json::Value,
+) -> reqwest::StatusCode {
+    try_rest(
+        containers,
+        user,
+        reqwest::Method::POST,
+        "/rpc/upload_transaction",
+        Some(&serde_json::json!({ "operations": [operation] })),
+    )
+    .await
+    .0
+}
+
+/// A score reaches every member of its venue, so its author has to be one of
+/// them when it is written. Someone removed from the venue keeps what they
+/// wrote there: they read it and may delete it, and that is all.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the PowerSync test containers; see deploy/test-stack/run.py"]
+async fn a_score_enters_only_a_venue_its_author_can_open() {
+    use serde_json::json;
+    let Some(containers) = Containers::from_env() else {
+        eprintln!("skipping: LUMA_TEST_POWERSYNC_URL / _POSTGREST_URL / _JWT_SECRET unset");
+        return;
+    };
+    let put = |table: &str, row: String, data: serde_json::Value| json!({ "table": table, "id": row, "op": "PUT", "data": data });
+    let score = |row: &str, user: &str, track: &str, venue: &str| {
+        put(
+            "scores",
+            row.to_string(),
+            json!({ "uid": user, "track_id": track, "venue_id": venue, "name": "Opening" }),
+        )
+    };
+    let patch = |row: &str, data: serde_json::Value| json!({ "table": "scores", "id": row, "op": "PATCH", "data": data });
+    let in_venue =
+        |venue: &str| format!("/scores?venue_id=eq.{venue}&deleted_at=is.null&select=id");
+
+    let (venue, elsewhere, code) = (id(), id(), unique("code"));
+    let (members_track, strangers_track) = (id(), id());
+    for (user, operation) in [
+        (
+            USER,
+            put(
+                "venues",
+                venue.clone(),
+                json!({ "uid": USER, "name": "Shared", "share_code": code }),
+            ),
+        ),
+        (
+            STRANGER,
+            put(
+                "venues",
+                elsewhere.clone(),
+                json!({ "uid": STRANGER, "name": "Elsewhere" }),
+            ),
+        ),
+        (
+            OTHER,
+            put(
+                "tracks",
+                members_track.clone(),
+                json!({ "uid": OTHER, "track_hash": members_track, "title": "Aurora" }),
+            ),
+        ),
+        (
+            STRANGER,
+            put(
+                "tracks",
+                strangers_track.clone(),
+                json!({ "uid": STRANGER, "track_hash": strangers_track, "title": "Aurora" }),
+            ),
+        ),
+    ] {
+        let status = upload(&containers, user, operation).await;
+        assert!(status.is_success(), "setting up: {status}");
+    }
+
+    // An account that never joined: its score goes into its own venue and
+    // into no other, whether it is inserted there or moved there.
+    let (stray, intruder) = (id(), id());
+    let status = upload(
+        &containers,
+        STRANGER,
+        score(&stray, STRANGER, &strangers_track, &elsewhere),
+    )
+    .await;
+    assert!(
+        status.is_success(),
+        "a score in its author's own venue: {status}"
+    );
+    for (what, operation) in [
+        (
+            "inserted a score into",
+            score(&intruder, STRANGER, &strangers_track, &venue),
+        ),
+        (
+            "moved a score into",
+            patch(&stray, json!({ "venue_id": venue })),
+        ),
+        (
+            "moved a deleted score into",
+            patch(
+                &stray,
+                json!({ "venue_id": venue, "deleted_at": "2026-12-15T00:00:00.000Z" }),
+            ),
+        ),
+    ] {
+        assert_eq!(
+            upload(&containers, STRANGER, operation).await,
+            403,
+            "a stranger {what} a venue it cannot open"
+        );
+    }
+    assert_eq!(
+        get(&containers, USER, &in_venue(&venue)).await,
+        json!([]),
+        "the venue holds a stranger's score"
+    );
+    assert_eq!(
+        get(&containers, STRANGER, &in_venue(&elsewhere)).await,
+        json!([{ "id": stray }]),
+        "a refused move changed the score"
+    );
+
+    // A member's own score, written and edited.
+    assert_eq!(rpc_join(&containers, OTHER, &code).await, venue);
+    let kept = id();
+    for operation in [
+        score(&kept, OTHER, &members_track, &venue),
+        patch(&kept, json!({ "name": "Opening, again" })),
+    ] {
+        let status = upload(&containers, OTHER, operation).await;
+        assert!(status.is_success(), "a member's own score: {status}");
+    }
+    assert_eq!(
+        get(&containers, USER, &in_venue(&venue)).await,
+        json!([{ "id": kept }]),
+        "a member's score never reached the venue"
+    );
+
+    // Removed, the member still reads the score and may delete it. An edit,
+    // another score and bringing the deleted one back are all refused.
+    let membership = get(
+        &containers,
+        USER,
+        &format!("/venue_members?venue_id=eq.{venue}&uid=eq.{OTHER}&select=id"),
+    )
+    .await[0]["id"]
+        .as_str()
+        .expect("the membership's id")
+        .to_string();
+    let status = upload(
+        &containers,
+        USER,
+        json!({ "table": "venue_members", "id": membership, "op": "DELETE" }),
+    )
+    .await;
+    assert!(status.is_success(), "removing the member: {status}");
+
+    let own = format!("/scores?id=eq.{kept}&select=name,deleted_at");
+    assert_eq!(
+        get(&containers, OTHER, &own).await,
+        json!([{ "name": "Opening, again", "deleted_at": null }]),
+        "a removed member cannot read the score they left"
+    );
+    for (what, operation) in [
+        (
+            "edited the score they left in",
+            patch(&kept, json!({ "name": "Still here" })),
+        ),
+        (
+            "added a score to",
+            score(&id(), OTHER, &members_track, &venue),
+        ),
+    ] {
+        assert_eq!(
+            upload(&containers, OTHER, operation).await,
+            403,
+            "a removed member {what} the venue"
+        );
+    }
+    let status = upload(
+        &containers,
+        OTHER,
+        json!({ "table": "scores", "id": kept, "op": "DELETE" }),
+    )
+    .await;
+    assert!(
+        status.is_success(),
+        "a removed member could not delete their own score: {status}"
+    );
+    assert_eq!(
+        get(&containers, USER, &in_venue(&venue)).await,
+        json!([]),
+        "the deleted score is still in the venue"
+    );
+    assert_eq!(
+        upload(
+            &containers,
+            OTHER,
+            score(&kept, OTHER, &members_track, &venue)
+        )
+        .await,
+        403,
+        "a removed member brought a deleted score back into the venue"
+    );
+}
+
 /// This is what evaluates each query in `deploy/powersync/sync-config.yaml` against real
 /// data: a rule that names a column the table does not have, or a subquery the
 /// service refuses, fails the whole stream, and the only symptom is rows that
@@ -1861,9 +2072,9 @@ async fn synced_graph_fields_follow_the_server_reader_minimum() {
         .await
         .unwrap();
     for extended in [false, true] {
-        let mut graph = json!({"version":5,"nodes":{}});
+        let mut graph = json!({"version":5,"nodes":{"wash":{"kind":"color"}}});
         if extended {
-            graph["effect_controls"] = json!([{"name":"Speed"}]);
+            graph["effect_controls"] = json!([{"node":"wash","input":"color","label":"Color"}]);
         }
         let draft = json!({"clips":{"one":{"graph":graph}}}).to_string();
         for operation in [
@@ -1919,8 +2130,8 @@ async fn a_build_behind_the_servers_format_neither_writes_nor_reads() {
         .expect("the server's format");
     assert_eq!(
         i64::from(server),
-        6,
-        "publishing the format-seven reader must leave format-six clients online"
+        FORMAT,
+        "Effect Controls require the active format-seven reader"
     );
     let guarded: Vec<String> = sqlx::query_scalar(
         "select event_object_table::text from information_schema.triggers

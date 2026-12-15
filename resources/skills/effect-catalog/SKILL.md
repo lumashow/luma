@@ -8,7 +8,9 @@ description: A starting vocabulary of lighting effects, as the Python that build
 Each row is one clip. The name is the shipped clip preset: `preset("Chase")`
 gives the same graph with its name and blend mode, and
 `preset("Chase").source()` prints the row's Python. The Python builds the
-graph with the bare builders; pass it to `edit.add_clip(graph, name=..., ...)`.
+graph with the bare builders. Expose useful controls on every graph, including
+aim, before calling `edit.add_clip(graph, name=..., ...)`. Presets already
+include controls.
 Change the numbers to fit the music. Read `node-cards` for what each node
 does.
 
@@ -33,9 +35,9 @@ Three patterns make most effects:
 
 A pill of width `w` that enters and leaves: `shift` runs from `-w` to 1
 (`curve(time(every=2), "Ramp up", low=-w, high=1)`), `scale=w`, and the pill
-shape is `[[0, 0], [0, 1], [1, 1], [1, 0]]`. Combine patterns with `*`:
+uses `mask(place)` to gate the interval [0, 1). Combine patterns with `*`:
 `brightness=cut * bloom * fade`. A node you assign to a variable shows that
-name on its card: `pill = curve(...)`.
+name on its card: `pill = mask(place)`.
 
 ## Color
 

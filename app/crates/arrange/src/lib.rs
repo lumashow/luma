@@ -57,6 +57,7 @@ use editor::Editor;
 pub use song_tabs::strip as song_tabs;
 
 pub struct Arrange {
+    inspector_hidden: bool,
     pub(crate) editors: HashMap<Target, Editor>,
     pub(crate) held: Vec<Target>,
     pub(crate) switcher: score_switcher::Switcher,
@@ -70,6 +71,7 @@ pub struct Arrange {
 impl Default for Arrange {
     fn default() -> Self {
         Self {
+            inspector_hidden: false,
             editors: HashMap::new(),
             held: Vec::new(),
             switcher: score_switcher::Switcher::default(),
@@ -228,9 +230,7 @@ fn on_event(s: &mut Luma, event: &Event, tx: &mut Tx) {
             }
         }
         Event::FixturesPicked(chosen) => {
-            if let Some(target) = active_target(s)
-                .filter(|target| editor(s, target).is_some_and(Editor::clip_graph_shown))
-            {
+            if let Some(target) = active_target(s) {
                 luma_arrange_sheet::fixtures_picked(&sheet_host::host(&target), s, chosen, tx);
             }
         }
@@ -256,11 +256,8 @@ fn reload_all(s: &mut Luma, tx: &mut Tx) {
 /// groups, graph or lasers moved under unchanged clips.
 fn invalidate_composites(s: &mut Luma, venue: Option<&str>) {
     for editor in arrange(s).editors.values_mut() {
-        if venue.is_none_or(|id| editor.venue_id == id) && editor.composited.is_some() {
-            editor.composited = Some(std::rc::Rc::from([]));
-            if editor.compositing_sent.is_some() {
-                editor.compositing_sent = Some(std::rc::Rc::from([]));
-            }
+        if venue.is_none_or(|id| editor.venue_id == id) {
+            editor.invalidate_composite();
         }
     }
 }
@@ -270,4 +267,27 @@ fn affects_rig(tables: &[String]) -> bool {
         let name = table.as_str();
         name == "laser_limits" || luma_lib::database::local::venue_graph::RIG_TABLES.contains(&name)
     })
+}
+
+pub fn effect_controls(s: &Luma) -> Option<El> {
+    let editor = active(s)?;
+    if arrange_ref(s).inspector_hidden
+        || !editor.score.editable
+        || editor.clip_graph_shown()
+        || editor.adjusting_grid()
+    {
+        return None;
+    }
+    let host = sheet_host::host(&editor.target());
+    Some(luma_arrange_sheet::inspector(
+        host,
+        s,
+        toolbar::inspector_footer(editor),
+        |s, tx| {
+            if let Some(target) = active_target(s) {
+                luma_arrange_sheet::flush_now(&sheet_host::host(&target), s, tx);
+                with_active(s, |editor| editor.graph_open = true);
+            }
+        },
+    ))
 }

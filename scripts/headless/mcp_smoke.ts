@@ -251,6 +251,7 @@ try {
 				'pos = curve(k, "Ramp up", low=-0.2, high=1)',
 				'width = curve(audio("low"), "Ramp up", low=0.05, high=0.4)',
 				'graph = color(brightness=curve(space(shift=pos, scale=width), "On"))',
+				'graph.expose(k, "every", label="Period")',
 				"z = max((c.z for c in luma.track.clips), default=-1) + 1",
 				'kick = draft.add_clip(graph, name="Kick chase", seconds=span, selection="all", z=z)',
 				"draft.check()",
@@ -292,6 +293,15 @@ try {
 			source.slice(0, 600),
 		);
 		console.log(source.trim().split("\n").map((line) => `    ${line}`).join("\n"));
+
+		const bareAim = await server.callTool("python", {
+			code: 'luma.track.edit().add_clip(aim(spread=25), name="Fan", seconds=(0.0, 4.0))',
+		});
+		check(
+			"an aim clip without controls gets an actionable error",
+			bareAim.isError === true && textOf(bareAim).includes("graph.expose"),
+			textOf(bareAim).slice(0, 600),
+		);
 
 		const wrong = await server.callTool("python", {
 			code: 'luma.track.edit().add_clip(color(brightness=time()), name="Wrong", seconds=(0.0, 4.0))',

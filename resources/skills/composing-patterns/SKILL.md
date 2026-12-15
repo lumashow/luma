@@ -16,7 +16,11 @@ mode. Build, add, measure, apply.
 2. **Find the effect.** Load the `effect-catalog` skill. It gives each effect
    as Python. Load `node-cards` for what each node and input does.
 3. **Build the graph.** Start from a catalog row or `preset("Chase")`. Change
-   the numbers that the music asks for.
+   the numbers that the music asks for. Expose useful controls on every clip,
+   including supporting aim clips. A wired angle gets its controls from the
+   values driving it. Only group two or more related controls together.
+   Leave single controls ungrouped. Use section names like Rhythm or Movement. The Inspector
+   already provides Selection, Effect, Compositing and Timing.
 4. **Add** with `edit.add_clip(graph, name="Kick chase", at=("9", "13"), selection="name")`.
    A position is `bar.beat.16th`, all three from 1; the range excludes its end.
    The checker runs at once. A `ClipError` tells you the node, the input and
@@ -37,18 +41,23 @@ the snares were measured.
 edit = luma.track.edit()
 drop = ("33", "49")
 
-edit.add_clip(color(color="#1030ff", brightness=0.15),
-              name="Blue floor", at=drop, selection="all")
+floor = color(color="#1030ff", brightness=0.15)
+floor.expose(floor.output, "color", label="Color")
+floor.expose(floor.output, "brightness", label="Intensity")
+edit.add_clip(floor, name="Blue floor", at=drop, selection="all")
 
 t = time(every=2)
 place = space(shift=curve(t, "Ramp up", low=-0.2, high=1), scale=0.2)
-pill = curve(place, [[0, 0], [0, 1], [1, 1], [1, 0]])
-edit.add_clip(color(brightness=0.6 * pill), name="Chase", at=drop,
+pill = mask(place)
+chase = color(brightness=0.6 * pill)
+chase.expose(t, "every", label="Period", range=(1/8, 8), snap="musical")
+edit.add_clip(chase, name="Chase", at=drop,
               selection="led_bars_vertical", blend="screen")
 
 def hit(every=None):
-    return color(color="#ffffff", brightness=0.8,
-                 alpha=curve(time(every=every), "Ramp down"))
+    flash = color(color="#ffffff", brightness=0.8,
+                  alpha=curve(time(every=every), "Ramp down"))
+    return flash.expose(flash.output, "brightness", label="Intensity")
 
 snare = luma.music.onsets["snare"]
 start, stop = (luma.track.seconds_at(p) for p in drop)
@@ -89,17 +98,21 @@ graph to `edit.update_clip(clip, graph=...)`.
   (chase, bounce, meter); on `space(scale=...)` it grows (bloom). Or give
   each head its own clock: a curve over space on `time(...)`, on `phase` for
   a loop (wave, spin), on `delay` for a one-shot (wipe, dissolve).
-- **Variable names are node names.** `pill = curve(...)` is node `pill` on
+- **Variable names are node names.** `pill = mask(place)` is node `pill` on
   its card and in errors. Name the nodes that matter.
-- **A region is a jump.** Two points at the same x make a step:
-  `[[0, 1], [0.5, 1], [0.5, 0], [1, 0]]`. "Step up" and "Step down" are
-  presets.
+- **Gate a region with a mask.** `mask(place, end=0.5)` lights values below
+  0.5. Curve points must have strictly increasing x coordinates.
 - **Multiply with `*`.** `brightness=cut * bloom * fade` is one math node.
   `+`, `-`, `max(a, b)` and `min(a, b)` work too, with numbers on either
   side (`1 - fade`, `0.5 * pill`). A list such as `[a, b]` is an error.
 - **Brightness is the pattern; alpha is opacity.** Put the chase, pulse or
   cut on `brightness` (or strobe `rate`). `alpha` mixes the whole clip with
-  the light below: use it for a fade in or out of the clip.
+  the light below. Leave output `alpha` to Compositing. Use fades for
+  transitions. For example, `alpha=curve(time(), [[0, 0], [0.25, 1], [0.75, 1], [1, 0]])`
+  fades in over the first quarter and out over the last. Give that curve
+  its own unlooped `time()` and use it only for opacity so the timeline
+  and Inspector can edit the fades. For custom automation such as a
+  repeating flash, expose the driving parameter (like Period) when useful.
 - **Settings are not wired.** `kind`, `wrap`, `base` and `by` are plain words.
 - **`edit.check()` and `edit.apply()` take no arguments.** `edit.diff()` prints
   a short plan; `edit.diff(full=True)` gives the raw clips.

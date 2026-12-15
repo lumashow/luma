@@ -225,6 +225,8 @@ impl TrackHost {
 struct ClipCheck {
     clip: Value,
     #[serde(default)]
+    require_controls: bool,
+    #[serde(default)]
     id: Option<String>,
 }
 
@@ -241,7 +243,13 @@ fn clip_check(mut request: ClipCheck) -> Value {
         .map_err(|error| format!("clip ({id}): {error}"))
         .and_then(|clip| {
             Score::validate_clip(&luma_patterns::standard_library(), id, &clip)
-                .map_err(|error| error.to_string())
+                .map_err(|error| error.to_string())?;
+            if request.require_controls && clip.graph.effect_controls.is_empty() {
+                return Err("Each clip needs Effect Controls, including aim. Call graph.expose on a \
+                    literal input or setting. For a wired input expose the value driving it. \
+                    Example: fan = aim(spread=25); fan.expose(fan.output, \"spread\", label=\"Spread\").".into());
+            }
+            Ok(())
         });
     match checked {
         Ok(()) => json!({"ok": true}),
@@ -313,6 +321,7 @@ mod tests {
         clip_check(ClipCheck {
             clip,
             id: Some("c1".into()),
+            require_controls: false,
         })
     }
 
@@ -332,6 +341,25 @@ mod tests {
                        "inputs": {"x": {"node": "time1"}}},
             "color1": {"kind": "color", "inputs": {"brightness": {"node": "curve1"}}}}});
         assert_eq!(check(clip(graph)), json!({"ok": true}));
+    }
+
+    #[test]
+    fn new_aim_clips_need_controls_but_old_clips_remain_editable() {
+        let mut graph = json!({"version":5,"nodes":{"aim1":{"kind":"aim","settings":{"base":"direction"},"inputs":{"spread":25}}}});
+        let new = |graph| {
+            clip_check(ClipCheck {
+                clip: clip(graph),
+                id: None,
+                require_controls: true,
+            })
+        };
+        assert_eq!(check(clip(graph.clone()))["ok"], true);
+        assert!(new(graph.clone())["error"]
+            .as_str()
+            .unwrap()
+            .contains("graph.expose"));
+        graph["effect_controls"] = json!([{"node":"aim1","input":"spread","label":"Spread"}]);
+        assert_eq!(new(graph), json!({"ok":true}));
     }
 
     #[test]
