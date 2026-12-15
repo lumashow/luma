@@ -31,7 +31,9 @@ its own. Call out anything deliberately left out of scope.
 
 <!--
 Before and after, from the running app, for any change to the UI or to the
-rendering. Required for those; "None" otherwise.
+rendering. Required for those; "None" otherwise. Write ![Before](before.png)
+here and pass `--attach before.png` to `gh pr create`, which swaps in the
+uploaded URL; never commit them.
 -->
 
 ## Changelog
