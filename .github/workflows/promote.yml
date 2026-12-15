@@ -46,8 +46,11 @@ jobs:
           s3 cp "$bucket/stable/latest.json" stable.json
           if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
             # A rerun must finish the original publication even if nightly moved.
-            pin="$bucket/promotions/$GITHUB_RUN_ID.json"
-            if [[ "$GITHUB_RUN_ATTEMPT" == 1 ]]; then
+            key="promotions/$GITHUB_RUN_ID.json"
+            pin="$bucket/$key"
+            count=$(aws s3api list-objects-v2 --endpoint-url "$R2_ENDPOINT" --bucket luma-releases \
+              --prefix "$key" --query KeyCount --no-paginate --output text)
+            if [[ "$count" == 0 ]]; then
               s3 cp "$bucket/nightly/latest.json" "$pin"
             fi
             s3 cp "$pin" nightly.json

@@ -149,7 +149,7 @@ jobs:
           # a stable still in draft. Unreadable fails: an empty bound checks
           # nothing.
           published=$(curl -fsSL --retry 3 "$DOWNLOADS/stable/latest.json" | jq -er .version)
-          xargs --no-run-if-empty python3 scripts/release/check_migrations.py --published "$published" < pending.txt
+          xargs --no-run-if-empty python3 scripts/release/check_migrations.py --version "${{ needs.prepare.outputs.version }}" --published "$published" < pending.txt
       - name: Apply migrations
         env:
           SUPABASE_DB_URL: ${{ secrets.SUPABASE_DB_URL }}

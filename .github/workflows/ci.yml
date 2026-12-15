@@ -142,7 +142,11 @@ jobs:
         run: |
           git diff --name-only --diff-filter=AMR "origin/$GITHUB_BASE_REF...HEAD" -- 'supabase/migrations/*.sql' > changed.txt
           cat changed.txt
-          xargs --no-run-if-empty python3 scripts/release/check_migrations.py < changed.txt
+          [[ -s changed.txt ]] || exit 0
+          stable=$(curl -fsSL --retry 3 https://download.luma.show/stable/latest.json | jq -er .version)
+          crate=$(sed -n 's/^version = "\(.*\)"/\1/p' backend/Cargo.toml | head -1)
+          version=$(python3 scripts/release/promotion.py nightly "$crate" "$stable")
+          xargs python3 scripts/release/check_migrations.py --version "$version" < changed.txt
 
   python:
     runs-on: ubuntu-latest
