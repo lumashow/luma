@@ -110,7 +110,8 @@ impl Tool for PythonTool {
             .require_session()
             .await
             .map_err(|error| error.to_string())?;
-        let live = ctx.services().live_handles();
+        let mut live = ctx.services().live_handles();
+        live.auditions = ctx.auditions.clone();
         // On a first launch setup takes minutes, and a cold kernel seconds to
         // minutes: the chip says Python is starting rather than claim work
         // that has not begun.

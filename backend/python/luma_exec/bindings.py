@@ -653,6 +653,20 @@ class LumaRecord:
         return "\n".join(lines)
 
 
+def set_listening(namespace, host_call):
+    """Refresh even on a manifest cache hit. A kernel can outlive its model."""
+    audio = namespace.get("audio")
+    if not isinstance(audio, LumaRecord):
+        return
+    items = _record_items(audio)
+    for name in ("emit", "listen", "compare"):
+        items.pop(name, None)
+    if host_call is not None:
+        from .listening import Listener
+        listener = Listener(namespace, host_call)
+        items.update(emit=listener.emit, listen=listener.listen, compare=listener.compare)
+
+
 class LumaNamespace(LumaRecord):
     """The root `luma` object installed into the user namespace before each cell."""
 

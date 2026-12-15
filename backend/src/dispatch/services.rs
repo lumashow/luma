@@ -104,6 +104,7 @@ impl std::ops::Deref for SharedServices {
 impl AppServices {
     pub(crate) fn live_handles(&self) -> LiveHandles {
         LiveHandles {
+            auditions: None,
             perform: Arc::clone(&self.perform),
             inputs: Arc::clone(&self.inputs),
             controls: Arc::clone(&self.controls),
