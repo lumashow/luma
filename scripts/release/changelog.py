@@ -10,11 +10,16 @@ latest.json records; when that file is missing, or names a commit this one
 does not descend from, it falls back to the latest stable tag. Lines keep
 `git log` order, newest first, and each appears once. The checkout needs the
 whole history and its tags.
+
+A line counts wherever it stands in the message, not only in git's trailer
+block: a squash merge can bury it under `Co-authored-by` or between the
+messages of the commits it squashed.
 """
 
 import argparse
 import json
 import pathlib
+import re
 import subprocess
 import sys
 
@@ -66,13 +71,16 @@ def base(commit: str, tag: str = "", previous=None, cwd=None):
     return previous_tag(commit, cwd=cwd)
 
 
+LINE = re.compile(r"^changelog:(.*)$", re.IGNORECASE | re.MULTILINE)
+
+
 def lines(commit: str, since=None, cwd=None) -> list:
-    """Every `Changelog:` trailer in `since..commit`, once, newest first."""
+    """Every `Changelog:` line in `since..commit`, once, newest first."""
     revision = f"{since}..{commit}" if since else commit
-    log = git("log", "--format=%(trailers:key=Changelog,valueonly)", revision, cwd=cwd)
+    log = git("log", "--format=%B", revision, cwd=cwd)
     seen = []
-    for line in log.splitlines():
-        line = line.strip()
+    for match in LINE.finditer(log):
+        line = match.group(1).strip()
         if line and line not in seen:
             seen.append(line)
     return seen
