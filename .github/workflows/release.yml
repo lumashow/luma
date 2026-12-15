@@ -7,8 +7,8 @@ name: Release
 #
 # Every green CI run on a push to `main` builds that commit into the rolling
 # `nightly` prerelease, which installs following the nightly channel poll; so
-# does a manual run on main. Other branches only build. Stable releases come from
-# the `v*` tags cut on `main`.
+# does a manual run on main. Other branches only build. Promote nightly to stable
+# calls this workflow to rebuild the published commit with the stable channel.
 #
 # To cut a stable release, set the version in `backend/Cargo.toml`, push a
 # matching `v*` tag, try the draft's files, then publish the draft.
@@ -32,13 +32,20 @@ on:
     types: [completed]
     branches: [main]
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      bump:
+        required: true
+        type: string
+    outputs:
+      tag:
+        value: ${{ jobs.prepare.outputs.tag }}
 
-# Every run but a tag's publishes the one `nightly` prerelease, so a newer one
-# supersedes one still building; a stable tag never waits and is never
-# cancelled.
+# Only nightly builds supersede one another. Keep promotions and tagged
+# releases independent from the rolling prerelease.
 concurrency:
-  group: release-${{ github.event_name == 'push' && github.ref || 'nightly' }}
-  cancel-in-progress: ${{ github.event_name != 'push' }}
+  group: release-${{ inputs.bump && 'promotion' || github.event_name == 'push' && github.ref || 'nightly' }}
+  cancel-in-progress: ${{ inputs.bump == '' && github.event_name != 'push' }}
 
 permissions:
   contents: read
@@ -51,7 +58,8 @@ env:
   SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
   # Whether this run may change production: a nightly from `main` (CI's run,
   # or a manual one there) or a tag. Any other branch's manual run checks.
-  APPLY: ${{ github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main' }}
+  # Promotion checks the published schema but never deploys migrations.
+  APPLY: ${{ inputs.bump == '' && (github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main') }}
   # Where installs find builds: the R2 bucket `luma-releases`, served at our
   # own domain so an install's update URL outlives where the files are kept.
   # GitHub releases are the record; no install reads them.
@@ -78,6 +86,8 @@ jobs:
           fetch-depth: 0
       - id: meta
         name: Resolve channel and version
+        env:
+          BUMP: ${{ inputs.bump }}
         run: |
           # Order by source, not workflow start time. A late tag or a rerun
           # of an old commit must not outrank a newer nightly.
@@ -85,9 +95,29 @@ jobs:
             echo "::error::Published builds must come from main's first-parent history"
             exit 1
           fi
-          echo "build_number=$(git rev-list --first-parent --count HEAD)" >> "$GITHUB_OUTPUT"
+          build=$(git rev-list --first-parent --count HEAD)
+          echo "build_number=$build" >> "$GITHUB_OUTPUT"
           crate_version=$(sed -n 's/^version = "\(.*\)"/\1/p' backend/Cargo.toml | head -1)
-          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+          if [[ -n "$BUMP" ]]; then
+            [[ "$GITHUB_REF" == refs/heads/main && "$(git rev-parse origin/main)" == "$SHA" ]] || {
+              echo "::error::Run promotion on the current main commit."
+              exit 1
+            }
+            for channel in stable nightly; do
+              curl -fsSL --retry 3 "$DOWNLOADS/$channel/latest.json" -o "$RUNNER_TEMP/$channel.json"
+            done
+            version=$(python3 scripts/release/promotion.py plan "$crate_version" "$SHA" "$build" "$BUMP" \
+              "$RUNNER_TEMP/stable.json" "$RUNNER_TEMP/nightly.json")
+            if git show-ref --verify --quiet "refs/tags/v$version"; then
+              echo "::error::v$version already exists. Check the existing release."
+              exit 1
+            fi
+            {
+              echo "channel=stable"
+              echo "version=$version"
+              echo "tag=v$version"
+            } >> "$GITHUB_OUTPUT"
+          elif [[ "$GITHUB_REF_TYPE" == tag ]]; then
             if [[ "$GITHUB_REF_NAME" != "v$crate_version" ]]; then
               echo "::error::Tag $GITHUB_REF_NAME does not match backend/Cargo.toml version $crate_version"
               exit 1
@@ -98,6 +128,7 @@ jobs:
               echo "tag=$GITHUB_REF_NAME"
             } >> "$GITHUB_OUTPUT"
           else
+            crate_version=$(python3 scripts/release/promotion.py nightly "$crate_version")
             {
               echo "channel=nightly"
               echo "version=$crate_version-nightly.$(date -u +%Y%m%d)+${SHA::7}"
@@ -211,6 +242,11 @@ jobs:
           ref: ${{ env.SHA }}
           submodules: recursive
           lfs: true
+      - name: Set the embedded release version
+        shell: bash
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: python3 scripts/release/promotion.py stamp "${VERSION%%-*}"
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
@@ -233,7 +269,12 @@ jobs:
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-        run: scripts/release/bundle-mac
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$LUMA_RELEASE_CHANNEL" == stable && ( -z "$MACOS_CERTIFICATE" || -z "$APPLE_ID" ) ]]; then
+            echo "::error::Promotion requires a signed, notarized macOS bundle."
+            exit 1
+          fi
+          scripts/release/bundle-mac
       # The bundles reach `publish` through the Actions cache, not artifacts:
       # artifact storage has a quota that, once full, fails every release
       # until GitHub recounts it hours later. `publish` deletes the entry.
@@ -261,6 +302,11 @@ jobs:
           ref: ${{ env.SHA }}
           submodules: recursive
           lfs: true
+      - name: Set the embedded release version
+        shell: bash
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: python3 scripts/release/promotion.py stamp "${VERSION%%-*}"
       - name: Bundle
         run: scripts/runners/box scripts/release/bundle-linux
       - uses: actions/cache/save@v4
@@ -283,6 +329,11 @@ jobs:
           ref: ${{ env.SHA }}
           submodules: recursive
           lfs: true
+      - name: Set the embedded release version
+        shell: bash
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: python scripts/release/promotion.py stamp "${VERSION%%-*}"
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
@@ -432,7 +483,17 @@ jobs:
         if: env.CHANNEL == 'stable'
         run: |
           # The changelog, then GitHub's generated list of pull requests.
-          gh release create "$TAG" --draft --verify-tag --generate-notes \
+          source=(--verify-tag)
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            # A tag could have appeared during the build. Never attach the
+            # new draft to a tag belonging to another release.
+            if git show-ref --verify --quiet "refs/tags/$TAG"; then
+              echo "::error::$TAG was created during the build."
+              exit 1
+            fi
+            source=(--target "$SHA")
+          fi
+          gh release create "$TAG" --draft "${source[@]}" --generate-notes \
             --title "Luma $VERSION" --notes-file dist/changelog.md \
             dist/Luma-aarch64.dmg dist/Luma-aarch64.app.tar.gz dist/Luma-aarch64.app.tar.gz.sig \
             dist/luma-linux-x86_64.tar.gz dist/luma-linux-x86_64.tar.gz.sig \
