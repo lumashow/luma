@@ -5,6 +5,7 @@ use std::rc::Rc;
 use luma_core::shell::{Confirm, Overlay};
 use luma_core::workspace::{Mode, Target};
 use luma_core::{Action, Area, Event, Luma};
+use luma_lib::events::HandoffPlace;
 use luma_ui::dialog::{Host, ScrimDismiss};
 use luma_ui::glass;
 use luma_ui::node::{AgentNode as _, Role};
@@ -82,8 +83,16 @@ pub fn start(s: &mut Luma) {
         if s.venues.current() != Some(handoff.venue_id.as_str()) {
             return;
         }
-        s.shell.settings_open = false;
-        luma_chat::hand_over(s, handoff, tx);
+        let leaves_live = matches!(handoff.place, HandoffPlace::Song { .. });
+        let follow = move |s: &mut Luma, tx: &mut Tx| {
+            s.shell.settings_open = false;
+            luma_chat::hand_over(s, handoff.clone(), tx);
+        };
+        if leaves_live {
+            leaving_live(s, tx, follow);
+        } else {
+            follow(s, tx);
+        }
     });
 }
 
@@ -131,17 +140,25 @@ fn on_action(s: &mut Luma, action: Action, tx: &mut Tx) -> bool {
 }
 
 pub fn set_mode(s: &mut Luma, mode: Mode, tx: &mut Tx) {
-    if mode != Mode::Live && live_running(s) {
-        s.ask(Confirm {
-            title: "Leave Live?".into(),
-            body: "Luma stops following the decks until you come back.".into(),
-            verb: "Leave".into(),
-            destructive: false,
-            then: Rc::new(move |s, tx| show_mode(s, mode, tx)),
-        });
-        return;
+    if mode == Mode::Live {
+        show_mode(s, mode, tx);
+    } else {
+        leaving_live(s, tx, move |s, tx| show_mode(s, mode, tx));
     }
-    show_mode(s, mode, tx);
+}
+
+/// Do what takes the window away from Live, asking first while Live runs.
+fn leaving_live(s: &mut Luma, tx: &mut Tx, then: impl Fn(&mut Luma, &mut Tx) + 'static) {
+    if !live_running(s) {
+        return then(s, tx);
+    }
+    s.ask(Confirm {
+        title: "Leave Live?".into(),
+        body: "Luma stops following the decks until you come back.".into(),
+        verb: "Leave".into(),
+        destructive: false,
+        then: Rc::new(then),
+    });
 }
 
 /// Live runs while its page is on screen.
