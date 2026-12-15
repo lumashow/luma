@@ -15,7 +15,7 @@ use serde_json::Value;
 use sqlx::SqlitePool;
 
 use crate::database::local::auth;
-use crate::database::local::database::PROJECTION_VERSION;
+use crate::database::local::database::SYNC_FORMAT;
 
 use super::supabase::FORMAT_HEADER;
 
@@ -86,7 +86,7 @@ impl Connector {
             postgrest_url: crate::config::postgrest_url(),
             powersync_url: crate::config::powersync_url(),
             anon_key: crate::config::SUPABASE_ANON_KEY.to_owned(),
-            format: PROJECTION_VERSION,
+            format: SYNC_FORMAT,
             outdated,
             group: Mutex::default(),
         })
@@ -108,7 +108,7 @@ impl Connector {
             http: reqwest::Client::new(),
             postgrest_url,
             powersync_url,
-            format: PROJECTION_VERSION,
+            format: SYNC_FORMAT,
             outdated: Arc::default(),
             group: Mutex::default(),
         }

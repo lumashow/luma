@@ -167,17 +167,6 @@ impl Service {
     /// the database, so a host that quits calls this.
     pub fn stop(&self) {
         let _ = self.shutdown.send(true);
-        self.database.stop_tasks();
-    }
-}
-
-impl Drop for Service {
-    fn drop(&mut self) {
-        // Only the last handle: `shutdown` is cloned into every task, so this
-        // is a no-op while any of them is still alive and holding one.
-        if self.shutdown.receiver_count() == 0 {
-            let _ = self.shutdown.send(true);
-        }
     }
 }
 
@@ -267,7 +256,10 @@ async fn sessions(
             break;
         }
     }
+    // Disconnect sends a command to the download actor. Stopping the SDK
+    // in Service::stop races this last command when an old reader exits.
     database.sync.disconnect().await;
+    database.stop_tasks();
 }
 
 async fn behind(http: &reqwest::Client, state_pool: &SqlitePool) -> bool {
@@ -282,7 +274,7 @@ async fn behind(http: &reqwest::Client, state_pool: &SqlitePool) -> bool {
         &token,
     )
     .await
-    .is_some_and(|server| server > crate::database::local::database::PROJECTION_VERSION)
+    .is_some_and(|server| server > crate::database::local::database::SYNC_FORMAT)
 }
 
 /// The connector's credential fetch is what refreshes the token and so finds

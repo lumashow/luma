@@ -909,6 +909,12 @@ async fn an_offline_edit_survives_a_restart() {
         .expect("queue");
     assert!(queued > 0, "an offline edit left nothing to upload");
 
+    // Reopen the same queue as the first format-seven reader would after
+    // the last format-six build quit offline.
+    sqlx::raw_sql("PRAGMA user_version = 6")
+        .execute(&b.sql)
+        .await
+        .expect("mark the older library");
     b.close().await;
     let b = device(&path, &containers, USER).await;
 
@@ -1859,8 +1865,8 @@ async fn a_build_behind_the_servers_format_neither_writes_nor_reads() {
         .expect("the server's format");
     assert_eq!(
         i64::from(server),
-        crate::database::local::database::PROJECTION_VERSION,
-        "this build reads the format the migrations leave the server at"
+        6,
+        "publishing the format-seven reader must leave format-six clients online"
     );
     let guarded: Vec<String> = sqlx::query_scalar(
         "select event_object_table::text from information_schema.triggers
@@ -1911,6 +1917,10 @@ async fn a_build_behind_the_servers_format_neither_writes_nor_reads() {
         .await
         .expect("venue");
     assert_eq!(name, "Test Room", "the refused write changed the row");
+    assert!(
+        rename(Some(FORMAT)).await < 300,
+        "the shipping reader can upload"
+    );
     assert!(rename(Some(server)).await < 300, "a build at the format");
     assert!(rename(Some(server + 1)).await < 300, "a build ahead");
     assert_eq!(
@@ -2548,7 +2558,7 @@ async fn rest(
 
 /// The data format this build reads, which every request of its says: the
 /// server turns away a write that does not.
-const FORMAT: i64 = crate::database::local::database::PROJECTION_VERSION;
+const FORMAT: i64 = crate::database::local::database::SYNC_FORMAT;
 
 async fn try_rest(
     containers: &Containers,

@@ -5,15 +5,15 @@ use sqlx::{
 };
 use std::path::Path;
 
-/// The format of the synced tables' local copy.
-///
-/// Bump it when a client can no longer read rows an older one downloaded. A
-/// library whose `user_version` is older clears its synced tables at startup
-/// and PowerSync downloads them again — so no code ever converts a local row.
-/// Edits still waiting to upload were written in the old format and cannot be
-/// sent, so they are listed as not saved first: see
-/// [`reset_stale_projection`].
-pub const PROJECTION_VERSION: i64 = 6;
+/// Highest sync format this build can read. Also recorded in SQLite's
+/// user_version to keep an older binary from opening a newer library.
+pub const SYNC_FORMAT: i64 = 7;
+
+/// Raise only when older rows and queued uploads cannot be reused. Format
+/// seven adds optional graph fields. Every format-six row remains valid.
+const MIN_REUSABLE_PROJECTION: i64 = 6;
+
+const _: () = assert!(MIN_REUSABLE_PROJECTION <= SYNC_FORMAT);
 
 /// `SqlitePool` is itself a shared handle, so cloning `Db` hands out another
 /// reference to the same pool, never a second pool.
@@ -23,7 +23,7 @@ pub struct Db(pub SqlitePool);
 const NEWER_LIBRARY: &str = "A newer version of Luma opened this library. Update Luma to the same or a newer build to open it safely.";
 
 fn check_projection(version: i64) -> Result<(), String> {
-    if version > PROJECTION_VERSION {
+    if version > SYNC_FORMAT {
         return Err(NEWER_LIBRARY.to_owned());
     }
     Ok(())
@@ -433,17 +433,9 @@ pub(crate) async fn evict_other_account(
     Ok(true)
 }
 
-/// Clear the synced tables if they hold an older projection, so PowerSync
-/// downloads them again in the current format.
-///
-/// Runs before sync starts. The clear is marked local, so nothing it removes
-/// reaches the server.
-///
-/// A change still waiting to upload was written in the old format, which the
-/// server refuses and this build cannot translate, so it is never sent. It is
-/// moved to the not-saved list (`sync_rejections`) in the same transaction as
-/// the clear, so the copy is always cleared at a version change and the
-/// person is told what did not make it.
+/// Advance the downgrade guard before opening sync. Only incompatible
+/// projections need a fresh download. Archive their unsendable edits in
+/// the same transaction as the clear, which must never queue deletions.
 ///
 /// # Errors
 ///
@@ -458,28 +450,30 @@ pub(crate) async fn reset_stale_projection(pool: &SqlitePool) -> Result<(), Stri
         .await
         .map_err(|error| format!("Failed to read the projection version: {error}"))?;
     check_projection(version)?;
-    if version == PROJECTION_VERSION {
+    if version == SYNC_FORMAT {
         return Ok(());
     }
-    let unsent = set_aside_waiting_uploads(&mut transaction).await?;
-    if unsent > 0 {
-        log::warn!(
-            "[sync] {unsent} changes made at projection {version} were waiting to upload; they are listed as not saved"
-        );
+    if version < MIN_REUSABLE_PROJECTION {
+        let unsent = set_aside_waiting_uploads(&mut transaction).await?;
+        if unsent > 0 {
+            log::warn!(
+                "[sync] {unsent} pending edits at projection {version} are listed as not saved"
+            );
+        }
+        clear_synced_tables(&mut transaction).await?;
+        crate::sync::triggers::uploading(&mut transaction).await?;
     }
-    clear_synced_tables(&mut transaction).await?;
     sqlx::query(sqlx::AssertSqlSafe(format!(
-        "PRAGMA user_version = {PROJECTION_VERSION}"
+        "PRAGMA user_version = {SYNC_FORMAT}"
     )))
     .execute(&mut *transaction)
     .await
     .map_err(|error| format!("Failed to record the projection version: {error}"))?;
-    crate::sync::triggers::uploading(&mut transaction).await?;
     transaction
         .commit()
         .await
-        .map_err(|error| format!("Failed to commit the projection reset: {error}"))?;
-    log::info!("[sync] projection {version} cleared for a fresh download at {PROJECTION_VERSION}");
+        .map_err(|error| format!("Failed to commit the projection upgrade: {error}"))?;
+    log::info!("[sync] projection {version} upgraded to {SYNC_FORMAT}");
     Ok(())
 }
 
@@ -506,7 +500,7 @@ mod tests {
             .execute(pool)
             .await
             .unwrap();
-        let future = PROJECTION_VERSION + 1;
+        let future = SYNC_FORMAT + 1;
         sqlx::query(sqlx::AssertSqlSafe(format!(
             "PRAGMA user_version = {future}"
         )))
@@ -567,12 +561,58 @@ mod tests {
         assert!(error.contains("Update Luma"), "{error}");
     }
 
-    /// A build at a new projection cannot send what an older one queued, and
-    /// must not keep the old copy waiting for it: at the version change every
-    /// queued change is listed as not saved, the copy and the queue are
-    /// cleared, and the library syncs again from nothing.
     #[tokio::test]
-    async fn a_format_change_lists_queued_edits_as_not_saved_and_clears() {
+    async fn a_compatible_upgrade_keeps_the_projection_and_pending_transaction() {
+        let directory = tempfile::tempdir().unwrap();
+        let (_, connections) = open_app_db_at(directory.path()).await.unwrap();
+        let pool = connections.sql();
+        crate::database::local::auth::arm_write_admission(pool, Some("user-1"))
+            .await
+            .unwrap();
+        sqlx::raw_sql(
+            "INSERT INTO venues (id, uid, name) VALUES ('v', 'user-1', 'Unsent');
+             PRAGMA user_version = 6;",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+        let pending = |pool: SqlitePool| async move {
+            sqlx::query_as::<_, (i64, String)>("SELECT id, data FROM ps_crud ORDER BY id")
+                .fetch_all(&pool)
+                .await
+                .unwrap()
+        };
+        let queue = pending(pool.clone()).await;
+        assert_eq!(queue.len(), 1);
+        drop(connections);
+        let (_, reopened) = open_app_db_at(directory.path()).await.unwrap();
+        let pool = reopened.sql();
+        assert_eq!(pending(pool.clone()).await, queue);
+        assert_eq!(
+            sqlx::query_scalar::<_, String>("SELECT name FROM venues WHERE id='v'")
+                .fetch_one(pool)
+                .await
+                .unwrap(),
+            "Unsent"
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("PRAGMA user_version")
+                .fetch_one(pool)
+                .await
+                .unwrap(),
+            SYNC_FORMAT
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM sync_rejections")
+                .fetch_one(pool)
+                .await
+                .unwrap(),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn an_incompatible_format_change_lists_queued_edits_as_not_saved_and_clears() {
         let directory = tempfile::tempdir().unwrap();
         let open = || async {
             let (_db, connections) = open_app_db_at(directory.path()).await.unwrap();
@@ -627,7 +667,7 @@ mod tests {
         assert_eq!(count(&library.sql, "SELECT COUNT(*) FROM ps_crud").await, 0);
         assert_eq!(
             count(&library.sql, "PRAGMA user_version").await,
-            PROJECTION_VERSION
+            SYNC_FORMAT
         );
         let unsent: Vec<(String, String, String, Option<String>, String)> = sqlx::query_as(
             "SELECT table_name, row_id, op, data_json, body FROM sync_rejections ORDER BY rowid",
