@@ -2,11 +2,13 @@ use std::collections::HashMap;
 use std::mem::discriminant;
 use std::time::{Duration, Instant};
 
+use luma_core::library::LibraryError;
 use luma_core::shell::Gate;
 use luma_core::songs::InFlight;
 use luma_core::{Event, Luma};
 use luma_lib::models::background::{BackgroundWork, JobKind, JobState};
 use luma_lib::models::sync::{SyncStatus, SyncSummary};
+use rune::Tx;
 
 /// A quick background sync should not flash the bar at every edit.
 const SYNCING_HOLD: Duration = Duration::from_millis(800);
@@ -182,27 +184,7 @@ fn in_flight(work: &BackgroundWork) -> HashMap<String, InFlight> {
 pub fn watch_background(s: &mut Luma) {
     let read = s.library.background_work();
     s.spawn_if(read, |s, result, tx| {
-        if let Ok(work) = &result {
-            let moved = s.songs.analysis_moved(in_flight(work));
-            if !moved.is_empty() {
-                s.emit(Event::AnalysisMoved(moved), tx);
-            }
-        }
-        let state = &mut status(s).background;
-        let changed = match result {
-            Ok(work) => {
-                state.read_error = None;
-                state.observe(work, Instant::now())
-            }
-            Err(error) => {
-                let error = error.to_string();
-                if state.read_error.as_ref() != Some(&error) {
-                    log::warn!("[background] could not read the background work: {error}");
-                    state.read_error = Some(error);
-                }
-                false
-            }
-        };
+        let changed = background_read(s, result, tx);
         let busy = !status(s).background.work.jobs.is_empty();
         s.after_if(if busy { BUSY_POLL } else { IDLE_POLL }, |s, _| {
             watch_background(s);
@@ -210,6 +192,41 @@ pub fn watch_background(s: &mut Luma) {
         });
         changed
     });
+}
+
+/// A look between two polls, as songs are imported: their chats hold a message
+/// from the first moment they can be opened.
+pub fn look_at_background(s: &mut Luma) {
+    let read = s.library.background_work();
+    s.spawn_if(read, background_read);
+}
+
+fn background_read(
+    s: &mut Luma,
+    result: Result<BackgroundWork, LibraryError>,
+    tx: &mut Tx,
+) -> bool {
+    if let Ok(work) = &result {
+        let moved = s.songs.analysis_moved(in_flight(work));
+        if !moved.is_empty() {
+            s.emit(Event::AnalysisMoved(moved), tx);
+        }
+    }
+    let state = &mut status(s).background;
+    match result {
+        Ok(work) => {
+            state.read_error = None;
+            state.observe(work, Instant::now())
+        }
+        Err(error) => {
+            let error = error.to_string();
+            if state.read_error.as_ref() != Some(&error) {
+                log::warn!("[background] could not read the background work: {error}");
+                state.read_error = Some(error);
+            }
+            false
+        }
+    }
 }
 
 /// A build behind the server's data cannot sync: it says so in place of the

@@ -46,6 +46,8 @@ pub enum Event {
         score: String,
         name: String,
     },
+    /// New songs are in the library, their analysis queued.
+    SongsImported,
     ShowTrackImport,
     ShowSources,
     RevealSong(String),
