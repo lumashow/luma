@@ -1,0 +1,3 @@
+
+- `luma.music.listen("9-13")` returns text. To hear audio, call `luma.audio.listen("9-13")` or `luma.audio.listen((30.0, 36.0), stem="bass", speed=0.5)`. Use a musical range or a pair of absolute seconds. The end is excluded. The default stem is mix. Speed changes pitch too.
+- `luma.audio.compare(["9-13", "41-45"])` returns excerpts in order at the same gain. `luma.audio.emit(samples, sample_rate_hz)` auditions processed floating-point samples in [-1, 1], shaped [frames] or [frames, channels]. All three accept speed from 0.25 to 4. Audio arrives separately alongside the cell result, in emission order. Limit each excerpt to 30 seconds after speed changes, and each cell to 8 excerpts totaling 60 seconds. Printing samples or paths sends no sound.

@@ -1614,11 +1614,15 @@ send({'id':1,'result':{}})
 assert read()['method']=='initialized'
 assert read()['method']=='account/read'
 send({'id':4,'result':{'account':{'type':'chatgpt'}}})
+assert read()['method']=='model/list'
+send({'id':6,'result':{'data':[{'model':'gpt-6-astra','inputModalities':['text','image']}]}})
 assert read()['method']=='config/read'
 send({'id':5,'result':{'config':{}}})
 start=read()
 assert start['method'] in ['thread/start','thread/resume']
+assert 'Listening to recordings' not in start['params']['developerInstructions']
 for tool in start['params']['dynamicTools']:
+    assert 'luma.audio.emit(' not in tool['description']
     assert tool['inputSchema']['type']=='object', tool
     assert 'anyOf' not in tool['inputSchema'], tool
 send({'id':2,'result':{'thread':{'id':str(uuid.uuid4())}}})

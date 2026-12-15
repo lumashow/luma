@@ -39,6 +39,7 @@ pub enum ToolOutcome {
 /// running on, so a child's model and tool surface are the parent's by
 /// construction rather than by a second resolution.
 pub struct ToolContext<'a> {
+    pub(crate) auditions: Option<crate::agent_execution::cell_host::Auditions>,
     pub agent: &'a AgentService,
     pub thread_id: &'a str,
     /// The id the model gave this call, and the id of the transcript's tool

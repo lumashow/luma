@@ -864,6 +864,7 @@ impl Turn {
                     self.emit(TurnEvent::ReasoningDelta { text });
                 }
                 ModelEvent::ToolCallStarted { id, name } => pending.push(PendingCall {
+                    auditions: None,
                     id,
                     name,
                     arguments: String::new(),
@@ -1176,7 +1177,7 @@ impl Turn {
         let service = self.service.clone();
         let thread_id = self.thread_id.clone();
         let events = self.events.clone();
-        let mut pending: ToolTasks<'_, (String, String, Value, ToolResult)> = ToolTasks::default();
+        let mut pending: ToolTasks<'_, (PendingCall, Value, ToolResult)> = ToolTasks::default();
         let replier = session.replier();
         let steerer = session.steerer();
         let mut writes: FuturesUnordered<BoxFuture<'_, Result<(), AgentError>>> =
@@ -1192,16 +1193,26 @@ impl Turn {
                 loop {
                     tokio::select! {
                         completed = pending.next(), if !pending.is_empty() => {
-                            let (id, name, reply, output) = completed.expect("pending tool");
+                            let (call, reply, output) = completed.expect("pending tool");
+                            let PendingCall {id, name, auditions, ..} = call;
                             let model_output = match &output {
                                 ToolResult::Output { value } => setup.registry.get(&name)
                                     .expect("only a registered tool can succeed").stored_output(value),
                                 ToolResult::Failed { message } => tools::ToolOutcome::Error(message.clone()),
                             };
                             active.remove(&id);
-                            let applied = self.emit(TurnEvent::ToolCallEnded { call_id: id, output });
+                            let applied = self.emit(TurnEvent::ToolCallEnded { call_id: id.clone(), output });
                             let replier = &replier;
-                            writes.push(Box::pin(replier.reply(reply, model_output)));
+                            let steerer = &steerer;
+                            writes.push(Box::pin(async move {
+                                if let (engine::Steerer::Codex(codex), Some(audio)) = (steerer, auditions) {
+                                    let clips = audio.take();
+                                    if !clips.is_empty() {
+                                        codex.audition(&id, clips).await?;
+                                    }
+                                }
+                                replier.reply(reply, model_output).await
+                            }));
                             if let Some(row) = applied.row.map(|row| self.transcript.messages[row].id.clone()) {
                                 if let Err(error) = pending.alongside(self.commit(setup, &row, false)).await { break Err(error); }
                             }
@@ -1313,6 +1324,9 @@ impl Turn {
                     reply,
                 } => {
                     let call = PendingCall {
+                        auditions: (name == "python"
+                            && matches!(&session, engine::Session::Codex(s) if s.audio_input))
+                        .then(Default::default),
                         id: id.clone(),
                         name: name.clone(),
                         arguments: input.to_string(),
@@ -1322,7 +1336,7 @@ impl Turn {
                         name: name.clone(),
                         input,
                     });
-                    active.insert(id.clone());
+                    active.insert(id);
                     let (service, thread_id, events) = (&service, &thread_id, &events);
                     let turn_message_id = turn_message_id.clone();
                     pending.push(name == "python", async move {
@@ -1335,7 +1349,7 @@ impl Turn {
                             &call,
                         )
                         .await;
-                        (id, name, reply, output)
+                        (call, reply, output)
                     });
                 }
                 engine::Event::Done => {
@@ -1624,6 +1638,7 @@ async fn execute_tool(
     };
     let progress = ToolProgress::new(events.clone());
     let context = ToolContext {
+        auditions: call.auditions.clone(),
         agent: service,
         thread_id,
         call_id: &call.id,
@@ -1643,6 +1658,7 @@ async fn execute_tool(
 }
 
 struct PendingCall {
+    auditions: Option<crate::agent_execution::cell_host::Auditions>,
     id: String,
     name: String,
     arguments: String,

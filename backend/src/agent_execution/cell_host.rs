@@ -26,9 +26,70 @@ pub(crate) const MAX_HOST_CALL_DURATION: Duration = Duration::from_secs(30);
 
 const HOST_CANCEL_POLL: Duration = Duration::from_millis(25);
 
+/// One Python call owns its audio until the native turn takes it. Never
+/// serialize recordings into the synced tool output or reuse them on replay.
+#[derive(Clone, Default)]
+pub(crate) struct Auditions(std::sync::Arc<std::sync::Mutex<AudioBatch>>);
+
+#[derive(Default)]
+struct AudioBatch {
+    clips: Vec<String>,
+    pcm_bytes: usize,
+}
+
+impl Auditions {
+    pub(crate) fn take(&self) -> Vec<String> {
+        std::mem::take(&mut *self.0.lock().expect("auditions")).clips
+    }
+
+    fn push(&self, payload: Value) -> Result<Value, HostCallError> {
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+        // Mono 24 kHz 16-bit WAV, with a 44-byte header per excerpt.
+        const MAX: usize = 30 * 48_000;
+        let invalid = || {
+            HostCallError::new(
+                "invalid_audio",
+                "expected a WAV excerpt of at most 30 seconds",
+            )
+        };
+        let Value::String(data) = payload else {
+            return Err(invalid());
+        };
+        if data.len() > (MAX + 44).div_ceil(3) * 4 {
+            return Err(invalid());
+        }
+        let wav = STANDARD.decode(&data).map_err(|_| invalid())?;
+        if wav.len() <= 44
+            || wav.len() > MAX + 44
+            || !wav.starts_with(b"RIFF")
+            || &wav[8..16] != b"WAVEfmt "
+            || wav[20..24] != [1, 0, 1, 0] // PCM, mono
+            || wav[24..28] != 24_000_u32.to_le_bytes()
+            || wav[34..36] != 16_u16.to_le_bytes()
+            || &wav[36..40] != b"data"
+            || wav[40..44] != ((wav.len() - 44) as u32).to_le_bytes()
+            || !wav.len().is_multiple_of(2)
+        {
+            return Err(invalid());
+        }
+        let mut batch = self.0.lock().expect("auditions");
+        let bytes = wav.len() - 44;
+        if batch.clips.len() >= 8 || batch.pcm_bytes + bytes > 2 * MAX {
+            return Err(HostCallError::new(
+                "audio_limit",
+                "at most 8 excerpts and 60 seconds per cell",
+            ));
+        }
+        batch.pcm_bytes += bytes;
+        batch.clips.push(data);
+        Ok(Value::Null)
+    }
+}
+
 /// Absent domains are absent *capabilities*: a thread with no venue in scope
 /// gets a `forbidden`, never a silently empty picture.
 pub struct CellHost {
+    pub(crate) auditions: Option<Auditions>,
     track: Option<std::sync::Arc<TrackHost>>,
     venue: Option<VenueHost>,
     perform: Option<PerformHost>,
@@ -49,6 +110,7 @@ impl CellHost {
     ) -> Option<Self> {
         (track.is_some() || venue.is_some() || perform.is_some() || library.is_some()).then_some(
             Self {
+                auditions: None,
                 track,
                 venue,
                 perform,
@@ -64,6 +126,15 @@ impl CellHost {
         payload: Value,
         context: &HostCallContext,
     ) -> Result<Value, HostCallError> {
+        if method == "audio.emit" {
+            return self
+                .auditions
+                .as_ref()
+                .ok_or_else(|| {
+                    HostCallError::new("forbidden", "audio input is unavailable for this cell")
+                })?
+                .push(payload);
+        }
         match method.split_once('.').map(|(domain, _)| domain) {
             Some("track") => match &self.track {
                 Some(track) => track.handle(method, payload, context),
@@ -102,6 +173,10 @@ impl CellHost {
 }
 
 impl HostCallHandler for CellHost {
+    fn audio_input(&self) -> bool {
+        self.auditions.is_some()
+    }
+
     /// [`CellHost::route`], counted for [`crate::usage`]: what the agent
     /// changed, and the calls that were refused.
     fn handle(

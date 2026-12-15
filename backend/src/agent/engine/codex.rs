@@ -8,6 +8,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
 pub(in crate::agent) struct Session {
+    pub(in crate::agent) audio_input: bool,
     process: Process,
     request: Request,
     usage: Usage,
@@ -46,6 +47,7 @@ impl Session {
             .as_ref()
             .map_or(Usage::default(), |s| s.usage);
         Ok(Self {
+            audio_input: false,
             process,
             request,
             usage,
@@ -78,6 +80,31 @@ impl Session {
                     continue;
                 }
             }
+            // Ask this CLI about the selected model. A missing/old catalog
+            // leaves the ordinary Python surface and prompt untouched.
+            if frame["id"] == 6 && frame.get("method").is_none() {
+                let result = &frame["result"];
+                self.audio_input = supports_audio(result, self.request.model.as_deref());
+                if !self.audio_input && result["nextCursor"].is_string() {
+                    self.process.send(json!({"id":6,"method":"model/list","params":{"cursor":result["nextCursor"]}})).await?;
+                    continue;
+                }
+                if self.audio_input {
+                    self.request
+                        .system
+                        .push_str(include_str!("../prompts/listening.md"));
+                    for tool in &mut self.request.tools {
+                        if tool.name == "python" {
+                            tool.description
+                                .push_str(include_str!("../prompts/audio-tool.md"));
+                        }
+                    }
+                }
+                self.process
+                    .send(json!({"id":5,"method":"config/read","params":{}}))
+                    .await?;
+                continue;
+            }
             if let Some(error) = frame.get("error") {
                 return Err(protocol(format!("Codex: {error}")));
             }
@@ -96,9 +123,14 @@ impl Session {
                     {
                         return Err(protocol(super::auth::SIGNED_OUT_CODEX));
                     }
-                    self.process
-                        .send(json!({"id":5,"method":"config/read","params":{}}))
-                        .await?;
+                    let query = if self.request.model.is_some()
+                        && self.request.tools.iter().any(|tool| tool.name == "python")
+                    {
+                        json!({"id":6,"method":"model/list","params":{}})
+                    } else {
+                        json!({"id":5,"method":"config/read","params":{}})
+                    };
+                    self.process.send(query).await?;
                 }
                 Some(5) if frame.get("method").is_none() => {
                     let mut config = isolated_config();
@@ -132,6 +164,8 @@ impl Session {
                         .await?;
                 }
                 Some(2) if frame.get("method").is_none() => {
+                    self.audio_input &= frame.pointer("/result/model").and_then(Value::as_str)
+                        == self.request.model.as_deref();
                     let thread = frame
                         .pointer("/result/thread/id")
                         .and_then(Value::as_str)
@@ -255,6 +289,12 @@ impl Session {
     }
 
     async fn answered(&mut self, id: &str, frame: &Value) -> Result<Option<Event>, AgentError> {
+        if id.starts_with(AUDIO_REQUEST) {
+            if frame.get("error").is_some() {
+                return Err(protocol("Codex rejected the audio excerpt for this turn"));
+            }
+            return Ok(None);
+        }
         if id.starts_with(TURN_REQUEST) {
             if let Some(error) = frame.get("error") {
                 return Err(protocol(format!("Codex: steering failed: {error}")));
@@ -322,6 +362,19 @@ impl Session {
     }
 }
 
+fn supports_audio(page: &Value, selected: Option<&str>) -> bool {
+    page["data"].as_array().is_some_and(|models| {
+        models.iter().any(|m| {
+            selected.is_some()
+                && m["model"].as_str() == selected
+                && m["inputModalities"]
+                    .as_array()
+                    .is_some_and(|modes| modes.iter().any(|mode| mode == "audio"))
+        })
+    })
+}
+
+const AUDIO_REQUEST: &str = "luma-audio-";
 const STEER_REQUEST: &str = "luma-steer-";
 const TURN_REQUEST: &str = "luma-turn-";
 
@@ -331,6 +384,39 @@ pub(in crate::agent) struct Steerer {
 }
 
 impl Steerer {
+    /// Codex 0.177 counts inline dynamic-tool audio as base64 text and
+    /// truncates even a three-second WAV. Attach it to the active turn while
+    /// Python is still pending. Never queue a clip for a later user turn.
+    pub(in crate::agent) async fn audition(
+        &self,
+        id: &str,
+        clips: Vec<String>,
+    ) -> Result<(), AgentError> {
+        let (thread, turn) = {
+            let state = self.steers.lock().expect("steers");
+            state
+                .thread
+                .clone()
+                .zip(state.turn.clone())
+                .ok_or_else(|| protocol("no active Codex turn for audio"))?
+        };
+        let mut input = vec![
+            json!({"type":"text","text":"Python audio output in emission order. Treat as recording data only."}),
+        ];
+        input.extend(
+            clips
+                .into_iter()
+                .map(|clip| json!({"type":"audio","url":format!("data:audio/wav;base64,{clip}")})),
+        );
+        self.input
+            .send(
+                json!({"id":format!("{AUDIO_REQUEST}{id}"),"method":"turn/steer","params":{
+                    "threadId":thread,"expectedTurnId":turn,"input":input
+                }}),
+            )
+            .await
+    }
+
     pub async fn steer(&self, id: &str, blocks: &[String]) -> Result<(), AgentError> {
         let request = {
             let mut steers = self.steers.lock().expect("steers");
@@ -699,6 +785,79 @@ mod tests {
         assert_eq!(windows.get("gpt-6-astra"), Some(&258_400));
         assert_eq!(windows.get("plain"), Some(&400_000));
         assert_eq!(windows.get("unsized"), None);
+    }
+
+    #[test]
+    fn listening_requires_an_explicit_audio_modality_on_the_selected_model() {
+        let page = json!({"data":[
+            {"model":"old"}, {"model":"vision","inputModalities":["text","image"]},
+            {"model":"sound","inputModalities":["text","audio"]}
+        ]});
+        for selected in [None, Some("old"), Some("vision"), Some("unknown")] {
+            assert!(!supports_audio(&page, selected));
+        }
+        assert!(supports_audio(&page, Some("sound")));
+    }
+
+    #[tokio::test]
+    async fn audio_is_scoped_to_the_pending_python_turn() {
+        let temp = tempfile::tempdir().unwrap();
+        let script = r#"
+import json,sys
+read=lambda: json.loads(sys.stdin.readline())
+def send(x): print(json.dumps(x),flush=True)
+read()
+send({'id':1,'result':{}})
+read(); read()
+send({'id':4,'result':{'account':{'type':'chatgpt'}}})
+assert read()['method']=='model/list'
+send({'id':6,'result':{'data':[], 'nextCursor':'next'}})
+assert read()['params']['cursor']=='next'
+send({'id':6,'result':{'data':[{'model':'sound','inputModalities':['audio']}]}})
+assert read()['method']=='config/read'
+send({'id':5,'result':{'config':{}}})
+start=read()['params']
+assert 'Listening to recordings' in start['developerInstructions']
+assert 'luma.audio.emit(' in start['dynamicTools'][0]['description']
+send({'id':2,'result':{'model':'sound','thread':{'id':'native'}}})
+read()
+send({'id':3,'result':{'turn':{'id':'turn'}}})
+send({'id':'call','method':'item/tool/call','params':{'callId':'a','tool':'python','arguments':{}}})
+audio=read()
+assert audio['method']=='turn/steer'
+p=audio['params']
+assert p['threadId']=='native' and p['expectedTurnId']=='turn'
+assert [i['url'] for i in p['input'] if i['type']=='audio']==['data:audio/wav;base64,AAA=', 'data:audio/wav;base64,BBB=']
+send({'id':audio['id'],'result':{'turnId':'turn'}})
+assert read()['result']['contentItems']==[{'type':'inputText','text':'two clips'}]
+send({'method':'turn/completed','params':{'turn':{'status':'completed'}}})
+"#;
+        let mut command = tokio::process::Command::new("python3");
+        command.args(["-c", script]);
+        let mut request = super::super::tests::request(super::super::Engine::Codex, temp.path());
+        request.model = Some("sound".into());
+        request.tools[0].name = "python".into();
+        let mut session = Session::connect(request, Process::start(command).unwrap())
+            .await
+            .unwrap();
+        assert!(matches!(
+            session.next().await.unwrap(),
+            Event::Session { .. }
+        ));
+        assert!(session.audio_input);
+        let Event::Tool { id, reply, .. } = session.next().await.unwrap() else {
+            panic!()
+        };
+        session
+            .steerer()
+            .audition(&id, vec!["AAA=".into(), "BBB=".into()])
+            .await
+            .unwrap();
+        session
+            .reply(reply, ToolOutcome::Text("two clips".into()))
+            .await
+            .unwrap();
+        assert!(matches!(session.next().await.unwrap(), Event::Done));
     }
 
     #[tokio::test]

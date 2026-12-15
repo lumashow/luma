@@ -116,6 +116,7 @@ impl Fixture {
         let controls = Arc::new(crate::controls::ControlBanks::default());
         let handoffs = Handoffs::default();
         let live = LiveHandles {
+            auditions: None,
             perform: Arc::new(crate::perform::PerformSession::new(
                 crate::render_engine::RenderEngine::default(),
                 controls.clone(),
@@ -419,6 +420,45 @@ fn repr_f64(result: &PythonCellResult, what: &str) -> f64 {
         .unwrap_or_else(|| panic!("{what}: no repr"))
         .parse()
         .unwrap_or_else(|e| panic!("{what}: repr {:?} is not a float: {e}", result.repr))
+}
+
+#[tokio::test]
+async fn auditions_require_a_capability_even_with_a_saved_python_reference() {
+    let Some(mut f) = Fixture::new("auditions").await else {
+        return;
+    };
+    let thread = f.thread().await;
+    let clips = crate::agent_execution::cell_host::Auditions::default();
+    f.live.auditions = Some(clips.clone());
+    let result = f
+        .run(&thread, "saved = luma.audio.listen\nsaved('1-2')")
+        .await;
+    expect_ok(&result, "audition");
+    assert!(!result.stdout.contains("UklGR"));
+    let audio = clips.take();
+    assert_eq!(audio.len(), 1);
+    use base64::Engine as _;
+    let wav = base64::engine::general_purpose::STANDARD
+        .decode(&audio[0])
+        .unwrap();
+    assert_eq!(wav.len(), 44 + 2 * 24_000 * 2);
+    let result = f.run(&thread, "luma.audio.compare([(0., .01)] * 9)").await;
+    assert_eq!(result.status, "error");
+    assert!(result.traceback.unwrap().contains("at most 8 excerpts"));
+    assert_eq!(clips.take().len(), 8);
+    f.live.auditions = None;
+    let result = f
+        .run(
+            &thread,
+            "assert not hasattr(luma.audio, 'listen')\nsaved('1-2')",
+        )
+        .await;
+    assert_eq!(result.status, "error");
+    assert!(result
+        .traceback
+        .unwrap()
+        .contains("audio input is unavailable"));
+    assert!(clips.take().is_empty());
 }
 
 #[tokio::test]

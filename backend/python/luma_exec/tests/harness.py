@@ -347,10 +347,13 @@ class WorkerClient:
         manifest_rel: str | None = None,
         timeout: float = 60.0,
         host_handler=None,
+        audio_input=False,
     ) -> dict[str, Any]:
         self._counter += 1
         request_id = f"c-{self._counter}"
         request: dict[str, Any] = {"id": request_id, "op": "exec", "code": code}
+        if audio_input:
+            request["audio_input"] = True
         if manifest_rel is not None:
             request["manifest_rel"] = manifest_rel
         self.send(request)

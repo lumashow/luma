@@ -26,6 +26,7 @@ Requests (stdin, one JSON object per line):
     {"id":"c-1","op":"exec","code":"...","manifest_rel":"inputs/manifest-r-x.json"}
         `manifest_rel` is optional; omitting it reuses the last installed
         revision. Parsed manifests are cached by revision id.
+        Optional audio_input enables audio.emit host calls for this cell only.
     {"id":"c-2","op":"ping"}
     {"id":"c-3","op":"shutdown"}
 
@@ -605,6 +606,8 @@ class Worker:
             # signal guard would correctly discard it and the cell would then
             # run without ever seeing the cancellation.
             self.send({"id": request_id, "type": "started"})
+            if request.get("audio_input") and self._current is not None:
+                bindings.set_listening(self._current, self.host_call)
             if body.body:
                 exec(compile(body, CELL_FILENAME, "exec"), self.namespace)
             if last_expr is not None:
@@ -618,6 +621,8 @@ class Worker:
         finally:
             self._executing = False
             self._active_request_id = None
+            if request.get("audio_input") and self._current is not None:
+                bindings.set_listening(self._current, None)
 
         # Figures first: rendering can print, and the agent should see that.
         plt_mod = self._plt or sys.modules.get("matplotlib.pyplot")

@@ -66,6 +66,7 @@ fn cell_digest(domain: &[u8], parts: &[&str]) -> String {
 }
 
 pub struct LiveHandles {
+    pub(crate) auditions: Option<crate::agent_execution::cell_host::Auditions>,
     pub(crate) perform: Arc<crate::perform::PerformSession>,
     pub(crate) inputs: Arc<crate::inputs::InputHub>,
     pub(crate) controls: Arc<crate::controls::ControlBanks>,
@@ -407,7 +408,10 @@ pub async fn run_python_cell_inner(
         )
     });
     let usage = live.usage.clone();
-    let host = CellHost::new(track, venue, perform, library, usage.clone());
+    let mut host = CellHost::new(track, venue, perform, library, usage.clone());
+    if let Some(host) = &mut host {
+        host.auditions = live.auditions.clone();
+    }
     let executed = tokio::task::spawn_blocking(move || {
         // Once blocking execution begins, the task itself owns admission. If
         // the async command future is dropped, deletion still cannot overtake

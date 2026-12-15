@@ -251,6 +251,10 @@ impl HostCallContext {
 /// backed by async services may capture a Tokio handle and `block_on` from the
 /// command layer's existing `spawn_blocking` task.
 pub trait HostCallHandler: Send + Sync {
+    fn audio_input(&self) -> bool {
+        false
+    }
+
     fn handle(
         &self,
         method: &str,
@@ -549,6 +553,9 @@ impl WorkerHandle {
             return ExecOutcome::interrupted_before_start(started);
         }
         let mut request = json!({ "id": id, "op": "exec", "code": code });
+        if host.is_some_and(HostCallHandler::audio_input) {
+            request["audio_input"] = Value::Bool(true);
+        }
         if let Some(rel) = manifest_rel {
             request["manifest_rel"] = Value::String(rel.to_string());
         }

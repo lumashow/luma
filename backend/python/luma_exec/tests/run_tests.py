@@ -327,6 +327,39 @@ def test_pcm_stereo_shape_and_sample_rate():
 
 
 @test
+def test_auditions_are_scoped_to_one_cell():
+    import base64
+    import io
+    import wave
+
+    client = shared()
+    clips = []
+
+    def collect(method, payload):
+        assert method == "audio.emit"
+        with wave.open(io.BytesIO(base64.b64decode(payload))) as clip:
+            assert (clip.getnchannels(), clip.getsampwidth(), clip.getframerate()) == (1, 2, 24000)
+            clips.append(clip.readframes(clip.getnframes()))
+
+    check = "any(k in luma.audio.keys() for k in ('emit', 'listen', 'compare'))"
+    assert ok(client.execute(check))["repr"] == "False"
+    out = ok(client.execute("""
+luma.audio.compare([(0, .01), (.01, .015)], stem="drums", speed=.5)
+luma.audio.emit(np.full(480, .25), 48000)
+""", audio_input=True, host_handler=collect))
+    assert "drums" in out["stdout"] and "UklGR" not in str(out)
+    assert list(map(len, clips)) == [960, 480, 480]
+    assert 8000 < int.from_bytes(clips[-1][200:202], "little") < 8400
+    assert ok(client.execute(check))["repr"] == "False"
+    for expr in ("listen((0, 1))", "emit(np.zeros(240001), 8000)",
+                 "emit(np.array([np.nan]), 24000)", "listen((0, .01), speed=0)"):
+        out = client.execute("luma.audio." + expr, audio_input=True, host_handler=collect)
+        assert out["status"] == "error" and "ValueError" in out["traceback"], out
+    assert len(clips) == 3
+    assert ok(client.execute(check))["repr"] == "False"
+
+
+@test
 def test_demucs_stems_are_audio_signals_beside_the_mix():
     client = shared()
     for stem in ("drums", "bass", "other"):
