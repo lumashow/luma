@@ -35,9 +35,9 @@ Three patterns make most effects:
 
 A pill of width `w` that enters and leaves: `shift` runs from `-w` to 1
 (`curve(time(every=2), "Ramp up", low=-w, high=1)`), `scale=w`, and the pill
-shape is `[[0, 0], [0, 1], [1, 1], [1, 0]]`. Combine patterns with `*`:
+uses `mask(place)` to gate the interval [0, 1). Combine patterns with `*`:
 `brightness=cut * bloom * fade`. A node you assign to a variable shows that
-name on its card: `pill = curve(...)`.
+name on its card: `pill = mask(place)`.
 
 ## Color
 

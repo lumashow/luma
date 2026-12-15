@@ -47,7 +47,7 @@ edit.add_clip(floor, name="Blue floor", at=drop, selection="all")
 
 t = time(every=2)
 place = space(shift=curve(t, "Ramp up", low=-0.2, high=1), scale=0.2)
-pill = curve(place, [[0, 0], [0, 1], [1, 1], [1, 0]])
+pill = mask(place)
 chase = color(brightness=0.6 * pill)
 chase.expose(t, "every", label="Period", range=(1/8, 8), snap="musical")
 edit.add_clip(chase, name="Chase", at=drop,
@@ -97,11 +97,10 @@ graph to `edit.update_clip(clip, graph=...)`.
   (chase, bounce, meter); on `space(scale=...)` it grows (bloom). Or give
   each head its own clock: a curve over space on `time(...)`, on `phase` for
   a loop (wave, spin), on `delay` for a one-shot (wipe, dissolve).
-- **Variable names are node names.** `pill = curve(...)` is node `pill` on
+- **Variable names are node names.** `pill = mask(place)` is node `pill` on
   its card and in errors. Name the nodes that matter.
-- **A region is a jump.** Two points at the same x make a step:
-  `[[0, 1], [0.5, 1], [0.5, 0], [1, 0]]`. "Step up" and "Step down" are
-  presets.
+- **Gate a region with a mask.** `mask(place, end=0.5)` lights values below
+  0.5. Curve points must have strictly increasing x coordinates.
 - **Multiply with `*`.** `brightness=cut * bloom * fade` is one math node.
   `+`, `-`, `max(a, b)` and `min(a, b)` work too, with numbers on either
   side (`1 - fade`, `0.5 * pill`). A list such as `[a, b]` is an error.

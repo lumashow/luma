@@ -3,7 +3,7 @@
     edit = luma.track.edit()
     t = time(every=2)
     place = space(shift=curve(t, "Ramp up", low=-0.2, high=1), scale=0.2)
-    pill = curve(place, [[0, 0], [0, 1], [1, 1], [1, 0]])
+    pill = mask(place)
     graph = color(brightness=pill).expose(t, "every", label="Period")
     clip = edit.add_clip(graph, name="Chase", at=("9", "13"), selection="bars")
     edit.window(at=("9", "10")).output.heatmap()
