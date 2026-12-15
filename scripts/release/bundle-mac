@@ -54,7 +54,7 @@ if ! dyld_info "$app/Contents/MacOS/luma" > /dev/null; then
     exit 1
 fi
 cp assets/app/icon.icns "$app/Contents/Resources/luma.icns"
-sed -e "s/@VERSION@/$version/g" "$here/macos/Info.plist" > "$app/Contents/Info.plist"
+sed -e "s/@VERSION@/$version/g" -e "s/@BUILD@/${LUMA_BUILD_NUMBER:-$version}/g" "$here/macos/Info.plist" > "$app/Contents/Info.plist"
 "$here/stage-resources" "$app/Contents/Resources"
 
 if [[ -n ${MACOS_CERTIFICATE:-} ]]; then

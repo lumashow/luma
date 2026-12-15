@@ -19,18 +19,23 @@ class PromotionTest(unittest.TestCase):
             (self.root / name).write_text(name)
         self.stable = dict(version="0.13.1", build_number=10, sync_format=6,
                            changes=[dict(version="0.13.1", commit="old")])
+        path = "builds/11-abcdef0" + "0" * 33 + "/4321-1"
         self.nightly = dict(
+            build_path=path,
             version="0.13.2-nightly.20261214+abcdef0", build_number=11, shared=True,
             commit="abcdef0" + "0" * 33, sync_format=7, sha256=promotion.checksums(self.root),
-            platforms={key: dict(signature=name + ".sig") for key, name in promotion.ARCHIVES.items()},
+            platforms={key: dict(signature=name + ".sig", url=f"https://download.luma.show/{path}/{name}") for key, name in promotion.ARCHIVES.items()},
         )
 
     def promote(self, **changes):
         return promotion.promote(self.root, self.stable, self.nightly | changes, ["New feature"])
 
     def test_candidate_advances_past_tags_and_respects_prepared_version(self):
-        self.assertEqual(promotion.candidate("0.13.1", "v0.13.3"), "0.13.4")
-        self.assertEqual(promotion.candidate("0.14.0", "v0.13.3"), "0.14.0")
+        self.assertEqual(promotion.candidate("0.13.1", "v0.13.3", "0.13.2"), "0.13.4")
+        self.assertEqual(promotion.candidate("0.14.0", "v0.13.3", "0.13.2"), "0.14.0")
+
+    def test_candidate_respects_stable_before_its_tag_is_published(self):
+        self.assertEqual(promotion.candidate("0.13.1", "v0.13.1", "0.13.2"), "0.13.3")
 
     def test_reuses_signed_files_and_preserves_stable_history(self):
         stable = self.promote()
@@ -40,8 +45,21 @@ class PromotionTest(unittest.TestCase):
         self.assertEqual(stable["changes"][1:], self.stable["changes"])
         self.assertEqual(stable["notes"], "- New feature")
         for key, archive in promotion.ARCHIVES.items():
-            self.assertTrue(stable["platforms"][key]["url"].endswith("/stable/v0.13.2/" + archive))
+            self.assertEqual(stable["platforms"][key], self.nightly["platforms"][key])
             self.assertEqual(stable["platforms"][key]["signature"], archive + ".sig")
+
+    def test_retry_keeps_the_original_history_and_refuses_a_rebuilt_archive(self):
+        self.stable = self.promote()
+        self.assertEqual(self.promote(), self.stable)
+        with self.assertRaises(ValueError):
+            self.promote(build_path=self.nightly["build_path"] + "2")
+
+    def test_rejects_redirected_assets_and_invalid_paths(self):
+        with self.assertRaises(ValueError):
+            self.promote(build_path="stable/latest.json")
+        self.nightly["platforms"]["aarch64-apple-darwin"]["url"] = "https://example.com/other"
+        with self.assertRaisesRegex(ValueError, "URL"):
+            self.promote()
 
     def test_rejects_stale_incompatible_or_mismatched_nightly(self):
         for changes in (dict(commit="bad"), dict(build_number=10), dict(shared=False),

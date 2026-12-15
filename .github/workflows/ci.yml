@@ -189,3 +189,14 @@ jobs:
             "$py" -m pip install --dry-run --quiet --disable-pip-version-check --only-binary :all: -r "$RUNNER_TEMP/requirements.txt"
             echo "::endgroup::"
           done
+
+  # Build in the same push context that passed the checks. A PR never
+  # starts a release or gets access to its signing credentials.
+  nightly:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [check, test, backend, python, wheels]
+    permissions:
+      actions: write
+      contents: write
+    uses: ./.github/workflows/release.yml
+    secrets: inherit

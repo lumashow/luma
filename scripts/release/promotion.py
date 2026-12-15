@@ -29,10 +29,8 @@ def number(parts):
     return ".".join(map(str, parts))
 
 
-def candidate(crate, tag):
-    if not tag:
-        return number(version(crate))
-    major, minor, patch = version(tag[1:])
+def candidate(crate, tag, published):
+    major, minor, patch = max(version(published), version(tag[1:]) if tag else (0, 0, 0))
     return number(max(version(crate), (major, minor, patch + 1)))
 
 
@@ -47,13 +45,26 @@ def checksums(directory):
     return hashes
 
 
+def build_path(manifest):
+    sha = manifest["commit"]
+    path = manifest["build_path"]
+    if not re.fullmatch("[a-f0-9]{40}", sha) or not re.fullmatch(
+        rf"builds/{manifest['build_number']}-{sha}/[0-9]+-[0-9]+", path
+    ):
+        raise ValueError("The archive path does not match this build.")
+    return path
+
+
 def promote(directory, stable, nightly, changes):
     release, _, suffix = nightly["version"].partition("-nightly.")
     if nightly.get("shared") is not True or not re.fullmatch(
         r"[0-9]{8}\+" + nightly["commit"][:7], suffix
     ):
         raise ValueError("Wait for a shared nightly built from the selected commit.")
-    if version(release) <= version(stable["version"]) or nightly["build_number"] <= stable["build_number"]:
+    path = build_path(nightly)
+    retry = stable.get("build_path") == path
+    if not retry and (version(release) <= version(stable["version"])
+                      or nightly["build_number"] <= stable["build_number"]):
         raise ValueError("There is no newer nightly to promote.")
     if nightly.get("sync_format", 0) < stable.get("sync_format", 0):
         raise ValueError("The nightly cannot read the current stable sync format.")
@@ -64,7 +75,16 @@ def promote(directory, stable, nightly, changes):
         signature = (directory / (name + ".sig")).read_text().strip()
         if not signature or signature != nightly["platforms"][key]["signature"]:
             raise ValueError(f"Signature mismatch for {name}")
-        platforms[key] = dict(signature=signature, url=f"https://download.luma.show/stable/v{release}/{name}")
+        asset = nightly["platforms"][key]
+        if asset["url"] != f"https://download.luma.show/{path}/{name}":
+            raise ValueError(f"Unexpected archive URL for {name}")
+        platforms[key] = asset
+    if retry:
+        if (stable["version"] != release or stable["platforms"] != platforms
+                or any(stable.get(k) != nightly.get(k) for k in
+                       ("commit", "build_number", "sha256", "sync_format"))):
+            raise ValueError("This build differs from the published stable release.")
+        return stable
     entry = dict(version=release, commit=nightly["commit"], lines=changes)
     return dict(
         nightly, version=release, platforms=platforms,
@@ -93,9 +113,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("stamp").add_argument("release")
-    commands.add_parser("nightly").add_argument("crate")
+    nightly = commands.add_parser("nightly")
+    nightly.add_argument("crate")
+    nightly.add_argument("published")
     commands.add_parser("files")
-    commands.add_parser("seal")
+    commands.add_parser("seal").add_argument("path")
+    commands.add_parser("path")
     commands.add_parser("promote")
     args = parser.parse_args()
     directory = Path("dist")
@@ -103,13 +126,16 @@ def main():
     if args.command == "stamp":
         stamp(Path.cwd(), args.release)
     elif args.command == "nightly":
-        print(candidate(args.crate, previous_tag("HEAD")))
+        print(candidate(args.crate, previous_tag("HEAD"), args.published))
     elif args.command == "files":
         print(*FILES, sep="\n")
     elif args.command == "seal":
         manifest = json.loads(path.read_text())
-        manifest.update(shared=True, sha256=checksums(directory))
+        manifest.update(shared=True, sha256=checksums(directory), build_path=args.path)
+        build_path(manifest)
         path.write_text(json.dumps(manifest, indent=2) + "\n")
+    elif args.command == "path":
+        print(build_path(json.loads(Path("nightly.json").read_text())))
     else:
         stable = json.loads(Path("stable.json").read_text())
         nightly = json.loads(Path("nightly.json").read_text())

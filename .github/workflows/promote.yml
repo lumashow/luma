@@ -45,11 +45,14 @@ jobs:
           bucket=s3://luma-releases
           s3 cp "$bucket/stable/latest.json" stable.json
           if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
-            s3 cp "$bucket/nightly/latest.json" nightly.json
+            # A rerun must finish the original publication even if nightly moved.
+            pin="$bucket/promotions/$GITHUB_RUN_ID.json"
+            if [[ "$GITHUB_RUN_ATTEMPT" == 1 ]]; then
+              s3 cp "$bucket/nightly/latest.json" "$pin"
+            fi
+            s3 cp "$pin" nightly.json
+            dir=$(python3 scripts/release/promotion.py path)
             sha=$(jq -er '.commit' nightly.json)
-            version=$(jq -er 'select(.shared == true) | .version' nightly.json)
-            [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+-nightly\.[0-9]{8}\+[a-f0-9]{7}$ ]]
-            [[ "$sha" =~ ^[a-f0-9]{40}$ ]]
             git rev-list --first-parent HEAD | grep -Fx "$sha"
             jq -e --argjson build "$(git rev-list --first-parent --count "$sha")" '.build_number == $build' nightly.json
             gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?event=push&branch=main&head_sha=$sha&per_page=1" \
@@ -58,38 +61,47 @@ jobs:
             mkdir -p dist
             mapfile -t files < <(python3 scripts/release/promotion.py files)
             for file in "${files[@]}"; do
-              s3 cp "$bucket/nightly/${version//+/-}/$file" "dist/$file"
+              s3 cp "$bucket/$dir/$file" "dist/$file"
             done
             TAG=$(python3 scripts/release/promotion.py promote)
             if git show-ref --verify --quiet "refs/tags/$TAG"; then
-              echo "::error::$TAG already exists."
-              exit 1
+              [[ "$(git rev-parse "$TAG^{commit}")" == "$sha" ]] || exit 1
             fi
-            s3 cp "$bucket/nightly/latest.json" current.json
-            cmp nightly.json current.json
-            files+=(latest.json)
-            gh release create "$TAG" --draft --target "$sha" --generate-notes \
-              --title "Luma ${TAG#v}" --notes-file dist/changelog.md "${files[@]/#/dist/}"
-            for file in "${files[@]}"; do
-              s3 cp "dist/$file" "$bucket/stable/$TAG/$file" --cache-control "public, max-age=31536000, immutable"
-            done
+            if gh release view "$TAG" --json isDraft,targetCommitish > release.json; then
+              jq -e --arg sha "$sha" '.targetCommitish == $sha' release.json
+            else
+              rm -f release.json
+            fi
+            manifest=dist/latest.json
+          else
+            [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+            dir="stable/$TAG"
+            manifest=candidate.json
+            s3 cp "$bucket/$dir/latest.json" "$manifest"
           fi
-          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
-          s3 cp "$bucket/stable/$TAG/latest.json" candidate.json
           jq -e --arg tag "$TAG" --slurpfile current stable.json '
             ("v" + .version) == $tag and
             (.build_number > $current[0].build_number or
               (.build_number == $current[0].build_number and .commit == $current[0].commit and .version == $current[0].version)) and
             ((.sync_format // 0) >= ($current[0].sync_format // 0))
-          ' candidate.json
-          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
-            cmp dist/latest.json candidate.json
-            gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false --latest
-          fi
-          # Move the manifest last, after the installer and all downloads.
-          s3 cp "$bucket/stable/$TAG/install.sh" "$bucket/install.sh" \
+          ' "$manifest"
+
+          # Keep existing direct download links working. Updaters follow
+          # immutable URLs in the manifest, which commits the channel switch.
+          s3 cp "$bucket/$dir/install.sh" "$bucket/install.sh" \
             --cache-control no-cache --metadata-directive REPLACE
-          for file in Luma-aarch64.dmg luma-linux-x86_64.tar.gz luma-windows-x86_64.zip latest.json; do
-            s3 cp "$bucket/stable/$TAG/$file" "$bucket/stable/$file" \
+          for file in Luma-aarch64.dmg luma-linux-x86_64.tar.gz luma-windows-x86_64.zip; do
+            s3 cp "$bucket/$dir/$file" "$bucket/stable/$file" \
               --cache-control no-cache --metadata-directive REPLACE
           done
+          s3 cp "$manifest" "$bucket/stable/latest.json" --cache-control no-cache
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            if [[ ! -f release.json ]]; then
+              gh release create "$TAG" --draft --target "$sha" --generate-notes \
+                --title "Luma ${TAG#v}" --notes-file dist/changelog.md
+            elif jq -e '.isDraft == false' release.json; then
+              exit 0
+            fi
+            gh release upload "$TAG" --clobber "${files[@]/#/dist/}" "$manifest"
+            gh release edit "$TAG" --draft=false --latest
+          fi

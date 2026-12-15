@@ -21,18 +21,13 @@ name: Release
 on:
   push:
     tags: ["v*"]
-  workflow_run:
-    workflows: [CI]
-    types: [completed]
-    branches: [main]
+  workflow_call:
   workflow_dispatch:
 
-# Every run but a tag's publishes the one `nightly` prerelease, so a newer one
-# supersedes one still building; a stable tag never waits and is never
-# cancelled.
+# Manual branch checks must never cancel a production build.
 concurrency:
-  group: release-${{ github.event_name == 'push' && github.ref || 'nightly' }}
-  cancel-in-progress: ${{ github.event_name != 'push' }}
+  group: release-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
 
 permissions:
   contents: read
@@ -40,12 +35,10 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   RUST_TOOLCHAIN: "1.99.1"
-  # The commit to build: the one CI passed, not the default branch's tip (a
-  # `workflow_run` runs in the default branch's context).
-  SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
+  SHA: ${{ github.sha }}
   # Whether this run may change production: a nightly from `main` (CI's run,
   # or a manual one there) or a tag. Any other branch's manual run checks.
-  APPLY: ${{ github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main' }}
+  APPLY: ${{ github.ref == 'refs/heads/main' || (github.event_name == 'push' && github.ref_type == 'tag') }}
   # Where installs find builds: the R2 bucket `luma-releases`, served at our
   # own domain so an install's update URL outlives where the files are kept.
   # GitHub releases are the record; no install reads them.
@@ -54,14 +47,8 @@ env:
 
 jobs:
   prepare:
-    # A CI run's branch filter matches a pull request *from* a branch named
-    # `main`, a fork's too; only CI's run on a push to `main` builds a nightly.
-    if: >-
-      github.event_name != 'workflow_run' ||
-      (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push')
     runs-on: ubuntu-latest
     outputs:
-      commit: ${{ steps.meta.outputs.commit }}
       build_number: ${{ steps.meta.outputs.build_number }}
       channel: ${{ steps.meta.outputs.channel }}
       version: ${{ steps.meta.outputs.version }}
@@ -69,7 +56,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ env.SHA }}
+          persist-credentials: false
           fetch-depth: 0
       - id: meta
         name: Resolve channel and version
@@ -82,10 +69,9 @@ jobs:
             echo "::error::Published builds must come from main's first-parent history"
             exit 1
           fi
-          echo "commit=$commit" >> "$GITHUB_OUTPUT"
           echo "build_number=$(git rev-list --first-parent --count HEAD)" >> "$GITHUB_OUTPUT"
           crate_version=$(sed -n 's/^version = "\(.*\)"/\1/p' backend/Cargo.toml | head -1)
-          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+          if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF_TYPE" == tag ]]; then
             if [[ "$GITHUB_REF_NAME" != "v$crate_version" ]]; then
               echo "::error::Tag $GITHUB_REF_NAME does not match backend/Cargo.toml version $crate_version"
               exit 1
@@ -98,7 +84,9 @@ jobs:
           else
             # The same signed binaries can ship on either feed. Embed the
             # next stable version and default to stable unless opted into nightly.
-            crate_version=$(python3 scripts/release/promotion.py nightly "$crate_version")
+            # The stable manifest can advance before the GitHub tag exists.
+            stable=$(curl -fsSL --retry 3 "$DOWNLOADS/stable/latest.json" | jq -er .version)
+            crate_version=$(python3 scripts/release/promotion.py nightly "$crate_version" "$stable")
             {
               echo "channel=nightly"
               echo "version=$crate_version-nightly.$(date -u +%Y%m%d)+${SHA::7}"
@@ -126,7 +114,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ needs.prepare.outputs.commit }}
+          persist-credentials: false
       - uses: supabase/setup-cli@1dedf2c611547ede7232d26866dd3c56ab903bbb # v1
         with:
           version: 2.122.1
@@ -205,11 +193,11 @@ jobs:
     env:
       LUMA_BUILD_NUMBER: ${{ needs.prepare.outputs.build_number }}
       LUMA_RELEASE_CHANNEL: stable
-      LUMA_COMMIT_SHA: ${{ needs.prepare.outputs.commit }}
+      LUMA_COMMIT_SHA: ${{ github.sha }}
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ needs.prepare.outputs.commit }}
+          persist-credentials: false
           submodules: recursive
           lfs: true
       - name: Set the embedded release version
@@ -228,7 +216,7 @@ jobs:
         with:
           workspaces: app -> target
           key: release
-          save-if: ${{ github.event_name == 'workflow_run' }}
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
       - name: Install dmgbuild
         run: pipx install dmgbuild==1.6.7
       - name: Bundle, sign and notarize
@@ -266,11 +254,11 @@ jobs:
     env:
       LUMA_BUILD_NUMBER: ${{ needs.prepare.outputs.build_number }}
       LUMA_RELEASE_CHANNEL: stable
-      LUMA_COMMIT_SHA: ${{ needs.prepare.outputs.commit }}
+      LUMA_COMMIT_SHA: ${{ github.sha }}
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ needs.prepare.outputs.commit }}
+          persist-credentials: false
           submodules: recursive
           lfs: true
       - name: Set the embedded release version
@@ -294,11 +282,11 @@ jobs:
     env:
       LUMA_BUILD_NUMBER: ${{ needs.prepare.outputs.build_number }}
       LUMA_RELEASE_CHANNEL: stable
-      LUMA_COMMIT_SHA: ${{ needs.prepare.outputs.commit }}
+      LUMA_COMMIT_SHA: ${{ github.sha }}
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ needs.prepare.outputs.commit }}
+          persist-credentials: false
           submodules: recursive
           lfs: true
       - name: Set the embedded release version
@@ -315,7 +303,7 @@ jobs:
         with:
           workspaces: app -> target
           key: release
-          save-if: ${{ github.event_name == 'workflow_run' }}
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
       - name: Configure Windows build tools
         shell: pwsh
         run: |
@@ -369,17 +357,19 @@ jobs:
       VERSION: ${{ needs.prepare.outputs.version }}
       TAG: ${{ needs.prepare.outputs.tag }}
     steps:
-      # This build's folder: stable/v0.11.0, or nightly/0.11.0-nightly.20261130-0aa1d2b
-      # (`+` reads as a space in some S3 paths).
+      # Every attempt gets fresh URLs, even for two runs of the same commit.
       - name: Name the build's folder
+        env:
+          BUILD: ${{ needs.prepare.outputs.build_number }}
         run: |
-          if [[ $CHANNEL == stable ]]; then dir="stable/$TAG"; else dir="nightly/${VERSION//+/-}"; fi
+          dir="builds/$BUILD-$SHA/$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          if [[ $CHANNEL == stable ]]; then dir="stable/$TAG"; fi
           echo "DIR=$dir" >> "$GITHUB_ENV"
       # The whole history and its tags: the changelog reads the commits since
       # the previous release.
       - uses: actions/checkout@v4
         with:
-          ref: ${{ needs.prepare.outputs.commit }}
+          persist-credentials: false
           fetch-depth: 0
       - uses: actions/cache/restore@v4
         with:
@@ -420,8 +410,12 @@ jobs:
         run: |
           # The channel's manifest as installs see it now. Its commit starts
           # a nightly's range, and its `changes` carry forward into this
-          # release's manifest. There is none the first time.
-          curl -fsSL "$DOWNLOADS/$CHANNEL/latest.json" -o dist/previous.json || rm -f dist/previous.json
+          # release's manifest. Refuse to overwrite a newer nightly.
+          curl -fsSL --retry 3 "$DOWNLOADS/$CHANNEL/latest.json" -o dist/previous.json
+          if [[ $CHANNEL == nightly ]]; then
+            jq -e --argjson build "${{ needs.prepare.outputs.build_number }}" \
+              '.build_number <= $build' dist/previous.json
+          fi
           if [[ $CHANNEL == stable ]]; then
             python3 scripts/release/changelog.py --commit "$SHA" --tag "$TAG" > dist/changelog.txt
           else
@@ -452,7 +446,7 @@ jobs:
             > dist/latest.json
           cp scripts/release/install.sh dist/install.sh
           if [[ $CHANNEL == nightly ]]; then
-            python3 scripts/release/promotion.py seal
+            python3 scripts/release/promotion.py seal "$DIR"
           fi
           cat dist/latest.json
       - name: Create draft release
