@@ -76,10 +76,11 @@ impl Service {
     }
 
     pub fn start(
-        database: Database,
+        mut database: Database,
         state_pool: SqlitePool,
         events: Events,
     ) -> Result<Self, String> {
+        let tasks = database.take_tasks();
         let database = Arc::new(database);
         let (shutdown, _) = watch::channel(false);
         let service = Self {
@@ -89,14 +90,20 @@ impl Service {
             session: Arc::default(),
             shutdown: shutdown.clone(),
         };
-        tokio::spawn(sessions(
+        let session_loop = sessions(
             Arc::clone(&database),
             state_pool,
             events.clone(),
             Arc::clone(&service.session),
             Arc::clone(&service.outdated),
             shutdown.subscribe(),
-        ));
+        );
+        tokio::spawn(async move {
+            // Keep the actors through disconnect. Runtime shutdown can cancel
+            // this future before disconnect returns or even before first poll.
+            let _tasks = tasks;
+            session_loop.await;
+        });
         tokio::spawn(statuses(
             Arc::clone(&database),
             Arc::clone(&service.observed),
@@ -162,22 +169,10 @@ impl Service {
         .map_err(|error| error.to_string())
     }
 
-    /// Stop the tasks, the SDK's own among them. Dropping the last `Service`
-    /// stops the watchers too, but the SDK's tasks wait for every handle to
-    /// the database, so a host that quits calls this.
+    /// Signal the watchers to exit. The session owns the SDK tasks until
+    /// disconnect finishes or the runtime cancels the session.
     pub fn stop(&self) {
         let _ = self.shutdown.send(true);
-        self.database.stop_tasks();
-    }
-}
-
-impl Drop for Service {
-    fn drop(&mut self) {
-        // Only the last handle: `shutdown` is cloned into every task, so this
-        // is a no-op while any of them is still alive and holding one.
-        if self.shutdown.receiver_count() == 0 {
-            let _ = self.shutdown.send(true);
-        }
     }
 }
 
@@ -267,6 +262,8 @@ async fn sessions(
             break;
         }
     }
+    // Disconnect sends a command to the download actor. Stopping the SDK
+    // in Service::stop races this last command when an old reader exits.
     database.sync.disconnect().await;
 }
 
@@ -282,7 +279,7 @@ async fn behind(http: &reqwest::Client, state_pool: &SqlitePool) -> bool {
         &token,
     )
     .await
-    .is_some_and(|server| server > crate::database::local::database::PROJECTION_VERSION)
+    .is_some_and(|server| server > crate::database::local::database::SYNC_FORMAT)
 }
 
 /// The connector's credential fetch is what refreshes the token and so finds

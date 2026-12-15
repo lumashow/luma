@@ -21,6 +21,7 @@ import argparse
 import datetime
 import json
 import pathlib
+import re
 import sys
 
 # How many releases' changes one manifest carries.
@@ -54,6 +55,14 @@ def read_previous(path):
         return json.loads(path.read_text())
     except (OSError, ValueError):
         return None
+
+
+def sync_format() -> int:
+    source = pathlib.Path(__file__).resolve().parents[2] / "backend/src/database/local/database.rs"
+    match = re.search(r"^pub const SYNC_FORMAT: i64 = (\d+);", source.read_text(), re.MULTILINE)
+    if not match:
+        raise ValueError("Cannot determine the sync format of this build")
+    return int(match[1])
 
 
 def main() -> int:
@@ -90,6 +99,7 @@ def main() -> int:
 
     manifest = {
         "build_number": args.build_number,
+        "sync_format": sync_format(),
         "version": args.version,
         "notes": "\n".join(f"- {line}" for line in lines),
         "changes": merge_changes(entry, read_previous(args.previous)),
