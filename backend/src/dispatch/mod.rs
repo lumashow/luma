@@ -488,6 +488,11 @@ commands! {
     auth::accept_terms(version: i32) -> ();
     auth::profile_background() -> Option<handlers::auth::ProfileBackground>;
     auth::set_profile_background(background: handlers::auth::ProfileBackground) -> ();
+    auth::data_choices() -> handlers::auth::DataChoices;
+    auth::set_data_choice(
+        choice: handlers::auth::DataChoice,
+        allowed: bool,
+    ) -> handlers::auth::DataChoices;
     auth::get_session_item(key: String) -> Option<String>;
     auth::set_session_item(key: String, value: String) -> ();
     auth::remove_session_item(key: String) -> ();

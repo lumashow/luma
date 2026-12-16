@@ -249,6 +249,10 @@ after it. A new migration adds its line here.
   `backup.*` snapshots older migrations took, which nothing reads; its
   contract marker names 0.10.0, long published, so the first release after
   the merge runs the drops. Server only; there is no local migration
+- `20261216120000_data_choices.sql` — before the client that calls
+  `data_choices` and `set_data_choices`; an older client never asks and keeps
+  uploading its chats. Whatever trains on scores or venues reads
+  `data_choices.train_on_shows` first. Server only; nothing syncs it
 
 `row_model.sql` drops the old sync schema first and builds the row model, so
 the folder starts there and runs on a project that has been reset. On an

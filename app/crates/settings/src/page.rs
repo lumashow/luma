@@ -13,6 +13,7 @@ use luma_core::keymap::{SHORTCUTS, Shortcut, context};
 use luma_core::runtime::Runtime;
 use luma_core::{Event, Luma};
 use luma_lib::agent::engine::{catalog::Service, plan_usage::PlanUsage, providers::Provider};
+use luma_lib::dispatch::handlers::auth::{DataChoice, DataChoices};
 use luma_lib::settings::{AGENT_PROVIDERS, ApiKeyStatus, AppSettings, agent_models, key};
 use luma_ui::icons::IconName;
 use luma_ui::node::{AgentNode as _, Role};
@@ -98,6 +99,7 @@ pub(crate) struct Page {
     pub(crate) refused: Option<(&'static str, String)>,
     /// `None` until the first read lands.
     providers: Option<Vec<Provider>>,
+    choices: Choices,
     signing_in: Option<Service>,
     installing: Option<Service>,
     /// Where the keyboard was when the page came up, to hand back as it goes.
@@ -123,11 +125,26 @@ impl Default for Page {
             recording: None,
             refused: None,
             providers: None,
+            choices: Choices::Loading,
             signing_in: None,
             installing: None,
             return_focus: None,
         }
     }
+}
+
+/// What the account lets Luma do with what it makes, as the page knows it.
+/// The server holds the record, so the page asks each time it opens.
+enum Choices {
+    Loading,
+    /// The server could not be asked; the cause is in the log.
+    Unreachable,
+    Held {
+        choices: DataChoices,
+        /// The choice a write is out for. One at a time: the answer is the
+        /// whole record.
+        saving: Option<DataChoice>,
+    },
 }
 
 /// One service's API key field. It holds only what is being typed: the
@@ -219,6 +236,7 @@ fn shown(s: &mut Luma, tx: &mut Tx) {
     tx.focus_when_shown(context::SETTINGS, false);
     reload_settings(s);
     reload_providers(s);
+    reload_choices(s);
 }
 
 fn hidden(s: &mut Luma, tx: &mut Tx) {
@@ -371,6 +389,52 @@ fn reload_providers(s: &mut Luma) {
     s.spawn(s.library.agent_providers(), move |s, providers, _| {
         if let Some(providers) = providers {
             with_page(s, generation, |page| page.providers = Some(providers));
+        }
+    });
+}
+
+fn reload_choices(s: &mut Luma) {
+    let generation = page(s).generation;
+    s.spawn(s.library.data_choices(), move |s, result, _| {
+        with_page(s, generation, |page| {
+            page.choices = match result {
+                Ok(choices) => Choices::Held {
+                    choices,
+                    saving: None,
+                },
+                Err(error) => {
+                    log::warn!("could not read the data choices: {error}");
+                    Choices::Unreachable
+                }
+            }
+        });
+    });
+}
+
+fn choose(s: &mut Luma, choice: DataChoice, allowed: bool) {
+    let Choices::Held { saving, .. } = &mut page_mut(s).choices else {
+        return;
+    };
+    if saving.is_some() {
+        return;
+    }
+    *saving = Some(choice);
+    let generation = page(s).generation;
+    let pending = s.library.set_data_choice(choice, allowed);
+    s.spawn(pending, move |s, result, _| match result {
+        Ok(choices) => with_page(s, generation, |page| {
+            page.choices = Choices::Held {
+                choices,
+                saving: None,
+            };
+        }),
+        Err(error) => {
+            with_page(s, generation, |page| {
+                if let Choices::Held { saving, .. } = &mut page.choices {
+                    *saving = None;
+                }
+            });
+            s.report_failure("Your choice was not saved", error);
         }
     });
 }
@@ -636,7 +700,7 @@ fn page_column(s: &Luma, state: &Page, values: &AppSettings, cx: &mut Cx<Luma>) 
         .pb(48.);
     let mut sections = |tab| match tab {
         Tab::General => general(values),
-        Tab::Account => account(s),
+        Tab::Account => account(s, state),
         Tab::Ai => ai(state, values, cx),
         Tab::Shortcuts => shortcuts_sections(s, state),
         Tab::About => about(s, values),
@@ -1027,7 +1091,7 @@ fn key_placeholder(status: &ApiKeyStatus) -> String {
     }
 }
 
-fn account(s: &Luma) -> Vec<Section> {
+fn account(s: &Luma, state: &Page) -> Vec<Section> {
     // The address where the session carries one: see `Account::label`. The
     // page is part of the shell, which is only drawn for a signed-in account.
     let identity = s
@@ -1053,7 +1117,50 @@ fn account(s: &Luma) -> Vec<Section> {
                 .el(),
         ),
     ];
-    vec![section("Account", rows, None)]
+    vec![section("Account", rows, None), your_data(&state.choices)]
+}
+
+/// The account's two choices. They are the server's to hold, so without an
+/// answer from it the rows say so and offer nothing to press.
+fn your_data(choices: &Choices) -> Section {
+    const ROWS: [(DataChoice, &str, &str, &str); 2] = [
+        (
+            DataChoice::SyncChats,
+            "sync-chats",
+            "Sync chats between devices",
+            "Off, each chat stays on the computer it was written on. Chats synced before stay in your account until you delete them.",
+        ),
+        (
+            DataChoice::TrainOnShows,
+            "train-on-shows",
+            "Let Luma train on my scores and venues",
+            "Off, your scores and venues are left out of model training from now on. Uploaded audio is not part of this choice.",
+        ),
+    ];
+    let rows = ROWS
+        .into_iter()
+        .map(|(choice, key, label, help)| match choices {
+            Choices::Held { choices, .. } => {
+                let allowed = match choice {
+                    DataChoice::SyncChats => choices.sync_chats,
+                    DataChoice::TrainOnShows => choices.train_on_shows,
+                };
+                toggle(key, label, allowed, Some(help), move |s: &mut Luma| {
+                    choose(s, choice, !allowed);
+                })
+            }
+            Choices::Loading => setting(label, Some(help), unanswered("Loading…")),
+            Choices::Unreachable => setting(label, Some(help), unanswered("Unavailable")),
+        })
+        .collect();
+    let note = match choices {
+        Choices::Unreachable if agents_allowed() => {
+            Some("Luma could not be reached, so these cannot be read or changed right now.")
+        }
+        Choices::Unreachable => Some("This library is not connected to an account."),
+        Choices::Loading | Choices::Held { .. } => None,
+    };
+    section("Your data", rows, note)
 }
 
 fn about(s: &Luma, values: &AppSettings) -> Vec<Section> {
@@ -1327,14 +1434,36 @@ fn help_text(words: &str) -> El {
         .color(ladder::muted_foreground())
 }
 
+/// What stands where a control would, while its value is the server's and
+/// the server has not said.
+fn unanswered(words: &'static str) -> El {
+    text(words)
+        .font(fonts::sans(12., fonts::REGULAR))
+        .color(ladder::muted_foreground())
+        .agent_node(Role::Text, words)
+}
+
 /// A boolean setting: the whole row presses, and the box sits at its end.
 fn checkbox(key: &'static str, label: &'static str, checked: bool, help: Option<&str>) -> Row {
+    toggle(key, label, checked, help, move |s: &mut Luma| {
+        write_setting(s, key, (!checked).to_string());
+    })
+}
+
+/// A row with a box at its end, and what pressing it does.
+fn toggle(
+    key: &'static str,
+    label: &'static str,
+    checked: bool,
+    help: Option<&str>,
+    on_press: impl Fn(&mut Luma) + 'static,
+) -> Row {
     let Row { words, element } = setting(label, help, luma_ui::float::checkbox(checked));
     let element = element
         .key(format!("settings/{key}"))
         .cursor(Cursor::Pointer)
         .hover_fill(glass::wash(glass::WASH_SUBTLE))
-        .on_press(move |s: &mut Luma| write_setting(s, key, (!checked).to_string()))
+        .on_press(on_press)
         .agent_node(Role::Checkbox, label);
     Row { words, element }
 }

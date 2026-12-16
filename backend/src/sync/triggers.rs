@@ -300,19 +300,30 @@ const ATTRIBUTION: &str = "(SELECT json_object('actor', actor, 'thread', thread,
 /// columns whose value actually changed as a `PATCH` — the two row objects are
 /// decomposed with `json_each` and joined on key, so "changed" is decided by
 /// SQLite's own `IS NOT`. A DELETE uploads the id alone.
+///
+/// A chat row whose account keeps its conversations on this device
+/// ([`super::chats`]) is held where it would have been queued: its insert or
+/// update names it in `held_chat_rows`. Its delete uploads like any other,
+/// and takes the hold with it.
 #[must_use]
-pub fn upload_queue(table: &SyncedTable) -> [String; 3] {
+pub fn upload_queue(table: &SyncedTable) -> Vec<String> {
     let name = table.name;
     let insert_id = table.id_of("NEW");
     let delete_id = table.id_of("OLD");
     let new = updated_object(table, "NEW");
     let old = table.json_object("OLD");
     let guard = changed_beyond_the_timestamp(table);
-    [
+    let kept = super::chats::kept(table, "NEW");
+    let sent = if table.chat {
+        format!("{UPLOADING} AND NOT {kept}")
+    } else {
+        UPLOADING.to_owned()
+    };
+    let mut statements = vec![
         format!(
             "CREATE TEMP TRIGGER IF NOT EXISTS ps_crud_{name}_insert
              AFTER INSERT ON main.{name}
-             WHEN {UPLOADING}
+             WHEN {sent}
              BEGIN
                INSERT INTO powersync_crud(op, id, type, data, metadata)
                VALUES ('PUT', {insert_id}, '{name}', {}, {ATTRIBUTION});
@@ -325,7 +336,7 @@ pub fn upload_queue(table: &SyncedTable) -> [String; 3] {
         format!(
             "CREATE TEMP TRIGGER IF NOT EXISTS ps_crud_{name}_update
              AFTER UPDATE ON main.{name}
-             WHEN {UPLOADING} AND {guard}
+             WHEN {sent} AND {guard}
              BEGIN
                INSERT INTO powersync_crud(op, id, type, data, metadata)
                SELECT 'PATCH', {insert_id}, '{name}', json_group_object(n.key, CASE n.type
@@ -346,7 +357,38 @@ pub fn upload_queue(table: &SyncedTable) -> [String; 3] {
                VALUES ('DELETE', {delete_id}, '{name}', NULL, {ATTRIBUTION});
              END;"
         ),
-    ]
+    ];
+    if table.chat {
+        statements.extend([
+            format!(
+                "CREATE TEMP TRIGGER IF NOT EXISTS held_{name}_insert
+                 AFTER INSERT ON main.{name}
+                 WHEN {UPLOADING} AND {kept}
+                 BEGIN
+                   INSERT OR IGNORE INTO held_chat_rows (table_name, row_id)
+                   VALUES ('{name}', {insert_id});
+                 END;"
+            ),
+            format!(
+                "CREATE TEMP TRIGGER IF NOT EXISTS held_{name}_update
+                 AFTER UPDATE ON main.{name}
+                 WHEN {UPLOADING} AND {kept} AND {guard}
+                 BEGIN
+                   INSERT OR IGNORE INTO held_chat_rows (table_name, row_id)
+                   VALUES ('{name}', {insert_id});
+                 END;"
+            ),
+            format!(
+                "CREATE TEMP TRIGGER IF NOT EXISTS held_{name}_delete
+                 AFTER DELETE ON main.{name}
+                 BEGIN
+                   DELETE FROM held_chat_rows
+                   WHERE table_name = '{name}' AND row_id = {delete_id};
+                 END;"
+            ),
+        ]);
+    }
+    statements
 }
 
 #[cfg(test)]
@@ -405,7 +447,10 @@ pub(crate) mod installed {
         database_of(name, 2).await
     }
 
-    async fn database_of(name: &str, connections: u32) -> (tempfile::TempDir, SqlitePool) {
+    pub(crate) async fn database_of(
+        name: &str,
+        connections: u32,
+    ) -> (tempfile::TempDir, SqlitePool) {
         let directory = tempfile::tempdir().unwrap();
         let pool = SqlitePoolOptions::new()
             .max_connections(connections)

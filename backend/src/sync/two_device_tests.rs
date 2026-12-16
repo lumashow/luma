@@ -1212,6 +1212,150 @@ async fn a_conversation_follows_its_owner() {
     b.close().await;
 }
 
+/// A conversation its account keeps off the server stays on the device that
+/// wrote it. When the account lets conversations sync again it reaches the
+/// other device whole, and the next edit to it uploads as an edit.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the PowerSync test containers; see deploy/test-stack/run.py"]
+async fn a_kept_conversation_stays_on_its_device_until_its_account_lets_it_sync() {
+    let Some(containers) = Containers::from_env() else {
+        eprintln!("skipping: LUMA_TEST_POWERSYNC_URL / _POSTGREST_URL / _JWT_SECRET unset");
+        return;
+    };
+    let directory = tempfile::tempdir().expect("temp dir");
+    let a = device(&directory.path().join("a"), &containers, STRANGER).await;
+    let b = device(&directory.path().join("b"), &containers, STRANGER).await;
+    let admin = admin(&containers).await;
+    let token = mint_jwt(&containers.secret, STRANGER);
+    let server = super::supabase::Postgrest::new(containers.postgrest.clone(), token.clone());
+    let choose = async |sync_chats: bool| {
+        let _: serde_json::Value = server
+            .rpc(
+                "set_data_choices",
+                &serde_json::json!({ "sync_chats": sync_chats }),
+                &token,
+            )
+            .await
+            .expect("set_data_choices");
+        super::chats::refresh(&server, &a.sql, STRANGER, &token).await;
+    };
+
+    choose(false).await;
+    let thread = unique("kept");
+    sqlx::query(
+        "INSERT INTO agent_threads (id, uid, agent_kind, subject_kind, subject_id, title)
+         VALUES (?, ?, 'track', 'none', NULL, 'Between us')",
+    )
+    .bind(&thread)
+    .bind(STRANGER)
+    .execute(&a.sql)
+    .await
+    .expect("thread");
+    let principal = crate::database::local::auth::principal_key(STRANGER);
+    let mut parent: Option<String> = None;
+    for (index, role) in ["user", "assistant"].into_iter().enumerate() {
+        let id = format!("{thread}-m{index}");
+        let depth = i64::try_from(index).unwrap();
+        sqlx::query(
+            "INSERT INTO agent_thread_messages
+                 (id, uid, principal_key, created_in_thread_id, parent_message_id, depth, role,
+                  parts_json, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, '[]',
+                     strftime('%Y-%m-%dT%H:%M:%fZ','now'))",
+        )
+        .bind(&id)
+        .bind(STRANGER)
+        .bind(&principal)
+        .bind(&thread)
+        .bind(parent.as_ref())
+        .bind(depth)
+        .bind(role)
+        .execute(&a.sql)
+        .await
+        .expect("message");
+        sqlx::query(
+            "UPDATE agent_thread_transcript_heads
+             SET head_message_id = ?, message_count = ? WHERE thread_id = ?",
+        )
+        .bind(&id)
+        .bind(depth + 1)
+        .bind(&thread)
+        .execute(&a.sql)
+        .await
+        .expect("head");
+        parent = Some(id);
+    }
+    // What does sync, written after: once the server has it, it would have
+    // had the conversation too.
+    let venue = unique("after-the-chat");
+    seed(&a.sql, STRANGER, &venue, &unique("score"), &[]).await;
+    wait_for_upload(&a.sql).await;
+    let venues: i64 = sqlx::query_scalar("select count(*) from public.venues where id = $1")
+        .bind(&venue)
+        .fetch_one(&admin)
+        .await
+        .expect("venue on the server");
+    assert_eq!(
+        venues, 1,
+        "the venue written after the conversation did not upload"
+    );
+    let on_server = async |table: &str, column: &str| -> i64 {
+        sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "select count(*) from public.{table} where {column} = $1"
+        )))
+        .bind(&thread)
+        .fetch_one(&admin)
+        .await
+        .expect("server rows")
+    };
+    assert_eq!(on_server("agent_threads", "id").await, 0);
+    assert_eq!(
+        on_server("agent_thread_messages", "created_in_thread_id").await,
+        0
+    );
+    assert_eq!(
+        on_server("agent_thread_transcript_heads", "thread_id").await,
+        0
+    );
+
+    choose(true).await;
+    settles(
+        &b.sql,
+        &format!(
+            "SELECT group_concat(role, ',') FROM (SELECT role FROM agent_thread_messages
+                 WHERE created_in_thread_id = '{thread}' ORDER BY depth)"
+        ),
+        "user,assistant",
+        "the conversation did not arrive once its account let it sync",
+    )
+    .await;
+    settles(
+        &b.sql,
+        &format!(
+            "SELECT head_message_id FROM agent_thread_transcript_heads WHERE thread_id = '{thread}'"
+        ),
+        &format!("{thread}-m1"),
+        "the conversation arrived without where it ends",
+    )
+    .await;
+    sqlx::query("UPDATE agent_threads SET title = 'Out in the open' WHERE id = ?")
+        .bind(&thread)
+        .execute(&a.sql)
+        .await
+        .expect("rename");
+    settles(
+        &b.sql,
+        &format!("SELECT title FROM agent_threads WHERE id = '{thread}'"),
+        "Out in the open",
+        "an edit after the release did not follow",
+    )
+    .await;
+    wait_for_upload(&a.sql).await;
+
+    a.close().await;
+    b.close().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs the PowerSync test containers; see deploy/test-stack/run.py"]
 async fn the_record_keeps_the_build_the_venue_version_and_a_verdict() {

@@ -48,6 +48,9 @@ pub struct SyncedTable {
     /// download of the same row must not undo a real path this device earned
     /// by actually fetching the file.
     pub local_defaults: &'static [(&'static str, &'static str)],
+    /// Part of an agent conversation, which its account may keep on the
+    /// device that wrote it ([`super::chats`]).
+    pub chat: bool,
 }
 
 impl SyncedTable {
@@ -101,6 +104,11 @@ impl SyncedTable {
         self.slot = columns;
         self
     }
+
+    const fn chat(mut self) -> Self {
+        self.chat = true;
+        self
+    }
 }
 
 macro_rules! table {
@@ -117,6 +125,7 @@ macro_rules! table {
             columns: &[$($column),*],
             slot: &[],
             local_defaults: &[$(($local, $fill)),*],
+            chat: false,
         }
     };
 }
@@ -579,7 +588,8 @@ pub const SYNCED_TABLES: &[SyncedTable] = &[
             "created_at",
             "updated_at"
         ]
-    ),
+    )
+    .chat(),
     table!(
         "agent_thread_messages",
         Source,
@@ -597,7 +607,8 @@ pub const SYNCED_TABLES: &[SyncedTable] = &[
             "created_at",
             "updated_at"
         ]
-    ),
+    )
+    .chat(),
     table!(
         "agent_thread_transcript_heads",
         Source,
@@ -613,7 +624,8 @@ pub const SYNCED_TABLES: &[SyncedTable] = &[
             "updated_at"
         ]
     )
-    .slot(&["thread_id"]),
+    .slot(&["thread_id"])
+    .chat(),
     table!(
         "agent_thread_usage",
         Source,
@@ -635,7 +647,8 @@ pub const SYNCED_TABLES: &[SyncedTable] = &[
             "recorded_at"
         ]
     )
-    .slot(&["thread_id"]),
+    .slot(&["thread_id"])
+    .chat(),
     table!(
         "feedback",
         Source,

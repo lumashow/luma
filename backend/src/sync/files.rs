@@ -326,7 +326,8 @@ pub async fn upload_pending_album_art(
 
 /// Upload the python figures this device queued for `uid`. A figure's row
 /// says where it goes and the cache holds its bytes; the row goes once the
-/// object is there.
+/// object is there. A figure is part of a conversation, so an account that
+/// keeps its chats on this device ([`super::chats`]) keeps them queued.
 pub async fn upload_pending_agent_figures(
     pool: &SqlitePool,
     remote: &Storage,
@@ -338,6 +339,12 @@ pub async fn upload_pending_agent_figures(
 ) -> Result<(), SyncError> {
     use crate::agent::figures;
 
+    if super::chats::kept_by(pool, uid)
+        .await
+        .map_err(SyncError::Local)?
+    {
+        return Ok(());
+    }
     let paths: Vec<String> =
         sqlx::query_scalar("SELECT path FROM agent_figure_uploads WHERE path LIKE ?")
             .bind(format!("{}/{uid}/%", figures::BUCKET))
