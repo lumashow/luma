@@ -36,6 +36,10 @@ pub struct RemoteModel {
     pub reasoning: bool,
     /// When the model was released, for newest-first order. Unix seconds.
     pub released: u64,
+    /// Whether the model reads images, when the list says. Lists saved before
+    /// this was read have no answer.
+    #[serde(default)]
+    pub images: Option<bool>,
 }
 
 impl RemoteModel {
@@ -51,6 +55,7 @@ impl RemoteModel {
             efforts: Vec::new(),
             reasoning: true,
             released: 0,
+            images: None,
         }
     }
 }
@@ -155,6 +160,7 @@ fn openrouter(entry: &Value) -> Option<RemoteModel> {
         efforts: efforts(reasoning.and_then(|r| r.get("supported_efforts"))),
         reasoning: reasoning.is_some() || parameters.iter().any(|p| p == "reasoning"),
         released: entry.get("created").and_then(Value::as_u64).unwrap_or(0),
+        images: reads_images(entry.pointer("/architecture/input_modalities")),
     })
 }
 
@@ -180,7 +186,16 @@ fn vercel(entry: &Value) -> Option<RemoteModel> {
             .iter()
             .find_map(|key| entry.get(*key).and_then(Value::as_u64))
             .unwrap_or(0),
+        images: reads_images(entry.pointer("/modalities/input")),
     })
+}
+
+/// Whether a list of input modalities names images; `None` when there is no
+/// list.
+fn reads_images(modalities: Option<&Value>) -> Option<bool> {
+    modalities
+        .and_then(Value::as_array)
+        .map(|kinds| kinds.iter().any(|kind| kind == "image"))
 }
 
 fn text(entry: &Value, key: &str) -> Option<String> {
@@ -356,6 +371,46 @@ mod tests {
         assert_eq!(models[0].efforts, ["low", "high"]);
         assert!(models[1].reasoning && models[1].efforts.is_empty());
         assert_eq!(models[1].context_window, 500_000);
+    }
+
+    #[test]
+    fn each_list_says_which_models_read_images() {
+        let openrouter = json!({ "data": [
+            { "id": "a/sees", "name": "Sees", "supported_parameters": ["tools"],
+              "architecture": { "input_modalities": ["text", "image"] } },
+            { "id": "a/blind", "name": "Blind", "supported_parameters": ["tools"],
+              "architecture": { "input_modalities": ["text"] } },
+            { "id": "a/unsaid", "name": "Unsaid", "supported_parameters": ["tools"] },
+        ]});
+        let vercel = json!({ "data": [
+            { "id": "b/sees", "name": "Sees", "type": "language", "tags": ["tool-use"],
+              "modalities": { "input": ["text", "image", "pdf"] } },
+            { "id": "b/blind", "name": "Blind", "type": "language", "tags": ["tool-use"],
+              "modalities": { "input": ["text"] } },
+        ]});
+        let images = |provider, body: &Value| -> Vec<(String, Option<bool>)> {
+            let mut read: Vec<_> = parse(provider, body)
+                .into_iter()
+                .map(|model| (model.id, model.images))
+                .collect();
+            read.sort();
+            read
+        };
+        assert_eq!(
+            images(Provider::OpenRouter, &openrouter),
+            [
+                ("a/blind".into(), Some(false)),
+                ("a/sees".into(), Some(true)),
+                ("a/unsaid".into(), None),
+            ]
+        );
+        assert_eq!(
+            images(Provider::VercelAiGateway, &vercel),
+            [
+                ("b/blind".into(), Some(false)),
+                ("b/sees".into(), Some(true))
+            ]
+        );
     }
 
     #[test]

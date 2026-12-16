@@ -19,7 +19,7 @@ use super::{
     catalog::ModelChoice,
     mcp_http,
     process::{command, Cli, Process},
-    protocol, AgentError, Event, Request, Usage,
+    protocol, AgentError, ContentBlock, Event, Request, Usage,
 };
 use serde_json::{json, Value};
 use std::collections::VecDeque;
@@ -39,7 +39,7 @@ const OPEN: u64 = 2;
 const SET_MODEL: u64 = 3;
 const FIRST_PROMPT: u64 = 10;
 
-type Steers = Arc<Mutex<VecDeque<(String, Vec<String>)>>>;
+type Steers = Arc<Mutex<VecDeque<(String, Vec<ContentBlock>)>>>;
 
 pub(in crate::agent) struct Session {
     process: Process,
@@ -278,11 +278,19 @@ impl Session {
         })
     }
 
-    async fn prompt(&mut self, id: u64, blocks: &[String]) -> Result<(), AgentError> {
+    /// The CLI reports `promptCapabilities.image`, so an attached image goes
+    /// as ACP's own image block.
+    async fn prompt(&mut self, id: u64, blocks: &[ContentBlock]) -> Result<(), AgentError> {
         self.prompt = Some(id);
         let prompt: Vec<_> = blocks
             .iter()
-            .map(|text| json!({"type":"text","text":text}))
+            .filter_map(|block| match block {
+                ContentBlock::Text(text) => Some(json!({"type":"text","text":text})),
+                ContentBlock::Image { media_type, data } => {
+                    Some(json!({"type":"image","mimeType":media_type,"data":data}))
+                }
+                _ => None,
+            })
             .collect();
         let session = self.id.clone().expect("opened session");
         self.send(
@@ -303,7 +311,7 @@ impl Session {
 pub(in crate::agent) struct Steerer(Steers);
 
 impl Steerer {
-    pub fn steer(&self, id: &str, blocks: &[String]) {
+    pub fn steer(&self, id: &str, blocks: &[ContentBlock]) {
         self.0
             .lock()
             .expect("steers")
@@ -472,6 +480,7 @@ fn catalog(listing: &str) -> Vec<ModelChoice> {
                     effort_levels: Vec::new(),
                     context_window: None,
                     price: None,
+                    images: None,
                 });
                 models.len() - 1
             }

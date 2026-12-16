@@ -29,9 +29,9 @@ struct Steers {
     /// `turn/completed`.
     turn: Option<String>,
     /// `turn/steer` requests awaiting an answer, by request id.
-    requests: HashMap<String, (String, Vec<String>)>,
+    requests: HashMap<String, (String, Vec<ContentBlock>)>,
     /// Steers no running turn took, delivered as the next `turn/start`.
-    queued: VecDeque<(String, Vec<String>)>,
+    queued: VecDeque<(String, Vec<ContentBlock>)>,
 }
 
 impl Session {
@@ -417,7 +417,7 @@ impl Steerer {
             .await
     }
 
-    pub async fn steer(&self, id: &str, blocks: &[String]) -> Result<(), AgentError> {
+    pub async fn steer(&self, id: &str, blocks: &[ContentBlock]) -> Result<(), AgentError> {
         let request = {
             let mut steers = self.steers.lock().expect("steers");
             match (steers.thread.clone(), steers.turn.clone()) {
@@ -441,10 +441,17 @@ impl Steerer {
     }
 }
 
-fn text_items(blocks: &[String]) -> Value {
+/// A user message as the app server's input items.
+fn text_items(blocks: &[ContentBlock]) -> Value {
     blocks
         .iter()
-        .map(|text| json!({"type":"text","text":text}))
+        .filter_map(|block| match block {
+            ContentBlock::Text(text) => Some(json!({"type":"text","text":text})),
+            ContentBlock::Image { media_type, data } => {
+                Some(json!({"type":"image","url":format!("data:{media_type};base64,{data}")}))
+            }
+            _ => None,
+        })
         .collect()
 }
 
@@ -581,6 +588,9 @@ pub(super) async fn models(
                             .collect(),
                         context_window: None,
                         price: None,
+                        images: model["inputModalities"]
+                            .as_array()
+                            .map(|kinds| kinds.iter().any(|kind| kind == "image")),
                     });
                 }
                 if let Some(cursor) = frame.pointer("/result/nextCursor").and_then(Value::as_str) {
@@ -739,6 +749,7 @@ mod tests {
                     effort_levels: Vec::new(),
                     context_window: None,
                     price: None,
+                    images: None,
                 })
                 .into()
         };
@@ -996,12 +1007,12 @@ send({'method':'turn/completed','params':{'turn':{'id':'turn-2','status':'comple
         assert!(matches!(session.next().await.unwrap(), Event::Step(_)));
         let context = "<editor-context>".to_string();
         steerer
-            .steer("s1", &["darker".into(), context.clone()])
+            .steer("s1", &["darker".into(), context.clone().into()])
             .await
             .unwrap();
         assert!(matches!(session.next().await.unwrap(), Event::Steered(ids) if ids == ["s1"]));
         steerer
-            .steer("s2", &["and blue".into(), context])
+            .steer("s2", &["and blue".into(), context.into()])
             .await
             .unwrap();
         assert!(matches!(session.next().await.unwrap(), Event::Steered(ids) if ids == ["s2"]));

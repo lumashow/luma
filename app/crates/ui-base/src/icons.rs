@@ -23,6 +23,7 @@ pub enum IconName {
     Copy,
     EyeSlash,
     Expand,
+    File,
     Folder,
     Focus,
     Gear,
@@ -71,6 +72,7 @@ impl IconName {
             Self::Copy => &COPY,
             Self::EyeSlash => &EYE_SLASH,
             Self::Expand => &EXPAND,
+            Self::File => &FILE,
             Self::Folder => &FOLDER,
             Self::Focus => &FOCUS,
             Self::Gear => &GEAR,
@@ -178,6 +180,7 @@ nucleo! {
     COPY = "copy";
     EYE_SLASH = "eye-slash";
     EXPAND = "expand";
+    FILE = "file-content";
     FOLDER = "folder";
     FOCUS = "focus";
     GEAR = "gear";

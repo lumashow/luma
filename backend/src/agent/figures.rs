@@ -1,4 +1,5 @@
-//! Python figures as files, not as transcript bytes.
+//! A thread's pictures as files, not as transcript bytes: Python figures, and
+//! the images a person attaches to a message ([`super::attachment`]).
 //!
 //! A stored figure names its PNG by `path` — `agent-figures/<uid>/<sha>.png`,
 //! the same `bucket/object` form as a track's `storage_path`. The bytes sit in
@@ -24,12 +25,20 @@ pub async fn store(
     png: &[u8],
 ) -> Result<String, String> {
     let path = path(owner, &cache(storage, png)?);
+    queue(pool, &path).await?;
+    Ok(path)
+}
+
+/// Uploads a figure [`cache`]d earlier. An attached image is cached when it
+/// is attached and queued only when its message is sent: one taken off the
+/// draft never leaves the machine.
+pub async fn queue(pool: &SqlitePool, path: &str) -> Result<(), String> {
     sqlx::query("INSERT OR IGNORE INTO agent_figure_uploads (path) VALUES (?)")
-        .bind(&path)
+        .bind(path)
         .execute(pool)
         .await
-        .map_err(|error| format!("queue figure upload: {error}"))?;
-    Ok(path)
+        .map(drop)
+        .map_err(|error| format!("queue figure upload: {error}"))
 }
 
 pub fn cache(storage: &StorageRoot, png: &[u8]) -> Result<String, String> {

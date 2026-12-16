@@ -22,6 +22,7 @@
 //! a database trigger, and it has to run headless — batch lighting runs and CI
 //! have no window.
 
+pub mod attachment;
 pub(crate) mod context;
 pub mod engine;
 pub mod figures;
@@ -33,6 +34,7 @@ pub mod tools;
 pub mod transcript;
 mod turn;
 
+pub use attachment::Attachment;
 pub use context::labels as turn_context_labels;
 pub use context::of_message as turn_context_of;
 pub use context::said;
@@ -411,6 +413,8 @@ pub struct UserPrompt {
     pub text: String,
     #[serde(default)]
     pub context: Option<TurnContext>,
+    #[serde(default)]
+    pub attachments: Vec<Attachment>,
 }
 
 impl From<String> for UserPrompt {
@@ -418,6 +422,7 @@ impl From<String> for UserPrompt {
         Self {
             text,
             context: None,
+            attachments: Vec::new(),
         }
     }
 }
@@ -540,6 +545,12 @@ pub enum TurnEvent {
     ContextAttached {
         id: String,
         context: Box<TurnContext>,
+    },
+    /// The files the person added to the user row `id`, as its stored row
+    /// carries them.
+    FilesAttached {
+        id: String,
+        attachments: Vec<Attachment>,
     },
     /// The assistant row is closed and durable.
     MessageEnded {
@@ -966,6 +977,37 @@ impl AgentService {
     /// Answers the transcript as it now stands.
     pub async fn record_stop(&self, thread_id: &str) -> Result<Transcript, AgentError> {
         turn::record_stop(self, thread_id).await
+    }
+
+    /// Read, bound and keep one attachment for a message not yet sent. An
+    /// image is kept on this machine only; sending its message uploads it.
+    pub async fn attach(&self, source: attachment::Source) -> Result<Attachment, AgentError> {
+        let prepared = tokio::task::spawn_blocking(move || source.prepare())
+            .await
+            .map_err(|error| AgentError::Storage(error.to_string()))?
+            .map_err(AgentError::Invalid)?;
+        match prepared {
+            attachment::Prepared::Text { name, text } => Ok(Attachment::Text { name, text }),
+            attachment::Prepared::Image {
+                name,
+                png,
+                width,
+                height,
+            } => {
+                let owner = self.principal().await?;
+                let storage = self.services.storage().clone();
+                let sha = tokio::task::spawn_blocking(move || figures::cache(&storage, &png))
+                    .await
+                    .map_err(|error| AgentError::Storage(error.to_string()))?
+                    .map_err(AgentError::Storage)?;
+                Ok(Attachment::Image {
+                    name,
+                    path: figures::path(&owner, &sha),
+                    width,
+                    height,
+                })
+            }
+        }
     }
 
     pub async fn figure(&self, path: &str) -> Result<Vec<u8>, AgentError> {

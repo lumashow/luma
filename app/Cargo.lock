@@ -3305,6 +3305,7 @@ dependencies = [
  "futures-util",
  "glam",
  "if-addrs 0.13.4",
+ "image",
  "indicatif",
  "libc",
  "libsqlite3-sys",

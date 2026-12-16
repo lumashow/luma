@@ -68,6 +68,7 @@ mod tests {
         UserPrompt {
             text: text.into(),
             context: None,
+            attachments: Vec::new(),
         }
     }
 

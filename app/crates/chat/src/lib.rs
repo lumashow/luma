@@ -1,4 +1,5 @@
 pub mod agent;
+mod attachments;
 pub mod chip;
 mod comments;
 pub mod composer;

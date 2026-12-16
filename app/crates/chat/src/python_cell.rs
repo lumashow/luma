@@ -7,12 +7,14 @@ use std::collections::HashMap;
 use std::mem::Discriminant;
 use std::rc::Rc;
 
+use luma_core::Luma;
 use luma_lib::agent::{ToolPart, ToolState};
 use luma_lib::models::agent_execution::{PythonStoredFigure, PythonToolOutput};
 use luma_md::render::{RenderOptions, render_code_content};
 use luma_md::{Highlighter as _, Syntax};
 use rune::{Color, El, Pixels, SurfaceFit, el, text};
 
+use crate::PanelKey;
 use crate::chip::{card_frame, first_lines, section};
 use crate::theme::{self, Theme};
 use crate::transcript::RowCtx;
@@ -319,39 +321,50 @@ impl Figure {
         }
     }
 
-    /// The answer bumps the panel's `ui_version`, which is what rebuilds the
-    /// memoized row.
     fn picture(&self, ctx: &RowCtx) -> Option<Pixels> {
-        let mut cells = ctx.cells.borrow_mut();
-        match cells.pictures.get(&self.path) {
-            Some(Picture::Ready(pixels)) => return Some(pixels.clone()),
-            Some(Picture::Loading | Picture::Failed) => return None,
-            None => {}
-        }
-        cells.pictures.insert(self.path.clone(), Picture::Loading);
-        drop(cells);
-        let fetch = ctx.agent.figure(self.path.clone());
-        let decoded = async move {
-            let bytes = fetch.await?;
-            rune::image::png_rgba_bytes(&bytes).ok_or_else(|| "not a readable PNG".to_string())
-        };
-        let (panel, path) = (ctx.key.clone(), self.path.clone());
-        ctx.s.spawn(decoded, move |s, result, _| {
-            let Some(p) = crate::panel(s, &panel) else {
-                return;
-            };
-            let picture = match result {
-                Ok((width, height, rgba)) => Picture::Ready(Pixels::from_rgba(width, height, rgba)),
-                Err(error) => {
-                    log::warn!("figure {path} was not loaded: {error}");
-                    Picture::Failed
-                }
-            };
-            p.cells.borrow_mut().pictures.insert(path, picture);
-            p.bump();
-        });
-        None
+        picture(ctx.s, ctx.key, ctx.cells, ctx.agent, &self.path)
     }
+}
+
+/// The figure at `path` (a Python figure, or an image a person attached) once
+/// it is read; the first ask starts the read. The answer bumps the panel's
+/// `ui_version`, which is what rebuilds the memoized row.
+pub(crate) fn picture(
+    s: &Luma,
+    panel: &PanelKey,
+    cells: &std::cell::RefCell<Cells>,
+    agent: &crate::Agent,
+    path: &str,
+) -> Option<Pixels> {
+    let mut held = cells.borrow_mut();
+    match held.pictures.get(path) {
+        Some(Picture::Ready(pixels)) => return Some(pixels.clone()),
+        Some(Picture::Loading | Picture::Failed) => return None,
+        None => {}
+    }
+    held.pictures.insert(path.to_owned(), Picture::Loading);
+    drop(held);
+    let fetch = agent.figure(path.to_owned());
+    let decoded = async move {
+        let bytes = fetch.await?;
+        rune::image::png_rgba_bytes(&bytes).ok_or_else(|| "not a readable PNG".to_string())
+    };
+    let (panel, path) = (panel.clone(), path.to_owned());
+    s.spawn(decoded, move |s, result, _| {
+        let Some(p) = crate::panel(s, &panel) else {
+            return;
+        };
+        let picture = match result {
+            Ok((width, height, rgba)) => Picture::Ready(Pixels::from_rgba(width, height, rgba)),
+            Err(error) => {
+                log::warn!("figure {path} was not loaded: {error}");
+                Picture::Failed
+            }
+        };
+        p.cells.borrow_mut().pictures.insert(path, picture);
+        p.bump();
+    });
+    None
 }
 
 #[cfg(test)]

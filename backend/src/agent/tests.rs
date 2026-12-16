@@ -784,6 +784,7 @@ fn prompt_at(text: &str, playhead: f64) -> UserPrompt {
             perform: None,
             comments: Vec::new(),
         }),
+        attachments: Vec::new(),
     }
 }
 
@@ -945,6 +946,118 @@ async fn a_live_turn_runs_a_tool_and_answers_from_its_result() {
     assert!(
         reply.contains("ping"),
         "the model never read the tool result back: {reply}"
+    );
+}
+
+/// A swatch of one colour, as PNG bytes, for a turn to ask about.
+fn swatch(width: u32, height: u32, rgb: [u8; 3]) -> Vec<u8> {
+    let mut png = Vec::new();
+    image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(width, height, image::Rgb(rgb)))
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .expect("encoded");
+    png
+}
+
+#[tokio::test]
+async fn an_attached_image_reaches_the_model_and_stays_with_its_row() {
+    let fixture = fixture().await;
+    let scripted = Arc::new(ScriptedModel::new(vec![tool_then_reply().remove(1)]));
+    let service = AgentService::new(fixture.services.clone())
+        .with_model(Arc::clone(&scripted) as Arc<dyn super::model::ModelClient>);
+    let image = service
+        .attach(attachment::Source::Image {
+            name: "pasted-image-1.png".into(),
+            bytes: swatch(3000, 2000, [220, 20, 20]),
+        })
+        .await
+        .expect("attached");
+    let Attachment::Image {
+        ref path,
+        width,
+        height,
+        ..
+    } = image
+    else {
+        panic!("an image: {image:?}");
+    };
+    assert!(width <= attachment::MAX_IMAGE_EDGE && height <= attachment::MAX_IMAGE_EDGE);
+    let prompt = UserPrompt {
+        text: "What colour is this?".into(),
+        context: None,
+        attachments: vec![image.clone()],
+    };
+    let events = drain(&mut service.turn(&fixture.thread_id, prompt)).await;
+    assert_eq!(
+        events.last(),
+        Some(&TurnEvent::TurnEnded {
+            outcome: TurnOutcome::Completed
+        }),
+        "{events:#?}"
+    );
+
+    let requests = scripted.requests();
+    let sent = &requests[0].messages[0].content;
+    assert!(
+        matches!(&sent[0], super::model::ContentBlock::Text(text) if text == "What colour is this?")
+    );
+    let Some(super::model::ContentBlock::Image { media_type, data }) = sent.get(1) else {
+        panic!("the image is not in the request: {sent:?}");
+    };
+    assert_eq!(media_type, "image/png");
+    use base64::Engine as _;
+    let png = base64::engine::general_purpose::STANDARD
+        .decode(data)
+        .expect("base64");
+    let decoded = image::load_from_memory(&png).expect("a PNG");
+    assert_eq!((decoded.width(), decoded.height()), (width, height));
+
+    let transcript = rows_on_disk(&fixture).await;
+    let stored: Vec<_> = transcript.messages[0].attachments().cloned().collect();
+    assert_eq!(stored, vec![image.clone()]);
+    let queued: Vec<String> = sqlx::query_scalar("SELECT path FROM agent_figure_uploads")
+        .fetch_all(fixture.pool())
+        .await
+        .expect("uploads");
+    assert_eq!(
+        queued,
+        vec![path.clone()],
+        "sending queues the image's upload"
+    );
+}
+
+#[tokio::test]
+#[ignore = "live: needs LUMA_AI_GATEWAY_API_KEY and a network"]
+async fn a_live_turn_sees_an_attached_image() {
+    let key = std::env::var(super::model::Provider::VercelAiGateway.key_env_var())
+        .expect("no gateway credential: set LUMA_AI_GATEWAY_API_KEY to smoke-test");
+    let fixture = fixture().await;
+    let service = AgentService::new(fixture.services.clone()).with_model(Arc::new(
+        super::model::anthropic::AnthropicClient::gateway(key),
+    ));
+    let image = service
+        .attach(attachment::Source::Image {
+            name: "swatch.png".into(),
+            bytes: swatch(256, 256, [220, 20, 20]),
+        })
+        .await
+        .expect("attached");
+    let prompt = UserPrompt {
+        text: "What colour is the attached image? Answer with one word.".into(),
+        context: None,
+        attachments: vec![image],
+    };
+    let events = drain(&mut service.turn(&fixture.thread_id, prompt)).await;
+    let reply: String = events
+        .iter()
+        .filter_map(|event| match event {
+            TurnEvent::TextDelta { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    println!("--- reply ---\n{reply}");
+    assert!(
+        reply.to_lowercase().contains("red"),
+        "the model did not see the image: {reply}"
     );
 }
 
@@ -1272,6 +1385,7 @@ async fn one_conversation_follows_turn_context_without_changing_identity() {
                     perform: None,
                     comments: Vec::new(),
                 }),
+                attachments: Vec::new(),
             },
         ))
         .await;
@@ -1392,6 +1506,7 @@ async fn a_perform_turn_that_changes_the_set_says_so() {
             perform: None,
             comments: Vec::new(),
         }),
+        attachments: Vec::new(),
     };
     let changed = |events: &[TurnEvent]| events.contains(&TurnEvent::DocumentChanged);
     let talked = drain(&mut service.turn(&thread.id, prompt("Hello"))).await;
@@ -1450,6 +1565,7 @@ async fn a_venue_turn_that_changes_the_room_says_so() {
             perform: None,
             comments: Vec::new(),
         }),
+        attachments: Vec::new(),
     };
     let changed = |events: &[TurnEvent]| events.contains(&TurnEvent::DocumentChanged);
     let talked = drain(&mut service.turn(&thread.id, prompt("Hello"))).await;
@@ -1518,6 +1634,7 @@ async fn a_track_turn_that_saves_clips_says_so_after_the_tool_call() {
             perform: None,
             comments: Vec::new(),
         }),
+        attachments: Vec::new(),
     };
     let changed = |events: &[TurnEvent]| events.contains(&TurnEvent::DocumentChanged);
     let talked = drain(&mut service.turn(&fixture.thread_id, prompt("Hello"))).await;

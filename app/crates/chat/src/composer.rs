@@ -79,6 +79,8 @@ impl Action {
 
 pub struct Composer {
     pub(crate) input: TextInput,
+    /// Pictures and files that go with the draft.
+    pub(crate) files: crate::attachments::Draft,
     /// A `Cell` because the decision reads layout, which only the view sees.
     expanded: Cell<bool>,
     /// An expanded pill tests the draft against the room it would have if it
@@ -96,6 +98,7 @@ impl Composer {
         input.set_style(input_style(&Theme::dark()));
         Self {
             input,
+            files: crate::attachments::Draft::default(),
             expanded: Cell::new(false),
             compact_capacity: Cell::new(None),
             shown: Cell::new(false),
@@ -183,6 +186,7 @@ fn input_style(theme: &Theme) -> text_input::Style {
 }
 
 pub(crate) fn view(
+    s: &Luma,
     p: &Panel,
     streaming: bool,
     picker: Option<El>,
@@ -193,10 +197,18 @@ pub(crate) fn view(
     let composer = &p.composer;
     let (expanded, cluster_w) = composer.settle(key);
     let value = composer.input.text().to_string();
-    let action = Action::of(streaming, !value.trim().is_empty(), !p.comments.is_empty());
+    // A message that cannot go yet offers no send, and while a turn runs
+    // offers Stop.
+    let blocked = crate::attachments::blocked(p).is_some();
+    let action = Action::of(
+        streaming,
+        !blocked && (!value.trim().is_empty() || !composer.files.is_empty()),
+        !blocked && !p.comments.is_empty(),
+    );
 
     let lens_key = key.clone();
     let event_key = key.clone();
+    let paste_key = key.clone();
     let field = composer
         .input
         .view(move |s: &mut Luma| {
@@ -213,6 +225,9 @@ pub(crate) fn view(
             }
         })
         .key(field_key(key))
+        .on_paste(move |s: &mut Luma, content, tx| {
+            crate::attachments::paste(s, &paste_key, content, tx)
+        })
         .on_event(move |s: &mut Luma, event, tx| match event {
             text_input::Event::Submitted => crate::panel::send(s, &event_key, tx),
             text_input::Event::Cancelled => crate::panel::escape(s, &event_key, tx),
@@ -269,6 +284,13 @@ pub(crate) fn view(
     if !luma_ui::glass::BACKDROP_BLUR_SUPPORTED {
         pill = pill.fill(theme.input_bg).border_all(1.0, theme.border);
     }
+    // Files dragged over the panel land here.
+    if composer.files.hovering {
+        pill = pill.border_all(1.0, theme.text.alpha(theme.text.a * 0.5));
+    }
+    if let Some(chips) = crate::attachments::strip(s, p, theme) {
+        pill = pill.child(chips);
+    }
     // One stable tree shape across compact ↔ expanded so neither the field nor
     // the bottom-pinned cluster remounts during the spring morph.
     let compact_inner = theme::COMPACT_TOTAL_HEIGHT - theme::PILL_BORDER_V;
@@ -304,7 +326,7 @@ pub(crate) fn view(
         cluster.pin(None, None, Some(8.0), Some(9.0))
     };
     let pill = pill.child(field_box).child(cluster);
-    luma_ui::motion::fade_quick(
+    let mut entrance = luma_ui::motion::fade_quick(
         col()
             .key(format!("{}/entrance", key.scope()))
             .w_full()
@@ -312,7 +334,19 @@ pub(crate) fn view(
             .motion(luma_ui::motion::QUICK),
     )
     .child(probe)
-    .child(luma_ui::dialog::frosted(theme::PILL_BLUR, pill))
+    .child(luma_ui::dialog::frosted(theme::PILL_BLUR, pill));
+    if let Some(notice) = crate::attachments::notice(p) {
+        entrance = entrance.child(
+            text(notice.clone())
+                .font(luma_ui::fonts::sans(11.0, luma_ui::fonts::REGULAR))
+                .color(theme.text_muted)
+                .wrap()
+                .px(theme::SPACE_LG)
+                .pt(theme::SPACE_XS)
+                .agent_node(NodeRole::Text, notice),
+        );
+    }
+    entrance
 }
 
 /// How far the compact pill's controls sit further in than the expanded

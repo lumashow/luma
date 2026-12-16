@@ -356,7 +356,7 @@ impl Steerer {
     pub async fn steer(
         &self,
         id: &str,
-        blocks: &[String],
+        blocks: &[ContentBlock],
         tools_open: bool,
     ) -> Result<(), AgentError> {
         // Recorded before the write, so a replay can never outrun it.
@@ -365,10 +365,17 @@ impl Steerer {
     }
 }
 
-fn text_blocks(blocks: &[String]) -> Value {
+/// A user message's content in the Messages API shape the CLI reads.
+fn text_blocks(blocks: &[ContentBlock]) -> Value {
     blocks
         .iter()
-        .map(|text| json!({"type":"text","text":text}))
+        .filter_map(|block| match block {
+            ContentBlock::Text(text) => Some(json!({"type":"text","text":text})),
+            ContentBlock::Image { media_type, data } => Some(json!({
+                "type":"image","source":{"type":"base64","media_type":media_type,"data":data}
+            })),
+            _ => None,
+        })
         .collect()
 }
 
@@ -377,7 +384,7 @@ fn text_blocks(blocks: &[String]) -> Value {
 /// and the steer is answered next. But `now` also aborts an in-flight MCP tool
 /// call, so while any tool is open the steer goes as `next`: the tool
 /// finishes and the steer lands right after its result, in the same turn.
-fn steer_frame(blocks: &[String], id: &str, immediate: bool) -> Value {
+fn steer_frame(blocks: &[ContentBlock], id: &str, immediate: bool) -> Value {
     json!({"type":"user", "uuid":id, "priority": if immediate { "now" } else { "next" },
         "message":{"role":"user","content":text_blocks(blocks)}, "parent_tool_use_id":null})
 }
@@ -530,6 +537,8 @@ fn catalog(live: &[Value], configured: Option<&str>) -> Vec<super::catalog::Mode
         effort_levels: efforts,
         context_window: window(id),
         price: None,
+        // Every Claude model reads images.
+        images: Some(true),
     };
     let mut models: Vec<_> = CURATED
         .iter()
@@ -1131,7 +1140,7 @@ send({'type':'result','is_error':False,'result':'done','usage':{}})
 
     #[test]
     fn a_steer_waits_behind_an_open_tool() {
-        let blocks = ["x".to_string()];
+        let blocks = [ContentBlock::from("x")];
         assert_eq!(steer_frame(&blocks, "id", false)["priority"], "next");
         assert_eq!(steer_frame(&blocks, "id", true)["priority"], "now");
     }
