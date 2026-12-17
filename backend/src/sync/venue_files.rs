@@ -220,6 +220,7 @@ impl VenueFiles {
         if !venue.capability().edit {
             return Err(Refusal::NotFound.into());
         }
+        let principal = venue.principal().to_owned();
         // Not held while the file is copied.
         drop(venue);
         if !is_path_segment(venue_id) {
@@ -243,15 +244,19 @@ impl VenueFiles {
             Some(path) => blocking(move || Ok(hash_file(&path)?)).await? == hash,
             None => false,
         };
+        // Two accounts on the same device can both edit this venue. Only
+        // the one that started the copy may publish the file.
+        let mut venue =
+            VenueAccess::<Write>::write(&self.pool, VenueResource::Venue(venue_id)).await?;
+        if venue.principal() != principal {
+            return Err(SyncError::AuthRequired.into());
+        }
         if !intact {
             self.place(venue_id, &hash, temp).await?;
         }
 
         // The bytes are in place first, so a row this device wrote always has
         // them. If the write below fails they are an orphan, and swept.
-        let mut venue =
-            VenueAccess::<Write>::write(&self.pool, VenueResource::Venue(venue_id)).await?;
-        let principal = venue.principal().to_owned();
         sqlx::query(
             "INSERT INTO venue_files (id, uid, venue_id, sha256, byte_size, name, media_type)
              VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT (id) DO NOTHING",
@@ -417,7 +422,6 @@ impl VenueFiles {
         let path = self.disk.path(venue_id, hash);
         blocking(move || {
             std::fs::create_dir_all(path.parent().expect("a venue's folder"))?;
-            temp.as_file().sync_all()?;
             temp.persist(&path).map_err(|error| error.error)?;
             Ok(path)
         })
@@ -469,6 +473,7 @@ impl VenueFiles {
         if received != byte_size || hex(digest) != hash.as_str() {
             return Err(VenueFileError::Damaged);
         }
+        file.sync_all().await?;
         Ok(temp)
     }
 
@@ -696,7 +701,10 @@ impl Disk {
         let (hash, byte_size) = copy_hashed(source.take(MAX_FILE_BYTES + 1), &mut temp)?;
         match byte_size {
             0 => Err(VenueFileError::Invalid("The file is empty".into())),
-            1..=MAX_FILE_BYTES => Ok((temp, hash, byte_size)),
+            1..=MAX_FILE_BYTES => {
+                temp.as_file().sync_all()?;
+                Ok((temp, hash, byte_size))
+            }
             _ => Err(VenueFileError::Invalid(format!(
                 "A venue file can be at most {} MB",
                 MAX_FILE_BYTES / (1024 * 1024)
@@ -1106,6 +1114,27 @@ mod tests {
         }
         assert_eq!(plain_name("../../etc/passwd\n"), "passwd");
         assert_eq!(plain_name(".."), "file");
+    }
+
+    #[tokio::test]
+    async fn switching_between_two_editors_during_import_publishes_nothing() {
+        struct Switch(SqlitePool);
+        impl std::io::Read for Switch {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                tokio::runtime::Handle::current()
+                    .block_on(auth::arm_write_admission(&self.0, Some("alice")))
+                    .unwrap();
+                Ok(0)
+            }
+        }
+
+        let storage = FakeStorage::start(None).await;
+        let bob = device("bob", &storage).await;
+        let source = std::io::Read::chain(&b"mesh"[..], Switch(bob.files.pool.clone()));
+        let result = bob.files.import("room", "stage.glb", MESH, source).await;
+        assert!(result.is_err());
+        assert!(bob.files.list("room").await.unwrap().is_empty());
+        assert!(!bob.files.disk.path("room", &hash(b"mesh")).exists());
     }
 
     #[tokio::test]
