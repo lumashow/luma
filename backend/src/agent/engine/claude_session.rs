@@ -270,14 +270,21 @@ pub(super) fn config_dir() -> PathBuf {
 }
 
 /// The project directory a session under `cwd` resumes from: `cwd` with
-/// every `/` and `.` turned into `-`. Confirmed against this machine's own
-/// `~/.claude/projects/*` names rather than assumed — the mapping is
-/// undocumented and CLI-internal.
+/// every character but an ASCII letter or digit turned into `-`, so
+/// `Application Support` and `C:\Users` lose their space, colon and
+/// backslashes. The mapping is undocumented and CLI-internal: checked by
+/// resuming a session written under a `cwd` of spaces, underscores, dots
+/// and brackets with Claude Code 2.1.349.
 pub(super) fn project_dir(cwd: &Path) -> PathBuf {
     let sanitized: String = cwd
         .to_string_lossy()
-        .chars()
-        .map(|c| if c == '/' || c == '.' { '-' } else { c })
+        .encode_utf16()
+        .map(|unit| match char::from_u32(u32::from(unit)) {
+            Some(c) if c.is_ascii_alphanumeric() => c,
+            // One per UTF-16 unit, as the CLI's JavaScript replaces them: an
+            // emoji in a user name is two.
+            _ => '-',
+        })
         .collect();
     config_dir().join("projects").join(sanitized)
 }
@@ -406,9 +413,17 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn project_dir_matches_this_machines_real_claude_projects_naming() {
+    fn project_dir_matches_the_clis_naming() {
         let dir = project_dir(Path::new("/home/me/github/luma"));
         assert!(dir.ends_with("projects/-home-me-github-luma"));
+        let mac = project_dir(Path::new(
+            "/Users/me/Library/Application Support/com.luma.luma/agent-sessions/ab12",
+        ));
+        assert!(mac.ends_with(
+            "projects/-Users-me-Library-Application-Support-com-luma-luma-agent-sessions-ab12"
+        ));
+        let windows = project_dir(Path::new(r"C:\Users\me_2\AppData\Roaming\com.luma.luma"));
+        assert!(windows.ends_with("projects/C--Users-me-2-AppData-Roaming-com-luma-luma"));
     }
 
     #[test]
@@ -461,17 +476,14 @@ mod live_cli_tests {
     #[tokio::test]
     #[ignore = "spawns the real claude CLI; needs `claude auth login` and spends a small amount of quota"]
     async fn a_hydrated_session_resumes_against_the_real_cli() {
-        let cwd = tempfile::tempdir().unwrap();
-        let storage = crate::storage::StorageRoot::from_path(cwd.path().join("root"));
-        let png = {
-            use base64::Engine as _;
-            base64::engine::general_purpose::STANDARD
-                .decode(RED_PNG_BASE64)
-                .unwrap()
-        };
-        std::fs::create_dir_all(storage.agent_figure_path("red").parent().unwrap()).unwrap();
-        std::fs::write(storage.agent_figure_path("red"), png).unwrap();
-        let storage = crate::storage::StorageRoot::from_path(cwd.path().join("root"));
+        // Named like the app's own `Application Support`: the CLI files a
+        // session under a directory that spells the space as `-`.
+        let scratch = tempfile::tempdir().unwrap();
+        let cwd = scratch.path().join("Application Support");
+        std::fs::create_dir(&cwd).unwrap();
+        // The CLI names the directory after the resolved path.
+        let cwd = cwd.canonicalize().unwrap();
+        let storage = crate::storage::StorageRoot::from_path(cwd.join("root"));
         let png = {
             use base64::Engine as _;
             base64::engine::general_purpose::STANDARD
@@ -519,13 +531,13 @@ mod live_cli_tests {
             "not-a-real-turn-id",
             &registry,
             Some("claude-haiku-4-5"),
-            cwd.path(),
+            &cwd,
         )
         .expect("hydration should build and write a session file");
-        let session_path = project_dir(cwd.path()).join(format!("{}.jsonl", session.id));
+        let session_path = project_dir(&cwd).join(format!("{}.jsonl", session.id));
 
         let output = tokio::process::Command::new("claude")
-            .current_dir(cwd.path())
+            .current_dir(&cwd)
             .args([
                 "-p",
                 "--resume",
