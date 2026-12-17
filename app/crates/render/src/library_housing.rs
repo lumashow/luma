@@ -1,7 +1,7 @@
 //! The build is in housing space, the frame a bundled body mesh is drawn in,
-//! so it hangs off the same mount `base`. Meshes are interned once per library
-//! fixture (keyed by its `lib:` path) in the asset library and on the GPU; a
-//! frame only poses them.
+//! so it hangs off the same mount `base`. Meshes are kept once per fixture
+//! (by its path and the revision of its spec) in the asset library, which
+//! bounds them, and on the GPU; a frame only poses them.
 
 use glam::{Mat4, Vec3};
 use luma_fixture::{Built, MaterialSlot};
@@ -28,9 +28,9 @@ pub(crate) fn draws(
     for (n, (node, world)) in built.nodes.iter().zip(worlds).enumerate() {
         let cover = cover(&node.meshes);
         for (m, mesh) in node.meshes.iter().enumerate() {
-            let mesh_key = format!("{key}#{n}.{m}");
-            let index = bank.insert(mesh_key.clone(), || {
-                lib.procedural(&mesh_key, || mesh_data(mesh))
+            let mesh_key = format!("{key}@{:x}#{n}.{m}", built.revision);
+            let index = bank.insert(mesh_key, || {
+                lib.housing(key, built.revision, (n, m), || mesh_data(mesh))
             });
             let mut material = material(built, mesh.material);
             if mesh.cell.is_some() {

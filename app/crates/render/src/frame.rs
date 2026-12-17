@@ -1747,6 +1747,7 @@ pub fn build_at(
         floor: floor_surface,
     };
     frame.open_room_to_camera();
+    lib.finish_frame();
     Ok(frame)
 }
 

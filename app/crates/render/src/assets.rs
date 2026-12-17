@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use glam::Vec3;
-use luma_scene::mesh::{load, Glb, MeshBounds, MeshData};
+use luma_scene::mesh::{Glb, MeshBounds, MeshData, load};
 
 #[derive(Clone)]
 pub struct HdrImage {
@@ -20,6 +20,7 @@ pub struct Library {
     loaded: HashMap<String, Glb>,
     environments: HashMap<String, HdrImage>,
     procedural: HashMap<String, MeshData>,
+    housings: Housings,
     floors: HashMap<(String, bool), crate::floor::Maps>,
     footprints: HashMap<[u32; 2], crate::panel::Footprint>,
     fixtures: HashMap<String, Option<std::sync::Arc<luma_fixture::Built>>>,
@@ -33,6 +34,7 @@ impl Library {
             loaded: HashMap::new(),
             environments: HashMap::new(),
             procedural: HashMap::new(),
+            housings: Housings::default(),
             floors: HashMap::new(),
             footprints: HashMap::new(),
             fixtures: HashMap::new(),
@@ -86,6 +88,22 @@ impl Library {
         mesh
     }
 
+    /// Only now do we know which meshes this frame still needs.
+    pub(crate) fn finish_frame(&mut self) {
+        self.housings.finish_frame();
+    }
+
+    /// Mesh `index` of the fixture `key` as its spec's `revision` built it.
+    pub(crate) fn housing(
+        &mut self,
+        key: &str,
+        revision: u64,
+        index: (usize, usize),
+        build: impl FnOnce() -> MeshData,
+    ) -> MeshData {
+        self.housings.mesh(key, revision, index, build)
+    }
+
     pub fn get(&mut self, rel: &str) -> anyhow::Result<&Glb> {
         if !self.loaded.contains_key(rel) {
             let mut glb = load(&self.root.join(rel))?;
@@ -137,8 +155,143 @@ impl Library {
     }
 }
 
+/// How many fixtures' meshes are kept once nothing draws them, and how many
+/// bytes. A venue has a handful of fixtures and the largest is some 25 MB, so
+/// going back to a venue finds its meshes, and browsing the library does not
+/// fill memory.
+const MOST_HOUSINGS: usize = 256;
+const MOST_HOUSING_BYTES: usize = 256 * 1024 * 1024;
+
+/// The meshes of library and venue fixtures, by fixture. One is kept in one
+/// revision: a venue corrects its own fixture under the path it has, and the
+/// meshes of the spec it replaced are never asked for again.
+#[derive(Default)]
+struct Housings {
+    frame: u64,
+    bytes: usize,
+    held: HashMap<String, Housing>,
+}
+
+#[derive(Default)]
+struct Housing {
+    revision: u64,
+    /// The last frame that drew it.
+    drawn: u64,
+    bytes: usize,
+    meshes: HashMap<(usize, usize), MeshData>,
+}
+
+impl Housings {
+    fn mesh(
+        &mut self,
+        key: &str,
+        revision: u64,
+        index: (usize, usize),
+        build: impl FnOnce() -> MeshData,
+    ) -> MeshData {
+        if !self.held.contains_key(key) {
+            self.held.insert(key.to_owned(), Housing::default());
+        }
+        let housing = self.held.get_mut(key).expect("inserted above");
+        housing.drawn = self.frame;
+        if housing.revision != revision {
+            self.bytes -= housing.bytes;
+            *housing = Housing {
+                revision,
+                drawn: self.frame,
+                ..Housing::default()
+            };
+        }
+        if let Some(mesh) = housing.meshes.get(&index) {
+            return mesh.clone();
+        }
+        let mesh = build();
+        let bytes = size_of_val(&*mesh.vertices) + size_of_val(&*mesh.indices);
+        housing.meshes.insert(index, mesh.clone());
+        housing.bytes += bytes;
+        self.bytes += bytes;
+        mesh
+    }
+
+    /// Drop the fixtures longest undrawn until both bounds hold. Keep the
+    /// current frame's working set so a large rig doesn't rebuild every frame.
+    fn finish_frame(&mut self) {
+        self.frame += 1;
+        while self.held.len() > MOST_HOUSINGS || self.bytes > MOST_HOUSING_BYTES {
+            let oldest = self
+                .held
+                .iter()
+                .filter(|(_, housing)| housing.drawn + 1 < self.frame)
+                .min_by_key(|(_, housing)| housing.drawn)
+                .map(|(key, _)| key.clone());
+            let Some(housing) = oldest.and_then(|key| self.held.remove(&key)) else {
+                return;
+            };
+            self.bytes -= housing.bytes;
+        }
+    }
+}
+
 impl MeshBounds for Library {
     fn bounds(&mut self, mesh: &str) -> anyhow::Result<(Vec3, Vec3)> {
         Ok(self.get(mesh)?.bounds())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mesh(vertices: usize) -> MeshData {
+        let vertex = luma_scene::mesh::Vertex {
+            position: [0.0; 3],
+            normal: [0.0; 3],
+            uv: [0.0; 2],
+            tangent: [0.0; 4],
+        };
+        MeshData {
+            key: String::new(),
+            vertices: vec![vertex; vertices].into(),
+            indices: Arc::from([]),
+        }
+    }
+
+    #[test]
+    fn a_corrected_fixture_leaves_none_of_its_old_meshes() {
+        let mut housings = Housings::default();
+        for index in 0..3 {
+            housings.mesh("custom:a", 1, (index, 0), || mesh(10));
+        }
+        let one = housings.bytes / 3;
+        let corrected = housings.mesh("custom:a", 2, (0, 0), || mesh(20));
+        assert_eq!(corrected.vertices.len(), 20);
+        assert_eq!(housings.bytes, 2 * one);
+        assert_eq!(housings.held.len(), 1);
+        // The same revision is built once.
+        housings.mesh("custom:a", 2, (0, 0), || unreachable!());
+    }
+
+    #[test]
+    fn undrawn_fixtures_go_oldest_first_and_drawn_ones_stay() {
+        let mut housings = Housings::default();
+        for n in 0..MOST_HOUSINGS + 5 {
+            housings.mesh("stage", 1, (0, 0), || mesh(1));
+            housings.mesh(&format!("browsed:{n}"), 1, (0, 0), || mesh(1));
+            housings.finish_frame();
+        }
+        assert_eq!(housings.held.len(), MOST_HOUSINGS);
+        assert!(housings.held.contains_key("stage"));
+        assert!(!housings.held.contains_key("browsed:0"));
+
+        // One frame that draws more than the bound keeps all of it.
+        for n in 0..MOST_HOUSINGS + 5 {
+            housings.mesh(&format!("big rig:{n}"), 1, (0, 0), || mesh(1));
+        }
+        housings.finish_frame();
+        assert_eq!(housings.held.len(), MOST_HOUSINGS + 5);
+
+        // Even switching to an empty scene must release the excess.
+        housings.finish_frame();
+        assert_eq!(housings.held.len(), MOST_HOUSINGS);
     }
 }
