@@ -855,10 +855,10 @@ impl AgentService {
             .map_err(AgentError::Storage)
     }
 
-    /// Test the custom endpoint as saved: its address, key and model. A list
-    /// it returns is saved, so the picker shows the same models.
+    /// Test the API service new conversations use, as saved: its address,
+    /// key and model. A list it returns is saved, so the picker shows the
+    /// same models.
     pub async fn test_connection(&self) -> model::connection::Report {
-        let provider = model::Provider::CUSTOM;
         let settings = match self.settings().await {
             Ok(settings) => settings,
             Err(error) => {
@@ -867,6 +867,7 @@ impl AgentService {
                 }
             }
         };
+        let provider = model::Provider::configured(&settings);
         let (endpoint, cache) = match self.listed(provider, &settings) {
             Ok(Some(listed)) => listed,
             Ok(None) => {
@@ -888,7 +889,10 @@ impl AgentService {
         } = &report
         {
             if let Err(error) = model::remote::write_cache(&cache, models).await {
-                log::warn!("[models] could not save the custom endpoint's list: {error}");
+                log::warn!(
+                    "[models] could not save {}'s list: {error}",
+                    provider.label()
+                );
             }
         }
         report

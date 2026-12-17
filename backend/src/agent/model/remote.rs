@@ -1,8 +1,9 @@
-//! Each provider's model list. The gateways' are public, unauthenticated GETs
-//! of every model they carry; a person's own server lists what it has loaded
-//! in OpenAI's shape. None is searched on the server: the Vercel AI Gateway
-//! has no search, and one read for every provider is one code path. The
-//! picker filters the whole list as the user types.
+//! Each provider's model list: `GET /models` in OpenAI's shape. OpenAI's own
+//! list says only the id; the gateways and servers that copy it add what they
+//! know under names of their own, and one parser reads each where it is
+//! there. The gateways' lists are public, unauthenticated GETs of every model
+//! they carry; a person's own server lists what it has loaded. The picker
+//! filters the whole list as the user types.
 //!
 //! The last list each endpoint returned is saved to disk, so the picker has
 //! rows to show while the next read is still on the wire.
@@ -12,7 +13,6 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::provider::Listing;
 use super::{Endpoint, ModelError, ModelId, Provider};
 
 /// The reasoning levels a turn can send, in slider order. A model's own list
@@ -42,10 +42,6 @@ pub struct RemoteModel {
     /// this was read have no answer.
     #[serde(default)]
     pub images: Option<bool>,
-    /// Whether the model calls tools, when the list says. A gateway lists
-    /// only models that do; a person's server rarely says.
-    #[serde(default)]
-    pub tools: Option<bool>,
 }
 
 impl RemoteModel {
@@ -63,7 +59,6 @@ impl RemoteModel {
             reasoning: false,
             released: 0,
             images: None,
-            tools: None,
         }
     }
 }
@@ -93,120 +88,112 @@ pub async fn fetch(endpoint: &Endpoint) -> Result<Vec<RemoteModel>, ModelError> 
     Ok(parse(provider, &body))
 }
 
-/// An entry
-/// this build cannot read is skipped rather than failing the whole list.
+/// An entry this build cannot read is skipped rather than failing the whole
+/// list.
 #[must_use]
 pub fn parse(provider: Provider, body: &Value) -> Vec<RemoteModel> {
     let entries = body.get("data").and_then(Value::as_array);
     let mut models: Vec<_> = entries
         .into_iter()
         .flatten()
-        .filter_map(|entry| match provider.spec().listing {
-            Listing::OpenRouter => openrouter(entry),
-            Listing::Vercel => vercel(entry),
-            Listing::OpenAi => openai(entry),
-        })
-        .filter(|model| provider.accepts(&model.id) && !provider.batch_only(&model.id))
+        .filter_map(entry)
+        .filter(|model| provider.accepts(&model.id) && !batch_only(&model.id))
         .collect();
     models.sort_by(|a, b| b.released.cmp(&a.released));
     models
 }
 
-fn openrouter(entry: &Value) -> Option<RemoteModel> {
-    let parameters = strings(entry.get("supported_parameters"));
-    if !parameters.iter().any(|p| p == "tools") {
-        return None;
-    }
-    let reasoning = entry.get("reasoning").filter(|r| !r.is_null());
-    let name = text(entry, "name")?;
-    Some(RemoteModel {
-        id: text(entry, "id")?,
-        // "MoonshotAI: Kimi K3" — the creator is already in the id.
-        name: name
-            .split_once(": ")
-            .map_or(name.as_str(), |(_, rest)| rest)
-            .to_string(),
-        context_window: window(entry.get("context_length")),
-        price: price(entry.get("pricing"), "prompt", "completion"),
-        efforts: efforts(reasoning.and_then(|r| r.get("supported_efforts"))),
-        reasoning: reasoning.is_some() || parameters.iter().any(|p| p == "reasoning"),
-        released: entry.get("created").and_then(Value::as_u64).unwrap_or(0),
-        images: reads_images(entry.pointer("/architecture/input_modalities")),
-        tools: Some(true),
-    })
+/// Rows that run only through a provider's Batch API, hours later and with
+/// `stream: true` refused, so no turn can call one: OpenRouter spells them
+/// `:batch`, the Vercel AI Gateway `-batch`. The lists carry them beside the
+/// rows a turn can run.
+#[must_use]
+pub fn batch_only(id: &str) -> bool {
+    id.ends_with(":batch") || id.ends_with("-batch")
 }
 
-fn vercel(entry: &Value) -> Option<RemoteModel> {
+/// One model a turn can run, from whichever names its server uses: the
+/// gateways' `supported_parameters`, `pricing` and modalities, Fireworks'
+/// `supports_*` flags and `context_length`, vLLM's `max_model_len`, LM
+/// Studio's `type`, and the `capabilities` Ollama and LM Studio keep. A model
+/// the list says cannot chat or call tools is left out, since the agent works
+/// through tools; one it says nothing about stays, and Test connection asks
+/// it. Reasoning is claimed only where the list says so: a reasoning setting
+/// sent to a model that does not reason can fail the request.
+fn entry(entry: &Value) -> Option<RemoteModel> {
+    let flag = |key: &str| entry.get(key).and_then(Value::as_bool);
+    let parameters = entry
+        .get("supported_parameters")
+        .filter(|value| value.is_array())
+        .map(|value| strings(Some(value)));
     let tags = strings(entry.get("tags"));
-    if text(entry, "type").as_deref() != Some("language") || !tags.iter().any(|t| t == "tool-use") {
+    let capabilities = strings(entry.get("capabilities"));
+    let says =
+        |list: &[String], names: &[&str]| list.iter().any(|item| names.contains(&item.as_str()));
+    // Image, speech and embedding models share the gateways' lists; a server
+    // that names no type lists only models it chats with.
+    let chats = text(entry, "type")
+        .is_none_or(|kind| matches!(kind.as_str(), "language" | "llm" | "vlm"))
+        && !says(&capabilities, &["embedding"])
+        && flag("supports_chat") != Some(false);
+    let tools = parameters
+        .as_ref()
+        .map(|parameters| says(parameters, &["tools"]))
+        .or_else(|| (!tags.is_empty()).then(|| says(&tags, &["tool-use"])))
+        .or_else(|| flag("supports_tools"))
+        .or_else(|| {
+            (!capabilities.is_empty()).then(|| says(&capabilities, &["tools", "tool_use"]))
+        });
+    if !chats || tools == Some(false) {
         return None;
     }
-    let effort = entry
+    let id = text(entry, "id")?;
+    // "MoonshotAI: Kimi K3": OpenRouter puts the creator, already in the id,
+    // before the name.
+    let name = text(entry, "name").map_or_else(
+        || id.clone(),
+        |name| {
+            name.split_once(": ")
+                .map_or(name.as_str(), |(_, rest)| rest)
+                .to_string()
+        },
+    );
+    let reasoning_object = entry.get("reasoning").filter(|value| value.is_object());
+    let effort_option = entry
         .get("reasoning_options")
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
         .find(|option| option.get("type").and_then(Value::as_str) == Some("effort"));
     Some(RemoteModel {
-        id: text(entry, "id")?,
-        name: text(entry, "name")?,
-        context_window: window(entry.get("context_window")),
-        price: price(entry.get("pricing"), "input", "output"),
-        efforts: efforts(effort.and_then(|option| option.get("values"))),
-        reasoning: tags.iter().any(|t| t == "reasoning"),
+        name,
+        context_window: ["context_length", "context_window", "max_model_len"]
+            .iter()
+            .map(|key| window(entry.get(*key)))
+            .find(|window| *window > 0)
+            .unwrap_or_else(|| window(entry.pointer("/meta/n_ctx_train"))),
+        price: price(entry.get("pricing"), "prompt", "completion")
+            .or_else(|| price(entry.get("pricing"), "input", "output")),
+        efforts: efforts(
+            reasoning_object
+                .and_then(|reasoning| reasoning.get("supported_efforts"))
+                .or_else(|| effort_option.and_then(|option| option.get("values"))),
+        ),
+        reasoning: reasoning_object.is_some()
+            || says(parameters.as_deref().unwrap_or_default(), &["reasoning"])
+            || says(&tags, &["reasoning"]),
         released: ["released", "created"]
             .iter()
             .find_map(|key| entry.get(*key).and_then(Value::as_u64))
             .unwrap_or(0),
-        images: reads_images(entry.pointer("/modalities/input")),
-        tools: Some(true),
-    })
-}
-
-/// OpenAI's list says only the id. The servers that copy it add what they
-/// know under names of their own, and each is read where it is there:
-/// Fireworks' `supports_*` flags and `context_length`, vLLM's
-/// `max_model_len`, LM Studio's `type`, and the `capabilities` list Ollama and
-/// LM Studio keep. What none says stays unknown. Reasoning is never claimed:
-/// the servers spell its setting differently, and one sent to a model that
-/// does not reason can fail the request.
-fn openai(entry: &Value) -> Option<RemoteModel> {
-    let flag = |key: &str| entry.get(key).and_then(Value::as_bool);
-    let capabilities = entry
-        .get("capabilities")
-        .filter(|value| value.is_array())
-        .map(|value| strings(Some(value)));
-    let embeds = text(entry, "type").is_some_and(|kind| kind.starts_with("embedding"))
-        || capabilities
-            .as_ref()
-            .is_some_and(|caps| caps.iter().any(|c| c == "embedding"));
-    if flag("supports_chat") == Some(false) || embeds {
-        return None;
-    }
-    let id = text(entry, "id")?;
-    let window = ["context_length", "context_window", "max_model_len"]
-        .iter()
-        .map(|key| window(entry.get(*key)))
-        .find(|window| *window > 0)
-        .unwrap_or_else(|| window(entry.pointer("/meta/n_ctx_train")));
-    Some(RemoteModel {
-        name: text(entry, "name").unwrap_or_else(|| id.clone()),
+        images: reads_images(
+            entry
+                .pointer("/architecture/input_modalities")
+                .or_else(|| entry.pointer("/modalities/input")),
+        )
+        .or_else(|| flag("supports_image_input"))
+        .or_else(|| (!capabilities.is_empty()).then(|| says(&capabilities, &["vision"]))),
         id,
-        context_window: window,
-        price: None,
-        efforts: Vec::new(),
-        reasoning: false,
-        released: entry.get("created").and_then(Value::as_u64).unwrap_or(0),
-        images: flag("supports_image_input").or_else(|| {
-            capabilities
-                .as_ref()
-                .map(|caps| caps.iter().any(|c| c == "vision"))
-        }),
-        tools: flag("supports_tools").or_else(|| {
-            capabilities
-                .as_ref()
-                .map(|caps| caps.iter().any(|c| c == "tools" || c == "tool_use"))
-        }),
     })
 }
 
@@ -300,7 +287,7 @@ pub async fn ensure(provider: Provider, value: &str, cache: &Path) -> Result<Mod
         return Err(ModelError::Unknown(value.to_string()));
     }
     // A thread may name one from a list read before they were left out.
-    if provider.batch_only(value) {
+    if batch_only(value) {
         return Err(ModelError::BatchOnly(value.to_string()));
     }
     let listed = read_cache(cache)
@@ -381,7 +368,9 @@ mod tests {
             { "id": "google/gemini-3-pro-image", "name": "Nano Banana Pro", "type": "language",
               "tags": ["image-generation"] },
             { "id": "openai/text-embedding-3", "name": "Embedding", "type": "embedding",
-              "tags": ["tool-use"] }
+              "tags": ["tool-use"] },
+            { "id": "moonshotai/kimi-k3-batch", "name": "Kimi K3 (Batch)", "type": "language",
+              "released": 1_780_000_000, "tags": ["tool-use"] }
         ]});
         let models = parse(Provider::VERCEL_AI_GATEWAY, &body);
         assert_eq!(
@@ -454,21 +443,20 @@ mod tests {
         let models = parse(Provider::CUSTOM, &body);
         let read: Vec<_> = models
             .iter()
-            .map(|m| (m.id.as_str(), m.tools, m.images, m.context_window))
+            .map(|m| (m.id.as_str(), m.images, m.context_window))
             .collect();
         assert_eq!(
             read,
             [
                 (
                     "accounts/fireworks/models/llama-v3p1-70b-instruct",
-                    Some(true),
                     Some(false),
                     131_072
                 ),
-                ("llama3.1:8b", None, None, 0),
-                ("accounts/fireworks/models/old-chat", Some(false), None, 0),
-                ("qwen2.5-vl", Some(true), Some(true), 32_768),
-            ]
+                ("llama3.1:8b", None, 0),
+                ("qwen2.5-vl", Some(true), 32_768),
+            ],
+            "a model said to chat without tools is left out; one that says nothing stays"
         );
         assert!(models.iter().all(|m| !m.reasoning && m.efforts.is_empty()));
         assert_eq!(models[1].name, "llama3.1:8b");

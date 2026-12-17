@@ -7,7 +7,7 @@ use std::time::Instant;
 
 use luma_core::Luma;
 use luma_lib::agent::{
-    engine::catalog::{ModelChoice, Selection, Service, lacks_tools},
+    engine::catalog::{ModelChoice, Selection, Service},
     engine::plan_usage::{self, PlanUsage},
     model::MODELS,
 };
@@ -53,9 +53,6 @@ const NAME_SIZE: f32 = 13.;
 const ROW_SIZE: f32 = 13.;
 const SEARCH_SIZE: f32 = 13.5;
 const SEARCH_PLACEHOLDER: &str = "Search models…";
-/// What a model whose list says it calls no tools is marked with: the agent
-/// works through tools, so it can talk but not change the show.
-const NO_TOOLS: &str = "No tool use";
 
 #[derive(Clone)]
 struct Row {
@@ -875,20 +872,6 @@ fn panel_page(p: &Panel, selection: &Selection, disabled: bool, reduced: bool) -
             disabled,
         )));
     }
-    if lacks_tools(picker.model(selection)) {
-        let words =
-            "This model can't use tools, so the agent can answer but can't change the show.";
-        page = page.child(
-            el().px(TEXT_INSET)
-                .pb(8.)
-                .child(
-                    text(words)
-                        .font(style(11.5, 14., fonts::REGULAR))
-                        .color(ladder::status_warn()),
-                )
-                .agent_node(Role::Text, words),
-        );
-    }
     if plan_usage::reported_by(selection.service) {
         let words = match picker.usage.get(&selection.service) {
             Some(Some(usage)) => usage_text(usage, selection.model.as_deref()),
@@ -1119,10 +1102,7 @@ fn model_row(p: &Panel, index: usize) -> El {
         Some(detail) => format!("{} · {}\n{detail}", row.model.label, row.service.label()),
         None => format!("{} · {}", row.model.label, row.service.label()),
     };
-    let name = match lacks_tools(Some(&row.model)) {
-        true => format!("{} · {} · {NO_TOOLS}", row.model.label, row.service.label()),
-        false => format!("{} · {}", row.model.label, row.service.label()),
-    };
+    let name = format!("{} · {}", row.model.label, row.service.label());
     let mut words = rune::row()
         .grow(1.)
         .shrink()
@@ -1137,16 +1117,6 @@ fn model_row(p: &Panel, index: usize) -> El {
                 .shrink()
                 .min_w(0.),
         );
-    if lacks_tools(Some(&row.model)) {
-        words = words.child(
-            text(NO_TOOLS)
-                .font(fonts::sans(11.5, fonts::REGULAR))
-                .color(ladder::status_warn())
-                .shrink_by(1000.)
-                .min_w(0.)
-                .truncate(),
-        );
-    }
     if row.shared_name {
         // The name is `flex_none` up to the row's width: the service
         // truncates first, and the name only once the service is gone.
@@ -1301,9 +1271,10 @@ fn detail(model: &ModelChoice) -> Option<String> {
             format!("{} in · {} out", dollars(input), dollars(output))
         }
     });
-    let tools = lacks_tools(Some(model)).then(|| NO_TOOLS.to_string());
-    let facts: Vec<String> = [window, price, tools].into_iter().flatten().collect();
-    (!facts.is_empty()).then(|| facts.join(" · "))
+    match (window, price) {
+        (Some(window), Some(price)) => Some(format!("{window} · {price}")),
+        (window, price) => window.or(price),
+    }
 }
 
 fn tokens(count: u32) -> String {
@@ -1438,18 +1409,11 @@ mod tests {
             context_window: Some(400_000),
             price,
             images: None,
-            tools: None,
         };
         assert_eq!(
             detail(&model(Some((1., 5.)))).as_deref(),
             Some("400K context · $1 in · $5 out")
         );
-        let local = ModelChoice {
-            context_window: None,
-            tools: Some(false),
-            ..model(None)
-        };
-        assert_eq!(detail(&local).as_deref(), Some(NO_TOOLS));
         assert_eq!(
             detail(&model(Some((0., 0.)))).as_deref(),
             Some("400K context · Free")

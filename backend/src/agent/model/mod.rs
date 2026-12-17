@@ -4,7 +4,6 @@
 //! agent, the venue expert, a subagent's `model` override), and
 //! [`provider`] is the one place a provider is described.
 
-pub mod anthropic;
 pub mod completions;
 pub mod connection;
 #[cfg(test)]
@@ -910,10 +909,13 @@ mod tests {
         let specs =
             tools::registry_for_context(&crate::storage::StorageRoot::from_path("/unused".into()))
                 .specs();
-        assert_eq!(specs.len(), 1, "the track agent declares one tool");
+        let python = specs
+            .iter()
+            .find(|spec| spec.name == "python")
+            .expect("the track agent declares python");
         println!(
             "input_schema: {}",
-            serde_json::to_string(&specs[0].schema).expect("schema")
+            serde_json::to_string(&python.schema).expect("schema")
         );
 
         let step = |messages: Vec<ModelMessage>| ModelRequest {

@@ -203,10 +203,6 @@ pub struct ModelChoice {
     /// Whether the model reads images, when its list says.
     #[serde(default)]
     pub images: Option<bool>,
-    /// Whether the model calls tools, when its list says. A CLI's models
-    /// always do.
-    #[serde(default)]
-    pub tools: Option<bool>,
 }
 
 /// Whether a message with images may go to `model`, the selected row of its
@@ -216,14 +212,6 @@ pub struct ModelChoice {
 #[must_use]
 pub fn takes_images(model: Option<&ModelChoice>) -> bool {
     model.and_then(|model| model.images).unwrap_or(true)
-}
-
-/// Whether `model`, the selected row of its service's list, is known to call
-/// no tools: the agent works through tools, so the picker says so before the
-/// person writes to it. A model whose list does not say is not warned about.
-#[must_use]
-pub fn lacks_tools(model: Option<&ModelChoice>) -> bool {
-    model.and_then(|model| model.tools) == Some(false)
 }
 
 impl ModelChoice {
@@ -387,7 +375,6 @@ fn api_choices(provider: Provider, listed: Vec<remote::RemoteModel>) -> Vec<Mode
                 context_window: (model.context_window > 0).then_some(model.context_window),
                 price: model.price,
                 images: model.images,
-                tools: model.tools,
             }
         })
         .collect()
@@ -407,7 +394,6 @@ mod tests {
             context_window: None,
             price: None,
             images: None,
-            tools: None,
         };
         let previous = Selection {
             service: Service::Claude,
@@ -460,7 +446,6 @@ mod tests {
             context_window: None,
             price: None,
             images: None,
-            tools: None,
         };
         let models = [row("first", &["low", "high"]), row("second", &["max"])];
         let unset = |effort: Option<&str>| Selection {

@@ -1405,7 +1405,7 @@ mod tests {
         };
         let invalid = Selection {
             service: Service::OpenRouter,
-            model: Some("unknown".into()),
+            model: Some("not a model".into()),
             effort: None,
         };
         set_thread_selection(&pool, &first.id, &selected, "alice")

@@ -1,6 +1,6 @@
-//! The `openai-completions` transport: OpenAI's `/chat/completions`, as
-//! OpenRouter serves it and as every OpenAI-compatible server copies it
-//! (Ollama, LM Studio, llama.cpp, vLLM, Fireworks).
+//! The one transport: OpenAI's `/chat/completions`, as both gateways serve it
+//! and as every OpenAI-compatible server copies it (Ollama, LM Studio,
+//! llama.cpp, vLLM, Fireworks).
 //!
 //! What one provider adds to the wire is that provider's data
 //! ([`super::provider::ProviderSpec`]), never a check here of which provider
@@ -63,9 +63,8 @@ fn body(wire_id: &str, request: &ModelRequest, markers: bool) -> Value {
     for message in &request.messages {
         messages.extend(lower(message));
     }
-    // Same three sites as the native transport, over a shape that disagrees
-    // about where the last cacheable block is: one system message, the last
-    // tool, and the tail of the conversation.
+    // Anthropic allows four breakpoints; three are used: the system message,
+    // the last tool, and the tail of the conversation.
     if control.is_some() && request.messages.last().is_some_and(cacheable_tail) {
         if let Some(tail) = messages.last_mut() {
             *tail = stamp_content(tail.take(), control.as_ref());
@@ -154,9 +153,8 @@ fn stamp_content(mut message: Value, control: Option<&Value>) -> Value {
     message
 }
 
-/// Whether a message ends in a block a breakpoint may attach to — the same rule
-/// the native transport applies, so the two wires disagree only about *where*
-/// that block ended up.
+/// Whether a message ends in a block a breakpoint may attach to: text, a tool
+/// result or an image the person sent.
 fn cacheable_tail(message: &ModelMessage) -> bool {
     message.role == ModelRole::User
         && matches!(
@@ -308,10 +306,14 @@ impl SseParser for CompletionsParser {
             // same token twice. Saturating, because a provider whose numbers
             // disagree must not wrap a fresh-token count around to u64::MAX.
             let cached = detail("cached_tokens");
-            // OpenRouter names the write counter `cache_write_tokens`; the
-            // OpenAI spelling is accepted too, since which one arrives depends
-            // on the upstream the router picked.
-            let written = detail("cache_write_tokens").max(detail("cache_creation_tokens"));
+            // OpenRouter names the write counter `cache_write_tokens`, the
+            // Vercel AI Gateway keeps Anthropic's `cache_creation_input_tokens`
+            // beside the totals, and the OpenAI spelling is accepted too,
+            // since which one arrives depends on the upstream the router
+            // picked.
+            let written = detail("cache_write_tokens")
+                .max(detail("cache_creation_tokens"))
+                .max(field("cache_creation_input_tokens"));
             self.usage.input_tokens = field("prompt_tokens")
                 .saturating_sub(cached)
                 .saturating_sub(written);
@@ -488,6 +490,26 @@ mod tests {
         );
     }
 
+    /// The Vercel AI Gateway reports the write beside the totals, under
+    /// Anthropic's own name, and nothing under `prompt_tokens_details`.
+    #[test]
+    fn a_cache_write_reported_beside_the_totals_is_not_fresh_input() {
+        let mut parser = CompletionsParser::new("test");
+        parser
+            .event(
+                r#"{"choices":[{"delta":{},"finish_reason":"stop"}],
+                    "usage":{"prompt_tokens":10542,"completion_tokens":5,
+                             "prompt_tokens_details":{"cached_tokens":0},
+                             "cache_creation_input_tokens":10533}}"#,
+            )
+            .expect("frame");
+        let [ModelEvent::StepEnded { usage, .. }] = &parser.finish()[..] else {
+            panic!("one step end");
+        };
+        assert_eq!(usage.cache_creation_input_tokens, 10_533);
+        assert_eq!(usage.input_tokens, 9);
+    }
+
     #[test]
     fn an_uncached_usage_is_all_fresh_input() {
         let mut parser = CompletionsParser::new("test");
@@ -559,9 +581,9 @@ mod tests {
         }
     }
 
-    /// The body as OpenRouter's preset sends it: with cache markers for an
+    /// The body as both gateway presets send it: with cache markers for an
     /// Anthropic upstream.
-    fn openrouter_body(wire_id: &str, request: &ModelRequest) -> Value {
+    fn gateway_body(wire_id: &str, request: &ModelRequest) -> Value {
         body(wire_id, request, true)
     }
 
@@ -597,7 +619,7 @@ mod tests {
 
     #[test]
     fn an_anthropic_wire_id_gets_three_markers() {
-        let body = openrouter_body(
+        let body = gateway_body(
             "anthropic/claude-opus-5",
             &request("claude-opus-5", user(ContentBlock::Text("hi".into()))),
         );
@@ -618,7 +640,7 @@ mod tests {
 
     #[test]
     fn the_tail_marker_follows_a_tool_result_onto_its_own_message() {
-        let body = openrouter_body(
+        let body = gateway_body(
             "anthropic/claude-opus-5",
             &request(
                 "claude-opus-5",
@@ -638,7 +660,7 @@ mod tests {
 
     #[test]
     fn an_assistant_tail_gets_no_message_marker() {
-        let body = openrouter_body(
+        let body = gateway_body(
             "anthropic/claude-opus-5",
             &request(
                 "claude-opus-5",
@@ -656,7 +678,7 @@ mod tests {
     /// system message stays the plain-string form those upstreams expect.
     #[test]
     fn a_non_anthropic_wire_id_gets_no_markers_at_all() {
-        let body = openrouter_body(
+        let body = gateway_body(
             "moonshotai/kimi-k3-fast",
             &request("kimi-k3-fast", user(ContentBlock::Text("hi".into()))),
         );
@@ -755,5 +777,22 @@ mod tests {
         });
         assert_eq!(standalone[0]["content"][1]["type"], "image_url");
         assert!(standalone[0].get("tool_calls").is_none());
+    }
+
+    #[test]
+    fn retention_none_writes_no_markers_and_long_carries_a_ttl() {
+        let with = |retention| {
+            let mut request = request("claude-opus-5", user(ContentBlock::Text("hi".into())));
+            request.cache_retention = retention;
+            gateway_body("anthropic/claude-opus-5", &request)
+        };
+        let none = with(super::super::CacheRetention::None);
+        assert_eq!(markers(&none), 0, "{none:#}");
+        let long = with(super::super::CacheRetention::Long);
+        assert_eq!(markers(&long), 3);
+        assert_eq!(
+            long["messages"][0]["content"][0]["cache_control"]["ttl"],
+            "1h"
+        );
     }
 }

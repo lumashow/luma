@@ -1,40 +1,21 @@
-//! A provider is data: the wire it speaks, where it answers, how its key is
-//! found and what it adds to a request. [`Provider::ALL`] is every provider a
-//! turn can reach, and this module is the only place that reads one: a caller
-//! holds a [`Provider`] or an [`Endpoint`] and never asks which it is.
+//! A provider is an OpenAI-compatible endpoint: where it answers, how its key
+//! is found and what it adds to a request. [`Provider::ALL`] is every
+//! provider a turn can reach, and this module is the only place that reads
+//! one: a caller holds a [`Provider`] or an [`Endpoint`] and never asks which
+//! it is.
 //!
-//! The two gateways are presets. The custom endpoint is the person's own
-//! OpenAI-compatible server (Ollama, LM Studio, llama.cpp, Fireworks): the
-//! same transport as OpenRouter, at an address they give, with a key only if
-//! the server wants one.
+//! The Vercel AI Gateway and OpenRouter are presets: an address that is
+//! fixed and a key that is required. The custom endpoint is the person's own
+//! server (Ollama, LM Studio, llama.cpp, Fireworks), at an address they give,
+//! with a key only if the server wants one.
 
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
-use super::{anthropic, completions, ModelClient, ModelError, ModelId, DEFAULT_MODEL};
+use super::{completions, ModelClient, ModelError, ModelId, DEFAULT_MODEL};
 use crate::settings::key;
-
-/// The wire protocol a provider speaks.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Transport {
-    /// Anthropic's `/messages`.
-    Messages,
-    /// OpenAI's `/chat/completions`.
-    Completions,
-}
-
-/// The shape of a provider's model list, which also says what its model ids
-/// look like.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Listing {
-    OpenRouter,
-    Vercel,
-    /// `GET /models` as OpenAI serves it, and as every server that copies the
-    /// API does: an id per model, and whatever else the server adds.
-    OpenAi,
-}
 
 /// Where a provider answers.
 #[derive(Clone, Copy, Debug)]
@@ -49,13 +30,11 @@ pub struct ProviderSpec {
     /// The stored spelling: settings, a thread's `provider` column.
     pub id: &'static str,
     pub label: &'static str,
-    pub transport: Transport,
     /// The API root, version included, that every path is joined to.
     pub address: Address,
     /// The model list, relative to the root: filtered on the server to what a
     /// turn can use where the provider can filter.
     pub models_path: &'static str,
-    pub listing: Listing,
     pub key_setting: &'static str,
     /// Checked before [`Self::key_setting`]: headless runs, CI, tests.
     pub key_env: &'static str,
@@ -67,9 +46,9 @@ pub struct ProviderSpec {
     pub model_setting: Option<&'static str>,
     /// Sent with every request, the model list's included.
     pub headers: &'static [(&'static str, &'static str)],
-    /// Whether the provider forwards `cache_control` to an Anthropic upstream.
-    /// Every other upstream caches implicitly on a stable prefix, or rejects
-    /// the field.
+    /// Whether the provider forwards `cache_control` to an Anthropic upstream:
+    /// both gateways do, and without it they cache nothing. A person's server
+    /// caches implicitly on a stable prefix, or rejects the field.
     pub cache_markers: bool,
 }
 
@@ -84,25 +63,21 @@ impl Provider {
     pub const VERCEL_AI_GATEWAY: Self = Self(&ProviderSpec {
         id: "vercel-ai-gateway",
         label: "Vercel AI Gateway",
-        transport: Transport::Messages,
         address: Address::Fixed("https://ai-gateway.vercel.sh/v1"),
         models_path: "/models",
-        listing: Listing::Vercel,
         key_setting: "ai_gateway_api_key",
         key_env: "LUMA_AI_GATEWAY_API_KEY",
         key_required: true,
         model_setting: None,
         headers: &[],
-        cache_markers: false,
+        cache_markers: true,
     });
 
     pub const OPENROUTER: Self = Self(&ProviderSpec {
         id: "openrouter",
         label: "OpenRouter",
-        transport: Transport::Completions,
         address: Address::Fixed("https://openrouter.ai/api/v1"),
         models_path: "/models?supported_parameters=tools&output_modalities=text&limit=1000",
-        listing: Listing::OpenRouter,
         key_setting: "openrouter_api_key",
         key_env: "LUMA_OPENROUTER_API_KEY",
         key_required: true,
@@ -115,10 +90,8 @@ impl Provider {
     pub const CUSTOM: Self = Self(&ProviderSpec {
         id: "custom",
         label: "Custom endpoint",
-        transport: Transport::Completions,
         address: Address::Setting(key::CUSTOM_BASE_URL),
         models_path: "/models",
-        listing: Listing::OpenAi,
         key_setting: "custom_api_key",
         key_env: "LUMA_CUSTOM_API_KEY",
         key_required: false,
@@ -166,27 +139,13 @@ impl Provider {
         self.0
     }
 
-    /// Whether `id` has the shape of a model id this provider runs. Only the
-    /// provider can say whether the model exists; this keeps a free-form
-    /// string from reaching it.
+    /// Whether `id` has the shape of a model id: `anthropic/claude-opus-5`,
+    /// `llama3.1:8b`, `accounts/fireworks/models/llama-v3p1-70b-instruct`.
+    /// Only the provider can say whether the model exists; this keeps a
+    /// free-form string from reaching it.
     #[must_use]
     pub fn accepts(self, id: &str) -> bool {
-        match self.0.listing {
-            Listing::OpenRouter | Listing::Vercel => is_creator_slash_model(id),
-            // `llama3.1:8b`, `qwen/qwen3-8b`,
-            // `accounts/fireworks/models/llama-v3p1-70b-instruct`.
-            Listing::OpenAi => {
-                !id.is_empty() && id.len() <= 256 && !id.chars().any(char::is_whitespace)
-            }
-        }
-    }
-
-    /// Whether `id` is one of OpenRouter's `:batch` rows. Its Batch API runs
-    /// those, hours later and with `stream: true` refused, so no turn can
-    /// call one. The model list carries them beside the rows a turn can run.
-    #[must_use]
-    pub fn batch_only(self, id: &str) -> bool {
-        self.0.listing == Listing::OpenRouter && id.ends_with(":batch")
+        !id.is_empty() && id.len() <= 256 && !id.chars().any(char::is_whitespace)
     }
 
     /// The model this provider runs when nothing names one, if it has one: a
@@ -232,20 +191,6 @@ impl fmt::Debug for Provider {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.0.id)
     }
-}
-
-/// `creator/model`, in the characters both gateways use.
-fn is_creator_slash_model(value: &str) -> bool {
-    let Some((creator, model)) = value.split_once('/') else {
-        return false;
-    };
-    let part = |text: &str| {
-        !text.is_empty()
-            && text
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':' | '~'))
-    };
-    part(creator) && part(model)
 }
 
 /// A server that has not accepted the connection by now is not there. Long
@@ -311,10 +256,7 @@ impl Endpoint {
         if spec.key_required && self.key.is_none() {
             return Err(ModelError::NotConfigured(spec.id, spec.key_env));
         }
-        Ok(match spec.transport {
-            Transport::Messages => Arc::new(anthropic::AnthropicClient::new(self.clone())),
-            Transport::Completions => Arc::new(completions::CompletionsClient::new(self.clone())),
-        })
+        Ok(Arc::new(completions::CompletionsClient::new(self.clone())))
     }
 
     /// The file name this endpoint's model list is saved under. A person's
@@ -350,8 +292,6 @@ impl Endpoint {
     }
 
     fn authorize(&self, mut request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
-        // Bearer for both transports: the Vercel gateway rejects `x-api-key`
-        // cross-origin and authenticates the bearer form.
         if let Some(key) = &self.key {
             request = request.bearer_auth(key);
         }
@@ -489,29 +429,21 @@ mod tests {
     }
 
     #[test]
-    fn model_ids_are_checked_in_each_providers_own_shape() {
+    fn a_model_id_is_any_single_word_a_server_could_name() {
         for good in [
-            "openai/gpt-5.6-sol",
-            "moonshotai/kimi-k3:batch",
+            "anthropic/claude-opus-5",
             "~moonshotai/kimi-latest",
-        ] {
-            assert!(Provider::OPENROUTER.accepts(good), "{good}");
-        }
-        for bad in ["gpt-5", "a/", "/b", "a/b/c", "a/b c", ""] {
-            assert!(!Provider::OPENROUTER.accepts(bad), "{bad}");
-            assert!(!Provider::VERCEL_AI_GATEWAY.accepts(bad), "{bad}");
-        }
-        for good in [
             "llama3.1:8b",
-            "qwen/qwen3-8b",
             "accounts/fireworks/models/llama-v3p1-70b-instruct",
         ] {
-            assert!(Provider::CUSTOM.accepts(good), "{good}");
+            for provider in Provider::ALL {
+                assert!(provider.accepts(good), "{provider:?} {good}");
+            }
         }
-        assert!(!Provider::CUSTOM.accepts("two words"));
-        assert!(!Provider::CUSTOM.accepts(""));
-        assert!(Provider::OPENROUTER.batch_only("a/b:batch"));
-        assert!(!Provider::CUSTOM.batch_only("a/b:batch"));
+        for bad in ["", "two words", "line\nbreak"] {
+            assert!(!Provider::OPENROUTER.accepts(bad), "{bad}");
+        }
+        assert!(!Provider::CUSTOM.accepts(&"x".repeat(257)));
     }
 
     fn settings(rows: &[(&str, &str)]) -> HashMap<String, String> {

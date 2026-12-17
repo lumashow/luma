@@ -13,6 +13,7 @@ use luma_core::keymap::{SHORTCUTS, Shortcut, context};
 use luma_core::runtime::Runtime;
 use luma_core::{Event, Luma};
 use luma_lib::agent::engine::{catalog::Service, plan_usage::PlanUsage, providers::Provider};
+use luma_lib::agent::model::Provider as ModelProvider;
 use luma_lib::agent::model::connection::{self, Connection, Phase, Tone};
 use luma_lib::agent::model::provider::normalize_base_url;
 use luma_lib::dispatch::handlers::auth::DataChoices;
@@ -467,8 +468,16 @@ fn choose_custom(s: &mut Luma, field: CustomField, value: String) {
         CustomField::Address => connection::Event::Edited,
         CustomField::Model => connection::Event::ModelChosen,
     };
-    connection::step(&mut page.connection, event);
-    write_setting(s, field.setting(), value);
+    choose(s, field.setting(), value, event);
+}
+
+/// Store a choice that changes what Test connection would find.
+fn choose(s: &mut Luma, setting: &'static str, value: String, event: connection::Event) {
+    connection::step(&mut page_mut(s).connection, event);
+    if setting == key::CUSTOM_MODEL {
+        page_mut(s).custom.model.set_text(value.clone());
+    }
+    write_setting(s, setting, value);
 }
 
 /// Put the stored address and model in their fields, once the first read
@@ -651,6 +660,9 @@ const ROW_HEIGHT: f32 = 52.;
 /// A wider control (a key field and its buttons) grows it; nothing narrows it.
 const CONTROL_WIDTH: f32 = 240.;
 const SECTION_GAP: f32 = 24.;
+/// The longest model list Settings offers as a menu; a longer one is browsed
+/// in the message box's picker.
+const LISTED_MAX: usize = 30;
 /// Where the words of a card's rows start: the row's 16 and the card's 1px
 /// edge. The page's and the sections' titles start there too, so every word
 /// on the page lines up down one edge.
@@ -986,93 +998,81 @@ fn ai(state: &Page, values: &AppSettings, cx: &mut Cx<Luma>) -> Vec<Section> {
             providers,
         ];
     }
-    let custom = Service::Custom.provider().map(|provider| provider.as_str());
-    let mut defaults = vec![
-        engine,
-        setting(
-            "Default API service",
-            Some("Used for new API conversations. Each service keeps its own API key."),
-            select(
-                state,
-                key::AGENT_PROVIDER,
-                AGENT_PROVIDERS,
-                &values.agent_provider,
-                cx,
-            ),
+    vec![
+        section("Defaults", vec![engine], None),
+        providers,
+        api_service(state, values, cx),
+    ]
+}
+
+/// The API service new conversations use, and what reaching it takes: an
+/// address for a person's own server, a key where it wants one, a model, and
+/// a test of all three. One service shows at a time; each keeps its own key.
+fn api_service(state: &Page, values: &AppSettings, cx: &mut Cx<Luma>) -> Section {
+    let provider = ModelProvider::parse(&values.agent_provider).unwrap_or(ModelProvider::DEFAULT);
+    let custom = provider == ModelProvider::CUSTOM;
+    let mut rows = vec![setting(
+        "Service",
+        Some("Used for new API conversations."),
+        select_with(
+            state,
+            key::AGENT_PROVIDER,
+            AGENT_PROVIDERS,
+            &values.agent_provider,
+            |s, id| choose(s, key::AGENT_PROVIDER, id, connection::Event::Edited),
+            cx,
         ),
-    ];
-    // The custom endpoint's model is its own row, below.
-    if Some(values.agent_provider.as_str()) != custom {
-        defaults.push(setting(
-            "Default API model",
-            Some("Used for new API conversations."),
-            select(
+    )];
+    if custom {
+        rows.push(custom_row(
+            state,
+            values,
+            CustomField::Address,
+            "Address",
+            state.custom.refused.as_deref().unwrap_or(
+                "Where the server answers: http://localhost:11434/v1 for Ollama, http://localhost:1234/v1 for LM Studio.",
+            ),
+        ));
+    }
+    let key = state
+        .keys
+        .iter()
+        .find(|key| key.provider == provider.as_str());
+    let status = values
+        .agent_api_keys
+        .iter()
+        .find(|status| status.provider == provider.as_str());
+    if let (Some(key), Some(status)) = (key, status) {
+        rows.push(api_key(key, status));
+    }
+    rows.push(if custom {
+        custom_row(
+            state,
+            values,
+            CustomField::Model,
+            "Model",
+            "The model new conversations use. Type its name, or test the connection to pick one the server lists.",
+        )
+    } else {
+        setting(
+            "Model",
+            Some("Used for new conversations. Choose another for one conversation beside its message box."),
+            select_with(
                 state,
                 key::AGENT_MODEL,
                 &agent_models(),
                 &values.agent_model,
+                |s, id| choose(s, key::AGENT_MODEL, id, connection::Event::ModelChosen),
                 cx,
             ),
-        ));
-    }
-    let key_row = |key: &KeyField| {
-        let status = values
-            .agent_api_keys
-            .iter()
-            .find(|status| status.provider == key.provider)?;
-        Some(api_key(key, status))
-    };
-    let (custom_key, keys): (Vec<&KeyField>, Vec<&KeyField>) = state
-        .keys
-        .iter()
-        .partition(|key| Some(key.provider) == custom);
-    vec![
-        section("Defaults", defaults, None),
-        providers,
-        section(
-            "API keys",
-            keys.into_iter().filter_map(key_row).collect(),
-            Some("Keys are kept on this device only. They are not synced to your account."),
-        ),
-        custom_endpoint(
-            state,
-            values,
-            custom_key.into_iter().filter_map(key_row).collect(),
-            cx,
-        ),
-    ]
-}
-
-/// The person's own OpenAI-compatible server: where it is, its key if it
-/// takes one, its model, and a test of all three.
-fn custom_endpoint(
-    state: &Page,
-    values: &AppSettings,
-    key: Vec<Row>,
-    cx: &mut Cx<Luma>,
-) -> Section {
-    let mut rows = vec![custom_row(
-        state,
-        values,
-        CustomField::Address,
-        "Address",
-        state.custom.refused.as_deref().unwrap_or(
-            "Where the server answers: http://localhost:11434/v1 for Ollama, http://localhost:1234/v1 for LM Studio.",
-        ),
-    )];
-    rows.extend(key);
-    rows.push(custom_row(
-        state,
-        values,
-        CustomField::Model,
-        "Model",
-        "The model new conversations on this endpoint use. Type its name, or test the connection to pick one the server lists.",
-    ));
+        )
+    });
+    // A gateway lists hundreds, which the message box's picker searches.
     let listed = match state.connection.phase() {
         Phase::Tested(connection::Report::Ready {
             models: Some(models),
             ..
-        }) if !models.is_empty() => Some(models),
+        }) if !models.is_empty() && models.len() <= LISTED_MAX => Some(models),
         _ => None,
     };
     if let Some(models) = listed {
@@ -1080,25 +1080,26 @@ fn custom_endpoint(
             .iter()
             .map(|model| (model.id.as_str(), model.name.as_str()))
             .collect();
+        let setting_key = provider.spec().model_setting.unwrap_or(key::AGENT_MODEL);
         rows.push(setting(
             "Listed models",
             Some("What the server has loaded."),
             select_with(
                 state,
-                key::CUSTOM_MODEL,
+                setting_key,
                 &options,
-                &values.custom_model,
-                |s, id| choose_custom(s, CustomField::Model, id),
+                &values.agent_model,
+                move |s, id| choose(s, setting_key, id, connection::Event::ModelChosen),
                 cx,
             ),
         ));
     }
-    rows.push(connection_row(state, values));
+    rows.push(connection_row(state, values, custom));
     section(
-        "Custom endpoint",
+        "API service",
         rows,
         Some(
-            "Any OpenAI-compatible server: Ollama, LM Studio, llama.cpp, vLLM or Fireworks. Conversations on it go only to this address. The agent needs a model that calls tools, with room for 32K tokens or more.",
+            "Keys are kept on this device only. A custom endpoint is any OpenAI-compatible server: Ollama, LM Studio, llama.cpp, vLLM or Fireworks, and conversations on it go only to its address. The agent needs a model that calls tools, with room for 32K tokens or more.",
         ),
     )
 }
@@ -1154,12 +1155,11 @@ fn custom_row(
     setting(label, Some(help), controls)
 }
 
-fn connection_row(state: &Page, values: &AppSettings) -> Row {
-    let model = Some(values.custom_model.as_str()).filter(|model| !model.is_empty());
+fn connection_row(state: &Page, values: &AppSettings, custom: bool) -> Row {
+    let model = Some(values.agent_model.as_str()).filter(|model| !model.is_empty());
+    let addressed = !custom || !values.custom_base_url.is_empty();
     let (tone, words) = match state.connection.phase() {
-        Phase::Untested if values.custom_base_url.is_empty() => {
-            (None, "Add the server's address to test it.".to_string())
-        }
+        Phase::Untested if !addressed => (None, "Add the server's address to test it.".to_string()),
         Phase::Untested if !agents_allowed() => {
             (None, "Not tested while the cloud is off.".to_string())
         }
@@ -1175,14 +1175,14 @@ fn connection_row(state: &Page, values: &AppSettings) -> Row {
         }
     };
     let testing = matches!(state.connection.phase(), Phase::Testing { .. });
-    let ready = !values.custom_base_url.is_empty() && !testing && agents_allowed();
+    let ready = addressed && !testing && agents_allowed();
     let label = if testing {
         "Testing…"
     } else {
         "Test connection"
     };
     let button = luma_ui::button(label, Enabled::from(ready))
-        .key("settings/custom-test")
+        .key("settings/test-connection")
         .on_press(test_connection)
         .agent_node(Role::Button, "Test connection")
         .el();
@@ -1320,6 +1320,7 @@ fn usage_meters(service: &str, usage: &PlanUsage) -> El {
 fn api_key(key: &KeyField, status: &ApiKeyStatus) -> Row {
     let provider = key.provider;
     let label = format!("{} API key", key.label);
+    let shown = "API key";
     let field = key
         .input
         .view(move |s: &mut Luma| {
@@ -1373,7 +1374,7 @@ fn api_key(key: &KeyField, status: &ApiKeyStatus) -> Row {
             .optional
             .then(|| "Optional. A server on your own machine usually takes none.".to_string()),
     };
-    setting(&label, help.as_deref(), controls)
+    setting(shown, help.as_deref(), controls)
 }
 
 fn key_placeholder(status: &ApiKeyStatus) -> String {

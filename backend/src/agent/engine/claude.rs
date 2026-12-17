@@ -551,7 +551,6 @@ fn catalog(live: &[Value], configured: Option<&str>) -> Vec<super::catalog::Mode
         price: None,
         // Every Claude model reads images.
         images: Some(true),
-        tools: Some(true),
     };
     let mut models: Vec<_> = CURATED
         .iter()

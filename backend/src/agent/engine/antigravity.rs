@@ -481,7 +481,6 @@ fn catalog(listing: &str) -> Vec<ModelChoice> {
                     context_window: None,
                     price: None,
                     images: None,
-                    tools: Some(true),
                 });
                 models.len() - 1
             }

@@ -591,7 +591,6 @@ pub(super) async fn models(
                         images: model["inputModalities"]
                             .as_array()
                             .map(|kinds| kinds.iter().any(|kind| kind == "image")),
-                        tools: Some(true),
                     });
                 }
                 if let Some(cursor) = frame.pointer("/result/nextCursor").and_then(Value::as_str) {
@@ -751,7 +750,6 @@ mod tests {
                     context_window: None,
                     price: None,
                     images: None,
-                    tools: Some(true),
                 })
                 .into()
         };
