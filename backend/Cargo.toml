@@ -5,6 +5,7 @@ members = [
     "crates/prodjlink",
     "crates/fixture-kinematics",
     "crates/luma-fixture",
+    "crates/gdtf",
     "crates/patterns",
     "crates/sync",
 ]

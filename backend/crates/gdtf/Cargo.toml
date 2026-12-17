@@ -1,0 +1,21 @@
+[package]
+name = "luma-gdtf"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Reads a GDTF file into the build and control Luma draws and drives a fixture with"
+
+# Its own crate, so that `luma-fixture`, which both workspaces build, links no
+# zip and no XML.
+[dependencies]
+glam = "0.30"
+luma-fixture = { path = "../luma-fixture" }
+roxmltree = "0.21"
+# Reading only: stored and deflated entries are the two a GDTF may use.
+zip = { version = "8.6", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+
+# What the stage poses a build with and the beam math aims with: the tests hold
+# a GDTF's own kinematic chain against both.
+[dev-dependencies]
+fixture-kinematics = { path = "../fixture-kinematics" }
+luma-scene = { path = "../../../app/crates/scene" }
