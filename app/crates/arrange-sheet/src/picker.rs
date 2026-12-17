@@ -388,7 +388,10 @@ fn draw(s: &mut Luma, generation: u64) {
             }
             Err(error) => {
                 log::warn!("Could not draw the preview of pattern {id}: {error}");
+                // The next tick would fail the same way, so there is nothing
+                // left to draw until another row is highlighted.
                 if picker.shown.as_ref() == Some(&id) {
+                    picker.frames = Arc::default();
                     picker.error = Some(error);
                 }
             }
