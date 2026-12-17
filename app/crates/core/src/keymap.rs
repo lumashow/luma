@@ -266,7 +266,7 @@ pub const SHORTCUTS: &[Shortcut] = &[
     row!("rig.delete", "Delete", "Rig", ["delete", "backspace"], Stage, DeleteStageElement),
     row!("rig.move", "Move tool", "Rig", ["w"], Stage, GizmoTranslate),
     row!("rig.rotate", "Rotate tool", "Rig", ["e"], Stage, GizmoRotate),
-    row!("room.frame", "Frame the selection", "Visualizer", ["f"], Framing, FocusStageSelection),
+    row!("room.frame", "Frame the selection or the rig", "Visualizer", ["f"], Framing, FocusStageSelection),
     row!("room.zoom_in", "Zoom in", "Visualizer", ["="], Room, ZoomStageIn),
     row!("room.zoom_out", "Zoom out", "Visualizer", ["-"], Room, ZoomStageOut),
     row!("room.export_camera", "Export the camera", "Visualizer", ["secondary-shift-e"], Room, ExportStageCamera),

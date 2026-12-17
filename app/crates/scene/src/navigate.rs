@@ -16,7 +16,7 @@ use glam::{Quat, Vec2, Vec3};
 
 use crate::bvh::Ray;
 use crate::camera::{Camera, MIN_EYE_Z};
-use crate::framing::Framing;
+use crate::framing::{Framing, Viewfinder};
 
 /// Radius of the pointer's pick area, in logical pixels.
 pub const PICK_RADIUS_PX: f32 = 12.0;
@@ -205,6 +205,25 @@ impl Camera {
         let extent = 2.0 * depth * (self.fov_y_deg.to_radians() / 2.0).tan();
         let travel = (right * -delta.x + up * delta.y) * extent;
         self.target += above_floor(self.position(), travel, floor_z);
+    }
+
+    /// This camera moved, not turned, so `subject` fills `view`. Where that
+    /// would put the eye under the floor — looking up at something low — it
+    /// looks up only as far as the floor allows.
+    #[must_use]
+    pub fn framed(&self, subject: &Framing, floor_z: f32, view: &Viewfinder) -> Camera {
+        let fit = |direction: Vec3| subject.fit(subject.target(), direction, view);
+        let mut fitted = fit(-self.forward());
+        // How far the floor allows depends on the distance, and the distance
+        // on the direction. Each refit moves both less than the one before.
+        for _ in 0..8 {
+            let raised = fitted.above_floor(floor_z);
+            if raised == fitted {
+                break;
+            }
+            fitted = fit(-raised.forward());
+        }
+        fitted.above_floor(floor_z)
     }
 
     /// Turn the eye and the target together about `pivot`: `azimuth` about
@@ -570,6 +589,56 @@ mod tests {
         assert!((camera.position().z - MIN_EYE_Z).abs() < 1e-4);
         assert!(camera.position().x < start.position().x);
         assert!(camera.forward().abs_diff_eq(start.forward(), 1e-5));
+    }
+
+    /// From wherever the camera got lost to: every point of the subject is on
+    /// screen, the eye is in the room, and the bearing is the one it had.
+    #[test]
+    fn framing_brings_a_lost_view_back() {
+        let view = Viewfinder::new(50.0, VIEWPORT.x / VIEWPORT.y);
+        let subjects = [
+            Framing::of(
+                [],
+                [
+                    Aabb::new(Vec3::new(-6.0, -1.0, 0.0), Vec3::new(6.0, 4.0, 1.0)),
+                    Aabb::new(Vec3::new(-6.0, 2.0, 5.0), Vec3::new(6.0, 2.3, 5.3)),
+                ],
+            ),
+            // A floor light.
+            Framing::of(
+                [],
+                [Aabb::new(
+                    Vec3::new(2.0, 0.0, 0.0),
+                    Vec3::new(2.3, 0.3, 0.4),
+                )],
+            ),
+        ];
+        let lost = [
+            at(Vec3::new(400.0, 90.0, 60.0), Vec3::new(900.0, 90.0, 70.0)),
+            at(Vec3::new(0.0, 0.5, 0.3), Vec3::new(0.0, 5.0, 8.0)),
+            at(Vec3::new(1.0, 2.0, -40.0), Vec3::new(1.0, 2.5, -30.0)),
+            at(Vec3::new(0.0, 0.1, 300.0), Vec3::ZERO),
+        ];
+        for subject in &subjects {
+            for camera in lost {
+                let found = camera.framed(subject, 0.0, &view);
+                assert!(found.position().z >= MIN_EYE_Z - 1e-4, "{found:?}");
+                for point in subject.points() {
+                    let ndc = found.project(point, view.aspect);
+                    assert!(
+                        ndc.x.abs() <= 1.0 && ndc.y.abs() <= 1.0 && ndc.z > 0.0,
+                        "{point:?} is at {ndc:?} from {found:?}"
+                    );
+                }
+                let again = found.framed(subject, 0.0, &view);
+                assert!(
+                    again.position().abs_diff_eq(found.position(), 1e-3),
+                    "framing twice moved the eye: {found:?} then {again:?}"
+                );
+                let bearing = |camera: &Camera| camera.forward().truncate().normalize();
+                assert!(bearing(&found).abs_diff_eq(bearing(&camera), 1e-3));
+            }
+        }
     }
 
     #[test]

@@ -24,6 +24,13 @@ pub(super) enum Drag {
     Fly,
 }
 
+/// What framing the view would show next.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ToFrame {
+    Selection,
+    Rig,
+}
+
 pub(super) struct Fly {
     keys: FlyKeys,
     last: Instant,
@@ -82,7 +89,33 @@ impl Visualizer {
         Viewfinder::new(FOV_Y_DEG, w / h).inset(Insets::vertical(0.0, toolbar))
     }
 
-    pub(crate) fn focus_selection(&mut self) -> bool {
+    /// The bearing is kept, so a view that got lost comes back facing the way
+    /// it was.
+    pub(crate) fn frame_view(&mut self) {
+        self.camera = self.framed_view().1;
+    }
+
+    /// The selection, or the whole rig when there is none or the selection
+    /// already fills the view: asking twice steps back out.
+    pub(super) fn framed_view(&self) -> (ToFrame, Camera) {
+        let near = |a: Vec3, b: Vec3| a.distance(b) <= self.camera.radius * 1e-2;
+        self.selection_view()
+            .filter(|view| {
+                !near(view.target, self.camera.target)
+                    || !near(view.position(), self.camera.position())
+            })
+            .map_or_else(
+                || (ToFrame::Rig, self.view_of(&self.framing)),
+                |view| (ToFrame::Selection, view),
+            )
+    }
+
+    fn view_of(&self, subject: &Framing) -> Camera {
+        self.camera
+            .framed(subject, self.framing.floor_z(), &self.view_finder())
+    }
+
+    fn selection_view(&self) -> Option<Camera> {
         let mut bounds = Aabb::EMPTY;
         {
             let stage = self.stage.borrow();
@@ -98,13 +131,7 @@ impl Visualizer {
                 }
             }
         }
-        if bounds.is_empty() {
-            return false;
-        }
-        let framing = Framing::of([], [bounds]);
-        let direction = self.camera.position() - self.camera.target;
-        self.camera = framing.fit(bounds.center(), direction, &self.view_finder());
-        true
+        (!bounds.is_empty()).then(|| self.view_of(&Framing::of([], [bounds])))
     }
 
     pub(crate) fn zoom(&mut self, factor: f32, at: Option<Vec2>) {
@@ -446,6 +473,52 @@ fn zoom_scale(distance: f32) -> f32 {
 mod tests {
     use super::*;
     use crate::visualizer::test_support::{empty_pick, visualizer};
+
+    #[test]
+    fn framing_steps_from_the_selection_out_to_the_rig() {
+        let light = EditorObject::Fixture("light".into());
+        let body = Aabb::new(Vec3::new(3., 0., 4.), Vec3::new(3.4, 0.4, 4.5));
+        let lost = Camera::looking_from(
+            Vec3::new(400., 90., 60.),
+            Vec3::new(900., 90., 70.),
+            FOV_Y_DEG,
+        );
+        let mut pick = empty_pick(lost);
+        Arc::get_mut(&mut pick.geometry)
+            .unwrap()
+            .bounds
+            .insert(light.clone(), body);
+        let mut state = visualizer(None, pick);
+        state.framing = Framing::of(
+            [],
+            [
+                body,
+                Aabb::new(Vec3::new(-5., -2., 0.), Vec3::new(5., 2., 1.)),
+            ],
+        );
+        let fits = |state: &Visualizer, subject: &Framing| {
+            let aspect = state.size.x / state.size.y;
+            subject.points().all(|point| {
+                let ndc = state.camera.project(point, aspect);
+                ndc.x.abs() <= 1. && ndc.y.abs() <= 1. && ndc.z > 0.
+            })
+        };
+        let rig = state.framing.clone();
+
+        state.frame_view();
+        assert!(fits(&state, &rig), "nothing selected frames the rig");
+
+        state.select_object(light);
+        assert_eq!(state.framed_view().0, ToFrame::Selection);
+        state.frame_view();
+        assert!(fits(&state, &Framing::of([], [body])));
+        assert!(!fits(&state, &rig), "the light does not fill the view");
+
+        assert_eq!(state.framed_view().0, ToFrame::Rig);
+        state.frame_view();
+        assert!(fits(&state, &rig), "asking again did not step out");
+        assert_eq!(state.framed_view().0, ToFrame::Selection);
+    }
 
     #[test]
     fn a_fly_takes_look_and_keys_without_invalidating_the_window() {
