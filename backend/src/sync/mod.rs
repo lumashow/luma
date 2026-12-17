@@ -8,6 +8,7 @@ pub mod media;
 pub mod progress;
 pub mod schema;
 pub mod service;
+mod single_flight;
 pub mod supabase;
 pub mod triggers;
 
