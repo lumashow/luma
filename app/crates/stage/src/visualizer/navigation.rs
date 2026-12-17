@@ -24,13 +24,6 @@ pub(super) enum Drag {
     Fly,
 }
 
-/// What framing the view would show next.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum ToFrame {
-    Selection,
-    Rig,
-}
-
 pub(super) struct Fly {
     keys: FlyKeys,
     last: Instant,
@@ -89,25 +82,25 @@ impl Visualizer {
         Viewfinder::new(FOV_Y_DEG, w / h).inset(Insets::vertical(0.0, toolbar))
     }
 
-    /// The bearing is kept, so a view that got lost comes back facing the way
-    /// it was.
+    /// Frame the selection, or the whole rig when [`Self::selection_to_frame`]
+    /// has none. The bearing is kept, so a view that got lost comes back facing
+    /// the way it was.
     pub(crate) fn frame_view(&mut self) {
-        self.camera = self.framed_view().1;
+        if self.dragging_pose() {
+            return;
+        }
+        self.camera = self
+            .selection_to_frame()
+            .unwrap_or_else(|| self.view_of(&self.framing));
     }
 
-    /// The selection, or the whole rig when there is none or the selection
-    /// already fills the view: asking twice steps back out.
-    pub(super) fn framed_view(&self) -> (ToFrame, Camera) {
+    /// The view of the selection, unless there is none or it already fills the
+    /// view: asking twice steps back out.
+    pub(super) fn selection_to_frame(&self) -> Option<Camera> {
         let near = |a: Vec3, b: Vec3| a.distance(b) <= self.camera.radius * 1e-2;
-        self.selection_view()
-            .filter(|view| {
-                !near(view.target, self.camera.target)
-                    || !near(view.position(), self.camera.position())
-            })
-            .map_or_else(
-                || (ToFrame::Rig, self.view_of(&self.framing)),
-                |view| (ToFrame::Selection, view),
-            )
+        self.selection_view().filter(|view| {
+            !near(view.target, self.camera.target) || !near(view.position(), self.camera.position())
+        })
     }
 
     fn view_of(&self, subject: &Framing) -> Camera {
@@ -135,6 +128,9 @@ impl Visualizer {
     }
 
     pub(crate) fn zoom(&mut self, factor: f32, at: Option<Vec2>) {
+        if self.dragging_pose() {
+            return;
+        }
         let viewport = self.viewport_size();
         let at = at.map_or(viewport / 2.0, |point| self.viewport_point(point));
         let hit = self.surface_under(at).map(|hit| hit.point);
@@ -326,7 +322,7 @@ impl Visualizer {
         if self.fly.is_some() {
             let (lo, hi) = FLY_SPEED_MULTIPLE;
             self.fly_speed = (self.fly_speed / factor).clamp(lo, hi);
-        } else {
+        } else if !self.dragging_pose() {
             self.zoom(factor, Some(at));
             self.toured(tour::Move::Zoom);
         }
@@ -509,15 +505,15 @@ mod tests {
         assert!(fits(&state, &rig), "nothing selected frames the rig");
 
         state.select_object(light);
-        assert_eq!(state.framed_view().0, ToFrame::Selection);
+        assert!(state.selection_to_frame().is_some());
         state.frame_view();
         assert!(fits(&state, &Framing::of([], [body])));
         assert!(!fits(&state, &rig), "the light does not fill the view");
 
-        assert_eq!(state.framed_view().0, ToFrame::Rig);
+        assert!(state.selection_to_frame().is_none());
         state.frame_view();
         assert!(fits(&state, &rig), "asking again did not step out");
-        assert_eq!(state.framed_view().0, ToFrame::Selection);
+        assert!(state.selection_to_frame().is_some());
     }
 
     #[test]

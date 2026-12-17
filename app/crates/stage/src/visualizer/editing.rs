@@ -42,6 +42,13 @@ impl Visualizer {
         self.selection.selected()
     }
 
+    /// The camera holds still while this is true. The drag is measured through
+    /// the camera it was pressed under, so one that moved would pull the piece
+    /// off the pointer, and a cancel would leave the view on an empty spot.
+    pub(super) fn dragging_pose(&self) -> bool {
+        matches!(self.editor_drag, Some(EditorDrag::Gizmo { .. }))
+    }
+
     /// In viewport pixels.
     pub(super) fn marquee_rect(&self) -> Option<luma_scene::ScreenRect> {
         match &self.editor_drag {
@@ -680,7 +687,18 @@ mod tests {
             originals,
         });
         view.editor_moved(Vec2::new(700., 420.));
-        assert_ne!(poses(&view), before, "the drag moved nothing");
+        let dragged = poses(&view);
+        assert_ne!(dragged, before, "the drag moved nothing");
+
+        // Nothing moves the camera under the drag, so the piece stays with the
+        // pointer.
+        let camera = view.camera;
+        view.wheel(-40., Vec2::new(700., 420.));
+        view.zoom(ZOOM_IN, None);
+        view.frame_view();
+        assert_eq!(view.camera, camera);
+        view.editor_moved(Vec2::new(700., 420.));
+        assert_eq!(poses(&view), dragged);
 
         view.cancel_edit();
         for (now, was) in poses(&view).into_iter().zip(before) {
@@ -689,6 +707,8 @@ mod tests {
         assert_eq!(view.selection.selected(), &objects);
         // The release that follows a cancel has nothing left to commit.
         assert!(view.editor_release(Vec2::new(700., 420.)).is_none());
+        view.zoom(ZOOM_IN, None);
+        assert_ne!(view.camera, camera, "the camera is free again");
     }
 
     #[test]

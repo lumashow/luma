@@ -1,4 +1,3 @@
-use super::navigation::ToFrame;
 use super::*;
 use luma_core::keymap::{Action, Shortcut};
 use luma_ui::Borders as _;
@@ -139,9 +138,10 @@ fn fullscreen_button(fullscreen: bool) -> El {
 /// Always there, because a view that has lost the rig has nothing else in it
 /// to find the way back by.
 fn frame_button(s: &Luma, state: &Visualizer, key_is_live: bool) -> El {
-    let label = match state.framed_view().0 {
-        ToFrame::Selection => "Frame the selection",
-        ToFrame::Rig => "Frame the whole rig",
+    let label = if state.selection_to_frame().is_some() {
+        "Frame the selection"
+    } else {
+        "Frame the whole rig"
     };
     let key = Shortcut::of(Action::FocusStageSelection)
         .filter(|_| key_is_live)
