@@ -431,8 +431,17 @@ impl Visualizer {
     pub(crate) fn prepare_presentation(&mut self) {
         self.settings = Default::default();
         self.end_drag();
-        // A shortcut can arrive before mouse-up. Cancel an unfinished pose
-        // preview before parking the editor, so it cannot survive without a commit.
+        // A shortcut can arrive before mouse-up.
+        self.cancel_edit();
+        self.gizmo_hover = None;
+    }
+
+    /// End the left button's gesture as if it had not been made: a pose being
+    /// dragged goes back to where it was and nothing is selected or placed.
+    pub(super) fn cancel_edit(&mut self) {
+        if self.fly.is_none() {
+            self.drag = None;
+        }
         if let Some(EditorDrag::Gizmo { originals, .. }) = self.editor_drag.take() {
             let mut stage = self.stage.borrow_mut();
             if let Some(scene) = stage.scene.as_mut() {
@@ -442,7 +451,6 @@ impl Visualizer {
             }
             stage.idle = None;
         }
-        self.gizmo_hover = None;
     }
 
     /// Where the pointer is aiming in the room, in the socket layer's frame:
@@ -603,28 +611,11 @@ fn set_object_pose(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::visualizer::test_support::{empty_pick, visualizer};
+    use crate::visualizer::test_support::{empty_pick, empty_rig, visualizer};
 
-    #[test]
-    fn height_preview_invalidates_a_settled_viewport_before_release() {
-        let camera = Camera::default();
-        let pick = empty_pick(camera);
-        let mut view = visualizer(None, pick);
-        let controls = view.render_controls.clone();
-        let key = || IdleKey {
-            time_bits: 0.0_f32.to_bits(),
-            camera,
-            size: (1200, 800),
-            controls: controls.clone(),
-            selected: Vec::new(),
-            selected_pieces: vec!["deck".into()],
-            gizmo_mode: Default::default(),
-            gizmo_hover: None,
-            universe: None,
-            display: luma_render::DisplayRange::Sdr,
-        };
-        view.stage.borrow_mut().scene = Some(scene_desc::Scene {
-            id: "height-preview".into(),
+    fn deck_with_a_light() -> scene_desc::Scene {
+        scene_desc::Scene {
+            id: "deck-with-a-light".into(),
             times: vec![0.0],
             editing: true,
             aim_arrows: false,
@@ -652,7 +643,73 @@ mod tests {
                 rot: [0.0; 3],
                 aim: [0.0; 2],
             }],
+        }
+    }
+
+    #[test]
+    fn a_cancelled_pose_drag_puts_everything_back() {
+        let mut view = visualizer(None, empty_pick(Camera::default()));
+        let scene = deck_with_a_light();
+        let objects = [
+            EditorObject::StagePiece("deck".into()),
+            EditorObject::Fixture("child".into()),
+        ];
+        let poses = |view: &Visualizer| {
+            let stage = view.stage.borrow();
+            let scene = stage.scene.as_ref().unwrap();
+            objects
+                .clone()
+                .map(|object| object_pose(scene, &object).unwrap().position)
+        };
+        let originals = objects
+            .iter()
+            .map(|object| {
+                let pose = object_pose(&scene, object).unwrap();
+                (object.clone(), pose.position, pose.rotation)
+            })
+            .collect();
+        view.stage.borrow_mut().scene = Some(scene);
+        view.selection.replace(objects.clone());
+        let before = poses(&view);
+        view.editor_drag = Some(EditorDrag::Gizmo {
+            handle: GizmoHandle::TranslateAxis(luma_scene::gizmo::Axis::X),
+            start: Vec2::new(600., 400.),
+            pivot: before[0],
+            camera: view.camera,
+            space: Default::default(),
+            originals,
         });
+        view.editor_moved(Vec2::new(700., 420.));
+        assert_ne!(poses(&view), before, "the drag moved nothing");
+
+        view.cancel_edit();
+        for (now, was) in poses(&view).into_iter().zip(before) {
+            assert!(now.abs_diff_eq(was, 1e-4), "{now} vs {was}");
+        }
+        assert_eq!(view.selection.selected(), &objects);
+        // The release that follows a cancel has nothing left to commit.
+        assert!(view.editor_release(Vec2::new(700., 420.)).is_none());
+    }
+
+    #[test]
+    fn height_preview_invalidates_a_settled_viewport_before_release() {
+        let camera = Camera::default();
+        let pick = empty_pick(camera);
+        let mut view = visualizer(None, pick);
+        let controls = view.render_controls.clone();
+        let key = || IdleKey {
+            time_bits: 0.0_f32.to_bits(),
+            camera,
+            size: (1200, 800),
+            controls: controls.clone(),
+            selected: Vec::new(),
+            selected_pieces: vec!["deck".into()],
+            gizmo_mode: Default::default(),
+            gizmo_hover: None,
+            universe: None,
+            display: luma_render::DisplayRange::Sdr,
+        };
+        view.stage.borrow_mut().scene = Some(deck_with_a_light());
         // Numeric scrubbing has neither a camera drag nor a gizmo drag to
         // hold the idle gate open. Each intermediate position must owe a frame.
         for height in [0.1, 0.2, 0.3] {
@@ -701,26 +758,7 @@ mod tests {
 
     #[test]
     fn releasing_a_camera_orbit_preserves_the_selected_distribution() {
-        use luma_lib::models::venue_graph::{VenueGraphRows, VenueNode};
-        let rig = luma_core::library::Rig {
-            fixtures: Vec::new(),
-            venue: Default::default(),
-            definitions: HashMap::new(),
-            environment: Default::default(),
-            haze: Default::default(),
-            lasers: Default::default(),
-            rows: VenueGraphRows {
-                nodes: vec![VenueNode {
-                    id: "venue".into(),
-                    venue_id: "venue".into(),
-                    kind: "venue".into(),
-                    catalog_ref: None,
-                    label: None,
-                    placement: None,
-                }],
-                ..Default::default()
-            },
-        };
+        let rig = empty_rig();
         let sockets = luma_scene::catalog::VenueSockets::load(
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../resources/meshes"),
             Arc::new(luma_scene::catalog::NoFixtures),
