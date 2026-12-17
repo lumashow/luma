@@ -379,8 +379,9 @@ pub(crate) fn browse(s: &mut Luma, key: &PanelKey, service: Service) {
     };
     let picker = &mut p.model_picker;
     let held = matches!(picker.catalogs.get(&service), Some(Ok(_)));
+    // A provider's list is a cheap read; only a CLI's is rationed.
     let fresh = held
-        && !service.lists_models()
+        && service.provider().is_none()
         && picker
             .read_at
             .get(&service)
@@ -1338,6 +1339,7 @@ pub fn service_logo(service: Service) -> El {
         Service::Antigravity => &ANTIGRAVITY,
         Service::OpenRouter => &OPENROUTER,
         Service::Vercel => &VERCEL,
+        Service::Custom => IconName::Network.svg(),
     };
     rune::icon(icon, 14.)
 }
@@ -1359,6 +1361,8 @@ fn model_logo(service: Service, model: Option<&str>) -> El {
             (&ANTIGRAVITY, ladder::foreground())
         } else if service == Service::Vercel {
             (&VERCEL, ladder::foreground())
+        } else if service == Service::Custom {
+            (IconName::Network.svg(), ladder::muted_foreground())
         } else {
             (&OPENROUTER, rgb(0x8c7cf0))
         };

@@ -50,7 +50,7 @@ fn methods(service: Service) -> &'static [Method] {
         Service::Claude => CLAUDE_UNIX,
         Service::Codex if cfg!(windows) => CODEX_WINDOWS,
         Service::Codex => CODEX_UNIX,
-        Service::Antigravity | Service::OpenRouter | Service::Vercel => &[],
+        Service::Antigravity | Service::OpenRouter | Service::Vercel | Service::Custom => &[],
     }
 }
 
@@ -171,7 +171,7 @@ async fn installed(service: Service, cwd: &std::path::Path) -> bool {
         Service::Claude => claude::version(cwd).await,
         Service::Codex => codex::version(cwd).await,
         Service::Antigravity => antigravity::version(cwd).await,
-        Service::OpenRouter | Service::Vercel => None,
+        Service::OpenRouter | Service::Vercel | Service::Custom => None,
     }
     .is_some()
 }
@@ -180,7 +180,9 @@ fn where_it_lands(service: Service) -> (&'static str, &'static str) {
     match service {
         Service::Codex => ("codex", "~/.local/bin or npm's global bin"),
         Service::Antigravity => ("agy", "its install directory"),
-        Service::Claude | Service::OpenRouter | Service::Vercel => ("claude", "~/.local/bin"),
+        Service::Claude | Service::OpenRouter | Service::Vercel | Service::Custom => {
+            ("claude", "~/.local/bin")
+        }
     }
 }
 

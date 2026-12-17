@@ -40,7 +40,7 @@ pub async fn read(service: Service, cwd: &Path) -> Provider {
             Service::Claude => claude::version(cwd).await,
             Service::Codex => codex::version(cwd).await,
             Service::Antigravity => antigravity::version(cwd).await,
-            Service::OpenRouter | Service::Vercel => None,
+            Service::OpenRouter | Service::Vercel | Service::Custom => None,
         };
         version.as_deref().and_then(version_number)
     };
@@ -65,7 +65,7 @@ async fn account(service: Service, cwd: &Path) -> Option<Account> {
             Service::Claude => claude::account(cwd).await,
             Service::Codex => codex::account(cwd).await,
             Service::Antigravity => antigravity::account(cwd).await,
-            Service::OpenRouter | Service::Vercel => Ok(None),
+            Service::OpenRouter | Service::Vercel | Service::Custom => Ok(None),
         }
     };
     logged(
