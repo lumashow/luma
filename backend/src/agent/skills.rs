@@ -129,7 +129,7 @@ pub fn bundled() -> &'static SkillRegistry {
     BUNDLED.get_or_init(|| {
         let (registry, diagnostics) = SkillRegistry::load(&bundled_roots());
         for diagnostic in &diagnostics {
-            eprintln!("[skills] {diagnostic}");
+            log::info!("[skills] {diagnostic}");
         }
         registry
     })

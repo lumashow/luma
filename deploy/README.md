@@ -252,6 +252,9 @@ after it. A new migration adds its line here.
 - `20261216120000_data_choices.sql` — before the client that calls
   `data_choices`; an older client never asks and keeps uploading its chats. Whatever trains on scores or venues reads
   `data_choices.train_on_shows` first. Server only; nothing syncs it
+- `20261217120000_problem_reports.sql` — before the client that has "Report a
+  problem": until it runs, that client says a report was not sent. Server
+  only; there is no local migration
 
 `row_model.sql` drops the old sync schema first and builds the row model, so
 the folder starts there and runs on a project that has been reset. On an

@@ -176,6 +176,29 @@ impl Library {
         })
     }
 
+    /// What a report says about the app, as it would be sent.
+    pub fn report_details(
+        &self,
+    ) -> impl Future<Output = Result<String, LibraryError>> + use<> {
+        self.call("report_details", |services| async move {
+            handlers::report::report_details(&services).await
+        })
+    }
+
+    pub fn report_problem(
+        &self,
+        note: String,
+        details: Option<String>,
+    ) -> impl Future<Output = Result<(), LibraryError>> + use<> {
+        let cloud = self.cloud;
+        self.call("report_problem", move |services| async move {
+            if !cloud {
+                return Err(offline());
+            }
+            handlers::report::report_problem(&services, note, details).await
+        })
+    }
+
     pub fn cloud_sync_enabled(&self) -> bool {
         self.cloud
     }

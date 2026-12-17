@@ -1,8 +1,10 @@
 use luma_core::{Action, Area, Event, Luma};
+use luma_ui::text_input::TextInput;
 use rune::Tx;
 
 mod export;
 mod page;
+mod report;
 mod shortcuts;
 mod update;
 #[cfg(target_os = "linux")]
@@ -17,12 +19,27 @@ pub const AREA: Area = Area::new("settings")
     .on_event(on_event)
     .on_frame(|s, _, tx| page::on_frame(s, tx) | update::on_frame(s));
 
-#[derive(Default)]
 struct Settings {
     page: page::Page,
     update: update::AutoUpdate,
     ready: Option<update::Ready>,
     export: Option<export::ExportDialog>,
+    report: Option<report::Report>,
+    /// Apart from [`Self::report`]: a field's lens cannot fail.
+    report_note: TextInput,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            page: page::Page::default(),
+            update: update::AutoUpdate::default(),
+            ready: None,
+            export: None,
+            report: None,
+            report_note: report::note_field(),
+        }
+    }
 }
 
 fn me(s: &Luma) -> &Settings {
@@ -47,6 +64,10 @@ fn on_action(s: &mut Luma, action: Action, tx: &mut Tx) -> bool {
         }
         Action::About => {
             page::open_about(s, tx);
+            true
+        }
+        Action::ReportProblem => {
+            report::open(s);
             true
         }
         Action::CheckForUpdates => {

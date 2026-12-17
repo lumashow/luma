@@ -325,7 +325,7 @@ async fn drain_layer(
         match joined {
             Ok((_name, _output, Ok(()))) => {}
             Ok((name, output, Err(error))) => {
-                eprintln!("[preprocessing] {name} failed for track {track_id}: {error}");
+                log::info!("[preprocessing] {name} failed for track {track_id}: {error}");
                 failed_outputs.insert(output);
                 errors.push(format!("{name}: {error}"));
             }
@@ -479,7 +479,7 @@ async fn run_track_layers(
         );
         for p in layer {
             if reads_any(p.as_ref(), &failed_artifacts) {
-                eprintln!(
+                log::info!(
                     "[preprocessing] skipping {} for track {track_id}: upstream failed",
                     p.name()
                 );
@@ -514,7 +514,7 @@ async fn run_track_layers(
             if let Some(error) = held.get(p.name()).filter(|_| !retried) {
                 // A cancelled run reports nothing; see `run_one`.
                 analysis.checkpoint()?;
-                eprintln!(
+                log::info!(
                     "[preprocessing] skipping {} for track {track_id}: in failure backoff",
                     p.name()
                 );
@@ -635,7 +635,7 @@ async fn run_one(
     let usage = ctx.workers().usage();
     // The only stage-cost record the pipeline keeps. Emitted for failures too,
     // because a slow failure and a fast one are different problems.
-    eprintln!(
+    log::info!(
         "[preprocessing] {} track={track_id} duration_ms={} {}",
         p.name(),
         took.as_millis(),
@@ -664,7 +664,7 @@ async fn run_one(
             usage.record(crate::usage::Event::step_failed(p.name(), &err, took));
             breaker.failed(p.name(), &reason);
             if let Some((_, report)) = err.split_once('\n') {
-                eprintln!(
+                log::info!(
                     "[preprocessing] {} for track {track_id} reported:\n{}",
                     p.name(),
                     report.trim_start()
@@ -743,7 +743,7 @@ pub async fn run_for_tracks(
             )
             .await;
             if let Err(e) = result {
-                eprintln!("[preprocessing] track {track_id} failed: {e}");
+                log::info!("[preprocessing] track {track_id} failed: {e}");
                 errors
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
@@ -755,7 +755,7 @@ pub async fn run_for_tracks(
     })
     .await;
 
-    eprintln!(
+    log::info!(
         "[preprocessing] finished all {} tracks ({max_parallel} parallel workers)",
         track_ids.len()
     );
@@ -795,7 +795,7 @@ pub async fn reconcile_on_startup(
     }
 
     let queued: Vec<String> = needs.into_iter().collect();
-    eprintln!(
+    log::info!(
         "[preprocessing] {} tracks need preprocessing, queueing...",
         queued.len()
     );

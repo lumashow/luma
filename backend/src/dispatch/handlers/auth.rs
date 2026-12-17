@@ -102,14 +102,14 @@ pub async fn current_account(
 /// as the server records it (see `public.terms_accepted`).
 pub async fn terms_accepted(services: &AppServices, version: i32) -> Result<bool, CommandError> {
     let accepted: Option<i32> =
-        terms_rpc(services, "terms_accepted", serde_json::json!({})).await?;
+        account_rpc(services, "terms_accepted", serde_json::json!({})).await?;
     Ok(accepted.is_some_and(|v| v >= version))
 }
 
 /// Record that the signed-in account accepts `version` of the terms. The
 /// server stamps the time, and keeps the first acceptance of a version.
 pub async fn accept_terms(services: &AppServices, version: i32) -> Result<(), CommandError> {
-    let _held: i32 = terms_rpc(
+    let _held: i32 = account_rpc(
         services,
         "accept_terms",
         serde_json::json!({ "accepted_version": version }),
@@ -136,7 +136,7 @@ pub struct ProfileBackground {
 pub async fn profile_background(
     services: &AppServices,
 ) -> Result<Option<ProfileBackground>, CommandError> {
-    terms_rpc(services, "profile_background", serde_json::json!({})).await
+    account_rpc(services, "profile_background", serde_json::json!({})).await
 }
 
 /// Record what the signed-in account says about itself. An empty answer is
@@ -145,7 +145,7 @@ pub async fn set_profile_background(
     services: &AppServices,
     background: ProfileBackground,
 ) -> Result<(), CommandError> {
-    let _: serde_json::Value = terms_rpc(
+    let _: serde_json::Value = account_rpc(
         services,
         "set_profile_background",
         serde_json::json!({
@@ -182,7 +182,8 @@ pub async fn data_choices(
     Ok(crate::sync::chats::choices(&server, &services.db.0, &uid, &token, &change).await?)
 }
 
-async fn terms_rpc<T: serde::de::DeserializeOwned>(
+/// Call `function` on the server as the signed-in account.
+pub(super) async fn account_rpc<T: serde::de::DeserializeOwned>(
     services: &AppServices,
     function: &str,
     args: serde_json::Value,

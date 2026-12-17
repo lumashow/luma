@@ -31,12 +31,13 @@ pub mod context {
     pub const UPDATE_READY: &str = "UpdateReady";
     pub const QUIT_SYNC: &str = "QuitSync";
     pub const SHOW_EXPORT: &str = "ShowExport";
+    pub const REPORT: &str = "Report";
     pub const OUTPUT: &str = "Output";
     pub const SIGN_IN: &str = "SignIn";
 
     /// The shell's bindings are off inside any of them
     /// and Escape is on inside every one; one list keeps the two agreeing.
-    pub const DIALOGS: [&str; 12] = [
+    pub const DIALOGS: [&str; 13] = [
         VENUES,
         SETTINGS,
         ADD_TRACKS,
@@ -48,6 +49,7 @@ pub mod context {
         UPDATE_READY,
         QUIT_SYNC,
         SHOW_EXPORT,
+        REPORT,
         OUTPUT,
     ];
 }
@@ -96,6 +98,7 @@ actions!(
     About,
     CheckForUpdates,
     OpenSource,
+    ReportProblem,
     AddSongs,
     NewScore,
     Undo,

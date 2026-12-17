@@ -31,6 +31,7 @@ pub mod lasers;
 pub mod output;
 pub mod perform;
 pub mod rekordbox;
+pub mod report;
 pub mod scores;
 pub mod settings;
 pub mod stage;

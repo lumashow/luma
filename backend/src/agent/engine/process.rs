@@ -209,7 +209,7 @@ fn command_in(
             None => {
                 // Where Luma looked is for the log: the message is shown in
                 // the chat and kept with the thread.
-                eprintln!(
+                log::info!(
                     "[agent] {} is on none of: {}",
                     cli.label,
                     search_path.to_string_lossy()
@@ -223,7 +223,7 @@ fn command_in(
             }
         },
     };
-    eprintln!("[agent] {} is {}", cli.label, executable.display());
+    log::info!("[agent] {} is {}", cli.label, executable.display());
     let mut command = crate::runtime::command::async_command(&executable);
     command.current_dir(cwd).env("PATH", search_path);
     #[cfg(unix)]
