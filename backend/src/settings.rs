@@ -180,6 +180,13 @@ fn high_quality() -> String {
 /// The stored cost level. Before there were three, `stage_low_quality` held
 /// a flag whose low is today's medium; it answers only while no level has
 /// been written.
+/// Whether the person chose an agent, in onboarding, Settings or a chat's
+/// model picker. Until they do, a first message runs on whichever
+/// subscription agent is signed in.
+pub fn agent_picked(map: &std::collections::HashMap<String, String>) -> bool {
+    map.contains_key(key::AGENT_ENGINE) || map.contains_key(key::AGENT_SELECTION)
+}
+
 fn stage_quality(map: &std::collections::HashMap<String, String>) -> String {
     if let Some(level) = map
         .get(key::STAGE_QUALITY)
@@ -324,7 +331,7 @@ pub async fn load_settings(pool: &SqlitePool) -> Result<AppSettings, String> {
             .unwrap_or(defaults.stage_look),
         stage_quality: stage_quality(&map),
         agent_engine: crate::agent::engine::Engine::configured(&map).map_err(|e| e.to_string())?,
-        agent_picked: map.contains_key(key::AGENT_ENGINE) || map.contains_key(key::AGENT_SELECTION),
+        agent_picked: agent_picked(&map),
         agent_provider: one_of(
             AGENT_PROVIDERS,
             map.get(key::AGENT_PROVIDER),

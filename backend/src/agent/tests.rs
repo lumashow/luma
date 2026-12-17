@@ -1783,6 +1783,7 @@ send({'method':'turn/completed','params':{'turn':{'status':'completed'}}})
             }
         }
     }
+    let _cli_env = CLI_ENV.lock().await;
     let _restore = RestoreEnv(std::env::var_os("LUMA_CODEX_EXECUTABLE"));
     std::env::set_var("LUMA_CODEX_EXECUTABLE", &executable);
     let (cancel_started, mut starts) = tokio::sync::mpsc::unbounded_channel();
@@ -2590,6 +2591,7 @@ sys.stdin.readline()
 
 #[tokio::test]
 async fn a_claude_turn_places_its_steer_where_the_cli_took_it_and_checkpoints() {
+    let _cli_env = CLI_ENV.lock().await;
     let fixture = fixture().await;
     let fake = fixture._dir.path().join("claude");
     std::fs::write(&fake, FAKE_CLAUDE).expect("fake claude");
@@ -2725,6 +2727,7 @@ sys.stdin.readline()
 #[cfg(unix)]
 #[tokio::test]
 async fn an_antigravity_turn_calls_lumas_tools_and_a_missing_login_asks_for_sign_in() {
+    let _cli_env = CLI_ENV.lock().await;
     use std::os::unix::fs::PermissionsExt;
     let fixture = fixture().await;
     let fake = fixture._dir.path().join("agy");
@@ -2782,4 +2785,133 @@ async fn an_antigravity_turn_calls_lumas_tools_and_a_missing_login_asks_for_sign
         panic!("{events:#?}")
     };
     assert!(super::engine::auth::signed_out(message), "{message}");
+}
+
+/// Tests that point `LUMA_<CLI>_EXECUTABLE` at a fake CLI, one at a time:
+/// the variable is the process's.
+static CLI_ENV: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// A fake Claude that is installed and signed out, and a fake Codex signed in
+/// with ChatGPT that answers its account and then quits.
+#[cfg(unix)]
+fn signed_out_claude_signed_in_codex(
+    dir: &std::path::Path,
+) -> [(&'static str, std::path::PathBuf); 2] {
+    use std::os::unix::fs::PermissionsExt;
+    let claude = dir.join("fake-claude");
+    std::fs::write(
+        &claude,
+        "#!/bin/sh\n[ \"$1 $2\" = \"auth status\" ] && echo '{\"loggedIn\":false}'\nexit 0\n",
+    )
+    .unwrap();
+    let codex = dir.join("fake-codex");
+    std::fs::write(
+        &codex,
+        r#"#!/usr/bin/env python3
+import json,sys
+for line in sys.stdin:
+    message=json.loads(line)
+    if message.get('method')=='initialize':
+        print(json.dumps({'id':message['id'],'result':{}}),flush=True)
+    elif message.get('method')=='account/read':
+        print(json.dumps({'id':message['id'],'result':{'account':{'type':'chatgpt'}}}),flush=True)
+    elif 'id' in message:
+        sys.exit(1)
+"#,
+    )
+    .unwrap();
+    for path in [&claude, &codex] {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    [
+        ("LUMA_CLAUDE_EXECUTABLE", claude),
+        ("LUMA_CODEX_EXECUTABLE", codex),
+    ]
+}
+
+/// Puts the variables back as they were when dropped.
+struct FakeClis(Vec<(&'static str, Option<std::ffi::OsString>)>);
+
+impl FakeClis {
+    fn set(clis: [(&'static str, std::path::PathBuf); 2]) -> Self {
+        Self(
+            clis.into_iter()
+                .map(|(name, path)| {
+                    let was = std::env::var_os(name);
+                    std::env::set_var(name, path);
+                    (name, was)
+                })
+                .collect(),
+        )
+    }
+}
+
+impl Drop for FakeClis {
+    fn drop(&mut self) {
+        for (name, was) in &self.0 {
+            match was {
+                Some(value) => std::env::set_var(name, value),
+                None => std::env::remove_var(name),
+            }
+        }
+    }
+}
+
+/// The first message of a thread on the default, signed-out Claude, sent by
+/// someone who picked an agent or not. Answers the engine the thread ends on
+/// and whether a pick was saved.
+#[cfg(unix)]
+async fn first_message_on_signed_out_claude(picked: bool) -> (String, bool) {
+    let _cli_env = CLI_ENV.lock().await;
+    let fixture = fixture().await;
+    let _clis = FakeClis::set(signed_out_claude_signed_in_codex(fixture._dir.path()));
+    let pool = fixture.pool();
+    sqlx::query("DELETE FROM settings WHERE key = ?")
+        .bind(crate::settings::key::AGENT_ENGINE)
+        .execute(pool)
+        .await
+        .unwrap();
+    if picked {
+        crate::database::local::settings::update_setting(
+            pool,
+            crate::settings::key::AGENT_ENGINE,
+            "claude",
+        )
+        .await
+        .unwrap();
+    }
+    sqlx::query("UPDATE agent_threads SET engine='claude', model=NULL, provider=NULL, effort=NULL WHERE id=?")
+        .bind(&fixture.thread_id)
+        .execute(pool)
+        .await
+        .unwrap();
+    let service = AgentService::new(fixture.services.clone());
+    let mut stream = service.turn(&fixture.thread_id, "Light the chorus".to_string().into());
+    tokio::time::timeout(std::time::Duration::from_secs(30), drain(&mut stream))
+        .await
+        .expect("the turn ends");
+    let thread =
+        crate::database::local::agent_threads::get_thread(pool, &fixture.thread_id, TEST_OWNER)
+            .await
+            .unwrap()
+            .thread;
+    let settings = crate::database::local::settings::get_all_settings(pool)
+        .await
+        .unwrap();
+    (thread.engine, crate::settings::agent_picked(&settings))
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_first_message_moves_to_a_signed_in_agent_when_none_was_picked() {
+    let (engine, picked) = first_message_on_signed_out_claude(false).await;
+    assert_eq!(engine, "codex");
+    assert!(picked, "the agent it moved to is remembered as the pick");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_picked_agent_stays_even_when_it_is_signed_out() {
+    let (engine, _) = first_message_on_signed_out_claude(true).await;
+    assert_eq!(engine, "claude");
 }
