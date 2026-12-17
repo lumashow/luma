@@ -27,7 +27,9 @@ pub fn line(words: impl Into<String>) -> El {
         .child(mark())
         .child(
             text(words.clone())
+                .wrap()
                 .shrink()
+                .min_w(0.)
                 .font(fonts::sans(rpx(12.), fonts::REGULAR))
                 .color(glass::ink(glass::TEXT_SECONDARY)),
         )

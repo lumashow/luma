@@ -77,7 +77,7 @@ impl FrameSlot {
 pub(crate) struct Shared {
     pub frames: FrameSlot,
     pub routes: RwLock<Arc<Vec<DmxRoute>>>,
-    /// The output setting. A driver holds no socket and no device while off.
+    /// The output setting. No frame leaves while it is off.
     pub enabled: AtomicBool,
     /// The address the Art-Net socket binds; `0.0.0.0` for every interface.
     pub artnet_interface: RwLock<String>,
@@ -105,6 +105,12 @@ impl Shared {
 /// Dropping it stops and joins them.
 pub(crate) trait OutputDriver: Send + Sync {
     fn devices(&self) -> Vec<OutputDevice>;
+
+    /// What keeps the driver from working fully, in words for the person, or
+    /// `None`. A fault of one device is its [`OutputDevice::problem`].
+    fn notice(&self) -> Option<String> {
+        None
+    }
 }
 
 /// What turns light state into DMX: the patch, its fixture definitions, and
@@ -197,7 +203,8 @@ impl OutputHub {
     }
 
     /// Take the settings the drivers care about. Turning output off is seen by
-    /// every driver on its next loop, which then lets go of its socket or device.
+    /// every driver on its next loop: USB lets go of its devices, and Art-Net
+    /// sends no more frames but goes on looking for nodes.
     fn apply_settings(&self, settings: &AppSettings) {
         self.max_dimmer
             .store(settings.max_dimmer, Ordering::Relaxed);
@@ -316,6 +323,7 @@ impl OutputHub {
             sending,
             rate: sending.then(|| self.measure_rate()).flatten(),
             universes,
+            notices: self.drivers.iter().filter_map(|d| d.notice()).collect(),
         }
     }
 

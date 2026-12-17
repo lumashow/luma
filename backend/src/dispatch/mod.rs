@@ -9,7 +9,7 @@ pub mod handlers;
 mod member_tests;
 mod services;
 
-pub use crate::engine_dj::resolve_engine_path;
+pub use crate::engine_dj::{library_in as engine_library_in, resolve_engine_path};
 pub use crate::engine_dj::types::{EngineDjLibraryInfo, EngineDjPlaylist, EngineDjTrack};
 pub use crate::rekordbox::types::{RekordboxLibraryInfo, RekordboxPlaylist, RekordboxTrack};
 pub use crate::services::artwork::ArtworkRef;
@@ -472,7 +472,7 @@ commands! {
         library_path: String,
         query: String,
     ) -> Vec<EngineDjTrack>;
-    engine_dj::engine_dj_default_library_path() -> String;
+    engine_dj::engine_dj_library_path() -> String;
     engine_dj::engine_dj_import_tracks(
         library_path: String,
         track_ids: Vec<i64>,

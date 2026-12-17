@@ -1,6 +1,7 @@
 use crate::runtime::command::command;
 use crate::usage::{Event, Usage};
 use sha2::{Digest, Sha256};
+use std::collections::HashSet;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -139,9 +140,11 @@ impl TorchInstall {
 }
 
 /// Every worker launch calls this, several at once, while other workers'
-/// interpreters may be reading the script. The script is written beside its
-/// path and then moved onto it, so a reader sees the old script or the new
-/// one, never a file another launch has just truncated.
+/// interpreters may be reading the script. A script that is already there is
+/// left alone, because Windows refuses to replace a file somebody has open. A
+/// new one is written beside its path and then moved onto it, so a reader sees
+/// the old script or the new one, never a file another launch has just
+/// truncated.
 pub fn ensure_worker_script_at(
     cache_dir: &Path,
     script_name: &str,
@@ -157,6 +160,11 @@ pub fn ensure_worker_script_at(
             script_path.display()
         )
     };
+    static DEPLOY: Mutex<()> = Mutex::new(());
+    let _deploying = DEPLOY.lock().map_err(|_| "Worker script lock poisoned")?;
+    if fs::read(&script_path).is_ok_and(|there| there == source.as_bytes()) {
+        return Ok(script_path);
+    }
     let mut staged = tempfile::NamedTempFile::new_in(cache_dir).map_err(|e| failed(&e))?;
     io::Write::write_all(&mut staged, source.as_bytes()).map_err(|e| failed(&e))?;
     staged.persist(&script_path).map_err(|e| failed(&e))?;
@@ -603,6 +611,9 @@ fn install_requirements(
             run_command(pip_install(python_path).args(&pkg_args), "install PyTorch")
                 .map_err(at("torch"))?;
         }
+        remove_stray_torch_libraries(env_dir)
+            .map_err(|e| format!("Failed to clean up the PyTorch install: {e}"))
+            .map_err(at("torch"))?;
     }
 
     for (requirements, requirements_path) in &requirement_paths {
@@ -624,6 +635,57 @@ fn install_requirements(
         started.elapsed(),
     ));
     Ok(())
+}
+
+/// Delete the files in `torch/lib` that the installed PyTorch does not own. An
+/// install that failed part way leaves files in no package's `RECORD`, which
+/// pip neither removes nor overwrites, and on Windows `import torch` loads
+/// every DLL there: one left from a CUDA build stops a CPU build from
+/// importing.
+fn remove_stray_torch_libraries(env_dir: &Path) -> io::Result<()> {
+    for site_packages in site_packages(env_dir)? {
+        let Some(record) = torch_record(&site_packages)? else {
+            continue;
+        };
+        let owned: HashSet<&str> = record
+            .lines()
+            .filter_map(|line| line.split(',').next())
+            .collect();
+        for entry in fs::read_dir(site_packages.join("torch").join("lib"))? {
+            let entry = entry?;
+            let name = entry.file_name();
+            if entry.file_type()?.is_file()
+                && !owned.contains(format!("torch/lib/{}", name.to_string_lossy()).as_str())
+            {
+                fs::remove_file(entry.path())?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Pip's list of the files the installed PyTorch owns.
+fn torch_record(site_packages: &Path) -> io::Result<Option<String>> {
+    for entry in fs::read_dir(site_packages)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with("torch-") && name.ends_with(".dist-info") {
+            return fs::read_to_string(entry.path().join("RECORD")).map(Some);
+        }
+    }
+    Ok(None)
+}
+
+/// `Lib/site-packages` on Windows, `lib/python3.*/site-packages` elsewhere.
+fn site_packages(env_dir: &Path) -> io::Result<Vec<PathBuf>> {
+    let lib = env_dir.join(if cfg!(windows) { "Lib" } else { "lib" });
+    let mut candidates = vec![lib.join("site-packages")];
+    for entry in fs::read_dir(&lib)? {
+        candidates.push(entry?.path().join("site-packages"));
+    }
+    candidates.retain(|path| path.is_dir());
+    Ok(candidates)
 }
 
 /// Drops the pins a requirements file must not carry into the install: torch
@@ -1127,6 +1189,50 @@ mod tests {
             assert!(dir.exists(), "{} was removed", dir.display());
         }
         assert!(cache.join(".n2n.lock").exists(), "a file was removed");
+    }
+
+    /// Windows refuses to replace a file that is open, as a script is while an
+    /// interpreter reads it.
+    #[test]
+    fn a_script_in_use_can_be_deployed_again() {
+        let cache = tempfile::tempdir().unwrap();
+        let path = ensure_worker_script_at(cache.path(), "worker.py", "# worker\n").unwrap();
+        let _reading = fs::File::open(&path).unwrap();
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    ensure_worker_script_at(cache.path(), "worker.py", "# worker\n").unwrap()
+                });
+            }
+        });
+        assert_eq!(fs::read_to_string(&path).unwrap(), "# worker\n");
+    }
+
+    #[test]
+    fn libraries_an_unfinished_torch_left_behind_are_removed() {
+        let env = tempfile::tempdir().unwrap();
+        let packages = env.path().join(if cfg!(windows) {
+            "Lib/site-packages"
+        } else {
+            "lib/python3.12/site-packages"
+        });
+        let libraries = packages.join("torch").join("lib");
+        fs::create_dir_all(&libraries).unwrap();
+        for library in ["torch_cpu.dll", "caffe2_nvrtc.dll"] {
+            fs::write(libraries.join(library), "").unwrap();
+        }
+        let info = packages.join("torch-2.8.0.dist-info");
+        fs::create_dir_all(&info).unwrap();
+        fs::write(
+            info.join("RECORD"),
+            "torch/__init__.py,sha256=a,1\r\ntorch/lib/torch_cpu.dll,sha256=b,2\r\n",
+        )
+        .unwrap();
+
+        remove_stray_torch_libraries(env.path()).unwrap();
+
+        assert!(libraries.join("torch_cpu.dll").exists());
+        assert!(!libraries.join("caffe2_nvrtc.dll").exists());
     }
 
     #[test]

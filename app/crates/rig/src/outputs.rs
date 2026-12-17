@@ -350,6 +350,15 @@ fn hue_row(page: &Patch, view: &OutputStatus) -> El {
 
 fn devices_section(page: &Patch, view: &OutputStatus) -> El {
     let mut rows: Vec<El> = Vec::new();
+    for notice in view.health.iter().flat_map(|health| &health.notices) {
+        rows.push(
+            col()
+                .w_full()
+                .px(rpx(14.0))
+                .py(rpx(12.0))
+                .child(luma_ui::notice::line(notice.clone())),
+        );
+    }
     for device in view.devices.iter().filter(|d| !d.any_port) {
         rows.extend(found_device_rows(page, device));
     }

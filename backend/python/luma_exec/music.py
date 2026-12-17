@@ -27,7 +27,7 @@ from typing import Any, Mapping
 
 import numpy as np
 
-from .bindings import LumaRecord, Unavailable
+from .bindings import LumaRecord, LumaUnavailableError, Unavailable
 from .clip import Presets
 from .track import BarGrid, TrackError
 
@@ -217,7 +217,7 @@ class Music:
                        sample_rate=rest.sample_rate_hz or 48000.0,
                        mert=None if isinstance(mert.fullmix, Unavailable) else mert.fullmix,
                        mert_drum=None if isinstance(mert.drum, Unavailable) else mert.drum)
-        except (AttributeError, KeyError, ValueError, TypeError) as error:
+        except (AttributeError, KeyError, ValueError, TypeError, LumaUnavailableError) as error:
             reason = getattr(error, "reason", None) or str(error)
             return Unavailable(f"luma.music needs beats, downbeats and drum onsets: {reason}", "luma.music")
 

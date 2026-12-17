@@ -13,6 +13,17 @@ pub enum TrackSource {
     Rekordbox,
 }
 
+impl TrackSource {
+    /// The Engine DJ library a person means by the folder they picked.
+    pub fn engine_dj_in(chosen: &std::path::Path) -> Self {
+        Self::EngineDj {
+            library_path: luma_lib::dispatch::engine_library_in(chosen)
+                .to_string_lossy()
+                .into_owned(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct SourceLibrary {
     pub identity: Option<String>,
@@ -110,14 +121,14 @@ impl From<RekordboxTrack> for SourceTrack {
 }
 
 impl Library {
-    /// The source picker owns no
-    /// product-specific path rules; it asks the adapter for its default and
+    /// The Engine DJ library to open. The source picker owns no
+    /// product-specific path rules; it asks the adapter for the path and
     /// carries the opaque result in [`TrackSource`].
-    pub fn default_engine_dj_source(
+    pub fn engine_dj_source(
         &self,
     ) -> impl Future<Output = Result<TrackSource, LibraryError>> + use<> {
-        let path = self.call("engine_dj_default_library_path", |services| async move {
-            handlers::engine_dj::engine_dj_default_library_path(&services).await
+        let path = self.call("engine_dj_library_path", |services| async move {
+            handlers::engine_dj::engine_dj_library_path(&services).await
         });
         async move {
             Ok(TrackSource::EngineDj {

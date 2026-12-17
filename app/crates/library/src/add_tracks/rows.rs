@@ -5,7 +5,7 @@ use luma_ui::float::{self, RowState};
 use luma_ui::icons::IconName;
 use luma_ui::node::{AgentNode as _, Role};
 use luma_ui::{glass, ladder};
-use rune::{El, col, el};
+use rune::{El, Tx, col, el, row};
 
 use super::ART_SIZE;
 
@@ -75,7 +75,12 @@ pub(super) fn loading_body(key: &'static str, label: &'static str) -> El {
     )
 }
 
-pub(super) fn retry_body(message: String) -> El {
+/// `other` is another way on, beside Retry.
+pub(super) fn retry_body(
+    message: String,
+    retry: fn(&mut Luma, &mut Tx),
+    other: Option<El>,
+) -> El {
     float::viewport().child(
         float::list().child(
             col()
@@ -84,9 +89,14 @@ pub(super) fn retry_body(message: String) -> El {
                 .py(10.0)
                 .child(luma_ui::notice::line(message))
                 .child(
-                    float::btn("Retry", "library/add-tracks-retry")
-                        .on_press(|s: &mut Luma| super::browser::refresh_open_track_browser(s))
-                        .agent_node(Role::Button, "Retry"),
+                    row()
+                        .gap(6.0)
+                        .child(
+                            float::btn("Retry", "library/add-tracks-retry")
+                                .on_press_tx(retry)
+                                .agent_node(Role::Button, "Retry"),
+                        )
+                        .children(other),
                 ),
         ),
     )
