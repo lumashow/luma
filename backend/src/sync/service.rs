@@ -244,11 +244,13 @@ async fn sessions(
             }
         }
         if let Some(principal) = &current {
-            if !outdated.load(Ordering::Acquire) && server_asked.elapsed() >= SERVER_POLL {
+            if server_asked.elapsed() >= SERVER_POLL {
                 server_asked = tokio::time::Instant::now();
-                if behind(&http, &state_pool).await {
+                if !outdated.load(Ordering::Acquire) && behind(&http, &state_pool).await {
                     outdated.store(true, Ordering::Release);
                 }
+                // Asked of a build behind the server too: what it holds
+                // back now is not in the queue when it updates.
                 follow_chat_choice(&state_pool, &database.sql, principal).await;
             }
         }
@@ -292,13 +294,11 @@ async fn follow_chat_choice(state_pool: &SqlitePool, pool: &SqlitePool, principa
     else {
         return;
     };
-    super::chats::refresh(
-        &super::supabase::Postgrest::from_config(),
-        pool,
-        principal,
-        &token,
-    )
-    .await;
+    let server = super::supabase::Postgrest::from_config();
+    if let Err(error) = super::chats::choices(&server, pool, principal, &token, None).await {
+        // Offline is the usual reason, and the next poll asks again.
+        log::debug!("[sync] could not read the chat choice: {error}");
+    }
 }
 
 /// The connector's credential fetch is what refreshes the token and so finds

@@ -1128,7 +1128,7 @@ fn your_data(choices: &Choices) -> Section {
             DataChoice::SyncChats,
             "sync-chats",
             "Sync chats between devices",
-            "Off, each chat stays on the computer it was written on. Chats synced before stay in your account until you delete them.",
+            "Off, a chat you start stays on the computer you start it on. Chats that already sync keep syncing until you delete them. A computer on an older Luma follows once it updates.",
         ),
         (
             DataChoice::TrainOnShows,

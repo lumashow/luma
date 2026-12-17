@@ -1156,39 +1156,9 @@ async fn a_conversation_follows_its_owner() {
     let a = device(&directory.path().join("a"), &containers, USER).await;
     let b = device(&directory.path().join("b"), &containers, USER).await;
 
-    let thread = unique("thread");
-    sqlx::query(
-        "INSERT INTO agent_threads (id, uid, agent_kind, subject_kind, subject_id, title)
-         VALUES (?, ?, 'track', 'none', NULL, 'About the drop')",
-    )
-    .bind(&thread)
-    .bind(USER)
-    .execute(&a.sql)
-    .await
-    .expect("thread");
-    let principal = crate::database::local::auth::principal_key(USER);
-    let mut parent: Option<String> = None;
-    for (index, role) in ["user", "assistant"].into_iter().enumerate() {
-        let id = format!("{thread}-m{index}");
-        sqlx::query(
-            "INSERT INTO agent_thread_messages
-                 (id, uid, principal_key, created_in_thread_id, parent_message_id, depth, role,
-                  parts_json, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, '[]',
-                     strftime('%Y-%m-%dT%H:%M:%fZ','now'))",
-        )
-        .bind(&id)
-        .bind(USER)
-        .bind(&principal)
-        .bind(&thread)
-        .bind(parent.as_ref())
-        .bind(i64::try_from(index).unwrap())
-        .bind(role)
-        .execute(&a.sql)
-        .await
-        .expect("message");
-        parent = Some(id);
-    }
+    let thread = conversation(&a.sql, USER, "About the drop").await;
+    say(&a.sql, USER, &thread, 0, "user").await;
+    say(&a.sql, USER, &thread, 1, "assistant").await;
 
     settles(
         &b.sql,
@@ -1212,12 +1182,61 @@ async fn a_conversation_follows_its_owner() {
     b.close().await;
 }
 
-/// A conversation its account keeps off the server stays on the device that
-/// wrote it. When the account lets conversations sync again it reaches the
-/// other device whole, and the next edit to it uploads as an edit.
+/// A thread of `uid`'s, started on this device.
+async fn conversation(pool: &SqlitePool, uid: &str, title: &str) -> String {
+    let thread = unique("thread");
+    sqlx::query(
+        "INSERT INTO agent_threads (id, uid, agent_kind, subject_kind, subject_id, title)
+         VALUES (?, ?, 'track', 'none', NULL, ?)",
+    )
+    .bind(&thread)
+    .bind(uid)
+    .bind(title)
+    .execute(pool)
+    .await
+    .expect("thread");
+    thread
+}
+
+/// The thread's message at `depth`, under the one before it, and the
+/// thread's head moved onto it.
+async fn say(pool: &SqlitePool, uid: &str, thread: &str, depth: i64, role: &str) {
+    let id = format!("{thread}-m{depth}");
+    sqlx::query(
+        "INSERT INTO agent_thread_messages
+             (id, uid, principal_key, created_in_thread_id, parent_message_id, depth, role,
+              parts_json, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, '[]', strftime('%Y-%m-%dT%H:%M:%fZ','now'))",
+    )
+    .bind(&id)
+    .bind(uid)
+    .bind(crate::database::local::auth::principal_key(uid))
+    .bind(thread)
+    .bind((depth > 0).then(|| format!("{thread}-m{}", depth - 1)))
+    .bind(depth)
+    .bind(role)
+    .execute(pool)
+    .await
+    .expect("message");
+    sqlx::query(
+        "UPDATE agent_thread_transcript_heads
+         SET head_message_id = ?, message_count = ? WHERE thread_id = ?",
+    )
+    .bind(&id)
+    .bind(depth + 1)
+    .bind(thread)
+    .execute(pool)
+    .await
+    .expect("head");
+}
+
+/// While its account keeps chats off the server, a conversation the server
+/// already has goes on syncing and one started now stays on its device. When
+/// the account lets chats sync again that one reaches the other device
+/// whole, and the next edit to it uploads as an edit.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs the PowerSync test containers; see deploy/test-stack/run.py"]
-async fn a_kept_conversation_stays_on_its_device_until_its_account_lets_it_sync() {
+async fn a_conversation_started_while_chats_are_kept_stays_until_they_sync_again() {
     let Some(containers) = Containers::from_env() else {
         eprintln!("skipping: LUMA_TEST_POWERSYNC_URL / _POSTGREST_URL / _JWT_SECRET unset");
         return;
@@ -1229,102 +1248,56 @@ async fn a_kept_conversation_stays_on_its_device_until_its_account_lets_it_sync(
     let token = mint_jwt(&containers.secret, STRANGER);
     let server = super::supabase::Postgrest::new(containers.postgrest.clone(), token.clone());
     let choose = async |sync_chats: bool| {
-        let _: serde_json::Value = server
-            .rpc(
-                "set_data_choices",
-                &serde_json::json!({ "sync_chats": sync_chats }),
-                &token,
-            )
+        let change = Some(("sync_chats", sync_chats));
+        let chosen = super::chats::choices(&server, &a.sql, STRANGER, &token, change)
             .await
-            .expect("set_data_choices");
-        super::chats::refresh(&server, &a.sql, STRANGER, &token).await;
+            .expect("the choice");
+        assert_eq!(chosen.sync_chats, sync_chats);
+    };
+    let roles = |thread: &str| {
+        format!(
+            "SELECT group_concat(role, ',') FROM (SELECT role FROM agent_thread_messages
+                 WHERE created_in_thread_id = '{thread}' ORDER BY depth)"
+        )
     };
 
-    choose(false).await;
-    let thread = unique("kept");
-    sqlx::query(
-        "INSERT INTO agent_threads (id, uid, agent_kind, subject_kind, subject_id, title)
-         VALUES (?, ?, 'track', 'none', NULL, 'Between us')",
-    )
-    .bind(&thread)
-    .bind(STRANGER)
-    .execute(&a.sql)
-    .await
-    .expect("thread");
-    let principal = crate::database::local::auth::principal_key(STRANGER);
-    let mut parent: Option<String> = None;
-    for (index, role) in ["user", "assistant"].into_iter().enumerate() {
-        let id = format!("{thread}-m{index}");
-        let depth = i64::try_from(index).unwrap();
-        sqlx::query(
-            "INSERT INTO agent_thread_messages
-                 (id, uid, principal_key, created_in_thread_id, parent_message_id, depth, role,
-                  parts_json, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, '[]',
-                     strftime('%Y-%m-%dT%H:%M:%fZ','now'))",
-        )
-        .bind(&id)
-        .bind(STRANGER)
-        .bind(&principal)
-        .bind(&thread)
-        .bind(parent.as_ref())
-        .bind(depth)
-        .bind(role)
-        .execute(&a.sql)
-        .await
-        .expect("message");
-        sqlx::query(
-            "UPDATE agent_thread_transcript_heads
-             SET head_message_id = ?, message_count = ? WHERE thread_id = ?",
-        )
-        .bind(&id)
-        .bind(depth + 1)
-        .bind(&thread)
-        .execute(&a.sql)
-        .await
-        .expect("head");
-        parent = Some(id);
-    }
-    // What does sync, written after: once the server has it, it would have
-    // had the conversation too.
-    let venue = unique("after-the-chat");
-    seed(&a.sql, STRANGER, &venue, &unique("score"), &[]).await;
+    let shared = conversation(&a.sql, STRANGER, "Already out").await;
+    say(&a.sql, STRANGER, &shared, 0, "user").await;
     wait_for_upload(&a.sql).await;
-    let venues: i64 = sqlx::query_scalar("select count(*) from public.venues where id = $1")
-        .bind(&venue)
-        .fetch_one(&admin)
-        .await
-        .expect("venue on the server");
-    assert_eq!(
-        venues, 1,
-        "the venue written after the conversation did not upload"
-    );
-    let on_server = async |table: &str, column: &str| -> i64 {
-        sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+
+    choose(false).await;
+    say(&a.sql, STRANGER, &shared, 1, "assistant").await;
+    let kept = conversation(&a.sql, STRANGER, "Between us").await;
+    say(&a.sql, STRANGER, &kept, 0, "user").await;
+    say(&a.sql, STRANGER, &kept, 1, "assistant").await;
+    settles(
+        &b.sql,
+        &roles(&shared),
+        "user,assistant",
+        "a conversation the server has stopped syncing",
+    )
+    .await;
+    // Nothing waits to upload, so what the server lacks was never queued.
+    wait_for_upload(&a.sql).await;
+    for (table, column) in [
+        ("agent_threads", "id"),
+        ("agent_thread_messages", "created_in_thread_id"),
+        ("agent_thread_transcript_heads", "thread_id"),
+    ] {
+        let on_server: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "select count(*) from public.{table} where {column} = $1"
         )))
-        .bind(&thread)
+        .bind(&kept)
         .fetch_one(&admin)
         .await
-        .expect("server rows")
-    };
-    assert_eq!(on_server("agent_threads", "id").await, 0);
-    assert_eq!(
-        on_server("agent_thread_messages", "created_in_thread_id").await,
-        0
-    );
-    assert_eq!(
-        on_server("agent_thread_transcript_heads", "thread_id").await,
-        0
-    );
+        .expect("server rows");
+        assert_eq!(on_server, 0, "{table} of the kept conversation uploaded");
+    }
 
     choose(true).await;
     settles(
         &b.sql,
-        &format!(
-            "SELECT group_concat(role, ',') FROM (SELECT role FROM agent_thread_messages
-                 WHERE created_in_thread_id = '{thread}' ORDER BY depth)"
-        ),
+        &roles(&kept),
         "user,assistant",
         "the conversation did not arrive once its account let it sync",
     )
@@ -1332,20 +1305,20 @@ async fn a_kept_conversation_stays_on_its_device_until_its_account_lets_it_sync(
     settles(
         &b.sql,
         &format!(
-            "SELECT head_message_id FROM agent_thread_transcript_heads WHERE thread_id = '{thread}'"
+            "SELECT head_message_id FROM agent_thread_transcript_heads WHERE thread_id = '{kept}'"
         ),
-        &format!("{thread}-m1"),
+        &format!("{kept}-m1"),
         "the conversation arrived without where it ends",
     )
     .await;
     sqlx::query("UPDATE agent_threads SET title = 'Out in the open' WHERE id = ?")
-        .bind(&thread)
+        .bind(&kept)
         .execute(&a.sql)
         .await
         .expect("rename");
     settles(
         &b.sql,
-        &format!("SELECT title FROM agent_threads WHERE id = '{thread}'"),
+        &format!("SELECT title FROM agent_threads WHERE id = '{kept}'"),
         "Out in the open",
         "an edit after the release did not follow",
     )

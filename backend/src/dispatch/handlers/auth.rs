@@ -158,17 +158,7 @@ pub async fn set_profile_background(
     Ok(())
 }
 
-/// What an account lets Luma do with what it makes, as the server records it
-/// (`supabase/migrations/20261216120000_data_choices.sql`). Both are the
-/// account's, on every device it signs in to.
-#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
-pub struct DataChoices {
-    /// Whether its agent conversations sync. Off, each stays on the device
-    /// that wrote it ([`crate::sync::chats`]).
-    pub sync_chats: bool,
-    /// Whether its scores and venues may be used to train models.
-    pub train_on_shows: bool,
-}
+pub use crate::sync::chats::DataChoices;
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -187,11 +177,9 @@ impl DataChoice {
     }
 }
 
-/// What the signed-in account has chosen. This device starts following the
-/// chat choice before the answer is returned.
+/// What the signed-in account has chosen.
 pub async fn data_choices(services: &AppServices) -> Result<DataChoices, CommandError> {
-    let choices = terms_rpc(services, "data_choices", serde_json::json!({})).await?;
-    follow_chat_choice(services, choices).await
+    choices(services, None).await
 }
 
 /// Record one choice of the signed-in account and return what it now holds.
@@ -202,26 +190,25 @@ pub async fn set_data_choice(
     choice: DataChoice,
     allowed: bool,
 ) -> Result<DataChoices, CommandError> {
-    let choices = terms_rpc(
-        services,
-        "set_data_choices",
-        serde_json::json!({ choice.argument(): allowed }),
-    )
-    .await?;
-    follow_chat_choice(services, choices).await
+    choices(services, Some((choice.argument(), allowed))).await
 }
 
-async fn follow_chat_choice(
+async fn choices(
     services: &AppServices,
-    choices: DataChoices,
+    change: Option<(&str, bool)>,
 ) -> Result<DataChoices, CommandError> {
-    let uid = crate::database::local::auth::get_current_user_id(&services.state_db.0)
+    use crate::database::local::auth;
+
+    let signed_out = || CommandError::Unauthorized(auth::SIGN_IN_REQUIRED.to_string());
+    let state = &services.state_db.0;
+    let uid = auth::get_current_user_id(state)
         .await?
-        .ok_or_else(|| {
-            CommandError::Unauthorized(crate::database::local::auth::SIGN_IN_REQUIRED.to_string())
-        })?;
-    crate::sync::chats::follow(&services.db.0, &uid, choices.sync_chats).await?;
-    Ok(choices)
+        .ok_or_else(signed_out)?;
+    let token = auth::get_current_access_token(state)
+        .await?
+        .ok_or_else(signed_out)?;
+    let server = crate::sync::supabase::Postgrest::from_config();
+    Ok(crate::sync::chats::choices(&server, &services.db.0, &uid, &token, change).await?)
 }
 
 async fn terms_rpc<T: serde::de::DeserializeOwned>(

@@ -1,167 +1,137 @@
-//! An account may keep its agent conversations off the server: the server
-//! records the choice (`public.data_choices.sync_chats`) and every device of
-//! the account follows it here.
+//! An account may keep the agent conversations it starts off the server: the
+//! server records the choice (`public.data_choices.sync_chats`) and every
+//! device of the account follows it here.
 //!
-//! While the account keeps them, an insert or update of one of its chat rows
-//! ([`SyncedTable::chat`]) is named in `held_chat_rows` in place of an entry
-//! in the upload queue ([`super::triggers`]), so the row stays on the device
-//! that wrote it. A delete still uploads: it takes away a copy the server
-//! was given before the account chose.
+//! While an account holds its chats on this device (`held_chat_accounts`), a
+//! conversation it starts is named in `held_threads`, and nothing the
+//! conversation is made of ([`SyncedTable::chat`]) is queued for upload
+//! ([`super::triggers`]). The server never hears of it, so nothing a download
+//! brings can touch it, and a library cleared for a fresh download keeps it
+//! ([`SyncedTable::clear`]).
 //!
-//! When the account lets them sync again, [`follow`] uploads each held row
-//! whole. The rows a conversation is made of point at each other, and a
-//! device refuses a download with a parent missing, so they go parents
-//! first, and nothing a later write hangs off is left behind.
+//! A conversation the server already has is not held. It syncs as it always
+//! did, with whatever comes from it: holding part of one would leave the
+//! server and this device each owning rows the other's depend on.
 //!
-//! Downloads are untouched: what the server already holds still arrives.
+//! When the account lets its chats sync again, each held conversation
+//! uploads whole, oldest first, one upload each.
+//!
+//! [`SyncedTable::chat`]: super::schema::SyncedTable::chat
+//! [`SyncedTable::clear`]: super::schema::SyncedTable::clear
 
 use sqlx::SqlitePool;
 
-use super::schema::{SyncedTable, SYNCED_TABLES};
-use crate::database::local::settings as db;
+use super::schema::SYNCED_TABLES;
+use super::supabase::Postgrest;
 
-/// The setting holding the id of the account whose chats stay on this
-/// device. One account's, because a library is one account's.
-const KEPT_BY: &str = "chats_kept_by";
-
-/// How many held rows one upload carries. A transcript's rows are large, and
-/// one request is one server transaction.
-const RELEASE_BATCH: usize = 50;
-
-/// SQL for "the owner of `row` keeps its chats on this device".
-pub(super) fn kept(table: &SyncedTable, row: &str) -> String {
-    format!(
-        "EXISTS (SELECT 1 FROM main.settings WHERE key = '{KEPT_BY}' AND value = {row}.{})",
-        table.uid
-    )
+/// What an account lets Luma do with what it makes, as the server records it
+/// (`supabase/migrations/20261216120000_data_choices.sql`). Both are the
+/// account's, on every device it signs in to.
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DataChoices {
+    /// Whether the agent conversations it starts sync.
+    pub sync_chats: bool,
+    /// Whether its scores and venues may be used to train models.
+    pub train_on_shows: bool,
 }
 
-/// Whether `uid`'s chats stay on this device.
-pub async fn kept_by(pool: &SqlitePool, uid: &str) -> Result<bool, String> {
-    sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM settings WHERE key = ? AND value = ?)")
-        .bind(KEPT_BY)
-        .bind(uid)
-        .fetch_one(pool)
+/// One exchange with the server at a time, so an answer read before another
+/// exchange's write is never followed after it.
+static ASKING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// What `uid` has chosen, after recording `change` (an argument of
+/// `public.set_data_choices` and its value) if there is one. This device
+/// follows the chat choice before the answer is returned.
+pub async fn choices(
+    server: &Postgrest,
+    pool: &SqlitePool,
+    uid: &str,
+    token: &str,
+    change: Option<(&str, bool)>,
+) -> Result<DataChoices, String> {
+    let _turn = ASKING.lock().await;
+    let (function, arguments) = match change {
+        Some((choice, allowed)) => ("set_data_choices", serde_json::json!({ choice: allowed })),
+        None => ("data_choices", serde_json::json!({})),
+    };
+    let chosen: DataChoices = server
+        .rpc(function, &arguments, token)
         .await
-        .map_err(|error| format!("could not read whether chats sync: {error}"))
+        .map_err(|error| error.to_string())?;
+    follow(pool, uid, chosen.sync_chats).await?;
+    Ok(chosen)
 }
 
-/// Make this device do what `uid` chose: hold its chats, or send the ones it
-/// held and go back to uploading them.
-pub async fn follow(pool: &SqlitePool, uid: &str, sync_chats: bool) -> Result<(), String> {
-    if sync_chats {
-        release(pool, uid).await
-    } else {
-        db::update_setting(pool, KEPT_BY, uid).await
+/// Make this device do what `uid` chose: hold the conversations it starts
+/// from now on, or send the ones it held and stop holding.
+async fn follow(pool: &SqlitePool, uid: &str, sync_chats: bool) -> Result<(), String> {
+    let failed = |error: sqlx::Error| format!("could not follow the chat choice: {error}");
+    if !sync_chats {
+        sqlx::query("INSERT OR IGNORE INTO held_chat_accounts (uid) VALUES (?)")
+            .bind(uid)
+            .execute(pool)
+            .await
+            .map_err(failed)?;
+        return Ok(());
     }
-}
-
-/// Queue `uid`'s held rows for upload, a batch a transaction, and stop
-/// holding in the transaction that finds none left: a row written while the
-/// batches go out is held and sent like the rest, and the first row to upload
-/// as an edit again does so after everything it could refer to.
-async fn release(pool: &SqlitePool, uid: &str) -> Result<(), String> {
-    let failed =
-        |error: sqlx::Error| format!("could not send the chats kept on this device: {error}");
+    // Only a holding account has anything held, and most never held.
+    let holding: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM held_chat_accounts WHERE uid = ?)")
+            .bind(uid)
+            .fetch_one(pool)
+            .await
+            .map_err(failed)?;
+    if !holding {
+        return Ok(());
+    }
+    // A conversation a transaction, so a refusal is one conversation's. The
+    // account stops holding in the transaction that finds none left: one
+    // started while the others go out is held and sent like them.
     loop {
         let mut transaction = pool.begin_with("BEGIN IMMEDIATE").await.map_err(failed)?;
-        let keeping: bool =
-            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM settings WHERE key = ? AND value = ?)")
-                .bind(KEPT_BY)
-                .bind(uid)
-                .fetch_one(&mut *transaction)
-                .await
-                .map_err(failed)?;
-        if !keeping {
-            return Ok(());
-        }
-        let mut sent = false;
-        for table in SYNCED_TABLES.iter().filter(|table| table.chat) {
-            let name = table.name;
-            let id = table.id_of("sent");
-            // A message's parent is the one a level above it.
-            let order = if table.columns.contains(&"depth") {
-                "sent.depth"
-            } else {
-                id.as_str()
-            };
-            let ids: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-                "SELECT held.row_id FROM held_chat_rows held
-                 JOIN {name} sent ON {id} = held.row_id
-                 WHERE held.table_name = '{name}' AND sent.{} = ?
-                 ORDER BY {order} LIMIT {RELEASE_BATCH}",
-                table.uid
-            )))
-            .bind(uid)
-            .fetch_all(&mut *transaction)
-            .await
-            .map_err(failed)?;
-            if ids.is_empty() {
-                continue;
-            }
-            let ids = serde_json::Value::from(ids).to_string();
-            sqlx::query(sqlx::AssertSqlSafe(format!(
-                "INSERT INTO powersync_crud(op, id, type, data, metadata)
-                 SELECT 'PUT', {id}, '{name}', {}, NULL FROM {name} AS sent
-                 WHERE {id} IN (SELECT value FROM json_each(?))
-                 ORDER BY {order}",
-                table.json_object("sent")
-            )))
-            .bind(&ids)
-            .execute(&mut *transaction)
-            .await
-            .map_err(failed)?;
-            sqlx::query(
-                "DELETE FROM held_chat_rows
-                 WHERE table_name = ? AND row_id IN (SELECT value FROM json_each(?))",
-            )
-            .bind(name)
-            .bind(&ids)
-            .execute(&mut *transaction)
-            .await
-            .map_err(failed)?;
-            sent = true;
-            break;
-        }
-        if !sent {
-            sqlx::query("DELETE FROM settings WHERE key = ? AND value = ?")
-                .bind(KEPT_BY)
+        let thread: Option<String> = sqlx::query_scalar(
+            "SELECT thread_id FROM held_threads WHERE uid = ? ORDER BY rowid LIMIT 1",
+        )
+        .bind(uid)
+        .fetch_optional(&mut *transaction)
+        .await
+        .map_err(failed)?;
+        let Some(thread) = thread else {
+            sqlx::query("DELETE FROM held_chat_accounts WHERE uid = ?")
                 .bind(uid)
                 .execute(&mut *transaction)
                 .await
                 .map_err(failed)?;
+            return transaction.commit().await.map_err(failed);
+        };
+        for table in SYNCED_TABLES {
+            let Some(column) = table.chat else { continue };
+            // A message's parent is the one a level above it.
+            let order = if table.columns.contains(&"depth") {
+                "ORDER BY sent.depth"
+            } else {
+                ""
+            };
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "INSERT INTO powersync_crud(op, id, type, data, metadata)
+                 SELECT 'PUT', {}, '{}', {}, NULL FROM {} AS sent
+                 WHERE sent.{column} = ? {order}",
+                table.id_of("sent"),
+                table.name,
+                table.json_object("sent"),
+                table.name,
+            )))
+            .bind(&thread)
+            .execute(&mut *transaction)
+            .await
+            .map_err(failed)?;
         }
+        sqlx::query("DELETE FROM held_threads WHERE thread_id = ?")
+            .bind(&thread)
+            .execute(&mut *transaction)
+            .await
+            .map_err(failed)?;
         transaction.commit().await.map_err(failed)?;
-        if !sent {
-            return Ok(());
-        }
-    }
-}
-
-/// Ask the server what `uid` chose and [`follow`] it. A device that cannot
-/// ask goes on doing what it was last told.
-pub(super) async fn refresh(
-    server: &super::supabase::Postgrest,
-    pool: &SqlitePool,
-    uid: &str,
-    token: &str,
-) {
-    #[derive(serde::Deserialize)]
-    struct Chosen {
-        sync_chats: bool,
-    }
-    let chosen: Chosen = match server
-        .rpc("data_choices", &serde_json::json!({}), token)
-        .await
-    {
-        Ok(chosen) => chosen,
-        Err(error) => {
-            log::debug!("[sync] could not ask whether chats sync: {error}");
-            return;
-        }
-    };
-    if let Err(error) = follow(pool, uid, chosen.sync_chats).await {
-        log::warn!("[sync] {error}");
     }
 }
 
@@ -172,6 +142,12 @@ mod tests {
 
     const ALICE: &str = "alice";
 
+    async fn library() -> (tempfile::TempDir, SqlitePool) {
+        let (directory, pool) = installed::database_of("chats.db", 1).await;
+        installed::on_the_only_connection(&pool).await;
+        (directory, pool)
+    }
+
     async fn queued(pool: &SqlitePool) -> Vec<String> {
         sqlx::query_scalar("SELECT op || ' ' || type || ' ' || id FROM powersync_crud ORDER BY seq")
             .fetch_all(pool)
@@ -180,20 +156,23 @@ mod tests {
     }
 
     async fn held(pool: &SqlitePool) -> Vec<String> {
-        sqlx::query_scalar(
-            "SELECT table_name || ' ' || row_id FROM held_chat_rows ORDER BY table_name, row_id",
-        )
-        .fetch_all(pool)
-        .await
-        .unwrap()
+        sqlx::query_scalar("SELECT thread_id FROM held_threads ORDER BY rowid")
+            .fetch_all(pool)
+            .await
+            .unwrap()
     }
 
-    async fn thread(pool: &SqlitePool, id: &str, uid: &str) {
-        sqlx::query(
-            "INSERT INTO agent_threads (id, uid, agent_kind) VALUES (?, ?, 'track_copilot')",
-        )
+    /// A thread of `uid`'s: one it starts, or one that comes from `origin`
+    /// through `link`.
+    async fn thread(pool: &SqlitePool, id: &str, uid: &str, origin: Option<(&str, &str)>) {
+        let link = origin.map_or("parent_thread_id", |(link, _)| link);
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "INSERT INTO agent_threads (id, uid, agent_kind, {link})
+             VALUES (?, ?, 'track_copilot', ?)"
+        )))
         .bind(id)
         .bind(uid)
+        .bind(origin.map(|(_, thread)| thread))
         .execute(pool)
         .await
         .unwrap();
@@ -227,155 +206,169 @@ mod tests {
         .unwrap();
     }
 
-    async fn library() -> (tempfile::TempDir, SqlitePool) {
-        let (directory, pool) = installed::database_of("chats.db", 1).await;
-        installed::on_the_only_connection(&pool).await;
-        (directory, pool)
+    async fn run(pool: &SqlitePool, statement: &str) {
+        sqlx::query(sqlx::AssertSqlSafe(statement.to_owned()))
+            .execute(pool)
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
-    async fn a_kept_chat_is_held_and_everything_else_still_uploads() {
+    async fn a_conversation_started_while_held_never_reaches_the_queue() {
         let (_directory, pool) = library().await;
         follow(&pool, ALICE, false).await.unwrap();
 
-        thread(&pool, "t1", ALICE).await;
+        thread(&pool, "t1", ALICE, None).await;
         say(&pool, "t1", "m1", None, 0).await;
-        sqlx::query("INSERT INTO venues (id, uid, name) VALUES ('v1', ?, 'Hall')")
-            .bind(ALICE)
-            .execute(&pool)
-            .await
-            .unwrap();
+        thread(&pool, "helper", ALICE, Some(("parent_thread_id", "t1"))).await;
+        thread(&pool, "fork", ALICE, Some(("forked_from_thread_id", "t1"))).await;
+        run(
+            &pool,
+            "UPDATE agent_threads SET title = 'Renamed' WHERE id = 't1'",
+        )
+        .await;
+        run(&pool, "DELETE FROM agent_threads WHERE id = 'helper'").await;
+        run(
+            &pool,
+            "INSERT INTO venues (id, uid, name) VALUES ('v1', 'alice', 'Hall')",
+        )
+        .await;
 
         assert_eq!(queued(&pool).await, ["PUT venues v1"]);
-        let head: String = sqlx::query_scalar(
-            "SELECT id FROM agent_thread_transcript_heads WHERE thread_id = 't1'",
-        )
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-        assert_eq!(
-            held(&pool).await,
-            [
-                "agent_thread_messages m1".to_owned(),
-                format!("agent_thread_transcript_heads {head}"),
-                "agent_threads t1".to_owned(),
-            ]
-        );
     }
 
     #[tokio::test]
-    async fn another_accounts_chats_upload() {
+    async fn a_conversation_the_server_has_keeps_syncing_with_what_comes_from_it() {
         let (_directory, pool) = library().await;
-        follow(&pool, "bob", false).await.unwrap();
+        thread(&pool, "old", ALICE, None).await;
+        follow(&pool, ALICE, false).await.unwrap();
 
-        thread(&pool, "t1", ALICE).await;
+        say(&pool, "old", "m1", None, 0).await;
+        thread(&pool, "helper", ALICE, Some(("parent_thread_id", "old"))).await;
+        thread(&pool, "fork", ALICE, Some(("forked_from_thread_id", "old"))).await;
 
-        assert!(queued(&pool)
-            .await
-            .contains(&"PUT agent_threads t1".to_owned()));
+        let sent = queued(&pool).await;
+        for entry in [
+            "PUT agent_thread_messages m1",
+            "PUT agent_threads helper",
+            "PUT agent_threads fork",
+        ] {
+            assert!(
+                sent.iter().any(|queued| queued == entry),
+                "{entry}: {sent:?}"
+            );
+        }
+        assert!(sent
+            .iter()
+            .any(|entry| entry.starts_with("PATCH agent_thread_transcript_heads ")));
         assert!(held(&pool).await.is_empty());
     }
 
+    /// Letting chats sync again sends each held conversation whole, a row
+    /// after the rows it points at, and then they sync like any other.
     #[tokio::test]
-    async fn deleting_a_kept_chat_uploads_the_delete_and_owes_nothing() {
-        let (_directory, pool) = library().await;
-        thread(&pool, "old", ALICE).await;
-        sqlx::query("DELETE FROM powersync_crud")
-            .execute(&pool)
-            .await
-            .unwrap();
-        follow(&pool, ALICE, false).await.unwrap();
-        sqlx::query("UPDATE agent_threads SET title = 'Renamed' WHERE id = 'old'")
-            .execute(&pool)
-            .await
-            .unwrap();
-        assert!(held(&pool).await.contains(&"agent_threads old".to_owned()));
-
-        sqlx::query("DELETE FROM agent_threads WHERE id = 'old'")
-            .execute(&pool)
-            .await
-            .unwrap();
-
-        assert!(queued(&pool)
-            .await
-            .contains(&"DELETE agent_threads old".to_owned()));
-        assert!(held(&pool).await.is_empty());
-    }
-
-    /// Letting chats sync again sends what was held, each row after the rows
-    /// it points at, and the next edit uploads as an edit.
-    #[tokio::test]
-    async fn released_chats_upload_parents_first_and_then_sync_as_before() {
+    async fn released_conversations_upload_whole_and_parents_first() {
         let (_directory, pool) = library().await;
         follow(&pool, ALICE, false).await.unwrap();
-        thread(&pool, "t1", ALICE).await;
-        // Written child first is impossible; held in an order that is not
-        // the tree's is not, since a hold is found by its id.
+        thread(&pool, "t1", ALICE, None).await;
         say(&pool, "t1", "m-root", None, 0).await;
         say(&pool, "t1", "a-child", Some("m-root"), 1).await;
-        let more = RELEASE_BATCH + 5;
-        for index in 0..more {
-            thread(&pool, &format!("bulk-{index}"), ALICE).await;
-        }
+        thread(&pool, "fork", ALICE, Some(("forked_from_thread_id", "t1"))).await;
+        say(&pool, "fork", "b-leaf", Some("a-child"), 2).await;
+        // The fork still stands on the messages of the thread it came from.
+        run(
+            &pool,
+            "DELETE FROM agent_thread_transcript_heads WHERE thread_id = 't1'",
+        )
+        .await;
+        run(&pool, "DELETE FROM agent_threads WHERE id = 't1'").await;
 
         follow(&pool, ALICE, true).await.unwrap();
 
         assert!(held(&pool).await.is_empty());
-        assert!(!kept_by(&pool, ALICE).await.unwrap());
         let sent = queued(&pool).await;
+        assert!(
+            sent.iter().all(|entry| entry.starts_with("PUT ")),
+            "{sent:?}"
+        );
         let at = |entry: &str| {
             sent.iter()
-                .position(|queued| queued == entry)
+                .position(|queued| queued.starts_with(entry))
                 .unwrap_or_else(|| panic!("{entry} was not sent: {sent:?}"))
         };
-        assert!(sent.iter().all(|entry| entry.starts_with("PUT ")));
-        assert!(at("PUT agent_threads t1") < at("PUT agent_thread_messages m-root"));
         assert!(at("PUT agent_thread_messages m-root") < at("PUT agent_thread_messages a-child"));
-        let head = sent
-            .iter()
-            .position(|entry| entry.starts_with("PUT agent_thread_transcript_heads "))
-            .unwrap();
-        assert!(at("PUT agent_thread_messages a-child") < head);
-        for index in 0..more {
-            at(&format!("PUT agent_threads bulk-{index}"));
-        }
+        assert!(at("PUT agent_thread_messages a-child") < at("PUT agent_threads fork"));
+        assert!(at("PUT agent_threads fork") < at("PUT agent_thread_messages b-leaf"));
+        assert!(at("PUT agent_thread_messages b-leaf") < at("PUT agent_thread_transcript_heads "));
 
-        sqlx::query("UPDATE agent_threads SET title = 'Later' WHERE id = 't1'")
-            .execute(&pool)
-            .await
-            .unwrap();
+        run(
+            &pool,
+            "UPDATE agent_threads SET title = 'Later' WHERE id = 'fork'",
+        )
+        .await;
+        thread(&pool, "next", ALICE, None).await;
+        let sent = queued(&pool).await;
+        // A new thread brings its head along.
         assert_eq!(
-            queued(&pool).await.last().unwrap(),
-            "PATCH agent_threads t1"
+            sent[sent.len() - 3..sent.len() - 1],
+            ["PATCH agent_threads fork", "PUT agent_threads next"]
         );
     }
 
     #[tokio::test]
-    async fn a_released_row_uploads_as_it_is_now() {
+    async fn each_account_holds_and_releases_its_own() {
         let (_directory, pool) = library().await;
         follow(&pool, ALICE, false).await.unwrap();
-        thread(&pool, "t1", ALICE).await;
-        sqlx::query("UPDATE agent_threads SET title = 'Second thoughts' WHERE id = 't1'")
-            .execute(&pool)
+        follow(&pool, "bob", false).await.unwrap();
+        thread(&pool, "hers", ALICE, None).await;
+        thread(&pool, "his", "bob", None).await;
+
+        follow(&pool, ALICE, true).await.unwrap();
+        thread(&pool, "his-next", "bob", None).await;
+
+        assert_eq!(held(&pool).await, ["his", "his-next"]);
+        let sent = queued(&pool).await;
+        assert!(sent.contains(&"PUT agent_threads hers".to_owned()));
+        assert!(!sent.iter().any(|entry| entry.contains(" his")), "{sent:?}");
+    }
+
+    /// The server cannot send a held conversation again, so a library
+    /// cleared for a fresh download keeps it, and it can still be let go.
+    #[tokio::test]
+    async fn a_cleared_library_keeps_its_held_conversations() {
+        let (_directory, pool) = library().await;
+        thread(&pool, "synced", ALICE, None).await;
+        say(&pool, "synced", "s1", None, 0).await;
+        follow(&pool, ALICE, false).await.unwrap();
+        thread(&pool, "t1", ALICE, None).await;
+        say(&pool, "t1", "m1", None, 0).await;
+        run(&pool, "DELETE FROM powersync_crud").await;
+        run(&pool, "PRAGMA user_version = 0").await;
+
+        crate::database::local::database::reset_stale_projection(&pool)
             .await
             .unwrap();
 
-        follow(&pool, ALICE, true).await.unwrap();
-
-        let title: String = sqlx::query_scalar(
-            "SELECT json_extract(data, '$.title') FROM powersync_crud
-             WHERE type = 'agent_threads' AND id = 't1'",
+        let left: Vec<String> = sqlx::query_scalar(
+            "SELECT id FROM agent_threads UNION ALL SELECT id FROM agent_thread_messages
+             UNION ALL SELECT thread_id FROM agent_thread_transcript_heads",
         )
-        .fetch_one(&pool)
+        .fetch_all(&pool)
         .await
         .unwrap();
-        assert_eq!(title, "Second thoughts");
+        assert_eq!(left, ["t1", "m1", "t1"]);
+        assert!(queued(&pool).await.is_empty());
+
+        follow(&pool, ALICE, true).await.unwrap();
+        assert!(queued(&pool)
+            .await
+            .contains(&"PUT agent_thread_messages m1".to_owned()));
     }
 
     #[tokio::test]
-    async fn an_account_that_never_kept_its_chats_has_nothing_to_send() {
+    async fn an_account_that_holds_nothing_has_nothing_to_send() {
         let (_directory, pool) = library().await;
-        thread(&pool, "t1", ALICE).await;
+        thread(&pool, "t1", ALICE, None).await;
         let before = queued(&pool).await;
 
         follow(&pool, ALICE, true).await.unwrap();

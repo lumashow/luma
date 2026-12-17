@@ -48,9 +48,10 @@ pub struct SyncedTable {
     /// download of the same row must not undo a real path this device earned
     /// by actually fetching the file.
     pub local_defaults: &'static [(&'static str, &'static str)],
-    /// Part of an agent conversation, which its account may keep on the
-    /// device that wrote it ([`super::chats`]).
-    pub chat: bool,
+    /// On a table an agent conversation is made of, the column naming the
+    /// conversation's thread. Its account may keep the conversation on the
+    /// device that started it ([`super::chats`]).
+    pub chat: Option<&'static str>,
 }
 
 impl SyncedTable {
@@ -105,9 +106,22 @@ impl SyncedTable {
         self
     }
 
-    const fn chat(mut self) -> Self {
-        self.chat = true;
+    const fn chat(mut self, thread: &'static str) -> Self {
+        self.chat = Some(thread);
         self
+    }
+
+    /// The delete that empties the table for a fresh download. A conversation
+    /// held on this device is not the server's to send again, so it stays.
+    #[must_use]
+    pub fn clear(&self) -> String {
+        match self.chat {
+            Some(thread) => format!(
+                "DELETE FROM {} WHERE {thread} NOT IN (SELECT thread_id FROM held_threads)",
+                self.name
+            ),
+            None => format!("DELETE FROM {}", self.name),
+        }
     }
 }
 
@@ -125,7 +139,7 @@ macro_rules! table {
             columns: &[$($column),*],
             slot: &[],
             local_defaults: &[$(($local, $fill)),*],
-            chat: false,
+            chat: None,
         }
     };
 }
@@ -589,7 +603,7 @@ pub const SYNCED_TABLES: &[SyncedTable] = &[
             "updated_at"
         ]
     )
-    .chat(),
+    .chat("id"),
     table!(
         "agent_thread_messages",
         Source,
@@ -608,7 +622,7 @@ pub const SYNCED_TABLES: &[SyncedTable] = &[
             "updated_at"
         ]
     )
-    .chat(),
+    .chat("created_in_thread_id"),
     table!(
         "agent_thread_transcript_heads",
         Source,
@@ -625,7 +639,7 @@ pub const SYNCED_TABLES: &[SyncedTable] = &[
         ]
     )
     .slot(&["thread_id"])
-    .chat(),
+    .chat("thread_id"),
     table!(
         "agent_thread_usage",
         Source,
@@ -648,7 +662,7 @@ pub const SYNCED_TABLES: &[SyncedTable] = &[
         ]
     )
     .slot(&["thread_id"])
-    .chat(),
+    .chat("thread_id"),
     table!(
         "feedback",
         Source,
@@ -784,8 +798,9 @@ fn upsert_on(table: &SyncedTable, target: &[&str]) -> String {
     format!("ON CONFLICT({conflict}) DO UPDATE SET {assignments}")
 }
 
-/// `clear` empties the table: `powersync_clear` runs on sign-out and on a
-/// forced re-sync, and what it is clearing is another account's rows.
+/// `clear` empties the table of what the server sent: `powersync_clear` runs
+/// on sign-out and on a forced re-sync, and what it is clearing is another
+/// account's rows.
 #[must_use]
 pub fn raw_tables() -> Vec<RawTable> {
     SYNCED_TABLES
@@ -823,7 +838,7 @@ pub fn raw_tables() -> Vec<RawTable> {
                     params: vec![PendingStatementValue::Id],
                 },
             );
-            raw.clear = Some(format!("DELETE FROM {}", table.name).into());
+            raw.clear = Some(table.clear().into());
             raw
         })
         .collect()

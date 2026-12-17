@@ -190,7 +190,13 @@ pub async fn install(connection: &mut SqliteConnection) -> Result<(), String> {
             run(&mut *connection, &statement, "the upload queue", table.name).await?;
         }
     }
-    Ok(())
+    run(
+        connection,
+        &hold_new_threads(),
+        "the hold on new conversations",
+        "agent_threads",
+    )
+    .await
 }
 
 /// Call inside a
@@ -301,29 +307,22 @@ const ATTRIBUTION: &str = "(SELECT json_object('actor', actor, 'thread', thread,
 /// decomposed with `json_each` and joined on key, so "changed" is decided by
 /// SQLite's own `IS NOT`. A DELETE uploads the id alone.
 ///
-/// A chat row whose account keeps its conversations on this device
-/// ([`super::chats`]) is held where it would have been queued: its insert or
-/// update names it in `held_chat_rows`. Its delete uploads like any other,
-/// and takes the hold with it.
+/// Nothing a held conversation is made of uploads ([`super::chats`]).
 #[must_use]
-pub fn upload_queue(table: &SyncedTable) -> Vec<String> {
+pub fn upload_queue(table: &SyncedTable) -> [String; 3] {
     let name = table.name;
     let insert_id = table.id_of("NEW");
     let delete_id = table.id_of("OLD");
     let new = updated_object(table, "NEW");
     let old = table.json_object("OLD");
     let guard = changed_beyond_the_timestamp(table);
-    let kept = super::chats::kept(table, "NEW");
-    let sent = if table.chat {
-        format!("{UPLOADING} AND NOT {kept}")
-    } else {
-        UPLOADING.to_owned()
-    };
-    let mut statements = vec![
+    let written = uploads(table, "NEW");
+    let deleted = uploads(table, "OLD");
+    [
         format!(
             "CREATE TEMP TRIGGER IF NOT EXISTS ps_crud_{name}_insert
              AFTER INSERT ON main.{name}
-             WHEN {sent}
+             WHEN {written}
              BEGIN
                INSERT INTO powersync_crud(op, id, type, data, metadata)
                VALUES ('PUT', {insert_id}, '{name}', {}, {ATTRIBUTION});
@@ -336,7 +335,7 @@ pub fn upload_queue(table: &SyncedTable) -> Vec<String> {
         format!(
             "CREATE TEMP TRIGGER IF NOT EXISTS ps_crud_{name}_update
              AFTER UPDATE ON main.{name}
-             WHEN {sent} AND {guard}
+             WHEN {written} AND {guard}
              BEGIN
                INSERT INTO powersync_crud(op, id, type, data, metadata)
                SELECT 'PATCH', {insert_id}, '{name}', json_group_object(n.key, CASE n.type
@@ -351,44 +350,45 @@ pub fn upload_queue(table: &SyncedTable) -> Vec<String> {
         format!(
             "CREATE TEMP TRIGGER IF NOT EXISTS ps_crud_{name}_delete
              AFTER DELETE ON main.{name}
-             WHEN {UPLOADING}
+             WHEN {deleted}
              BEGIN
                INSERT INTO powersync_crud(op, id, type, data, metadata)
                VALUES ('DELETE', {delete_id}, '{name}', NULL, {ATTRIBUTION});
              END;"
         ),
-    ];
-    if table.chat {
-        statements.extend([
-            format!(
-                "CREATE TEMP TRIGGER IF NOT EXISTS held_{name}_insert
-                 AFTER INSERT ON main.{name}
-                 WHEN {UPLOADING} AND {kept}
-                 BEGIN
-                   INSERT OR IGNORE INTO held_chat_rows (table_name, row_id)
-                   VALUES ('{name}', {insert_id});
-                 END;"
-            ),
-            format!(
-                "CREATE TEMP TRIGGER IF NOT EXISTS held_{name}_update
-                 AFTER UPDATE ON main.{name}
-                 WHEN {UPLOADING} AND {kept} AND {guard}
-                 BEGIN
-                   INSERT OR IGNORE INTO held_chat_rows (table_name, row_id)
-                   VALUES ('{name}', {insert_id});
-                 END;"
-            ),
-            format!(
-                "CREATE TEMP TRIGGER IF NOT EXISTS held_{name}_delete
-                 AFTER DELETE ON main.{name}
-                 BEGIN
-                   DELETE FROM held_chat_rows
-                   WHERE table_name = '{name}' AND row_id = {delete_id};
-                 END;"
-            ),
-        ]);
+    ]
+}
+
+/// `WHEN` a write to `row` uploads: it is this app's, and `row` is not part
+/// of a conversation held on this device.
+fn uploads(table: &SyncedTable, row: &str) -> String {
+    match table.chat {
+        Some(thread) => format!(
+            "{UPLOADING} AND NOT EXISTS \
+             (SELECT 1 FROM main.held_threads WHERE thread_id = {row}.{thread})"
+        ),
+        None => UPLOADING.to_owned(),
     }
-    statements
+}
+
+/// A conversation started while its account holds its chats is held. One
+/// that comes from another, a subagent's or a fork, goes the way of the one
+/// it comes from, because it stands on that one's messages. `BEFORE`, so the
+/// thread is held by the time its own row would be queued.
+fn hold_new_threads() -> String {
+    const ORIGIN: &str = "COALESCE(NEW.parent_thread_id, NEW.forked_from_thread_id)";
+    format!(
+        "CREATE TEMP TRIGGER IF NOT EXISTS hold_new_threads
+         BEFORE INSERT ON main.agent_threads
+         WHEN {UPLOADING} AND CASE
+             WHEN {ORIGIN} IS NULL
+             THEN EXISTS (SELECT 1 FROM main.held_chat_accounts WHERE uid = NEW.uid)
+             ELSE EXISTS (SELECT 1 FROM main.held_threads WHERE thread_id = {ORIGIN})
+         END
+         BEGIN
+           INSERT INTO held_threads (thread_id, uid) VALUES (NEW.id, NEW.uid);
+         END;"
+    )
 }
 
 #[cfg(test)]

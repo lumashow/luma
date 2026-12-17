@@ -1,13 +1,13 @@
 -- What an account lets Luma do with what it makes: one row per account, and
 -- an account without one has chosen nothing, which is yes to both.
 --
---   sync_chats      Whether the account's agent conversations sync. An app
---                   that reads `false` keeps the conversations written on it
---                   out of its uploads (backend/src/sync/chats.rs), so this
---                   is each device's to follow. The server refuses nothing: a
---                   chat row it dropped would be missing under the rows that
---                   hang off it once syncing came back, and a device refuses
---                   a download with a parent missing.
+--   sync_chats      Whether the agent conversations the account starts
+--                   sync. An app that reads `false` keeps the conversations
+--                   started on it from then on out of its uploads
+--                   (backend/src/sync/chats.rs), so this is each device's to
+--                   follow. The server refuses nothing: a conversation it
+--                   already has goes on syncing, and a row it dropped would
+--                   be missing under the rows that hang off it.
 --   train_on_shows  Whether the account's scores and venues may be used to
 --                   train models. Whatever reads `scores`, `clips` or a
 --                   venue's rows for training leaves out every row whose

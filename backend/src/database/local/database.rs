@@ -245,9 +245,11 @@ async fn create_sync_tables(pool: &SqlitePool) -> Result<(), String> {
 }
 
 /// Empty every synced table and PowerSync's download state, so the library
-/// is downloaded again from nothing. The clear is marked local, so nothing it
-/// removes reaches the server; the caller turns upload capture back on
-/// ([`crate::sync::triggers::uploading`]) before it commits.
+/// is downloaded again from nothing. What the server never had stays: a
+/// conversation held on this device ([`crate::sync::chats`]). The clear is
+/// marked local, so nothing it removes reaches the server; the caller turns
+/// upload capture back on ([`crate::sync::triggers::uploading`]) before it
+/// commits.
 ///
 /// Clearing PowerSync's state drops its upload queue with it. What happens
 /// to a change still waiting there is the caller's to decide first.
@@ -273,17 +275,11 @@ async fn clear_synced_tables(
     .await
     .map_err(|error| format!("Failed to prepare the projection reset: {error}"))?;
     for table in crate::sync::schema::SYNCED_TABLES.iter().rev() {
-        sqlx::query(sqlx::AssertSqlSafe(format!("DELETE FROM {}", table.name)))
+        sqlx::query(sqlx::AssertSqlSafe(table.clear()))
             .execute(&mut **transaction)
             .await
             .map_err(|error| format!("Failed to clear {}: {error}", table.name))?;
     }
-    // Chats their account kept on this device (`crate::sync::chats`) exist
-    // nowhere else and go with the rest; nothing is owed for them after.
-    sqlx::query("DELETE FROM held_chat_rows")
-        .execute(&mut **transaction)
-        .await
-        .map_err(|error| format!("Failed to clear the held chats: {error}"))?;
     sqlx::query("UPDATE auth_write_admission SET armed = ? WHERE singleton = 1")
         .bind(armed.unwrap_or(0))
         .execute(&mut **transaction)

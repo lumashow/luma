@@ -707,7 +707,7 @@ async fn every_table_installs_its_triggers() {
 #[test]
 fn the_upload_queue_names_every_column() {
     for synced in SYNCED_TABLES {
-        let put = &upload_queue(synced)[0];
+        let [put, _, _] = upload_queue(synced);
         for column in synced.columns {
             assert!(
                 put.contains(&format!("'{column}'")),
