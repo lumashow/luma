@@ -229,7 +229,9 @@ impl Event {
     }
 
     fn because(self, failure: Failure) -> Self {
-        let mut event = self.with("reason", Value::Fixed(failure.reason));
+        let mut event = self
+            .with("reason", Value::Fixed(failure.reason))
+            .coded(&failure);
         if let Some(exception) = failure.exception {
             event = event.with("exception", Value::Device(exception));
         }
@@ -239,6 +241,12 @@ impl Event {
                 .with("line", Value::Count(line));
         }
         event
+    }
+
+    fn coded(self, failure: &Failure) -> Self {
+        failure.codes.iter().fold(self, |event, (code, value)| {
+            event.with(code, Value::Count(*value))
+        })
     }
 
     #[must_use]
@@ -406,16 +414,20 @@ impl Event {
             .with("seconds", count(took.as_secs()))
     }
 
+    /// `reason` is the agent's own name for the failure
+    /// ([`crate::agent::AgentError::kind`]).
     #[must_use]
     pub fn agent_turn_failed(
         engine: &'static str,
         about: &'static str,
         reason: &'static str,
+        failure: &Failure,
     ) -> Self {
         Self::new("agent_turn_failed")
             .with("engine", Value::Fixed(engine))
             .with("about", Value::Fixed(about))
             .with("reason", Value::Fixed(reason))
+            .coded(failure)
     }
 
     /// The person stopped the turn before the agent was done.
@@ -462,11 +474,13 @@ impl Event {
     /// code's names for the command and the way it failed.
     #[must_use]
     pub fn command_failed(by: By, what: &str, kind: &str, error: &str) -> Self {
+        let failure = Failure::read(error);
         Self::folded("command_failed")
             .with("by", by.word())
             .with("what", Value::Device(Device::new(what)))
             .with("kind", Value::Device(Device::new(kind)))
-            .with("reason", Value::Fixed(Failure::read(error).reason))
+            .with("reason", Value::Fixed(failure.reason))
+            .coded(&failure)
     }
 
     /// A warning or an error was logged at this line of the source. `shown`
@@ -1247,7 +1261,7 @@ mod tests {
             Event::torch_fell_back("cu128", text),
             Event::agent_message_sent("claude", "score", false),
             Event::agent_turn_finished("claude", "score", Duration::from_secs(90)),
-            Event::agent_turn_failed("claude", "score", "provider_status"),
+            Event::agent_turn_failed("claude", "score", "provider_status", &Failure::read(text)),
             Event::agent_turn_stopped("claude", "score", Duration::from_secs(9)),
             Event::cell_finished("ok"),
             Event::cell_raised(text),

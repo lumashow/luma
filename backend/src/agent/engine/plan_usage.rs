@@ -6,7 +6,7 @@
 //! answers through its `/usage` command, with a pair of windows for each
 //! group of models that share an allowance.
 
-use super::{antigravity, catalog::Service, claude, codex, protocol, AgentError};
+use super::{antigravity, catalog::Service, claude, codex, protocol, AgentError, Fault};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
@@ -80,7 +80,7 @@ pub async fn read(
     };
     let usage = tokio::time::timeout(TIMEOUT, asked)
         .await
-        .map_err(|_| protocol(format!("{} usage timed out", service.label())))??
+        .map_err(|_| Fault::TimedOut.because(format!("{} usage timed out", service.label())))??
         .ok_or_else(|| protocol(format!("{} reported no usage windows", service.label())))?;
     cache()
         .lock()

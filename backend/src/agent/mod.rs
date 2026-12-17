@@ -576,11 +576,81 @@ pub enum TurnEvent {
     },
 }
 
+/// The ways an agent's turn fails that its message alone would say. Each has
+/// a fixed name ([`Fault::name`]), which is what usage data holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fault {
+    SignedOut,
+    NotInstalled,
+    /// The installed CLI is too old for what Luma asks of it.
+    Outdated,
+    /// The CLI is there, and the system would not start it.
+    NotStarted,
+    /// The CLI ended before it answered.
+    Exited,
+    TimedOut,
+    /// The plan's limit is used up.
+    UsageLimit,
+    /// The account has no way to pay.
+    Billing,
+    ContextFull,
+    Overloaded,
+    /// The provider refused for a reason with no name of its own here.
+    Provider,
+    /// The CLI said something Luma does not understand.
+    Protocol,
+    /// The thread was begun on another engine.
+    EngineChanged,
+    /// Another turn of this thread is running.
+    Busy,
+    OutputLimit,
+    Declined,
+    EmptyReply,
+}
+
+impl Fault {
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::SignedOut => "signed_out",
+            Self::NotInstalled => "not_installed",
+            Self::Outdated => "outdated",
+            Self::NotStarted => "not_started",
+            Self::Exited => "exited",
+            Self::TimedOut => "timed_out",
+            Self::UsageLimit => "usage_limit",
+            Self::Billing => "billing",
+            Self::ContextFull => "context_full",
+            Self::Overloaded => "overloaded",
+            Self::Provider => "provider",
+            Self::Protocol => "protocol",
+            Self::EngineChanged => "engine_changed",
+            Self::Busy => "busy",
+            Self::OutputLimit => "output_limit",
+            Self::Declined => "declined",
+            Self::EmptyReply => "empty_reply",
+        }
+    }
+
+    /// The error this fault is, said as `message`.
+    pub(crate) fn because(self, message: impl Into<String>) -> AgentError {
+        AgentError::Failed {
+            fault: self,
+            message: message.into(),
+        }
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum AgentError {
+    /// What was asked for cannot be done as asked.
     #[error("{0}")]
     Invalid(String),
+    /// The agent or its engine did not do its part. `message` is for the
+    /// person; `fault` is the fixed name of what happened.
+    #[error("{message}")]
+    Failed { fault: Fault, message: String },
     #[error("{0}")]
     Storage(String),
     #[error(transparent)]
@@ -598,6 +668,7 @@ impl AgentError {
     pub fn kind(&self) -> &'static str {
         match self {
             AgentError::Invalid(_) => "invalid",
+            AgentError::Failed { fault, .. } => fault.name(),
             AgentError::Storage(_) => "storage",
             AgentError::HeadMoved => "head_moved",
             AgentError::Model(ModelError::NotConfigured(..)) => "no_api_key",
@@ -630,7 +701,9 @@ impl AgentError {
 impl From<AgentError> for crate::error::CommandError {
     fn from(error: AgentError) -> Self {
         match error {
-            AgentError::Invalid(message) => crate::error::CommandError::Invalid(message),
+            AgentError::Invalid(message) | AgentError::Failed { message, .. } => {
+                crate::error::CommandError::Invalid(message)
+            }
             other => crate::error::CommandError::Internal(other.to_string()),
         }
     }

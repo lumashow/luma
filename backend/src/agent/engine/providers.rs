@@ -1,6 +1,6 @@
 //! Everything is read from the CLI, each time it is asked for.
 
-use super::{antigravity, catalog::Service, claude, codex, plan_usage, AgentError};
+use super::{antigravity, catalog::Service, claude, codex, plan_usage, AgentError, Fault};
 use serde::Serialize;
 use std::path::Path;
 use std::time::Duration;
@@ -97,7 +97,7 @@ pub async fn signed_in_instead(current: Service, cwd: &Path) -> Option<Service> 
 fn flatten<T>(
     result: Result<Result<Option<T>, AgentError>, tokio::time::error::Elapsed>,
 ) -> Result<Option<T>, AgentError> {
-    result.unwrap_or_else(|_| Err(AgentError::Invalid("timed out".into())))
+    result.unwrap_or_else(|_| Err(Fault::TimedOut.because("timed out")))
 }
 
 fn logged<T>(service: Service, what: &str, result: Result<Option<T>, AgentError>) -> Option<T> {

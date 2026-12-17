@@ -36,7 +36,7 @@ use super::model::{
 use super::tools::{self, ToolContext, ToolProgress, ToolRegistry};
 use super::transcript::{self, Applied, Transcript};
 use super::{
-    AgentChatMessage, AgentError, AgentService, Role, ToolResult, TurnEvent, TurnOutcome,
+    AgentChatMessage, AgentError, AgentService, Fault, Role, ToolResult, TurnEvent, TurnOutcome,
     UserPrompt,
 };
 use crate::database::local::agent_threads as db;
@@ -259,16 +259,18 @@ struct CountedTurn {
     engine: &'static str,
     about: &'static str,
     started: std::time::Instant,
-    ended: Option<Result<(), &'static str>>,
+    ended: Option<Result<(), (&'static str, crate::usage::failure::Failure)>>,
 }
 
 impl Drop for CountedTurn {
     fn drop(&mut self) {
         use crate::usage::Event;
         let took = self.started.elapsed();
-        self.usage.record(match self.ended {
+        self.usage.record(match self.ended.take() {
             Some(Ok(())) => Event::agent_turn_finished(self.engine, self.about, took),
-            Some(Err(reason)) => Event::agent_turn_failed(self.engine, self.about, reason),
+            Some(Err((reason, failure))) => {
+                Event::agent_turn_failed(self.engine, self.about, reason, &failure)
+            }
             None => Event::agent_turn_stopped(self.engine, self.about, took),
         });
     }
@@ -318,7 +320,10 @@ impl Turn {
             ended: None,
         };
         let turned = self.take_turn(prompt).await;
-        counted.ended = Some(turned.as_ref().map_err(AgentError::kind).copied());
+        counted.ended = Some(turned.as_ref().copied().map_err(|error| {
+            let failure = crate::usage::failure::Failure::read(&error.to_string());
+            (error.kind(), failure)
+        }));
         turned
     }
 
@@ -439,7 +444,7 @@ impl Turn {
                     // a configuration problem to surface, not a cue to
                     // hydrate a translation of it.
                     Err(engine::state::ResumeMiss::EngineChanged(was)) => {
-                        return Err(AgentError::Invalid(format!(
+                        return Err(Fault::EngineChanged.because(format!(
                             "thread {} was checkpointed for the {} engine and cannot resume under {}",
                             self.thread_id,
                             was.key(),
@@ -523,7 +528,7 @@ impl Turn {
             // An engine that ends its run having said nothing has not
             // answered: the row is closed as it stands and the turn fails.
             if !self.row(&assistant_id)?.answered() {
-                return Err(AgentError::Invalid(silent_reason(stop_reason).into()));
+                return Err(silent(stop_reason));
             }
             if let Some(session) = self.native_session.take() {
                 setup.resume = Some(session);
@@ -1443,7 +1448,7 @@ impl Turn {
                         break Err(error);
                     }
                     if !pending.is_empty() {
-                        break Err(AgentError::Invalid("native engine ended with unfinished tool calls; pending work was cancelled".into()));
+                        break Err(Fault::Protocol.because("native engine ended with unfinished tool calls; pending work was cancelled"));
                     }
                     break Ok(());
                 }
@@ -1540,11 +1545,13 @@ pub(super) fn unanswered(transcript: &Transcript, head: Option<&str>) -> bool {
 }
 
 /// What the reader is told when a run ends with nothing said.
-fn silent_reason(stop_reason: StopReason) -> &'static str {
+fn silent(stop_reason: StopReason) -> AgentError {
     match stop_reason {
-        StopReason::MaxTokens => "The model ran out of output before it answered.",
-        StopReason::Refusal => "The model declined to answer.",
-        _ => "The model sent back an empty reply.",
+        StopReason::MaxTokens => {
+            Fault::OutputLimit.because("The model ran out of output before it answered.")
+        }
+        StopReason::Refusal => Fault::Declined.because("The model declined to answer."),
+        _ => Fault::EmptyReply.because("The model sent back an empty reply."),
     }
 }
 
@@ -1565,7 +1572,9 @@ pub(super) async fn record_stop(
             Some(&principal),
         ) {
             Ok(lease) => break lease,
-            Err(AgentError::Invalid(_)) if tries < 250 => {
+            Err(AgentError::Failed {
+                fault: Fault::Busy, ..
+            }) if tries < 250 => {
                 tries += 1;
                 tokio::time::sleep(std::time::Duration::from_millis(20)).await;
             }

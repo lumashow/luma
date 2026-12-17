@@ -1,6 +1,7 @@
 //! What can be said about a failure without quoting it. An error's text names
 //! files, songs and home directories, so it never leaves the machine; what
-//! leaves is which of a fixed list of reasons it is, and for Python the
+//! leaves is which of a fixed list of reasons it is, the numbers the system
+//! gives a failure (an OS error, an HTTP status), and for Python the
 //! exception's class and the line of the package that raised it.
 
 use super::Device;
@@ -182,6 +183,29 @@ const REASONS: &[(&str, &[&str])] = &[
     ("signed_out", &["not signed in", "sign in"]),
 ];
 
+/// The numbers a failure carries and the words before them, in lower case. They
+/// read the same in every language, where the words around them do not: a
+/// Japanese Windows says "os error 5" after a sentence no list has.
+const CODES: &[(&str, &[&str])] = &[
+    ("os_error", &["(os error ", "[winerror "]),
+    ("errno", &["[errno "]),
+    (
+        "http_status",
+        &[
+            "http error ",
+            "http status client error (",
+            "http status server error (",
+            "returned http ",
+            ": http ",
+            "returned ",
+            "\"httpstatuscode\":",
+        ],
+    ),
+    ("sqlite_code", &["(code: "]),
+    ("exit_code", &["(exit code: ", "(exit status: "]),
+    ("signal", &["(signal: "]),
+];
+
 /// The exceptions an agent's own code is reported by: Python's, then those of
 /// `luma_exec`. Its code may define a class named after anything, so only
 /// these names are taken.
@@ -227,7 +251,11 @@ const CELL_EXCEPTIONS: &[&str] = &[
 /// A failure, as far as it may be told.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Failure {
+    /// One of [`REASONS`]; else the name of the first of `codes`, else
+    /// `other`.
     pub reason: &'static str,
+    /// Each of [`CODES`] the error gives.
+    pub codes: Vec<(&'static str, u32)>,
     /// The Python exception's class.
     pub exception: Option<Device>,
     /// Where it was raised: a path inside the package or the worker script.
@@ -239,8 +267,12 @@ impl Failure {
     /// come after the first line.
     #[must_use]
     pub fn read(error: &str) -> Self {
+        let codes = codes(error);
         Self {
-            reason: reason(error),
+            reason: reason(error)
+                .or_else(|| codes.first().map(|(code, _)| *code))
+                .unwrap_or("other"),
+            codes,
             exception: exception(error).map(Device::new),
             raised_at: raised_at(error),
         }
@@ -259,7 +291,7 @@ pub fn cell_exception(traceback: &str) -> &'static str {
 
 /// What an error says first and last is what went wrong; the log between may
 /// mention anything, so it is asked only when they say nothing known.
-fn reason(error: &str) -> &'static str {
+fn reason(error: &str) -> Option<&'static str> {
     let headline = error.lines().next().unwrap_or_default();
     let last = error
         .lines()
@@ -273,7 +305,45 @@ fn reason(error: &str) -> &'static str {
         .find_map(|text| REASONS.iter().find(|(_, words)| says(text, words)))
         .map(|(reason, _)| *reason)
         .or_else(|| says(&error, NO_WHEEL).then_some("no_wheel"))
-        .unwrap_or("other")
+}
+
+/// The last of each code: a chain of errors ends on its cause, and a report on
+/// what it died of.
+fn codes(error: &str) -> Vec<(&'static str, u32)> {
+    let error = error.to_lowercase();
+    CODES
+        .iter()
+        .filter_map(|(code, words)| {
+            let value = words
+                .iter()
+                .flat_map(|said| error.rmatch_indices(said))
+                .filter_map(|(at, said)| Some((at, number(&error[at + said.len()..])?)))
+                .filter(|(_, value)| *code != "http_status" || (100..600).contains(value))
+                .max_by_key(|(at, _)| *at)?
+                .1;
+            Some((*code, value))
+        })
+        .collect()
+}
+
+/// The number `text` starts with, decimal or `0x` hexadecimal. A negative one
+/// is a Windows exception code printed as signed.
+fn number(text: &str) -> Option<u32> {
+    if let Some(hex) = text.strip_prefix("0x") {
+        let end = hex
+            .find(|c: char| !c.is_ascii_hexdigit())
+            .unwrap_or(hex.len());
+        return u32::from_str_radix(&hex[..end], 16).ok();
+    }
+    let digits = text.strip_prefix('-').unwrap_or(text);
+    let end = digits
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(digits.len());
+    if digits.len() == text.len() {
+        digits[..end].parse().ok()
+    } else {
+        Some(format!("-{}", &digits[..end]).parse::<i32>().ok()? as u32)
+    }
 }
 
 /// The class of the last exception a Python report names, without its module.
@@ -400,10 +470,49 @@ mod tests {
                 "sign_in: Could not reach Supabase: this library is offline",
                 "offline",
             ),
+            (
+                "Failed to write python worker C:\\Users\\x\\model_download.py: アクセスが拒否されました。 (os error 5)",
+                "os_error",
+            ),
             ("something nobody has seen", "other"),
             ("", "other"),
         ] {
-            assert_eq!(reason(error), expected, "{error}");
+            assert_eq!(Failure::read(error).reason, expected, "{error}");
+        }
+    }
+
+    #[test]
+    fn the_numbers_of_a_failure_are_told_in_any_language() {
+        for (error, expected) in [
+            (
+                "could not bind port 6454: Обычно разрешается только одно использование (os error 10048)",
+                vec![("os_error", 10048)],
+            ),
+            (
+                "OSError: [WinError 10106] Der angeforderte Dienstanbieter konnte nicht geladen werden",
+                vec![("os_error", 10106)],
+            ),
+            (
+                "PermissionError: [Errno 13] Permission denied: '/home/someone/Halcyon Hall.mp3'",
+                vec![("errno", 13)],
+            ),
+            (
+                "error returned from database: (code: 14) unable to open database file",
+                vec![("sqlite_code", 14)],
+            ),
+            (
+                "HTTP status client error (403 Forbidden) for url (https://example.com/7)",
+                vec![("http_status", 403)],
+            ),
+            ("OpenRouter returned 429: slow down", vec![("http_status", 429)]),
+            (
+                "MERT worker (exit code: 0xc0000005) failed",
+                vec![("exit_code", 0xc000_0005)],
+            ),
+            ("the search returned 12 songs from 2024", vec![]),
+            ("track 404 is missing", vec![]),
+        ] {
+            assert_eq!(codes(error), expected, "{error}");
         }
     }
 

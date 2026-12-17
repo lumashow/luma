@@ -1,4 +1,4 @@
-use super::{AgentError, Engine};
+use super::{AgentError, Engine, Fault};
 use crate::agent::model::{self, remote, ModelId, Provider};
 use crate::models::agent_threads::AgentThread;
 use serde::{Deserialize, Serialize};
@@ -259,7 +259,7 @@ pub async fn models(
     tokio::time::timeout(std::time::Duration::from_secs(15), models)
         .await
         .map_err(|_| {
-            AgentError::Invalid(format!("{} model discovery timed out", service.label()))
+            Fault::TimedOut.because(format!("{} model discovery timed out", service.label()))
         })?
 }
 
