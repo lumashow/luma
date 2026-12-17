@@ -147,6 +147,7 @@ impl Tool for PythonTool {
                     &ctx.services().db.0,
                     &ctx.services().storage,
                     &principal,
+                    ctx.thread_id,
                     &png,
                 )
                 .await?,

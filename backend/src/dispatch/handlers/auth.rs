@@ -158,6 +158,30 @@ pub async fn set_profile_background(
     Ok(())
 }
 
+pub use crate::sync::chats::DataChoices;
+
+/// What the signed-in account has chosen, after recording each choice given.
+/// One left out stays as the server has it.
+pub async fn data_choices(
+    services: &AppServices,
+    sync_chats: Option<bool>,
+    train_on_shows: Option<bool>,
+) -> Result<DataChoices, CommandError> {
+    use crate::database::local::auth;
+
+    let signed_out = || CommandError::Unauthorized(auth::SIGN_IN_REQUIRED.to_string());
+    let state = &services.state_db.0;
+    let uid = auth::get_current_user_id(state)
+        .await?
+        .ok_or_else(signed_out)?;
+    let token = auth::get_current_access_token(state)
+        .await?
+        .ok_or_else(signed_out)?;
+    let server = crate::sync::supabase::Postgrest::from_config();
+    let change = serde_json::json!({ "sync_chats": sync_chats, "train_on_shows": train_on_shows });
+    Ok(crate::sync::chats::choices(&server, &services.db.0, &uid, &token, &change).await?)
+}
+
 async fn terms_rpc<T: serde::de::DeserializeOwned>(
     services: &AppServices,
     function: &str,

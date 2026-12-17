@@ -28,9 +28,11 @@ use super::schema;
 const SESSION_POLL: Duration = Duration::from_secs(5);
 
 /// How often a connected build asks whether the server's data has moved past
-/// it. A release migrates the server while older builds are running; this is
-/// how long one of them goes on applying what it downloads.
-const FORMAT_POLL: Duration = Duration::from_secs(60);
+/// it, and what its account has chosen about its chats. A release migrates
+/// the server while older builds are running; this is how long one of them
+/// goes on applying what it downloads. An account turns chat syncing off on
+/// one device; this is how long another goes on uploading them.
+const SERVER_POLL: Duration = Duration::from_secs(60);
 
 const COALESCE: Duration = Duration::from_millis(100);
 
@@ -191,7 +193,7 @@ async fn sessions(
         .timeout(Duration::from_secs(20))
         .build()
         .unwrap_or_default();
-    let mut format_checked = tokio::time::Instant::now();
+    let mut server_asked = tokio::time::Instant::now();
     loop {
         let signed_in = match crate::database::local::auth::get_current_user_id(&state_pool).await {
             Ok(user) => user,
@@ -222,7 +224,10 @@ async fn sessions(
                     Err(error) => log::error!("[sync] {error}"),
                 }
             }
-            if current.is_some() {
+            if let Some(principal) = &current {
+                // Before the first upload: a chat this account keeps on its
+                // devices must not leave in the queue's opening batch.
+                follow_chat_choice(&state_pool, &database.sql, principal).await;
                 match Connector::new(
                     database.sync.clone(),
                     database.sql.clone(),
@@ -238,13 +243,15 @@ async fn sessions(
                 }
             }
         }
-        if current.is_some()
-            && !outdated.load(Ordering::Acquire)
-            && format_checked.elapsed() >= FORMAT_POLL
-        {
-            format_checked = tokio::time::Instant::now();
-            if behind(&http, &state_pool).await {
-                outdated.store(true, Ordering::Release);
+        if let Some(principal) = &current {
+            if server_asked.elapsed() >= SERVER_POLL {
+                server_asked = tokio::time::Instant::now();
+                if !outdated.load(Ordering::Acquire) && behind(&http, &state_pool).await {
+                    outdated.store(true, Ordering::Release);
+                }
+                // Asked of a build behind the server too: what it holds
+                // back now is not in the queue when it updates.
+                follow_chat_choice(&state_pool, &database.sql, principal).await;
             }
         }
         // A build behind the server's data would read it wrongly and have
@@ -280,6 +287,19 @@ async fn behind(http: &reqwest::Client, state_pool: &SqlitePool) -> bool {
     )
     .await
     .is_some_and(|server| server > crate::database::local::database::SYNC_FORMAT)
+}
+
+async fn follow_chat_choice(state_pool: &SqlitePool, pool: &SqlitePool, principal: &str) {
+    let Ok(Some(token)) = crate::database::local::auth::get_current_access_token(state_pool).await
+    else {
+        return;
+    };
+    let server = super::supabase::Postgrest::from_config();
+    let ask = serde_json::json!({});
+    if let Err(error) = super::chats::choices(&server, pool, principal, &token, &ask).await {
+        // Offline is the usual reason, and the next poll asks again.
+        log::debug!("[sync] could not read the chat choice: {error}");
+    }
 }
 
 /// The connector's credential fetch is what refreshes the token and so finds
