@@ -17,7 +17,7 @@ pub const AREA: Area = Area::new("settings")
     .install(install)
     .on_action(on_action)
     .on_event(on_event)
-    .on_frame(|s, _, tx| page::on_frame(s, tx) | update::on_frame(s));
+    .on_frame(|s, _, tx| page::on_frame(s, tx) | update::on_frame(s) | report::on_frame(s));
 
 struct Settings {
     page: page::Page,
@@ -25,6 +25,8 @@ struct Settings {
     ready: Option<update::Ready>,
     export: Option<export::ExportDialog>,
     report: Option<report::Report>,
+    /// A report a chat drafted, until no other dialog is up.
+    report_draft: Option<String>,
     /// Apart from [`Self::report`]: a field's lens cannot fail.
     report_note: TextInput,
 }
@@ -37,6 +39,7 @@ impl Default for Settings {
             ready: None,
             export: None,
             report: None,
+            report_draft: None,
             report_note: report::note_field(),
         }
     }
@@ -54,6 +57,7 @@ fn install(s: &mut Luma) {
     s.insert_area(Settings::default());
     page::load_display_settings(s);
     update::watch_updates(s);
+    report::watch_drafts(s);
 }
 
 fn on_action(s: &mut Luma, action: Action, tx: &mut Tx) -> bool {
@@ -67,7 +71,7 @@ fn on_action(s: &mut Luma, action: Action, tx: &mut Tx) -> bool {
             true
         }
         Action::ReportProblem => {
-            report::open(s);
+            report::open(s, "");
             true
         }
         Action::CheckForUpdates => {

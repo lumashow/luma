@@ -32,6 +32,12 @@ impl Library {
         self.handoffs.subscribe()
     }
 
+    /// Each problem report a chat drafted: the window shows it, and only the
+    /// person sends it.
+    pub fn problem_drafts(&self) -> tokio::sync::broadcast::Receiver<String> {
+        self.problem_drafts.subscribe()
+    }
+
     /// The agent CLIs: version, account, plan usage. Reading one starts its
     /// CLI, which reads someone's account over the network, so with the cloud
     /// off nothing is read and the answer is `None`.

@@ -23,6 +23,9 @@ pub enum Event {
     /// An agent's chat sends the person, and what they asked for, to the place
     /// that request belongs.
     AgentHandoff(Handoff),
+    /// An agent wrote a problem report for the person to read, change and send
+    /// or drop. A host with no window ignores it, and nothing is sent.
+    ProblemDrafted(String),
 }
 
 /// A request made in a chat that cannot do it, on its way to the chat that

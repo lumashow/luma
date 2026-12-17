@@ -1,6 +1,6 @@
 //! "Report a problem": what a person writes, with the log of what the app did
 //! around it. Not in the command table: a person sends a report after reading
-//! it, and an agent does not.
+//! it. An agent only drafts one (`agent::tools::report`).
 
 use crate::dispatch::AppServices;
 use crate::error::CommandError;

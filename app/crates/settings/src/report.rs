@@ -57,14 +57,32 @@ pub(crate) fn note_field() -> TextInput {
     TextInput::note(PLACEHOLDER, NOTE_LINES * text_input::LINE_HEIGHT)
 }
 
-pub(crate) fn open(s: &mut Luma) {
+pub(crate) fn watch_drafts(s: &mut Luma) {
+    let drafts = s.library.problem_drafts();
+    s.watch(drafts, |s, note, _| me_mut(s).report_draft = Some(note));
+}
+
+/// A draft waits while a dialog is up, a report being written included.
+pub(crate) fn on_frame(s: &mut Luma) -> bool {
+    if s.shell.overlay.is_some() {
+        return false;
+    }
+    let Some(note) = me_mut(s).report_draft.take() else {
+        return false;
+    };
+    open(s, &note);
+    true
+}
+
+/// `note` is what the field starts with.
+pub(crate) fn open(s: &mut Luma, note: &str) {
     let settings = me_mut(s);
     settings.report = Some(Report {
         details: Details::Reading,
         include: true,
         phase: Phase::Writing,
     });
-    settings.report_note.set_text("");
+    settings.report_note.set_text(note);
     settings.report_note.focus();
     s.open_overlay(AreaOverlay {
         context: context::REPORT,

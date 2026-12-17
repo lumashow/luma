@@ -1172,7 +1172,7 @@ fn about(s: &Luma, values: &AppSettings) -> Vec<Section> {
                 Some("Tell us what went wrong, with the recent log if you like."),
                 luma_ui::button("Report…", Enabled::Yes)
                     .key("settings/report-problem")
-                    .on_press(crate::report::open)
+                    .on_press(|s: &mut Luma| crate::report::open(s, ""))
                     .agent_node(Role::Button, "Report a problem")
                     .el(),
             )],
