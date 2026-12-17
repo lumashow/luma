@@ -1156,39 +1156,9 @@ async fn a_conversation_follows_its_owner() {
     let a = device(&directory.path().join("a"), &containers, USER).await;
     let b = device(&directory.path().join("b"), &containers, USER).await;
 
-    let thread = unique("thread");
-    sqlx::query(
-        "INSERT INTO agent_threads (id, uid, agent_kind, subject_kind, subject_id, title)
-         VALUES (?, ?, 'track', 'none', NULL, 'About the drop')",
-    )
-    .bind(&thread)
-    .bind(USER)
-    .execute(&a.sql)
-    .await
-    .expect("thread");
-    let principal = crate::database::local::auth::principal_key(USER);
-    let mut parent: Option<String> = None;
-    for (index, role) in ["user", "assistant"].into_iter().enumerate() {
-        let id = format!("{thread}-m{index}");
-        sqlx::query(
-            "INSERT INTO agent_thread_messages
-                 (id, uid, principal_key, created_in_thread_id, parent_message_id, depth, role,
-                  parts_json, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, '[]',
-                     strftime('%Y-%m-%dT%H:%M:%fZ','now'))",
-        )
-        .bind(&id)
-        .bind(USER)
-        .bind(&principal)
-        .bind(&thread)
-        .bind(parent.as_ref())
-        .bind(i64::try_from(index).unwrap())
-        .bind(role)
-        .execute(&a.sql)
-        .await
-        .expect("message");
-        parent = Some(id);
-    }
+    let thread = conversation(&a.sql, USER, "About the drop").await;
+    say(&a.sql, USER, &thread, 0, "user").await;
+    say(&a.sql, USER, &thread, 1, "assistant").await;
 
     settles(
         &b.sql,
@@ -1207,6 +1177,118 @@ async fn a_conversation_follows_its_owner() {
         "the thread itself did not arrive",
     )
     .await;
+
+    a.close().await;
+    b.close().await;
+}
+
+/// A thread of `uid`'s, started on this device.
+async fn conversation(pool: &SqlitePool, uid: &str, title: &str) -> String {
+    let thread = unique("thread");
+    sqlx::query(
+        "INSERT INTO agent_threads (id, uid, agent_kind, subject_kind, subject_id, title)
+         VALUES (?, ?, 'track', 'none', NULL, ?)",
+    )
+    .bind(&thread)
+    .bind(uid)
+    .bind(title)
+    .execute(pool)
+    .await
+    .expect("thread");
+    thread
+}
+
+/// The thread's message at `depth`, under the one before it, and the
+/// thread's head moved onto it.
+async fn say(pool: &SqlitePool, uid: &str, thread: &str, depth: i64, role: &str) {
+    let id = format!("{thread}-m{depth}");
+    sqlx::query(
+        "INSERT INTO agent_thread_messages
+             (id, uid, principal_key, created_in_thread_id, parent_message_id, depth, role,
+              parts_json, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, '[]', strftime('%Y-%m-%dT%H:%M:%fZ','now'))",
+    )
+    .bind(&id)
+    .bind(uid)
+    .bind(crate::database::local::auth::principal_key(uid))
+    .bind(thread)
+    .bind((depth > 0).then(|| format!("{thread}-m{}", depth - 1)))
+    .bind(depth)
+    .bind(role)
+    .execute(pool)
+    .await
+    .expect("message");
+    sqlx::query(
+        "UPDATE agent_thread_transcript_heads
+         SET head_message_id = ?, message_count = ? WHERE thread_id = ?",
+    )
+    .bind(&id)
+    .bind(depth + 1)
+    .bind(thread)
+    .execute(pool)
+    .await
+    .expect("head");
+}
+
+/// While its account keeps chats off the server, a conversation the server
+/// already has goes on syncing, and one started then never leaves its
+/// device, whatever the account chooses later.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the PowerSync test containers; see deploy/test-stack/run.py"]
+async fn a_conversation_started_while_chats_are_kept_never_leaves_its_device() {
+    let Some(containers) = Containers::from_env() else {
+        eprintln!("skipping: LUMA_TEST_POWERSYNC_URL / _POSTGREST_URL / _JWT_SECRET unset");
+        return;
+    };
+    let directory = tempfile::tempdir().expect("temp dir");
+    let a = device(&directory.path().join("a"), &containers, STRANGER).await;
+    let b = device(&directory.path().join("b"), &containers, STRANGER).await;
+    let admin = admin(&containers).await;
+    let token = mint_jwt(&containers.secret, STRANGER);
+    let server = super::supabase::Postgrest::new(containers.postgrest.clone(), token.clone());
+    let choose = async |sync_chats: bool| {
+        let change = serde_json::json!({ "sync_chats": sync_chats });
+        let chosen = super::chats::choices(&server, &a.sql, STRANGER, &token, &change)
+            .await
+            .expect("the choice");
+        assert_eq!(chosen.sync_chats, sync_chats);
+    };
+
+    let shared = conversation(&a.sql, STRANGER, "Already out").await;
+    say(&a.sql, STRANGER, &shared, 0, "user").await;
+    wait_for_upload(&a.sql).await;
+
+    choose(false).await;
+    let kept = conversation(&a.sql, STRANGER, "Between us").await;
+    say(&a.sql, STRANGER, &kept, 0, "user").await;
+    choose(true).await;
+    say(&a.sql, STRANGER, &kept, 1, "assistant").await;
+    say(&a.sql, STRANGER, &shared, 1, "assistant").await;
+
+    // Written last, so everything before it has had its turn to upload.
+    settles(
+        &b.sql,
+        &format!(
+            "SELECT group_concat(role, ',') FROM (SELECT role FROM agent_thread_messages
+                 WHERE created_in_thread_id = '{shared}' ORDER BY depth)"
+        ),
+        "user,assistant",
+        "a conversation the server has stopped syncing",
+    )
+    .await;
+    wait_for_upload(&a.sql).await;
+    let on_server: i64 = sqlx::query_scalar(
+        "select (select count(*) from public.agent_threads where id = $1)
+              + (select count(*) from public.agent_thread_messages
+                 where created_in_thread_id = $1)
+              + (select count(*) from public.agent_thread_transcript_heads
+                 where thread_id = $1)",
+    )
+    .bind(&kept)
+    .fetch_one(&admin)
+    .await
+    .expect("server rows");
+    assert_eq!(on_server, 0, "the kept conversation uploaded");
 
     a.close().await;
     b.close().await;

@@ -1,4 +1,5 @@
 pub(crate) mod audio;
+pub mod chats;
 pub mod connector;
 pub mod error;
 pub mod files;

@@ -18,27 +18,35 @@ use crate::sync::supabase::Storage;
 /// The Storage bucket, and the first segment of every figure `path`.
 pub const BUCKET: &str = "agent-figures";
 
+/// Cache a figure `thread` made and queue its upload. One made in a
+/// conversation held on this device ([`crate::sync::chats`]) stays here.
 pub async fn store(
     pool: &SqlitePool,
     storage: &StorageRoot,
     owner: &str,
+    thread: &str,
     png: &[u8],
 ) -> Result<String, String> {
     let path = path(owner, &cache(storage, png)?);
-    queue(pool, &path).await?;
+    queue(pool, thread, &path).await?;
     Ok(path)
 }
 
-/// Uploads a figure [`cache`]d earlier. An attached image is cached when it
-/// is attached and queued only when its message is sent: one taken off the
-/// draft never leaves the machine.
-pub async fn queue(pool: &SqlitePool, path: &str) -> Result<(), String> {
-    sqlx::query("INSERT OR IGNORE INTO agent_figure_uploads (path) VALUES (?)")
-        .bind(path)
-        .execute(pool)
-        .await
-        .map(drop)
-        .map_err(|error| format!("queue figure upload: {error}"))
+/// Uploads a figure [`cache`]d earlier for `thread`, unless that thread is
+/// held on this device. An attached image is cached when it is attached and
+/// queued only when its message is sent: one taken off the draft never leaves
+/// the machine.
+pub async fn queue(pool: &SqlitePool, thread: &str, path: &str) -> Result<(), String> {
+    sqlx::query(
+        "INSERT OR IGNORE INTO agent_figure_uploads (path)
+         SELECT ? WHERE NOT EXISTS (SELECT 1 FROM held_threads WHERE thread_id = ?)",
+    )
+    .bind(path)
+    .bind(thread)
+    .execute(pool)
+    .await
+    .map(drop)
+    .map_err(|error| format!("queue figure upload: {error}"))
 }
 
 pub fn cache(storage: &StorageRoot, png: &[u8]) -> Result<String, String> {
@@ -115,14 +123,21 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let storage = StorageRoot::from_path(dir.path().to_path_buf());
         let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
-        sqlx::query("CREATE TABLE agent_figure_uploads (path TEXT PRIMARY KEY NOT NULL)")
-            .execute(&pool)
+        sqlx::raw_sql(
+            "CREATE TABLE agent_figure_uploads (path TEXT PRIMARY KEY NOT NULL);
+             CREATE TABLE held_threads (thread_id TEXT PRIMARY KEY);
+             INSERT INTO held_threads VALUES ('kept');",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let owned = store(&pool, &storage, "u1", "t1", b"png").await.unwrap();
+        let again = store(&pool, &storage, "u1", "t1", b"png").await.unwrap();
+        let theirs = store(&pool, &storage, "u2", "t2", b"png").await.unwrap();
+        let kept = store(&pool, &storage, "u1", "kept", b"private")
             .await
             .unwrap();
-
-        let owned = store(&pool, &storage, "u1", b"png").await.unwrap();
-        let again = store(&pool, &storage, "u1", b"png").await.unwrap();
-        let theirs = store(&pool, &storage, "u2", b"png").await.unwrap();
 
         assert_eq!(owned, again, "the same bytes name the same object");
         assert!(owned.starts_with("agent-figures/u1/") && owned.ends_with(".png"));
@@ -133,7 +148,12 @@ mod tests {
             .fetch_all(&pool)
             .await
             .unwrap();
-        assert_eq!(queued.len(), 2);
+        assert_eq!(
+            queued.len(),
+            2,
+            "a held conversation's figure is not queued"
+        );
         assert!(queued.contains(&owned) && queued.contains(&theirs));
+        assert_eq!(std::fs::read(cached(&storage, &kept)).unwrap(), b"private");
     }
 }

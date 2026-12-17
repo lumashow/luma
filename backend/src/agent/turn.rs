@@ -977,7 +977,7 @@ impl Turn {
         let pool = self.service.services().db().0.clone();
         for attachment in &prompt.attachments {
             if let super::Attachment::Image { path, .. } = attachment {
-                super::figures::queue(&pool, path)
+                super::figures::queue(&pool, &self.thread_id, path)
                     .await
                     .map_err(AgentError::Storage)?;
             }

@@ -190,7 +190,13 @@ pub async fn install(connection: &mut SqliteConnection) -> Result<(), String> {
             run(&mut *connection, &statement, "the upload queue", table.name).await?;
         }
     }
-    Ok(())
+    run(
+        connection,
+        &hold_new_threads(),
+        "the hold on new conversations",
+        "agent_threads",
+    )
+    .await
 }
 
 /// Call inside a
@@ -300,6 +306,8 @@ const ATTRIBUTION: &str = "(SELECT json_object('actor', actor, 'thread', thread,
 /// columns whose value actually changed as a `PATCH` — the two row objects are
 /// decomposed with `json_each` and joined on key, so "changed" is decided by
 /// SQLite's own `IS NOT`. A DELETE uploads the id alone.
+///
+/// Nothing a held conversation is made of uploads ([`super::chats`]).
 #[must_use]
 pub fn upload_queue(table: &SyncedTable) -> [String; 3] {
     let name = table.name;
@@ -308,11 +316,13 @@ pub fn upload_queue(table: &SyncedTable) -> [String; 3] {
     let new = updated_object(table, "NEW");
     let old = table.json_object("OLD");
     let guard = changed_beyond_the_timestamp(table);
+    let written = uploads(table, "NEW");
+    let deleted = uploads(table, "OLD");
     [
         format!(
             "CREATE TEMP TRIGGER IF NOT EXISTS ps_crud_{name}_insert
              AFTER INSERT ON main.{name}
-             WHEN {UPLOADING}
+             WHEN {written}
              BEGIN
                INSERT INTO powersync_crud(op, id, type, data, metadata)
                VALUES ('PUT', {insert_id}, '{name}', {}, {ATTRIBUTION});
@@ -325,7 +335,7 @@ pub fn upload_queue(table: &SyncedTable) -> [String; 3] {
         format!(
             "CREATE TEMP TRIGGER IF NOT EXISTS ps_crud_{name}_update
              AFTER UPDATE ON main.{name}
-             WHEN {UPLOADING} AND {guard}
+             WHEN {written} AND {guard}
              BEGIN
                INSERT INTO powersync_crud(op, id, type, data, metadata)
                SELECT 'PATCH', {insert_id}, '{name}', json_group_object(n.key, CASE n.type
@@ -340,13 +350,45 @@ pub fn upload_queue(table: &SyncedTable) -> [String; 3] {
         format!(
             "CREATE TEMP TRIGGER IF NOT EXISTS ps_crud_{name}_delete
              AFTER DELETE ON main.{name}
-             WHEN {UPLOADING}
+             WHEN {deleted}
              BEGIN
                INSERT INTO powersync_crud(op, id, type, data, metadata)
                VALUES ('DELETE', {delete_id}, '{name}', NULL, {ATTRIBUTION});
              END;"
         ),
     ]
+}
+
+/// `WHEN` a write to `row` uploads: it is this app's, and `row` is not part
+/// of a conversation held on this device.
+fn uploads(table: &SyncedTable, row: &str) -> String {
+    match table.chat {
+        Some(thread) => format!(
+            "{UPLOADING} AND NOT EXISTS \
+             (SELECT 1 FROM main.held_threads WHERE thread_id = {row}.{thread})"
+        ),
+        None => UPLOADING.to_owned(),
+    }
+}
+
+/// A conversation started while its account holds its chats is held. One
+/// that comes from another, a subagent's or a fork, goes the way of the one
+/// it comes from, because it stands on that one's messages. `BEFORE`, so the
+/// thread is held by the time its own row would be queued.
+fn hold_new_threads() -> String {
+    const ORIGIN: &str = "COALESCE(NEW.parent_thread_id, NEW.forked_from_thread_id)";
+    format!(
+        "CREATE TEMP TRIGGER IF NOT EXISTS hold_new_threads
+         BEFORE INSERT ON main.agent_threads
+         WHEN {UPLOADING} AND CASE
+             WHEN {ORIGIN} IS NULL
+             THEN EXISTS (SELECT 1 FROM main.held_chat_accounts WHERE uid = NEW.uid)
+             ELSE EXISTS (SELECT 1 FROM main.held_threads WHERE thread_id = {ORIGIN})
+         END
+         BEGIN
+           INSERT INTO held_threads (thread_id) VALUES (NEW.id);
+         END;"
+    )
 }
 
 #[cfg(test)]
@@ -405,7 +447,10 @@ pub(crate) mod installed {
         database_of(name, 2).await
     }
 
-    async fn database_of(name: &str, connections: u32) -> (tempfile::TempDir, SqlitePool) {
+    pub(crate) async fn database_of(
+        name: &str,
+        connections: u32,
+    ) -> (tempfile::TempDir, SqlitePool) {
         let directory = tempfile::tempdir().unwrap();
         let pool = SqlitePoolOptions::new()
             .max_connections(connections)

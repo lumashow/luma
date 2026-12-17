@@ -47,7 +47,7 @@ const SECTIONS: &[(&str, &[&str])] = &[
         "Your content",
         &[
             "You own the scores, venues and other content you make in Luma.",
-            "You grant Luma a license to host, process and use that content to run and improve Luma, including to train models. For content already used in training, the license continues after you delete the content or close your account.",
+            "You grant Luma a license to host, process and use that content to run and improve Luma, including to train models. You can turn off training on your scores and venues in Settings, and Luma then leaves them out of training from that point on. For content already used in training, the license continues after you turn training off, delete the content or close your account.",
         ],
     ),
     (
@@ -118,6 +118,7 @@ const SECTIONS: &[(&str, &[&str])] = &[
         "Your data",
         &[
             "Luma collects the email address you sign in with, the content you make and upload, and the technical records needed to run and sync the service.",
+            "Your agent chats sync to your account so they follow you between devices. If you turn that off in Settings, a chat you start while it is off is stored only on the device you start it on, for good, and is still sent to the AI provider that answers it. Chats that already sync keep syncing until you delete them.",
             "Unless you turn it off in Settings, the app also sends anonymous usage data: which screens you open, which controls you use and what kinds of changes you and the agent make, what fails, and what hardware it runs on. It carries no email address and none of your files, and it names nothing you made.",
             concat!(
                 "Luma does not sell your data. You can ask for your account and data to be deleted by writing to ",
