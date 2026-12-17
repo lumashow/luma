@@ -472,7 +472,7 @@ commands! {
         library_path: String,
         query: String,
     ) -> Vec<EngineDjTrack>;
-    engine_dj::engine_dj_default_library_path() -> String;
+    engine_dj::engine_dj_library_path() -> String;
     engine_dj::engine_dj_import_tracks(
         library_path: String,
         track_ids: Vec<i64>,

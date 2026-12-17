@@ -22,7 +22,7 @@ pub(super) fn choose_source(s: &mut Luma, engine: bool, tx: &mut Tx) {
         read_source(s, TrackSource::Rekordbox, tx);
         return;
     }
-    let engine_source = s.library.default_engine_dj_source();
+    let engine_source = s.library.engine_dj_source();
     s.spawn(engine_source, |s, source, tx| match source {
         Ok(source) => read_source(s, source, tx),
         Err(error) => s.report_failure("Could not find the Engine DJ library", error),
@@ -274,11 +274,8 @@ fn failed_library(source: Option<&TrackSource>, failure: &SourceFailure) -> El {
         SourceFailure::Missing(message) => message.clone(),
         SourceFailure::Unreadable => "Could not read this library".to_string(),
     };
-    let choose = matches!(source, Some(TrackSource::EngineDj { .. })).then(|| {
-        float::btn("Choose folder…", "library/add-tracks-engine-folder")
-            .on_press_tx(|_: &mut Luma, tx: &mut Tx| choose_engine_folder(tx))
-            .agent_node(Role::Button, "Choose folder…")
-    });
+    let choose = matches!(source, Some(TrackSource::EngineDj { .. }))
+        .then(|| choose_folder_btn("library/add-tracks-engine-folder"));
     retry_body(
         message,
         |s: &mut Luma, tx: &mut Tx| {
@@ -628,49 +625,84 @@ fn scrub_bar(overview: Rc<[f32]>, fraction: f32, duration: f32) -> El {
 }
 
 fn source_rail(state: &AddTracks) -> El {
-    col().key("library/add-tracks-source-rail").child(
-        float::rail()
-            .scroll(ScrollSpec::default())
-            .child(float::section_heading("Playlists"))
-            .child(
-                float::nav_row_on(
-                    float::Surface::Dialog,
-                    RowState::of(state.active_playlist().is_none(), false),
-                    "library/add-tracks-source-all",
-                )
-                .on_press_tx(|s: &mut Luma, tx| select_source_playlist(s, None, tx))
-                .child(
-                    el().grow(1.0)
-                        .min_w(0.0)
-                        .shrink()
-                        .child(float::nav_label("All tracks")),
-                )
-                .agent_node(Role::Row, "All tracks"),
+    let playlists = col()
+        .key("library/add-tracks-source-rail")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .scroll(ScrollSpec::default())
+        .gap(luma_ui::rpx(2.0))
+        .child(float::section_heading("Playlists"))
+        .child(
+            float::nav_row_on(
+                float::Surface::Dialog,
+                RowState::of(state.active_playlist().is_none(), false),
+                "library/add-tracks-source-all",
             )
-            .children(state.playlists.iter().map(|playlist| {
-                let id = playlist.id.clone();
-                let label = playlist.name.clone();
-                let active = state.active_playlist() == Some(id.as_str());
-                float::nav_row_on(
-                    float::Surface::Dialog,
-                    RowState::of(active, false),
-                    format!("library/add-tracks-playlist-{id}"),
-                )
-                .on_press_tx(move |s: &mut Luma, tx| {
-                    select_source_playlist(s, Some(id.clone()), tx)
-                })
-                .child(
-                    el().grow(1.0)
-                        .min_w(0.0)
-                        .shrink()
-                        .child(float::nav_label(label.clone())),
-                )
-                .child(
-                    text(format!("{}", playlist.track_count))
-                        .font(fonts::sans(11.0, fonts::REGULAR))
-                        .color(ladder::muted_foreground()),
-                )
-                .agent_node(Role::Row, label)
-            })),
-    )
+            .on_press_tx(|s: &mut Luma, tx| select_source_playlist(s, None, tx))
+            .child(
+                el().grow(1.0)
+                    .min_w(0.0)
+                    .shrink()
+                    .child(float::nav_label("All tracks")),
+            )
+            .agent_node(Role::Row, "All tracks"),
+        )
+        .children(state.playlists.iter().map(|playlist| {
+            let id = playlist.id.clone();
+            let label = playlist.name.clone();
+            let active = state.active_playlist() == Some(id.as_str());
+            float::nav_row_on(
+                float::Surface::Dialog,
+                RowState::of(active, false),
+                format!("library/add-tracks-playlist-{id}"),
+            )
+            .on_press_tx(move |s: &mut Luma, tx| select_source_playlist(s, Some(id.clone()), tx))
+            .child(
+                el().grow(1.0)
+                    .min_w(0.0)
+                    .shrink()
+                    .child(float::nav_label(label.clone())),
+            )
+            .child(
+                text(format!("{}", playlist.track_count))
+                    .font(fonts::sans(11.0, fonts::REGULAR))
+                    .color(ladder::muted_foreground()),
+            )
+            .agent_node(Role::Row, label)
+        }));
+    float::rail()
+        .h_full()
+        .child(playlists)
+        .children(match &state.source {
+            Some(TrackSource::EngineDj { library_path }) => Some(library_folder(library_path)),
+            Some(TrackSource::Rekordbox) | None => None,
+        })
+}
+
+/// Which library is listed, and the way to another: one may be in Music and
+/// one on a drive.
+fn library_folder(path: &str) -> El {
+    col()
+        .w_full()
+        .items_start()
+        .pt(luma_ui::rpx(8.0))
+        .child(float::section_heading("Library folder"))
+        .child(
+            text(path.to_string())
+                .wrap_anywhere()
+                .w_full()
+                .px(luma_ui::rpx(8.0))
+                .pb(luma_ui::rpx(4.0))
+                .font(fonts::sans(luma_ui::rpx(11.0), fonts::REGULAR))
+                .color(ladder::muted_foreground())
+                .agent_node(Role::Text, path.to_string()),
+        )
+        .child(choose_folder_btn("library/add-tracks-library-folder"))
+}
+
+fn choose_folder_btn(key: &'static str) -> El {
+    float::btn("Choose folder…", key)
+        .on_press_tx(|_: &mut Luma, tx: &mut Tx| choose_engine_folder(tx))
+        .agent_node(Role::Button, "Choose folder…")
 }

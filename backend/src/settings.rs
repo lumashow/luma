@@ -59,6 +59,9 @@ pub mod key {
     pub const AGENT_MODEL: &str = "agent_model";
     /// The composer's last model pick, as a serialized selection.
     pub const AGENT_SELECTION: &str = "agent_selection";
+    /// The Engine DJ library last opened from a folder the person picked. Not
+    /// synced: it is a path on this computer.
+    pub const ENGINE_DJ_LIBRARY: &str = "engine_dj_library";
     pub const AUTO_UPDATE: &str = "auto_update";
     pub const UPDATE_CHANNEL: &str = "update_channel";
     /// Whether anonymous usage data is sent ([`crate::usage`]). On until the
