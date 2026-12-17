@@ -389,6 +389,9 @@ impl Turn {
         prompted: bool,
     ) -> Result<(), AgentError> {
         let pool = self.service.services().db().0.clone();
+        if prompted {
+            self.signed_in_fallback().await?;
+        }
         detail.thread = super::context::execution_thread(&pool, &self.thread_id, &self.principal)
             .await
             .map_err(AgentError::Invalid)?;
@@ -539,6 +542,60 @@ impl Turn {
                 None => return Ok(()),
             }
         }
+    }
+
+    /// A first message from someone who never picked an agent runs on a
+    /// subscription agent that is signed in, when the thread's own is not:
+    /// the default is Claude, and a person with only Codex would otherwise
+    /// fail every message until they found the picker. The thread switches
+    /// before anything has answered, and the choice is saved as the
+    /// person's pick, as if made in the model picker.
+    async fn signed_in_fallback(&self) -> Result<(), AgentError> {
+        if self.service.client.is_some()
+            || self
+                .transcript
+                .messages
+                .iter()
+                .any(|message| message.role == Role::Assistant)
+        {
+            return Ok(());
+        }
+        let pool = &self.service.services().db().0;
+        let settings = crate::database::local::settings::get_all_settings(pool)
+            .await
+            .map_err(AgentError::Storage)?;
+        if crate::settings::agent_picked(&settings) {
+            return Ok(());
+        }
+        let thread = db::get_thread_row(pool, &self.thread_id, &self.principal)
+            .await
+            .map_err(AgentError::Storage)?;
+        // A subagent runs on what its parent runs on.
+        if thread.parent_thread_id.is_some() {
+            return Ok(());
+        }
+        let current = engine::catalog::Selection::from_thread(&thread)?.service;
+        let cwd = self.service.services().storage().path();
+        let Some(service) = engine::providers::signed_in_instead(current, cwd).await else {
+            return Ok(());
+        };
+        log::info!(
+            "[agent] thread {} runs on {} in place of {}, which is not signed in",
+            self.thread_id,
+            service.label(),
+            current.label()
+        );
+        self.service
+            .set_thread_selection(
+                &self.thread_id,
+                engine::catalog::Selection {
+                    service,
+                    model: None,
+                    effort: None,
+                },
+            )
+            .await?;
+        Ok(())
     }
 
     /// Ready a resume: the thread must have an unfinished turn, and any call

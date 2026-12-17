@@ -44,21 +44,7 @@ pub async fn read(service: Service, cwd: &Path) -> Provider {
         };
         version.as_deref().and_then(version_number)
     };
-    let account = async {
-        let account = async {
-            match service {
-                Service::Claude => claude::account(cwd).await,
-                Service::Codex => codex::account(cwd).await,
-                Service::Antigravity => antigravity::account(cwd).await,
-                Service::OpenRouter | Service::Vercel => Ok(None),
-            }
-        };
-        logged(
-            service,
-            "account",
-            flatten(tokio::time::timeout(TIMEOUT, account).await),
-        )
-    };
+    let account = account(service, cwd);
     let usage = async { logged(service, "usage", plan_usage::read(service, cwd).await) };
     let (version, account, usage) = tokio::join!(version, account, usage);
     Provider {
@@ -69,6 +55,43 @@ pub async fn read(service: Service, cwd: &Path) -> Provider {
         usage: usage.filter(|_| account.is_some()),
         account,
     }
+}
+
+/// The account `service`'s CLI is signed in with; `None` when it is signed
+/// out, not installed or does not answer.
+async fn account(service: Service, cwd: &Path) -> Option<Account> {
+    let account = async {
+        match service {
+            Service::Claude => claude::account(cwd).await,
+            Service::Codex => codex::account(cwd).await,
+            Service::Antigravity => antigravity::account(cwd).await,
+            Service::OpenRouter | Service::Vercel => Ok(None),
+        }
+    };
+    logged(
+        service,
+        "account",
+        flatten(tokio::time::timeout(TIMEOUT, account).await),
+    )
+}
+
+/// The subscription agents a person who has not picked can fall back on, in
+/// the order onboarding offers them.
+const FALLBACKS: [Service; 2] = [Service::Claude, Service::Codex];
+
+/// For a person who never picked an agent: a subscription agent that is
+/// signed in, to run in place of `current`, which is not. `None` keeps
+/// `current`, when it is signed in, is an API gateway, or nothing is.
+pub async fn signed_in_instead(current: Service, cwd: &Path) -> Option<Service> {
+    if current.provider().is_some() || account(current, cwd).await.is_some() {
+        return None;
+    }
+    for service in FALLBACKS.into_iter().filter(|service| *service != current) {
+        if account(service, cwd).await.is_some() {
+            return Some(service);
+        }
+    }
+    None
 }
 
 fn flatten<T>(

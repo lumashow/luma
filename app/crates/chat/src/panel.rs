@@ -978,6 +978,33 @@ pub(crate) fn on_turn_ended(s: &mut Luma, key: &PanelKey) {
     if p.read_only {
         reload(s, key);
     }
+    reselect(s, key);
+}
+
+/// The thread's selection as the turn left it: a first message from someone
+/// who never picked an agent may have moved the thread to one signed in.
+fn reselect(s: &mut Luma, key: &PanelKey) {
+    let Some(p) = panel(s, key) else {
+        return;
+    };
+    let Some(thread) = p.thread_id().map(str::to_owned) else {
+        return;
+    };
+    let read = p.reads;
+    let pending = p.agent.open_thread(thread.clone());
+    let key = key.clone();
+    s.spawn(pending, move |s, detail, _| {
+        let Ok(detail) = detail else {
+            return;
+        };
+        let Some(p) = panel_mut(s, &key) else {
+            return;
+        };
+        if p.reads != read || p.thread_id() != Some(thread.as_str()) || p.selection_saving {
+            return;
+        }
+        p.selection = Selection::from_thread(&detail.thread).ok();
+    });
 }
 
 fn reload(s: &mut Luma, key: &PanelKey) {
