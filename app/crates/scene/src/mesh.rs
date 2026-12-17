@@ -10,6 +10,8 @@ use std::sync::Arc;
 
 use glam::{Mat4, Vec2, Vec3, Vec4};
 
+pub mod import;
+
 /// Interleaved position + normal + texture coordinates + tangent basis.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
@@ -112,6 +114,7 @@ impl Default for Material {
     }
 }
 
+#[derive(Clone)]
 pub struct Primitive {
     pub vertices: Arc<[Vertex]>,
     pub indices: Arc<[u32]>,
@@ -266,6 +269,9 @@ fn walk(
     }
 }
 
+/// Read a mesh the app ships. It follows the file's links to other files and
+/// trusts its offsets and sizes, so a file from anywhere else goes through
+/// [`import`].
 pub fn load(path: &Path) -> anyhow::Result<Glb> {
     let (doc, buffers, images) = gltf::import(path)?;
     let mut primitives = Vec::new();

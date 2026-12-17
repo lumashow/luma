@@ -3571,6 +3571,7 @@ dependencies = [
  "fixture-kinematics",
  "glam",
  "gltf",
+ "image",
  "luma-fixture",
  "serde",
  "serde_json",
