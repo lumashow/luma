@@ -1,7 +1,7 @@
 //! Reading a GLB that did not ship with the app: a venue model someone
 //! exported, possibly synced from another member's machine.
 //!
-//! Nothing in the file is believed. It names no other file, every offset and
+//! Nothing in the file is believed. It opens no other file, every offset and
 //! index is checked before it is used, and what it may take up once decoded is
 //! bounded however small the file is. What comes out is the same [`Glb`] the
 //! shipped meshes load into. What the stage cannot show is either refused or
@@ -132,6 +132,11 @@ fn spend(left: &mut usize, amount: usize, what: &str) -> Result<()> {
     Ok(())
 }
 
+/// The pictures that came with a model, such as the others in its MVR archive,
+/// by file name. A model's textures may name one of these. The map is all that
+/// is looked in: a name it lacks is refused like any other outside file.
+pub type Siblings<'a> = HashMap<&'a str, &'a [u8]>;
+
 /// Read a model from an open file or stream, off the UI thread.
 pub fn read(reader: impl Read) -> Result<Import> {
     let mut bytes = Vec::new();
@@ -141,10 +146,16 @@ pub fn read(reader: impl Read) -> Result<Import> {
 
 /// Read a model from the bytes of a `.glb` file, off the UI thread.
 pub fn from_slice(bytes: &[u8]) -> Result<Import> {
-    import_within(bytes, Budget::default())
+    from_slice_with_siblings(bytes, &Siblings::new())
 }
 
-fn import_within(bytes: &[u8], budget: Budget) -> Result<Import> {
+/// [`from_slice`] for a model whose textures may be among `siblings`. Only its
+/// textures: the model's own data is still all in `bytes`.
+pub fn from_slice_with_siblings(bytes: &[u8], siblings: &Siblings) -> Result<Import> {
+    import_within(bytes, siblings, Budget::default())
+}
+
+fn import_within(bytes: &[u8], siblings: &Siblings, budget: Budget) -> Result<Import> {
     ensure!(
         bytes.len() as u64 <= MAX_FILE_BYTES,
         "the file is larger than {} MB",
@@ -155,6 +166,7 @@ fn import_within(bytes: &[u8], budget: Budget) -> Result<Import> {
     let buffers = buffers(&document, bin)?;
     let mut importer = Importer {
         document: &document,
+        siblings,
         buffers,
         budget,
         meshes: HashMap::new(),
@@ -300,6 +312,17 @@ fn data_uri(uri: &str) -> Result<Vec<u8>> {
     Ok(gltf::buffer::Data::from_source(gltf::buffer::Source::Uri(uri), None)?.0)
 }
 
+/// The sibling a URI names, as it is spelled or with its `%20`s read. Only a
+/// bare file name names one; a path or a URL never does, whatever the map
+/// holds.
+fn sibling<'a>(siblings: &Siblings<'a>, uri: &str) -> Option<&'a [u8]> {
+    let find = |name: &str| {
+        let bare = !name.contains(['/', '\\', ':']) && !matches!(name, "" | "." | "..");
+        siblings.get(name).copied().filter(|_| bare)
+    };
+    find(uri).or_else(|| find(&urlencoding::decode(uri).ok()?))
+}
+
 /// The bytes of a buffer view, if its buffer has them all.
 fn span<'b>(buffers: &'b [Cow<[u8]>], view: &gltf::buffer::View) -> Option<&'b [u8]> {
     let end = view.offset().checked_add(view.length())?;
@@ -308,6 +331,7 @@ fn span<'b>(buffers: &'b [Cow<[u8]>], view: &gltf::buffer::View) -> Option<&'b [
 
 struct Importer<'a> {
     document: &'a gltf::Document,
+    siblings: &'a Siblings<'a>,
     buffers: Vec<Cow<'a, [u8]>>,
     budget: Budget,
     /// Decoded meshes by glTF index, as they are wound in the file.
@@ -669,7 +693,10 @@ impl<'a> Importer<'a> {
                         .context("its data lies outside the file")?,
                 )
             }
-            (None, Some(uri)) => Cow::Owned(data_uri(uri)?),
+            (None, Some(uri)) => match sibling(self.siblings, uri) {
+                Some(bytes) => Cow::Borrowed(bytes),
+                None => Cow::Owned(data_uri(uri)?),
+            },
             (None, None) => bail!("it has no data"),
         };
         // The bytes say what they are more reliably than the declared type.
@@ -1089,6 +1116,105 @@ mod tests {
         assert_eq!((image.width, image.height, image.rgba.len()), (1, 1, 4));
     }
 
+    /// A triangle whose one texture is at `uri`.
+    fn textured_from(uri: &str) -> Model {
+        let mut model = Model::triangle();
+        model.json["images"] = json!([{ "uri": uri }]);
+        model.json["textures"] = json!([{ "source": 0 }]);
+        model.json["materials"] =
+            json!([{ "pbrMetallicRoughness": { "baseColorTexture": { "index": 0 } } }]);
+        model.json["meshes"][0]["primitives"][0]["material"] = json!(0);
+        model
+    }
+
+    #[test]
+    fn a_texture_is_found_among_the_files_that_came_with_the_model() {
+        let picture = |color: [u8; 4]| png(image::RgbaImage::from_pixel(2, 1, image::Rgba(color)));
+        let (yellow, percent) = (picture([250, 200, 0, 255]), picture([9, 9, 9, 255]));
+        let mut jpeg = Cursor::new(Vec::new());
+        image::RgbImage::new(3, 3)
+            .write_to(&mut jpeg, image::ImageFormat::Jpeg)
+            .unwrap();
+        let jpeg = jpeg.into_inner();
+        let siblings = Siblings::from([
+            ("Yellow Surface.png", &*yellow),
+            ("100%25.png", &*percent),
+            ("wall.jpg", &*jpeg),
+        ]);
+        let first = |uri: &str| {
+            let import = from_slice_with_siblings(&textured_from(uri).glb(), &siblings).unwrap();
+            assert_eq!(import.glb.primitives[0].base_color_image, Some(0));
+            let image = &import.glb.images[0];
+            (image.width, image.rgba[0])
+        };
+        // As Vectorworks spells it, and as glTF asks for it.
+        assert_eq!(first("Yellow Surface.png"), (2, 250));
+        assert_eq!(first("Yellow%20Surface.png"), (2, 250));
+        // A name that is there as spelled is not read any further.
+        assert_eq!(first("100%25.png"), (2, 9));
+        assert_eq!(first("wall.jpg").0, 3);
+    }
+
+    #[test]
+    fn only_a_bare_name_that_came_along_is_a_sibling() {
+        let picture = png(image::RgbaImage::new(64, 64));
+        let names = [
+            "a.png",
+            "../a.png",
+            "/a.png",
+            "maps/a.png",
+            "maps\\a.png",
+            "C:a.png",
+            "file:a.png",
+            "https://example.com/a.png",
+            "..",
+            "",
+        ];
+        let siblings: Siblings = names.into_iter().map(|name| (name, &*picture)).collect();
+        let refusal = |model: &Model, siblings: &Siblings, budget| match import_within(
+            &model.glb(),
+            siblings,
+            budget,
+        ) {
+            Ok(_) => panic!("the model was read: {}", model.json),
+            Err(error) => format!("{error:#}"),
+        };
+        let encoded = [
+            "..%2Fa.png",
+            "maps%5Ca.png",
+            "file%3Aa.png",
+            "%2E%2E",
+            "%ff",
+        ];
+        for uri in names.into_iter().skip(1).chain(encoded).chain(["b.png"]) {
+            let refusal = refusal(&textured_from(uri), &siblings, Budget::default());
+            assert!(refusal.contains("another file"), "{uri:?}: {refusal}");
+        }
+        assert!(textured_from("a.png").refusal().contains("another file"));
+
+        // The model's own data does not come from a sibling.
+        let mut model = Model::triangle();
+        let bin = model.bin.clone();
+        model.json["buffers"][0] = json!({ "uri": "a.bin", "byteLength": bin.len() });
+        let refused = refusal(
+            &model,
+            &Siblings::from([("a.bin", &*bin)]),
+            Budget::default(),
+        );
+        assert!(refused.contains("another file"));
+
+        // A sibling is held to the same limits as a texture inside the file.
+        let model = textured_from("a.png");
+        let pixels = |pixels| Budget {
+            pixels,
+            ..Budget::default()
+        };
+        assert!(import_within(&model.glb(), &siblings, pixels(64 * 64)).is_ok());
+        assert!(refusal(&model, &siblings, pixels(64 * 64 - 1)).contains("pixels"));
+        let text = Siblings::from([("a.png", &b"not a picture"[..])]);
+        assert!(refusal(&model, &text, Budget::default()).contains("PNG and JPEG"));
+    }
+
     #[test]
     fn the_base_colors_coordinates_are_the_ones_kept() {
         let mut model = Model::triangle();
@@ -1281,10 +1407,11 @@ mod tests {
 
     #[test]
     fn a_small_file_cannot_ask_for_more_than_the_budget() {
-        let refusal = |model: &Model, budget| match import_within(&model.glb(), budget) {
-            Ok(_) => panic!("over budget and read"),
-            Err(error) => format!("{error:#}"),
-        };
+        let refusal =
+            |model: &Model, budget| match import_within(&model.glb(), &Siblings::new(), budget) {
+                Ok(_) => panic!("over budget and read"),
+                Err(error) => format!("{error:#}"),
+            };
         // One triangle, stored once and drawn by ten nodes.
         let mut model = Model::triangle();
         model.json["nodes"] = json!(vec![json!({ "mesh": 0 }); 10]);
@@ -1297,7 +1424,7 @@ mod tests {
             drawn: 60,
             pixels: 0,
         };
-        assert!(import_within(&model.glb(), exact()).is_ok());
+        assert!(import_within(&model.glb(), &Siblings::new(), exact()).is_ok());
         for (budget, what) in [
             (
                 Budget {
@@ -1349,7 +1476,7 @@ mod tests {
             pixels,
             ..Budget::default()
         };
-        assert!(import_within(&model.glb(), pixels(64 * 64)).is_ok());
+        assert!(import_within(&model.glb(), &Siblings::new(), pixels(64 * 64)).is_ok());
         assert!(refusal(&model, pixels(64 * 64 - 1)).contains("pixels"));
         model.json["images"][0]["bufferView"] = json!(wide);
         assert!(refusal(&model, Budget::default()).contains("texture image"));
