@@ -2477,6 +2477,7 @@ dependencies = [
  "lofty",
  "log",
  "luma-fixture",
+ "luma-gdtf",
  "luma-patterns",
  "luma-render",
  "luma-scene",
@@ -2507,6 +2508,7 @@ dependencies = [
  "webrtc-dtls",
  "webrtc-util",
  "windows-registry",
+ "zip",
 ]
 
 [[package]]
