@@ -204,6 +204,18 @@ pub struct ModelChoice {
     /// USD per million input and output tokens, when its list says.
     #[serde(default)]
     pub price: Option<(f64, f64)>,
+    /// Whether the model reads images, when its list says.
+    #[serde(default)]
+    pub images: Option<bool>,
+}
+
+/// Whether a message with images may go to `model`, the selected row of its
+/// service's list: the one place this is decided. A model whose list does not
+/// say, or a list not read yet, is given the images, and a provider that
+/// refuses them says so in the turn's error.
+#[must_use]
+pub fn takes_images(model: Option<&ModelChoice>) -> bool {
+    model.and_then(|model| model.images).unwrap_or(true)
 }
 
 impl ModelChoice {
@@ -331,6 +343,7 @@ fn table_choices(provider: Provider) -> Vec<ModelChoice> {
                 effort_levels: remote::EFFORTS.map(str::to_string).into(),
                 context_window: Some(spec.context_window),
                 price: None,
+                images: None,
             })
         })
         .collect()
@@ -352,6 +365,7 @@ fn api_choices(provider: Provider, listed: Vec<remote::RemoteModel>) -> Vec<Mode
                 effort_levels: model.efforts,
                 context_window: (model.context_window > 0).then_some(model.context_window),
                 price: model.price,
+                images: model.images,
             }
         })
         .collect()
@@ -370,6 +384,7 @@ mod tests {
             effort_levels: vec!["low".into(), "high".into()],
             context_window: None,
             price: None,
+            images: None,
         };
         let previous = Selection {
             service: Service::Claude,
@@ -421,6 +436,7 @@ mod tests {
             effort_levels: efforts.iter().map(|e| e.to_string()).collect(),
             context_window: None,
             price: None,
+            images: None,
         };
         let models = [row("first", &["low", "high"]), row("second", &["max"])];
         let unset = |effort: Option<&str>| Selection {

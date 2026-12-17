@@ -16,8 +16,10 @@ use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
 
 use super::hand_edits;
+use super::model::ContentBlock;
 use super::transcript::{AgentChatMessage, AgentChatPart};
 use super::{TurnContext, UserPrompt};
+use crate::storage::StorageRoot;
 
 pub const PART_TYPE: &str = "data-luma-context";
 
@@ -664,21 +666,42 @@ pub fn part(context: &TurnContext) -> AgentChatPart {
 #[must_use]
 pub fn user_message(id: impl Into<String>, prompt: &UserPrompt) -> AgentChatMessage {
     let mut message = AgentChatMessage::user(id, prompt.text.clone());
+    message.parts.extend(
+        prompt
+            .attachments
+            .iter()
+            .cloned()
+            .map(AgentChatPart::Attachment),
+    );
     message.parts.extend(prompt.context.as_ref().map(part));
     message
 }
 
+/// What the model reads for a prompt not yet in the transcript: a steer.
 #[must_use]
-pub fn prompt_blocks(text: String, context: Option<&TurnContext>) -> Vec<String> {
-    std::iter::once(text)
-        .filter(|text| !text.is_empty())
-        .chain(context.map(render))
-        .collect()
+pub fn prompt_blocks(prompt: &UserPrompt, storage: &StorageRoot) -> Vec<ContentBlock> {
+    message_blocks(&user_message(String::new(), prompt), storage)
 }
 
+/// What the model reads for a user row: its words, the files added to it,
+/// then what the editor showed.
 #[must_use]
-pub fn message_blocks(message: &AgentChatMessage) -> Vec<String> {
-    prompt_blocks(message.text(), of_message(message).as_ref())
+pub fn message_blocks(message: &AgentChatMessage, storage: &StorageRoot) -> Vec<ContentBlock> {
+    let text = message.text();
+    std::iter::once(text)
+        .filter(|text| !text.is_empty())
+        .map(ContentBlock::Text)
+        .chain(
+            message
+                .attachments()
+                .flat_map(|attachment| attachment.blocks(storage)),
+        )
+        .chain(
+            of_message(message)
+                .as_ref()
+                .map(|context| ContentBlock::Text(render(context))),
+        )
+        .collect()
 }
 
 #[must_use]
@@ -1361,7 +1384,18 @@ mod tests {
             ),
             "{text}"
         );
-        assert_eq!(prompt_blocks(String::new(), Some(&context)), [text]);
+        let storage = StorageRoot::from_path(std::env::temp_dir());
+        assert_eq!(
+            prompt_blocks(
+                &UserPrompt {
+                    text: String::new(),
+                    context: Some(context.clone()),
+                    attachments: Vec::new(),
+                },
+                &storage
+            ),
+            [ContentBlock::Text(text)]
+        );
         assert_eq!(
             said("", Some(&context)),
             "Selection 2.1.1–3.1.1 · 1 clip:\ntoo busy\ncalm it down\n\n\
@@ -1372,6 +1406,7 @@ mod tests {
             &UserPrompt {
                 text: "and louder".into(),
                 context: Some(context),
+                attachments: Vec::new(),
             },
         );
         assert_eq!(
@@ -1400,9 +1435,13 @@ mod tests {
             role: super::super::Role::User,
             parts: vec![AgentChatPart::Text { text: "hi".into() }, part(&context)],
         };
-        let blocks = message_blocks(&message);
-        assert_eq!(blocks[0], "hi");
-        assert!(blocks[1].contains("Track: track-1"), "{blocks:?}");
+        let storage = StorageRoot::from_path(std::env::temp_dir());
+        let blocks = message_blocks(&message, &storage);
+        assert_eq!(blocks[0], ContentBlock::Text("hi".into()));
+        assert!(
+            matches!(&blocks[1], ContentBlock::Text(text) if text.contains("Track: track-1")),
+            "{blocks:?}"
+        );
         let empty = TurnContext {
             scope: None,
             editor: None,

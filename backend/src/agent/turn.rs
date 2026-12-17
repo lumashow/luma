@@ -30,8 +30,8 @@ use tokio::sync::mpsc;
 use super::context;
 use super::engine::{self, Engine};
 use super::model::{
-    self, CacheRetention, ModelClient, ModelEvent, ModelId, ModelMessage, ModelRequest,
-    ReasoningLevel, StopReason, Usage,
+    self, CacheRetention, ContentBlock, ModelClient, ModelEvent, ModelId, ModelMessage,
+    ModelRequest, ReasoningLevel, StopReason, Usage,
 };
 use super::tools::{self, ToolContext, ToolProgress, ToolRegistry};
 use super::transcript::{self, Applied, Transcript};
@@ -468,6 +468,7 @@ impl Turn {
                             &self.transcript,
                             cut,
                             &registry,
+                            self.service.services().storage(),
                             model.as_deref(),
                             lease.directory(),
                         )? {
@@ -702,9 +703,7 @@ impl Turn {
             text: prompt.text.clone(),
             next_id: next_id.clone(),
         });
-        self.attach_context(&user_id, &prompt);
-        self.append(&context::user_message(user_id.clone(), &prompt))
-            .await?;
+        self.record_user(&user_id, &prompt).await?;
         *row = next_id;
         *turn_message_id = user_id;
         Ok(())
@@ -843,7 +842,11 @@ impl Turn {
     /// The transcript as the model sees it, minus the row currently being
     /// written — that row *is* the response in progress.
     fn model_messages(&self, registry: &ToolRegistry) -> Vec<ModelMessage> {
-        transcript::to_model_messages(&self.transcript, registry)
+        transcript::to_model_messages(
+            &self.transcript,
+            registry,
+            self.service.services().storage(),
+        )
     }
 
     async fn stream_step(
@@ -964,16 +967,35 @@ impl Turn {
         self.emit(TurnEvent::TextDelta {
             text: prompt.text.clone(),
         });
-        self.attach_context(&id, prompt);
-        self.append(&context::user_message(id.clone(), prompt))
-            .await?;
+        self.record_user(&id, prompt).await?;
         Ok(id)
     }
 
-    /// Give the folded user row `id` the context part its stored row has. The
-    /// events only carry the text, and the model reads the context from this
-    /// fold.
+    /// Fold and store the user row `id`, whose text is already folded, and
+    /// send its attached images up with the thread's figures.
+    async fn record_user(&mut self, id: &str, prompt: &UserPrompt) -> Result<(), AgentError> {
+        let pool = self.service.services().db().0.clone();
+        for attachment in &prompt.attachments {
+            if let super::Attachment::Image { path, .. } = attachment {
+                super::figures::queue(&pool, &self.thread_id, path)
+                    .await
+                    .map_err(AgentError::Storage)?;
+            }
+        }
+        self.attach_context(id, prompt);
+        self.append(&context::user_message(id, prompt)).await
+    }
+
+    /// Give the folded user row `id` the parts its stored row has beside its
+    /// text. The events only carry the text, and the model reads the rest
+    /// from this fold.
     fn attach_context(&mut self, id: &str, prompt: &UserPrompt) {
+        if !prompt.attachments.is_empty() {
+            self.emit(TurnEvent::FilesAttached {
+                id: id.to_owned(),
+                attachments: prompt.attachments.clone(),
+            });
+        }
         if let Some(context) = &prompt.context {
             self.emit(TurnEvent::ContextAttached {
                 id: id.to_owned(),
@@ -1148,15 +1170,15 @@ impl Turn {
     ) -> Result<Usage, AgentError> {
         let directory = setup.lease.directory().to_path_buf();
         let prompt = match (&setup.resume, resuming) {
-            (Some(_), true) => vec![CONTINUE_PROMPT.to_string()],
+            (Some(_), true) => vec![ContentBlock::Text(CONTINUE_PROMPT.to_string())],
             (Some(_), false) => self
                 .transcript
                 .messages
                 .iter()
                 .find(|m| m.id == *turn_message_id)
-                .map(context::message_blocks)
+                .map(|m| context::message_blocks(m, self.service.services().storage()))
                 .unwrap_or_default(),
-            (None, _) => vec![continuation(&self.transcript)],
+            (None, _) => vec![ContentBlock::Text(continuation(&self.transcript))],
         };
         let mut session = engine::Session::start(engine::Request {
             engine,
@@ -1231,7 +1253,7 @@ impl Turn {
                             let tools_open = !active.is_empty();
                             let steerer = &steerer;
                             let write_id = id.clone();
-                            let blocks = context::prompt_blocks(prompt.text.clone(), prompt.context.as_ref());
+                            let blocks = context::prompt_blocks(&prompt, service.services().storage());
                             writes.push(Box::pin(async move {
                                 steerer.steer(&write_id, &blocks, tools_open).await
                             }));

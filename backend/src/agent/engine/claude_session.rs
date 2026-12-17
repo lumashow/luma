@@ -38,6 +38,7 @@ use super::AgentError;
 use crate::agent::model::{ContentBlock, ModelMessage, ModelRole};
 use crate::agent::tools::{clamp_for_model, ToolRegistry};
 use crate::agent::transcript::{to_model_messages, Transcript};
+use crate::storage::StorageRoot;
 
 /// How many trailing messages keep their tool results at full, already
 /// model-clamped size (see `python.rs::model_output`, which every tool
@@ -54,6 +55,7 @@ pub(super) fn hydrate(
     transcript: &Transcript,
     turn_message_id: &str,
     registry: &ToolRegistry,
+    storage: &StorageRoot,
     model: Option<&str>,
     cwd: &Path,
 ) -> Result<NativeSession, AgentError> {
@@ -65,7 +67,7 @@ pub(super) fn hydrate(
     let history = Transcript {
         messages: transcript.messages[..cut].to_vec(),
     };
-    let mut messages = to_model_messages(&history, registry);
+    let mut messages = to_model_messages(&history, registry, storage);
     trim_old_tool_results(&mut messages);
 
     let session_id = uuid::Uuid::new_v4().to_string();
@@ -182,9 +184,8 @@ fn user_block(block: &ContentBlock) -> Value {
             }
             value
         }
-        // A user turn never itself opens a tool call or carries a bare image
-        // in what `to_model_messages` produces — but a future content kind
-        // must not silently vanish from a resumed conversation.
+        // An attached image, and any future content kind, keeps its shape:
+        // nothing may silently vanish from a resumed conversation.
         other => tool_result_block(other),
     }
 }
@@ -427,6 +428,7 @@ pub(crate) mod tests {
             &transcript,
             "turn-not-in-transcript",
             &registry,
+            &StorageRoot::from_path(cwd.path().to_path_buf()),
             None,
             cwd.path(),
         )
@@ -513,11 +515,12 @@ mod live_cli_tests {
                 },
             ],
         };
-        let registry = ToolRegistry::new(vec![Arc::new(PythonTool::new(storage))]);
+        let registry = ToolRegistry::new(vec![Arc::new(PythonTool::new(storage.clone()))]);
         let session = hydrate(
             &transcript,
             "not-a-real-turn-id",
             &registry,
+            &storage,
             Some("claude-haiku-4-5"),
             cwd.path(),
         )

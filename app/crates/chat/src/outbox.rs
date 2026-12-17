@@ -4,7 +4,7 @@
 
 use luma_core::Luma;
 use luma_core::workspace::Target;
-use luma_lib::agent::{Comment, TurnContext};
+use luma_lib::agent::{Attachment, Comment, TurnContext};
 use luma_ui::icons::IconName;
 use luma_ui::node::{AgentNode as _, Role as NodeRole};
 use luma_ui::{Enabled, float};
@@ -37,6 +37,7 @@ impl Wait {
 pub struct Message {
     pub text: String,
     pub comments: Vec<Comment>,
+    pub attachments: Vec<Attachment>,
     /// What the writer was looking at as they sent it. `None` for a request
     /// from another chat, which is about nothing on screen here.
     pub context: Option<TurnContext>,
@@ -56,6 +57,7 @@ impl Outbox {
         }
         held.text.push_str(&message.text);
         held.comments.extend(message.comments);
+        held.attachments.extend(message.attachments);
         held.context = message.context.or(held.context.take());
     }
 
@@ -85,6 +87,12 @@ pub(crate) fn card(
         Wait::Analysis => "Sends after analysis",
     };
     let said = match (message.text.as_str(), message.comments.len()) {
+        ("", 0) => message
+            .attachments
+            .iter()
+            .map(Attachment::name)
+            .collect::<Vec<_>>()
+            .join(", "),
         ("", 1) => "1 comment".to_string(),
         ("", count) => format!("{count} comments"),
         (said, _) => said.to_string(),
@@ -147,6 +155,7 @@ mod tests {
         Message {
             text: text.into(),
             comments: Vec::new(),
+            attachments: Vec::new(),
             context: None,
         }
     }

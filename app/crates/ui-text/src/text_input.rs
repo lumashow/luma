@@ -9,7 +9,7 @@
 use std::ops::Range;
 use std::rc::Rc;
 
-use rune::{CaretStyle, Color, El, KeyEvent, Span, TextEdit, Tx, auto_grow, el};
+use rune::{CaretStyle, ClipboardContent, Color, El, KeyEvent, Span, TextEdit, Tx, auto_grow, el};
 
 use luma_ui_base::{fonts, ladder, rpx};
 
@@ -316,6 +316,7 @@ impl TextInput {
             key: None,
             draft: false,
             on_key: None,
+            on_paste: None,
             on_event: None,
         }
     }
@@ -344,6 +345,7 @@ impl TextInput {
 
 type Lens<S> = Rc<dyn for<'a> Fn(&'a mut S) -> &'a mut TextInput>;
 type KeyHook<S> = Rc<dyn Fn(&mut S, &KeyEvent, &mut Tx) -> bool>;
+type PasteHook<S> = Rc<dyn Fn(&mut S, &ClipboardContent, &mut Tx) -> bool>;
 type EventHook<S> = Rc<dyn Fn(&mut S, Event, &mut Tx)>;
 
 pub struct Field<'a, S> {
@@ -352,6 +354,7 @@ pub struct Field<'a, S> {
     key: Option<String>,
     draft: bool,
     on_key: Option<KeyHook<S>>,
+    on_paste: Option<PasteHook<S>>,
     on_event: Option<EventHook<S>>,
 }
 
@@ -378,6 +381,17 @@ impl<S: 'static> Field<'_, S> {
 
     pub fn on_key(mut self, f: impl Fn(&mut S, &KeyEvent, &mut Tx) -> bool + 'static) -> Self {
         self.on_key = Some(Rc::new(f));
+        self
+    }
+
+    /// A composer's paste, before the field's own, with every form the
+    /// clipboard held: an image or files carry no text, and the field alone
+    /// would drop them. True when the host took it.
+    pub fn on_paste(
+        mut self,
+        f: impl Fn(&mut S, &ClipboardContent, &mut Tx) -> bool + 'static,
+    ) -> Self {
+        self.on_paste = Some(Rc::new(f));
         self
     }
 
@@ -518,6 +532,10 @@ impl<S: 'static> Field<'_, S> {
                 field
             }
             Mode::Composer => {
+                if let Some(hook) = self.on_paste {
+                    field =
+                        field.on_input_paste(move |s: &mut S, content, tx| hook(s, content, tx));
+                }
                 let lines = (input.max_content_height / LINE_HEIGHT).round().max(1.0) as usize;
                 el().key(format!("{key}-box"))
                     .w_full()

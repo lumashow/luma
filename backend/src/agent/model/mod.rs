@@ -204,6 +204,18 @@ pub enum ContentBlock {
     },
 }
 
+impl From<String> for ContentBlock {
+    fn from(text: String) -> Self {
+        ContentBlock::Text(text)
+    }
+}
+
+impl From<&str> for ContentBlock {
+    fn from(text: &str) -> Self {
+        ContentBlock::Text(text.to_owned())
+    }
+}
+
 /// Providers that have no
 /// such control ignore it.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]

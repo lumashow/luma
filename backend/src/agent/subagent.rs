@@ -288,6 +288,7 @@ pub(super) async fn delegate(
                 perform: None,
                 comments: Vec::new(),
             }),
+        attachments: Vec::new(),
     };
     let (result, transcript) = run_child(ctx, &child.id, prompt, &mut snapshot).await;
     let text = final_assistant_text(&transcript);

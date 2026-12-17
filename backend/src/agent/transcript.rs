@@ -21,9 +21,13 @@ use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Value};
 
+use super::attachment::Attachment;
 use super::model::{ContentBlock, ModelMessage, ModelRole};
 use super::tools::{ToolOutcome, ToolRegistry};
 use super::{ToolResult, TurnEvent};
+use crate::storage::StorageRoot;
+
+const ATTACHMENT_PART: &str = "data-attachment";
 
 /// The durable column stores the lowercase name.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -149,6 +153,9 @@ pub enum AgentChatPart {
     Failed {
         reason: String,
     },
+    /// `data-attachment` on the wire: a file the person added to a user row.
+    /// Builds from before this part keep it as [`AgentChatPart::Unknown`].
+    Attachment(Attachment),
     Unknown(Value),
 }
 
@@ -232,6 +239,13 @@ impl AgentChatPart {
                 map.insert("type".into(), "data-turn-failed".into());
                 map.insert("text".into(), reason.clone().into());
             }
+            AgentChatPart::Attachment(attachment) => {
+                map.insert("type".into(), ATTACHMENT_PART.into());
+                map.insert(
+                    "data".into(),
+                    serde_json::to_value(attachment).expect("an attachment serializes"),
+                );
+            }
             AgentChatPart::Unknown(value) => return value.clone(),
         }
         Value::Object(map)
@@ -269,6 +283,15 @@ impl AgentChatPart {
             "step-start" => AgentChatPart::StepStart,
             "data-turn-failed" => AgentChatPart::Failed {
                 reason: string("text").unwrap_or_default(),
+            },
+            // A kind a later build added is kept as it was written.
+            ATTACHMENT_PART => match object
+                .get("data")
+                .cloned()
+                .map(serde_json::from_value::<Attachment>)
+            {
+                Some(Ok(attachment)) => AgentChatPart::Attachment(attachment),
+                _ => AgentChatPart::Unknown(value),
             },
             "dynamic-tool" => AgentChatPart::Tool(ToolPart {
                 name: string("toolName"),
@@ -350,6 +373,14 @@ impl AgentChatMessage {
             })
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    /// The files the person added to this row, in the order they were added.
+    pub fn attachments(&self) -> impl Iterator<Item = &Attachment> {
+        self.parts.iter().filter_map(|part| match part {
+            AgentChatPart::Attachment(attachment) => Some(attachment),
+            _ => None,
+        })
     }
 
     /// Why the turn writing this row failed, while nothing has been written
@@ -700,21 +731,13 @@ pub fn apply(transcript: &mut Transcript, event: &TurnEvent) -> Applied {
             }
         }
         TurnEvent::ContextAttached { id, context } => {
-            let Some(row) = transcript
-                .messages
-                .iter()
-                .rposition(|message| message.id == *id)
-            else {
-                return Applied::default();
-            };
-            transcript.messages[row]
-                .parts
-                .push(super::context::part(context));
-            Applied {
-                row: Some(row),
-                ..Applied::default()
-            }
+            attach(transcript, id, [super::context::part(context)])
         }
+        TurnEvent::FilesAttached { id, attachments } => attach(
+            transcript,
+            id,
+            attachments.iter().cloned().map(AgentChatPart::Attachment),
+        ),
         TurnEvent::MessageEnded {
             id,
             stop_reason,
@@ -910,6 +933,26 @@ fn append_text(transcript: &mut Transcript, delta: &str, reasoning: bool) -> App
     }
 }
 
+/// Parts the user row `id` was stored with and its events do not carry.
+fn attach(
+    transcript: &mut Transcript,
+    id: &str,
+    parts: impl IntoIterator<Item = AgentChatPart>,
+) -> Applied {
+    let Some(row) = transcript
+        .messages
+        .iter()
+        .rposition(|message| message.id == id)
+    else {
+        return Applied::default();
+    };
+    transcript.messages[row].parts.extend(parts);
+    Applied {
+        row: Some(row),
+        ..Applied::default()
+    }
+}
+
 fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -936,16 +979,18 @@ fn says(part: &AgentChatPart) -> bool {
 /// result message before the next step's content. `registry` is what turns a
 /// *stored* tool output back into the *model-facing* one — the two differ
 /// wherever a tool persists more (or less) than the model should re-read.
+/// `storage` holds the images people attached.
 #[must_use]
-pub fn to_model_messages(transcript: &Transcript, registry: &ToolRegistry) -> Vec<ModelMessage> {
+pub fn to_model_messages(
+    transcript: &Transcript,
+    registry: &ToolRegistry,
+    storage: &StorageRoot,
+) -> Vec<ModelMessage> {
     let mut out: Vec<ModelMessage> = Vec::new();
     for message in &transcript.messages {
         match message.role {
             Role::User => {
-                let blocks: Vec<ContentBlock> = super::context::message_blocks(message)
-                    .into_iter()
-                    .map(ContentBlock::Text)
-                    .collect();
+                let blocks = super::context::message_blocks(message, storage);
                 if blocks.is_empty() {
                     continue;
                 }
@@ -1042,6 +1087,11 @@ mod tests {
     use crate::agent::model::{StopReason, Usage};
     use serde_json::json;
 
+    /// For a transcript that attaches no images.
+    fn no_storage() -> StorageRoot {
+        StorageRoot::from_path(std::env::temp_dir().join("luma-no-attachments"))
+    }
+
     #[test]
     fn durable_parts_round_trip_byte_compatibly() {
         let wire = json!([
@@ -1074,6 +1124,137 @@ mod tests {
             parts,
         };
         assert_eq!(message.parts_json(), wire);
+    }
+
+    fn attached() -> Vec<Attachment> {
+        vec![
+            Attachment::Image {
+                name: "pasted-image-1.png".into(),
+                path: "agent-figures/u1/abc.png".into(),
+                width: 1280,
+                height: 800,
+            },
+            Attachment::Text {
+                name: "setlist.txt".into(),
+                text: "intro\ndrop".into(),
+            },
+        ]
+    }
+
+    fn prompt_with(attachments: Vec<Attachment>) -> super::super::UserPrompt {
+        super::super::UserPrompt {
+            text: "what is in this?".into(),
+            context: None,
+            attachments,
+        }
+    }
+
+    #[test]
+    fn attachments_round_trip_through_the_parts_column() {
+        let row = super::super::context::user_message("u1", &prompt_with(attached()));
+        let wire = row.parts_json();
+        let parts = AgentChatMessage::parse_parts(&wire).expect("parse");
+        assert_eq!(parts, row.parts);
+        let reread = AgentChatMessage {
+            parts,
+            ..row.clone()
+        };
+        assert_eq!(
+            reread.attachments().cloned().collect::<Vec<_>>(),
+            attached()
+        );
+        assert_eq!(reread.text(), "what is in this?");
+
+        // A kind a later build adds is kept as written, not dropped.
+        let later =
+            json!([{ "type": "data-attachment", "data": { "kind": "pdf", "name": "rider.pdf" } }]);
+        let parts = AgentChatMessage::parse_parts(&later).expect("parse");
+        assert!(matches!(parts[0], AgentChatPart::Unknown(_)));
+        let message = AgentChatMessage {
+            id: "u2".into(),
+            role: Role::User,
+            parts,
+        };
+        assert_eq!(message.parts_json(), later);
+    }
+
+    #[test]
+    fn the_fold_holds_a_sent_row_as_it_was_stored() {
+        let mut prompt = prompt_with(attached());
+        prompt.context = Some(super::super::TurnContext {
+            scope: None,
+            editor: None,
+            perform: None,
+            comments: Vec::new(),
+        });
+        let mut transcript = Transcript::default();
+        for event in [
+            TurnEvent::MessageStarted {
+                id: "u1".into(),
+                role: Role::User,
+            },
+            TurnEvent::TextDelta {
+                text: prompt.text.clone(),
+            },
+            TurnEvent::FilesAttached {
+                id: "u1".into(),
+                attachments: prompt.attachments.clone(),
+            },
+            TurnEvent::ContextAttached {
+                id: "u1".into(),
+                context: Box::new(prompt.context.clone().unwrap()),
+            },
+        ] {
+            apply(&mut transcript, &event);
+        }
+        assert_eq!(
+            transcript.messages,
+            [super::super::context::user_message("u1", &prompt)]
+        );
+    }
+
+    #[test]
+    fn a_user_row_reaches_the_model_as_words_then_its_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = StorageRoot::from_path(dir.path().to_path_buf());
+        let png = b"\x89PNG stand-in".to_vec();
+        let path = super::super::figures::path(
+            "u1",
+            &super::super::figures::cache(&storage, &png).unwrap(),
+        );
+        let mut attachments = attached();
+        attachments[0] = Attachment::Image {
+            name: "pasted-image-1.png".into(),
+            path,
+            width: 1280,
+            height: 800,
+        };
+        let transcript = Transcript {
+            messages: vec![super::super::context::user_message(
+                "u1",
+                &prompt_with(attachments),
+            )],
+        };
+        let messages = to_model_messages(&transcript, &ToolRegistry::default(), &storage);
+        let [message] = messages.as_slice() else {
+            panic!("one user message: {messages:?}");
+        };
+        assert_eq!(message.role, ModelRole::User);
+        let [ContentBlock::Text(words), ContentBlock::Image { media_type, data }, ContentBlock::Text(file)] =
+            message.content.as_slice()
+        else {
+            panic!("words, image, file: {:?}", message.content);
+        };
+        assert_eq!(words, "what is in this?");
+        assert_eq!(media_type, "image/png");
+        use base64::Engine as _;
+        assert_eq!(
+            base64::engine::general_purpose::STANDARD
+                .decode(data)
+                .unwrap(),
+            png
+        );
+        assert!(file.contains("setlist.txt") && file.contains("intro\ndrop"));
     }
 
     #[test]
@@ -1164,7 +1345,7 @@ mod tests {
                 },
             ],
         };
-        let messages = to_model_messages(&transcript, &ToolRegistry::default());
+        let messages = to_model_messages(&transcript, &ToolRegistry::default(), &no_storage());
         let roles: Vec<_> = messages.iter().map(|m| m.role).collect();
         assert_eq!(
             roles,
@@ -1417,7 +1598,7 @@ mod tests {
         assert_eq!(transcript.messages[0].role, Role::Session);
         assert_eq!(transcript.head_message_id().as_deref(), Some("user-1"));
 
-        let model = to_model_messages(&transcript, &ToolRegistry::default());
+        let model = to_model_messages(&transcript, &ToolRegistry::default(), &no_storage());
         assert_eq!(
             model.len(),
             1,
@@ -1633,7 +1814,7 @@ mod tests {
                 AgentChatMessage::user("u2", "darker"),
             ],
         };
-        let messages = to_model_messages(&transcript, &ToolRegistry::default());
+        let messages = to_model_messages(&transcript, &ToolRegistry::default(), &no_storage());
         let last = messages.last().expect("messages");
         assert_eq!(messages.len(), 3, "{messages:?}");
         assert!(matches!(

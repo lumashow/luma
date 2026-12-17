@@ -43,14 +43,18 @@ pub enum RowKind {
     },
     /// One row per tool call so each disclosure folds on its own spring
     /// without clipping or colliding with sibling tool rows.
-    Tool { part: usize },
+    Tool {
+        part: usize,
+    },
     /// `part` is the run's first part and `count` the span it covers.
     Work {
         part: usize,
         count: usize,
     },
     /// Why the turn failed, where it stopped.
-    Failure { part: usize },
+    Failure {
+        part: usize,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -114,11 +118,14 @@ pub fn push_message_rows(
     match message.role {
         Role::User => {
             let (said, attached) = prompt_text(message);
+            let files = message.attachments().fold(FNV_OFFSET, |hash, attachment| {
+                fnv1a(hash, attachment.name().as_bytes())
+            });
             rows.push(RowKey {
                 turn: ix,
                 kind: RowKind::Prompt,
                 version: version(
-                    fnv1a(fnv1a(FNV_OFFSET, said.as_bytes()), attached.as_bytes()),
+                    fnv1a(fnv1a(files, said.as_bytes()), attached.as_bytes()),
                     streaming,
                 ),
             });
@@ -601,7 +608,21 @@ pub fn row_el(key: &RowKey, turn: &Entry, message: &AgentChatMessage, ctx: &RowC
                 let (panel, id) = (ctx.key.clone(), message.id.clone());
                 fold.toggle(move |s: &mut Luma| crate::panel::toggle_prompt(s, &panel, &id))
             });
-            (prompt_body(&said, ctx.row_id, attached, fold, theme), said)
+            let files: Vec<_> = message.attachments().cloned().collect();
+            let files = crate::attachments::sent(
+                ctx.s,
+                crate::attachments::SentCtx {
+                    key: ctx.key,
+                    cells: ctx.cells,
+                    agent: ctx.agent,
+                },
+                &files,
+                theme,
+            );
+            (
+                prompt_body(&said, ctx.row_id, attached, files, fold, theme),
+                said,
+            )
         }
         RowKind::Session => {
             let line = session_text(message);
@@ -668,10 +689,9 @@ pub fn row_el(key: &RowKey, turn: &Entry, message: &AgentChatMessage, ctx: &RowC
                     };
                     let (child_el, child_key) = match item.kind {
                         RowKind::Tool { part } => match tool_at(message, part) {
-                            Some(tool) => (
-                                chip::tool_row(tool, ctx),
-                                format!("{}/t{part}", ctx.row_id),
-                            ),
+                            Some(tool) => {
+                                (chip::tool_row(tool, ctx), format!("{}/t{part}", ctx.row_id))
+                            }
                             None => continue,
                         },
                         RowKind::Block {
@@ -762,11 +782,14 @@ pub fn row_el(key: &RowKey, turn: &Entry, message: &AgentChatMessage, ctx: &RowC
         .agent_node(NodeRole::Text, plain);
     if matches!(
         key.kind,
-        RowKind::Tool { .. } | RowKind::Work { .. } | RowKind::Block { reasoning: true, .. }
+        RowKind::Tool { .. }
+            | RowKind::Work { .. }
+            | RowKind::Block {
+                reasoning: true,
+                ..
+            }
     ) {
-        return row
-            .fold_glide(luma_ui::motion::QUICK)
-            .fold_feather(12.0);
+        return row.fold_glide(luma_ui::motion::QUICK).fold_feather(12.0);
     }
     row
 }
@@ -876,14 +899,25 @@ fn user_bubble(said: &str, row_id: &str, fold: Option<PromptFold>, theme: &Theme
 
 /// One function for the accepted row and for the copy shown while the backend
 /// has not accepted it yet, so accepting a prompt moves nothing.
+///
+/// `files` are the pictures and files the message carried, shown above its
+/// words; a message of files alone has no bubble.
 pub fn prompt_body(
     said: &str,
     row_id: &str,
     attached: String,
+    files: Option<El>,
     fold: Option<PromptFold>,
     theme: &Theme,
 ) -> El {
-    let body = col().w_full().child(user_bubble(said, row_id, fold, theme));
+    let mut body = col().w_full();
+    let words = !said.is_empty() || files.is_none();
+    if let Some(files) = files {
+        body = body.child(files);
+    }
+    if words {
+        body = body.child(user_bubble(said, row_id, fold, theme));
+    }
     if attached.is_empty() {
         return body;
     }

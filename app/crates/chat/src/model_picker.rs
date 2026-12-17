@@ -255,6 +255,14 @@ impl ModelPicker {
             .find(|model| model.matches(&selection.model))
     }
 
+    /// The chosen model's name when it cannot see pictures.
+    pub(crate) fn refuses_images(&self, selection: &Selection) -> Option<String> {
+        let selection = self.resolve(selection);
+        let model = self.model(&selection);
+        (!luma_lib::agent::engine::catalog::takes_images(model))
+            .then(|| model.map_or_else(|| "This model".to_string(), |model| model.label.clone()))
+    }
+
     fn efforts(&self, selection: &Selection) -> Vec<String> {
         self.model(selection)
             .map(|model| model.effort_levels.clone())
@@ -1396,6 +1404,7 @@ mod tests {
             effort_levels: Vec::new(),
             context_window: Some(400_000),
             price,
+            images: None,
         };
         assert_eq!(
             detail(&model(Some((1., 5.)))).as_deref(),

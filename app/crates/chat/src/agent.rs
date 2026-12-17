@@ -201,6 +201,19 @@ impl Agent {
         async move { task.await.ok().flatten() }
     }
 
+    /// An error is the sentence to show the person.
+    pub fn attach(
+        &self,
+        source: luma_lib::agent::attachment::Source,
+    ) -> impl std::future::Future<Output = Result<luma_lib::agent::Attachment, String>> + Send + use<>
+    {
+        let service = self.service.clone();
+        let task = self
+            .runtime
+            .spawn(async move { service.attach(source).await.map_err(|e| e.to_string()) });
+        async move { task.await.map_err(|error| error.to_string())? }
+    }
+
     pub fn figure(
         &self,
         path: String,

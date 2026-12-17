@@ -87,9 +87,13 @@ pub(super) struct Request {
     pub model: Option<String>,
     pub effort: Option<String>,
     pub system: String,
-    /// The user message as text blocks: what was typed, then the
-    /// `<editor-context>` block. Kept apart so the typed text stays one block.
-    pub prompt: Vec<String>,
+    /// The user message as [`context::message_blocks`] lowers it: what was
+    /// typed, the attached files, then the `<editor-context>` block. Only
+    /// text and image blocks occur. Kept apart so the typed text stays one
+    /// block.
+    ///
+    /// [`context::message_blocks`]: crate::agent::context::message_blocks
+    pub prompt: Vec<ContentBlock>,
     pub tools: Vec<ToolSpec>,
     pub cwd: std::path::PathBuf,
     pub resume: Option<state::NativeSession>,
@@ -206,11 +210,11 @@ impl Steerer {
     /// `tools_open`: whether one of the session's tool calls is still running.
     /// The session answers with [`Event::Steered`] naming `id` once its model
     /// has the message.
-    /// `blocks` are the message's text blocks, as [`Request::prompt`].
+    /// `blocks` are the message's blocks, as [`Request::prompt`].
     pub async fn steer(
         &self,
         id: &str,
-        blocks: &[String],
+        blocks: &[ContentBlock],
         tools_open: bool,
     ) -> Result<(), AgentError> {
         match self {
@@ -264,12 +268,13 @@ pub(super) fn hydrate_session(
     transcript: &Transcript,
     turn_message_id: &str,
     registry: &ToolRegistry,
+    storage: &crate::storage::StorageRoot,
     model: Option<&str>,
     cwd: &Path,
 ) -> Result<Hydration, AgentError> {
     match engine {
         Engine::Claude => {
-            claude_session::hydrate(transcript, turn_message_id, registry, model, cwd)
+            claude_session::hydrate(transcript, turn_message_id, registry, storage, model, cwd)
                 .map(Hydration::Session)
         }
         Engine::Codex | Engine::Antigravity => Ok(Hydration::Unsupported),
@@ -366,6 +371,7 @@ mod tests {
             &transcript,
             "u2",
             &registry,
+            &crate::storage::StorageRoot::from_path(cwd.path().to_path_buf()),
             None,
             cwd.path(),
         )
@@ -377,6 +383,7 @@ mod tests {
             &transcript,
             "u2",
             &registry,
+            &crate::storage::StorageRoot::from_path(cwd.path().to_path_buf()),
             None,
             cwd.path(),
         )

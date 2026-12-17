@@ -61,7 +61,7 @@ pub struct Panel {
     live: Option<usize>,
     pub(crate) send_motion: SendMotion,
     /// Kept for the panel's life, not stored.
-    drafts: HashMap<String, String>,
+    drafts: HashMap<String, (String, Vec<luma_lib::agent::Attachment>)>,
     pub(crate) composer: Composer,
     pub(crate) comments: Waiting,
     pub(crate) selection: Option<Selection>,
@@ -171,6 +171,7 @@ impl Panel {
             self.composer.restore(&message.text);
         }
         self.comments.give_back(message.comments);
+        self.composer.files.give_back(message.attachments);
     }
 
     pub fn thread_id(&self) -> Option<&str> {
@@ -196,10 +197,11 @@ impl Panel {
         self.unsend();
         if let Some(thread) = self.thread_id().map(str::to_owned) {
             let draft = self.composer.draft().to_string();
-            if draft.is_empty() {
+            let files = self.composer.files.take();
+            if draft.is_empty() && files.is_empty() {
                 self.drafts.remove(&thread);
             } else {
-                self.drafts.insert(thread, draft);
+                self.drafts.insert(thread, (draft, files));
             }
             self.composer.clear();
         }
@@ -408,17 +410,22 @@ impl Panel {
     fn settle(&mut self) {
         self.turn = None;
         if !self.send_motion.pending.is_empty() {
-            let (mut texts, mut comments) = (Vec::new(), Vec::new());
-            for UserPrompt { text, context } in
-                self.send_motion.pending.drain(..).map(|sent| sent.prompt)
+            let (mut texts, mut comments, mut files) = (Vec::new(), Vec::new(), Vec::new());
+            for UserPrompt {
+                text,
+                context,
+                attachments,
+            } in self.send_motion.pending.drain(..).map(|sent| sent.prompt)
             {
                 texts.extend(Some(text).filter(|text| !text.is_empty()));
                 comments.extend(context.into_iter().flat_map(|context| context.comments));
+                files.extend(attachments);
             }
             if !texts.is_empty() {
                 self.composer.restore(&texts.join("\n\n"));
             }
             self.comments.give_back(comments);
+            self.composer.files.give_back(files);
             self.send_motion.clear();
         }
         if let Some(ix) = self.live.take() {
@@ -564,8 +571,9 @@ fn receive(
         return;
     };
     p.selection = Selection::from_thread(&detail.thread).ok();
-    if let Some(draft) = p.drafts.remove(&thread) {
+    if let Some((draft, files)) = p.drafts.remove(&thread) {
         p.composer.restore(&draft);
+        p.composer.files.give_back(files);
     }
     p.conversation = Conversation::Open(thread.clone());
     match live {
@@ -823,12 +831,16 @@ pub(crate) fn send(s: &mut Luma, key: &PanelKey, tx: &mut Tx) {
     let Some(p) = panel_mut(s, key) else {
         return;
     };
+    if crate::attachments::blocked(p).is_some() {
+        return;
+    }
     let message = Message {
         text: p.composer.prompt(),
         comments: p.comments.all(),
+        attachments: p.composer.files.take(),
         context: Some(context),
     };
-    if message.text.is_empty() && message.comments.is_empty() {
+    if message.text.is_empty() && message.comments.is_empty() && message.attachments.is_empty() {
         return;
     }
     p.composer.clear();
@@ -841,6 +853,7 @@ pub(crate) fn hand_over(s: &mut Luma, key: &PanelKey, brief: String, tx: &mut Tx
     let message = Message {
         text: brief,
         comments: Vec::new(),
+        attachments: Vec::new(),
         context: None,
     };
     post(s, key, message, tx);
@@ -850,6 +863,7 @@ pub(crate) fn send_comment(s: &mut Luma, key: &PanelKey, comment: Comment, tx: &
     let message = Message {
         text: String::new(),
         comments: vec![comment],
+        attachments: Vec::new(),
         context: Some(crate::turn_context(s, key)),
     };
     post(s, key, message, tx);
@@ -891,6 +905,7 @@ fn deliver(s: &mut Luma, key: &PanelKey, tx: &mut Tx) {
             comments: message.comments.clone(),
             ..context
         }),
+        attachments: message.attachments.clone(),
     };
     if !submit(s, key, prompt, tx)
         && let Some(p) = panel_mut(s, key)
@@ -1126,9 +1141,7 @@ fn view(s: &Luma, p: &Panel, cx: &mut Cx<Luma>) -> El {
         plate = plate.child(tail_cover(footer + theme::CONTENT_GUTTER));
     }
     if has_transcript && p.adrift {
-        plate = plate.child(
-            jump_to_bottom(key, footer, theme).animated_changes(),
-        );
+        plate = plate.child(jump_to_bottom(key, footer, theme).animated_changes());
     }
     if !p.read_only {
         let footer = footer_view(s, p, centered, cx);
@@ -1138,6 +1151,15 @@ fn view(s: &Luma, p: &Panel, cx: &mut Cx<Luma>) -> El {
             el().size(0.0, 0.0).clip_soft(0.0).child(footer)
         });
         plate = plate.child(header(p, has_transcript));
+        let (drop_key, hover_key) = (key.clone(), key.clone());
+        plate = plate
+            .on_drop_files(move |s: &mut Luma, paths, _| {
+                crate::attachments::hover(s, &drop_key, false);
+                crate::attachments::drop_files(s, &drop_key, paths);
+            })
+            .on_drop_hover(move |s: &mut Luma, over, _| {
+                crate::attachments::hover(s, &hover_key, over);
+            });
     }
     let gliding = p.transcript.messages.is_empty() && !p.send_motion.pending.is_empty();
     if gliding {
@@ -1303,6 +1325,16 @@ fn item(s: &Luma, p: &Panel, i: usize) -> El {
                     &said,
                     &id,
                     pending.attached(),
+                    crate::attachments::sent(
+                        s,
+                        crate::attachments::SentCtx {
+                            key: &p.key,
+                            cells: &p.cells,
+                            agent: &p.agent,
+                        },
+                        &pending.prompt.attachments,
+                        &p.theme,
+                    ),
                     transcript::PromptFold::of(&said, false),
                     &p.theme,
                 ));
@@ -1452,9 +1484,7 @@ fn progressive_blur_top(height: f32) -> El {
 fn tail_cover(room: f32) -> El {
     const BLUR_RAMP: f32 = 30.0;
     let total = room + BLUR_RAMP;
-    let mut cover = el()
-        .pin(Some(0.0), None, Some(0.0), Some(0.0))
-        .h(total);
+    let mut cover = el().pin(Some(0.0), None, Some(0.0), Some(0.0)).h(total);
     if luma_ui::glass::BACKDROP_BLUR_SUPPORTED {
         for (extra, feather, sigma) in [
             (BLUR_RAMP, 24.0, 1.5),
@@ -1488,17 +1518,13 @@ fn tail_cover(room: f32) -> El {
                         .h(BLUR_RAMP)
                         .linear_gradient(std::f32::consts::PI, smoothstep_stops(false, ramp_cap)),
                 )
-                .child(
-                    el().w_full()
-                        .h(room)
-                        .linear_gradient(
-                            std::f32::consts::PI,
-                            vec![
-                                (0.0, ground.alpha(ground.a * ramp_cap)),
-                                (1.0, ground.alpha(ground.a * bottom_cap)),
-                            ],
-                        ),
-                ),
+                .child(el().w_full().h(room).linear_gradient(
+                    std::f32::consts::PI,
+                    vec![
+                        (0.0, ground.alpha(ground.a * ramp_cap)),
+                        (1.0, ground.alpha(ground.a * bottom_cap)),
+                    ],
+                )),
         )
         .agent_node(NodeRole::Card, "Transcript tail")
 }
@@ -1541,7 +1567,7 @@ fn footer_view(s: &Luma, p: &Panel, centered: bool, cx: &mut Cx<Luma>) -> El {
     if let Some(held) = crate::outbox::card(&p.outbox, wait, key, theme) {
         column = column.child(held);
     }
-    column = column.child(crate::composer::view(p, streaming, picker, gauge, theme));
+    column = column.child(crate::composer::view(s, p, streaming, picker, gauge, theme));
     if p.resumable() {
         column = column.child(resume_strip(key, theme));
     }
