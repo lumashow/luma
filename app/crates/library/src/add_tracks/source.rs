@@ -8,19 +8,30 @@ use luma_ui::icons::IconName;
 use luma_ui::node::{AgentNode as _, Role};
 use luma_ui::{fonts, glass, ladder};
 use rune::{
-    Cursor, Drag, El, GrowthSpec, Phase, ScrollSpec, Shape, Tx, canvas_with, col, el, row, text,
+    Cursor, Drag, El, FileDialogOptions, GrowthSpec, Phase, ScrollSpec, Shape, Tx, canvas_with, col, el, row, text,
 };
 
 use super::rows::{empty_body, loading_body, retry_body, row_shell, source_title};
-use super::{ART_SIZE, AddTracks, Route, SortKey, SourceRowScope, dialog, dialog_mut};
+use super::{
+    ART_SIZE, AddTracks, Route, SortKey, SourceFailure, SourceRowScope, dialog, dialog_mut,
+};
 use crate::songs;
 
 pub(super) fn choose_source(s: &mut Luma, engine: bool, tx: &mut Tx) {
-    let source = if engine {
-        None
-    } else {
-        Some(TrackSource::Rekordbox)
-    };
+    if !engine {
+        read_source(s, TrackSource::Rekordbox, tx);
+        return;
+    }
+    let engine_source = s.library.engine_dj_source();
+    s.spawn(engine_source, |s, source, tx| match source {
+        Ok(source) => read_source(s, source, tx),
+        Err(error) => s.report_failure("Could not find the Engine DJ library", error),
+    });
+}
+
+/// Open the source's page and fill it. The library is read before its songs,
+/// so one that is missing is asked for once.
+fn read_source(s: &mut Luma, source: TrackSource, tx: &mut Tx) {
     let Some(state) = dialog_mut(s) else {
         return;
     };
@@ -28,7 +39,7 @@ pub(super) fn choose_source(s: &mut Luma, engine: bool, tx: &mut Tx) {
         .source_generation
         .checked_add(1)
         .expect("source generation exhausted");
-    state.source = source.clone();
+    state.source = Some(source.clone());
     state.source_library = None;
     state.playlists = Rc::from(Vec::new());
     state.set_source_rows(Vec::new());
@@ -40,59 +51,53 @@ pub(super) fn choose_source(s: &mut Luma, engine: bool, tx: &mut Tx) {
         state.source_row_generation,
     );
     super::preview::reap_preview(s, tx);
-    let stale = move |s: &mut Luma| {
-        !dialog(s).is_some_and(|state| {
-            state.instance == instance && state.source_generation == source_generation
-        })
-    };
-    let read = move |s: &mut Luma, source: TrackSource| {
-        let library = s.library.source_library(source.clone());
-        let playlists = s.library.source_playlists(source.clone());
-        let tracks = s.library.source_tracks(source.clone());
-        let all = async move { (library.await, playlists.await, tracks.await) };
-        s.spawn(all, move |s, (library, playlists, tracks), _tx| {
-            if stale(s) {
+    let library = s.library.source_library(source.clone());
+    s.spawn(library, move |s, library, _tx| {
+        let Some(state) = current(s, instance, source_generation) else {
+            return;
+        };
+        match library {
+            Ok(library) => state.source_library = Some(library),
+            Err(error) => {
+                state.fail_source(&error);
                 return;
             }
-            let Some(state) = dialog_mut(s) else {
+        }
+        let playlists = s.library.source_playlists(source.clone());
+        s.spawn(playlists, move |s, playlists, _tx| {
+            let Some(state) = current(s, instance, source_generation) else {
                 return;
             };
-            state.source = Some(source);
-            match library {
-                Ok(library) => state.source_library = Some(library),
-                Err(error) => state.fail_source(error),
-            }
             match playlists {
                 Ok(playlists) => state.playlists = playlists.into(),
-                Err(error) => state.fail_source(error),
-            }
-            if state.source_row_generation == row_generation {
-                state.source_loaded = true;
-                match tracks {
-                    Ok(tracks) => state.set_source_rows(tracks),
-                    Err(error) => state.fail_source(error),
-                }
+                Err(error) => state.fail_source(&error),
             }
         });
+        let tracks = s.library.source_tracks(source);
+        s.spawn(tracks, move |s, tracks, _tx| {
+            apply_rows(s, instance, source_generation, row_generation, tracks);
+        });
+    });
+}
+
+/// The dialog, while it still shows the source the read was for.
+fn current(s: &mut Luma, instance: u64, source_generation: u64) -> Option<&mut AddTracks> {
+    dialog_mut(s)
+        .filter(|state| state.instance == instance && state.source_generation == source_generation)
+}
+
+/// Read the Engine DJ library in a folder the person picks: it may be on
+/// another drive.
+fn choose_engine_folder(tx: &mut Tx) {
+    let options = FileDialogOptions {
+        title: "Choose your Engine Library folder".to_string(),
+        ..FileDialogOptions::default()
     };
-    match source {
-        Some(source) => read(s, source),
-        None => {
-            let engine_source = s.library.default_engine_dj_source();
-            s.spawn(engine_source, move |s, source, _tx| match source {
-                Ok(source) => read(s, source),
-                Err(error) => {
-                    if stale(s) {
-                        return;
-                    }
-                    if let Some(state) = dialog_mut(s) {
-                        state.source_loaded = true;
-                        state.fail_source(error);
-                    }
-                }
-            });
-        }
-    }
+    tx.open_folder(options, |s: &mut Luma, result, tx| match result {
+        Ok(Some(path)) => read_source(s, TrackSource::engine_dj_in(&path), tx),
+        Ok(None) => {}
+        Err(error) => s.report_failure("Could not open the folder picker", error),
+    });
 }
 
 fn select_source_playlist(s: &mut Luma, playlist_id: Option<String>, tx: &mut Tx) {
@@ -137,17 +142,15 @@ fn apply_rows(
     row_generation: u64,
     result: RowsResult,
 ) {
-    let Some(state) = dialog_mut(s).filter(|state| {
-        state.instance == instance
-            && state.source_generation == source_generation
-            && state.source_row_generation == row_generation
-    }) else {
+    let Some(state) = current(s, instance, source_generation)
+        .filter(|state| state.source_row_generation == row_generation)
+    else {
         return;
     };
     state.source_loaded = true;
     match result {
         Ok(rows) => state.set_source_rows(rows),
-        Err(error) => state.fail_source(error),
+        Err(error) => state.fail_source(&error),
     }
 }
 
@@ -221,7 +224,7 @@ pub(super) fn import_source_selection(s: &mut Luma, tx: &mut Tx) {
         return;
     }
     let selected: Vec<String> = state.selected.iter().cloned().collect();
-    state.source_failed = false;
+    state.source_failure = None;
     super::import::begin_track_import(
         s,
         TrackImportRequest::Source {
@@ -239,8 +242,8 @@ pub(super) fn row_key(track_id: &str) -> String {
 }
 
 pub(super) fn source_library(s: &Luma, state: &AddTracks) -> El {
-    let list = if state.source_failed {
-        retry_body("Could not read this library".to_string())
+    let list = if let Some(failure) = &state.source_failure {
+        failed_library(state.source.as_ref(), failure)
     } else if !state.source_loaded {
         loading_body(
             "library/add-tracks-source-skeleton",
@@ -260,10 +263,28 @@ pub(super) fn source_library(s: &Luma, state: &AddTracks) -> El {
                 .min_w(0.0)
                 .shrink()
                 .h_full()
-                .children((state.source_loaded && !state.source_failed).then(|| sort_header(state)))
+                .children((state.source_loaded && state.source_failure.is_none()).then(|| sort_header(state)))
                 .child(list),
         )
         .child(source_rail(state))
+}
+
+fn failed_library(source: Option<&TrackSource>, failure: &SourceFailure) -> El {
+    let message = match failure {
+        SourceFailure::Missing(message) => message.clone(),
+        SourceFailure::Unreadable => "Could not read this library".to_string(),
+    };
+    let choose = matches!(source, Some(TrackSource::EngineDj { .. }))
+        .then(|| choose_folder_btn("library/add-tracks-engine-folder"));
+    retry_body(
+        message,
+        |s: &mut Luma, tx: &mut Tx| {
+            if let Some(source) = dialog(s).and_then(|state| state.source.clone()) {
+                read_source(s, source, tx);
+            }
+        },
+        choose,
+    )
 }
 
 fn source_rows(s: &Luma, state: &AddTracks) -> El {
@@ -604,49 +625,84 @@ fn scrub_bar(overview: Rc<[f32]>, fraction: f32, duration: f32) -> El {
 }
 
 fn source_rail(state: &AddTracks) -> El {
-    col().key("library/add-tracks-source-rail").child(
-        float::rail()
-            .scroll(ScrollSpec::default())
-            .child(float::section_heading("Playlists"))
-            .child(
-                float::nav_row_on(
-                    float::Surface::Dialog,
-                    RowState::of(state.active_playlist().is_none(), false),
-                    "library/add-tracks-source-all",
-                )
-                .on_press_tx(|s: &mut Luma, tx| select_source_playlist(s, None, tx))
-                .child(
-                    el().grow(1.0)
-                        .min_w(0.0)
-                        .shrink()
-                        .child(float::nav_label("All tracks")),
-                )
-                .agent_node(Role::Row, "All tracks"),
+    let playlists = col()
+        .key("library/add-tracks-source-rail")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .scroll(ScrollSpec::default())
+        .gap(luma_ui::rpx(2.0))
+        .child(float::section_heading("Playlists"))
+        .child(
+            float::nav_row_on(
+                float::Surface::Dialog,
+                RowState::of(state.active_playlist().is_none(), false),
+                "library/add-tracks-source-all",
             )
-            .children(state.playlists.iter().map(|playlist| {
-                let id = playlist.id.clone();
-                let label = playlist.name.clone();
-                let active = state.active_playlist() == Some(id.as_str());
-                float::nav_row_on(
-                    float::Surface::Dialog,
-                    RowState::of(active, false),
-                    format!("library/add-tracks-playlist-{id}"),
-                )
-                .on_press_tx(move |s: &mut Luma, tx| {
-                    select_source_playlist(s, Some(id.clone()), tx)
-                })
-                .child(
-                    el().grow(1.0)
-                        .min_w(0.0)
-                        .shrink()
-                        .child(float::nav_label(label.clone())),
-                )
-                .child(
-                    text(format!("{}", playlist.track_count))
-                        .font(fonts::sans(11.0, fonts::REGULAR))
-                        .color(ladder::muted_foreground()),
-                )
-                .agent_node(Role::Row, label)
-            })),
-    )
+            .on_press_tx(|s: &mut Luma, tx| select_source_playlist(s, None, tx))
+            .child(
+                el().grow(1.0)
+                    .min_w(0.0)
+                    .shrink()
+                    .child(float::nav_label("All tracks")),
+            )
+            .agent_node(Role::Row, "All tracks"),
+        )
+        .children(state.playlists.iter().map(|playlist| {
+            let id = playlist.id.clone();
+            let label = playlist.name.clone();
+            let active = state.active_playlist() == Some(id.as_str());
+            float::nav_row_on(
+                float::Surface::Dialog,
+                RowState::of(active, false),
+                format!("library/add-tracks-playlist-{id}"),
+            )
+            .on_press_tx(move |s: &mut Luma, tx| select_source_playlist(s, Some(id.clone()), tx))
+            .child(
+                el().grow(1.0)
+                    .min_w(0.0)
+                    .shrink()
+                    .child(float::nav_label(label.clone())),
+            )
+            .child(
+                text(format!("{}", playlist.track_count))
+                    .font(fonts::sans(11.0, fonts::REGULAR))
+                    .color(ladder::muted_foreground()),
+            )
+            .agent_node(Role::Row, label)
+        }));
+    float::rail()
+        .h_full()
+        .child(playlists)
+        .children(match &state.source {
+            Some(TrackSource::EngineDj { library_path }) => Some(library_folder(library_path)),
+            Some(TrackSource::Rekordbox) | None => None,
+        })
+}
+
+/// Which library is listed, and the way to another: one may be in Music and
+/// one on a drive.
+fn library_folder(path: &str) -> El {
+    col()
+        .w_full()
+        .items_start()
+        .pt(luma_ui::rpx(8.0))
+        .child(float::section_heading("Library folder"))
+        .child(
+            text(path.to_string())
+                .wrap_anywhere()
+                .w_full()
+                .px(luma_ui::rpx(8.0))
+                .pb(luma_ui::rpx(4.0))
+                .font(fonts::sans(luma_ui::rpx(11.0), fonts::REGULAR))
+                .color(ladder::muted_foreground())
+                .agent_node(Role::Text, path.to_string()),
+        )
+        .child(choose_folder_btn("library/add-tracks-library-folder"))
+}
+
+fn choose_folder_btn(key: &'static str) -> El {
+    float::btn("Choose folder…", key)
+        .on_press_tx(|_: &mut Luma, tx: &mut Tx| choose_engine_folder(tx))
+        .agent_node(Role::Button, "Choose folder…")
 }

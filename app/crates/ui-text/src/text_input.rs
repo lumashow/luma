@@ -41,6 +41,9 @@ enum EditKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
     Composer,
+    /// A composer where Enter starts a line and ⌘Enter or Ctrl+Enter submits,
+    /// for words nobody should send by accident.
+    Note,
     Search,
 }
 
@@ -126,6 +129,10 @@ impl std::fmt::Debug for TextInput {
 impl TextInput {
     pub fn composer(placeholder: impl Into<String>, max_content_height: f32) -> Self {
         Self::new(Mode::Composer, placeholder, max_content_height)
+    }
+
+    pub fn note(placeholder: impl Into<String>, max_content_height: f32) -> Self {
+        Self::new(Mode::Note, placeholder, max_content_height)
     }
 
     /// One row, by construction: a search field that could grow would move the
@@ -224,7 +231,7 @@ impl TextInput {
 
     #[must_use]
     pub fn measured_content_height(&self) -> f32 {
-        let wrap = (self.mode == Mode::Composer && self.width > 0.0).then_some(self.width);
+        let wrap = (self.mode != Mode::Search && self.width > 0.0).then_some(self.width);
         let height = rune::text::measure(&self.edit.text, &[], self.text_style(), wrap).1;
         height.max(rpx(LINE_HEIGHT))
     }
@@ -456,10 +463,12 @@ impl<S: 'static> Field<'_, S> {
         });
 
         let send_submit = send.clone();
-        field = field.on_submit(move |s: &mut S, tx| send_submit(s, Event::Submitted, tx));
+        field = field
+            .on_submit(move |s: &mut S, tx| send_submit(s, Event::Submitted, tx))
+            .return_inserts_newline(input.mode == Mode::Note);
 
         let (lens, send_key, hook) = (self.lens.clone(), send.clone(), self.on_key.clone());
-        let cancels = input.mode == Mode::Composer || self.draft;
+        let cancels = input.mode != Mode::Search || self.draft;
         field = field.on_input_key(move |s: &mut S, event: &KeyEvent, tx| {
             if let Some(hook) = &hook
                 && hook(s, event, tx)
@@ -531,7 +540,7 @@ impl<S: 'static> Field<'_, S> {
                 });
                 field
             }
-            Mode::Composer => {
+            Mode::Composer | Mode::Note => {
                 if let Some(hook) = self.on_paste {
                     field =
                         field.on_input_paste(move |s: &mut S, content, tx| hook(s, content, tx));

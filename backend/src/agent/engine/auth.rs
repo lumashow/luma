@@ -7,7 +7,7 @@
 //! structurally in the constants here; what a CLI words itself is matched by
 //! the phrases the CLIs are known to use.
 
-use super::{antigravity, catalog::Service, claude, codex, protocol, AgentError};
+use super::{antigravity, catalog::Service, claude, codex, AgentError, Fault};
 use std::time::Duration;
 
 pub(super) const SIGNED_OUT_CLAUDE: &str =
@@ -68,7 +68,9 @@ pub async fn sign_in(service: Service, cwd: &std::path::Path) -> Result<(), Agen
     };
     tokio::time::timeout(SIGN_IN_TIMEOUT, work)
         .await
-        .map_err(|_| protocol(format!("{} sign-in was not finished", service.label())))?
+        .map_err(|_| {
+            Fault::TimedOut.because(format!("{} sign-in was not finished", service.label()))
+        })?
 }
 
 async fn finished(
@@ -80,13 +82,15 @@ async fn finished(
         .kill_on_drop(true)
         .output()
         .await
-        .map_err(|error| protocol(format!("{} sign-in: {error}", service.label())))?;
+        .map_err(|error| {
+            Fault::NotStarted.because(format!("{} sign-in: {error}", service.label()))
+        })?;
     if output.status.success() {
         return Ok(());
     }
     let said = String::from_utf8_lossy(&output.stderr);
     let said = said.lines().rev().find(|line| !line.trim().is_empty());
-    Err(protocol(format!(
+    Err(Fault::Exited.because(format!(
         "{} sign-in failed: {}",
         service.label(),
         said.map_or_else(|| output.status.to_string(), |line| line.trim().to_string())

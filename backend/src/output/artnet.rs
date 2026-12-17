@@ -1,12 +1,19 @@
 //! Art-Net: DMX over UDP to nodes on the network.
 //!
-//! One thread owns the socket. While output is on it polls for nodes every
-//! three seconds, collects their replies, and sends each new frame to every
-//! routed node port. While output is off it holds no socket at all.
+//! One thread owns the socket. It polls for nodes every three seconds and
+//! collects their replies, so a rig can be wired up before output is on, and
+//! while output is on it sends each new frame to every routed node port.
+//!
+//! Nodes answer to port 6454, which another lighting program on this machine
+//! may hold. Sending needs no particular port, so the socket then takes any
+//! free one and says so ([`OutputDriver::notice`]). It is never shared: on
+//! Windows two sockets on one port split the packets between them, which
+//! would take frames and replies from the other program.
 
 use std::collections::HashMap;
-use std::net::{IpAddr, SocketAddr, UdpSocket};
-use std::sync::atomic::Ordering;
+use std::io;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -19,6 +26,9 @@ const HEADER: &[u8] = b"Art-Net\0";
 const POLL_INTERVAL: Duration = Duration::from_secs(3);
 /// A node that has missed this many polls is gone.
 const NODE_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long between two tries for a socket, or for the Art-Net port while
+/// another program holds it.
+const BIND_INTERVAL: Duration = Duration::from_secs(2);
 /// How long one receive may wait, which bounds how late a new frame is sent.
 const RECV_WAIT: Duration = Duration::from_millis(5);
 /// The id of the pseudo-device that sends to the whole subnet.
@@ -33,22 +43,30 @@ struct Node {
 
 pub(super) struct ArtNetDriver {
     nodes: Arc<Mutex<HashMap<String, Node>>>,
+    /// Another program holds [`ARTNET_PORT`].
+    port_taken: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl ArtNetDriver {
     pub fn start(shared: Arc<Shared>) -> Self {
         let nodes = Arc::new(Mutex::new(HashMap::new()));
+        let port_taken = Arc::new(AtomicBool::new(false));
         let thread = std::thread::Builder::new()
             .name("luma-artnet".into())
             .spawn({
                 let shared = shared.clone();
                 let nodes = nodes.clone();
-                move || run(&shared, &nodes)
+                let port_taken = port_taken.clone();
+                move || run(&shared, &nodes, &port_taken)
             })
             .map_err(|e| log::error!("[ArtNet] could not start its thread: {e}"))
             .ok();
-        Self { nodes, thread }
+        Self {
+            nodes,
+            port_taken,
+            thread,
+        }
     }
 }
 
@@ -68,6 +86,15 @@ impl OutputDriver for ArtNetDriver {
         });
         devices
     }
+
+    fn notice(&self) -> Option<String> {
+        self.port_taken.load(Ordering::Relaxed).then(|| {
+            format!(
+                "Another program is using the Art-Net port ({ARTNET_PORT}). Luma can still send, \
+                 but some nodes may not show up here until you close it."
+            )
+        })
+    }
 }
 
 impl Drop for ArtNetDriver {
@@ -82,11 +109,17 @@ struct Bound {
     socket: UdpSocket,
     interface: String,
     broadcasts: Vec<SocketAddr>,
+    /// On [`ARTNET_PORT`], rather than on a free port while another program
+    /// holds it.
+    own_port: bool,
 }
 
-fn run(shared: &Shared, nodes: &Mutex<HashMap<String, Node>>) {
+fn run(shared: &Shared, nodes: &Mutex<HashMap<String, Node>>, port_taken: &AtomicBool) {
     let mut bound: Option<Bound> = None;
     let mut last_bind_attempt: Option<Instant> = None;
+    // A socket that cannot be had is retried for as long as the app runs, and
+    // logged when it starts to fail.
+    let mut failing = false;
     let mut last_poll: Option<Instant> = None;
     let mut sent = 0u64;
     let mut sequence = 0u8;
@@ -100,21 +133,37 @@ fn run(shared: &Shared, nodes: &Mutex<HashMap<String, Node>>) {
             .clone();
         if bound.as_ref().is_some_and(|b| b.interface != interface) {
             bound = None;
+            last_bind_attempt = None;
         }
-        let Some(socket) = (match &bound {
-            Some(b) => Some(b),
-            None => {
-                // A port another program holds is retried, not hammered.
-                if last_bind_attempt.is_some_and(|t| t.elapsed() < Duration::from_secs(2)) {
-                    std::thread::sleep(Duration::from_millis(100));
-                    continue;
+        if !bound.as_ref().is_some_and(|b| b.own_port)
+            && last_bind_attempt.is_none_or(|t| t.elapsed() >= BIND_INTERVAL)
+        {
+            last_bind_attempt = Some(Instant::now());
+            match bind(&interface, ARTNET_PORT) {
+                // Still taken: the free port in hand is as good as another.
+                Ok(new) if !new.own_port && bound.is_some() => {}
+                Ok(new) => {
+                    match new.socket.local_addr() {
+                        Ok(at) if new.own_port => log::info!("[ArtNet] bound {at}"),
+                        Ok(at) => log::warn!(
+                            "[ArtNet] another program holds port {ARTNET_PORT}; sending from {at}"
+                        ),
+                        Err(_) => {}
+                    }
+                    port_taken.store(!new.own_port, Ordering::Relaxed);
+                    failing = false;
+                    last_poll = None;
+                    bound = Some(new);
                 }
-                last_bind_attempt = Some(Instant::now());
-                bound = bind(&interface);
-                last_poll = None;
-                bound.as_ref()
+                Err(e) if !failing => {
+                    log::error!("[ArtNet] could not open a socket: {e}");
+                    failing = true;
+                }
+                Err(_) => {}
             }
-        }) else {
+        }
+        let Some(socket) = &bound else {
+            std::thread::sleep(Duration::from_millis(100));
             continue;
         };
 
@@ -209,37 +258,25 @@ fn destinations(
         .collect()
 }
 
-fn bind(interface: &str) -> Option<Bound> {
-    let ip = if interface.is_empty() {
-        "0.0.0.0"
-    } else {
-        interface
+/// A socket on `port` of `interface`, else on any free port of it. An address
+/// this machine no longer has is every interface instead.
+fn bind(interface: &str, port: u16) -> io::Result<Bound> {
+    let ip = interface
+        .parse::<IpAddr>()
+        .unwrap_or(Ipv4Addr::UNSPECIFIED.into());
+    let on = |ip: IpAddr| match UdpSocket::bind((ip, port)) {
+        Ok(socket) => Ok((socket, true)),
+        Err(e) if e.kind() == io::ErrorKind::AddrNotAvailable => Err(e),
+        Err(_) => Ok((UdpSocket::bind((ip, 0))?, false)),
     };
-    let socket = match UdpSocket::bind((ip, ARTNET_PORT)) {
-        Ok(socket) => socket,
-        Err(e) if ip != "0.0.0.0" => {
-            log::warn!("[ArtNet] could not bind {ip}:{ARTNET_PORT} ({e}); trying every interface");
-            UdpSocket::bind(("0.0.0.0", ARTNET_PORT))
-                .map_err(|e| log::error!("[ArtNet] could not bind port {ARTNET_PORT}: {e}"))
-                .ok()?
-        }
-        Err(e) => {
-            log::error!("[ArtNet] could not bind port {ARTNET_PORT}: {e}");
-            return None;
-        }
-    };
-    let _ = socket.set_broadcast(true);
-    let _ = socket.set_read_timeout(Some(RECV_WAIT));
-    log::info!(
-        "[ArtNet] bound {}",
-        socket
-            .local_addr()
-            .map_or_else(|_| ip.to_string(), |a| a.to_string())
-    );
-    Some(Bound {
+    let (socket, own_port) = on(ip).or_else(|_| on(Ipv4Addr::UNSPECIFIED.into()))?;
+    socket.set_broadcast(true)?;
+    socket.set_read_timeout(Some(RECV_WAIT))?;
+    Ok(Bound {
         socket,
         interface: interface.to_string(),
         broadcasts: broadcast_targets(),
+        own_port,
     })
 }
 
@@ -389,6 +426,36 @@ fn build_artpoll_packet() -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_taken_port_still_leaves_a_socket_that_sends() {
+        let other = UdpSocket::bind("127.0.0.1:0").unwrap();
+        other
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let taken = other.local_addr().unwrap();
+
+        let bound = bind("127.0.0.1", taken.port()).unwrap();
+
+        assert!(!bound.own_port);
+        bound.socket.send_to(b"frame", taken).unwrap();
+        let mut buf = [0u8; 16];
+        let (size, from) = other
+            .recv_from(&mut buf)
+            .expect("the holder keeps its port");
+        assert_eq!(&buf[..size], b"frame");
+        assert_eq!(from, bound.socket.local_addr().unwrap());
+
+        drop(other);
+        assert!(bind("127.0.0.1", taken.port()).unwrap().own_port);
+    }
+
+    #[test]
+    fn an_address_this_machine_lost_becomes_every_interface() {
+        // 192.0.2.0/24 is set aside for documentation, so no machine has it.
+        let bound = bind("192.0.2.1", 0).unwrap();
+        assert!(bound.socket.local_addr().unwrap().ip().is_unspecified());
+    }
 
     fn reply(mac: [u8; 6], port_types: [u8; 4], sw_out: [u8; 4]) -> Vec<u8> {
         let mut buf = vec![0u8; 239];

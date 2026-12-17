@@ -57,6 +57,9 @@ pub mod key {
     pub const CUSTOM_BASE_URL: &str = "custom_base_url";
     /// The model the custom endpoint runs when nothing else names one.
     pub const CUSTOM_MODEL: &str = "custom_model";
+    /// The Engine DJ library last opened from a folder the person picked. Not
+    /// synced: it is a path on this computer.
+    pub const ENGINE_DJ_LIBRARY: &str = "engine_dj_library";
     pub const AUTO_UPDATE: &str = "auto_update";
     pub const UPDATE_CHANNEL: &str = "update_channel";
     /// Whether anonymous usage data is sent ([`crate::usage`]). On until the

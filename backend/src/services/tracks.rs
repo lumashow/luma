@@ -676,7 +676,7 @@ pub fn reprocess_track(
         if let Err(error) =
             scheduler::rerun_track(&pool, &storage, &workers, &track_id, &analysis).await
         {
-            eprintln!("[preprocessing] reprocessing track {track_id} failed: {error}");
+            log::info!("[preprocessing] reprocessing track {track_id} failed: {error}");
         }
     })?;
     Ok(())
@@ -789,7 +789,7 @@ async fn run_waveform_jobs(
                 // A retired identity publishes nothing — see the scheduler.
                 Err(_) if analysis.is_cancelled() => {}
                 Err(e) => {
-                    eprintln!("[preprocessing] waveform failed for {track_id}: {e}");
+                    log::info!("[preprocessing] waveform failed for {track_id}: {e}");
                     usage.record(crate::usage::Event::step_failed(
                         WAVEFORM_STAGE,
                         &e,
@@ -873,7 +873,7 @@ pub async fn delete_track(
             rollback_staged_track_files(storage, &staged)?;
             return Err(format!("Failed to commit track deletion: {commit_error}"));
         }
-        eprintln!(
+        log::info!(
             "[tracks] track {track_id} deletion committed despite an uncertain commit response: {commit_error}"
         );
     }
@@ -882,7 +882,7 @@ pub async fn delete_track(
     // startup reaper instead of surfacing a false failure after deletion.
     if let Err(error) = std::fs::remove_dir_all(&staged.directory) {
         if error.kind() != std::io::ErrorKind::NotFound {
-            eprintln!(
+            log::info!(
                 "[tracks] staged deletion for {track_id} will be retried at startup: {error}"
             );
         }

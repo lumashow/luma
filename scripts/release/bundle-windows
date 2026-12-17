@@ -3,6 +3,7 @@
 #
 #   dist/luma-windows-x86_64.zip
 #     Luma/Luma.exe
+#     Luma/*140*.dll         the Visual C++ runtime, here and beside python.exe
 #     Luma/python-runtime/
 #     Luma/ffmpeg-runtime/
 #     Luma/python/
@@ -51,6 +52,27 @@ rm -rf "$app"
 mkdir -p "$app"
 cp "$target_dir/release/Luma.exe" "$app/Luma.exe"
 "$here/stage-resources" "$app"
+
+# A clean Windows has no Visual C++ runtime. Without it Luma.exe does not start
+# (0xC0000135), and PyTorch does not import (WinError 126), so no song is
+# analysed. A process finds these DLLs beside its own executable, and a venv's
+# python.exe runs the one in python-runtime.
+vswhere="/c/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe"
+runtime=$("$vswhere" -latest -products '*' \
+    -find 'VC\Redist\MSVC\*\x64\Microsoft.VC*.CRT\msvcp140.dll' | tr -d '\r' | sort -V | tail -1)
+if [[ -z "$runtime" ]]; then
+    echo "bundle-windows: Visual Studio has no x64 C++ runtime to ship" >&2
+    exit 1
+fi
+runtime=$(dirname "$(cygpath -u "$runtime")")
+cp "$runtime"/*.dll "$app/"
+cp "$runtime"/*.dll "$app/python-runtime/python/"
+for required in vcruntime140.dll vcruntime140_1.dll msvcp140.dll; do
+    if [[ ! -e "$app/$required" ]]; then
+        echo "bundle-windows: $runtime has no $required" >&2
+        exit 1
+    fi
+done
 
 archive_name="luma-windows-x86_64.zip"
 rm -f "$dist/$archive_name"

@@ -1,7 +1,7 @@
 use super::{
     content,
     process::{command, Cli, Process},
-    protocol, AgentError, ContentBlock, Event, Request, ToolOutcome, Usage,
+    protocol, AgentError, ContentBlock, Event, Fault, Request, ToolOutcome, Usage,
 };
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
@@ -106,7 +106,7 @@ impl Session {
                 continue;
             }
             if let Some(error) = frame.get("error") {
-                return Err(protocol(format!("Codex: {error}")));
+                return Err(Fault::Provider.because(format!("Codex: {error}")));
             }
             match frame.get("id").and_then(Value::as_u64) {
                 Some(1) if frame.get("method").is_none() => {
@@ -121,7 +121,7 @@ impl Session {
                         .and_then(Value::as_str)
                         != Some("chatgpt")
                     {
-                        return Err(protocol(super::auth::SIGNED_OUT_CODEX));
+                        return Err(Fault::SignedOut.because(super::auth::SIGNED_OUT_CODEX));
                     }
                     let query = if self.request.model.is_some()
                         && self.request.tools.iter().any(|tool| tool.name == "python")
@@ -263,17 +263,19 @@ impl Session {
                         return self.finish_turn().await;
                     }
                     if refused_login(&params["turn"]["error"]) {
-                        return Err(protocol(super::auth::SIGNED_OUT_CODEX));
+                        return Err(Fault::SignedOut.because(super::auth::SIGNED_OUT_CODEX));
                     }
-                    return Err(protocol(format!(
-                        "Codex turn did not complete: {}",
-                        params["turn"]
-                    )));
+                    return Err(refusal(&params["turn"]["error"])
+                        .because(format!("Codex turn did not complete: {}", params["turn"])));
                 }
                 "error" if refused_login(&params["error"]) => {
-                    return Err(protocol(super::auth::SIGNED_OUT_CODEX));
+                    return Err(Fault::SignedOut.because(super::auth::SIGNED_OUT_CODEX));
                 }
-                "error" => return Err(protocol(format!("Codex: {}", params["error"]))),
+                "error" => {
+                    return Err(
+                        refusal(&params["error"]).because(format!("Codex: {}", params["error"]))
+                    )
+                }
                 _ if frame.get("method").is_some() && frame.get("id").is_some() => {
                     // No native shell, filesystem, network or user-input approval
                     // is silently granted by a lighting agent.
@@ -500,6 +502,16 @@ fn refused_login(error: &Value) -> bool {
             .any(|detail| detail["httpStatusCode"] == 401)
 }
 
+/// What a turn's `error` is, by its `codexErrorInfo`.
+fn refusal(error: &Value) -> Fault {
+    match error["codexErrorInfo"].as_str() {
+        Some("usageLimitExceeded") => Fault::UsageLimit,
+        Some("contextWindowExceeded") => Fault::ContextFull,
+        Some("serverOverloaded") => Fault::Overloaded,
+        _ => Fault::Provider,
+    }
+}
+
 /// The CLI's own ChatGPT sign-in. It opens the browser and exits once the
 /// login is saved.
 pub(super) fn sign_in_command(
@@ -545,7 +557,7 @@ pub(super) async fn models(
         if let Some(error) = frame.get("error") {
             // A config that cannot be read costs only the user's default.
             if id != Some(5) {
-                return Err(protocol(format!("Codex: {error}")));
+                return Err(Fault::Provider.because(format!("Codex: {error}")));
             }
             log::warn!("[agent] Codex config unavailable: {error}");
         }
@@ -625,7 +637,7 @@ async fn ask(cwd: &std::path::Path, method: &str) -> Result<Value, AgentError> {
     loop {
         let frame = process.read().await?;
         if let Some(error) = frame.get("error") {
-            return Err(protocol(format!("Codex: {error}")));
+            return Err(Fault::Provider.because(format!("Codex: {error}")));
         }
         match frame.get("id").and_then(Value::as_u64) {
             Some(1) => {
@@ -782,6 +794,23 @@ mod tests {
             Value::Null,
         ] {
             assert!(!refused_login(&error), "{error}");
+        }
+    }
+
+    #[test]
+    fn a_refused_turn_is_named_by_structure() {
+        for (info, fault) in [
+            (json!("usageLimitExceeded"), Fault::UsageLimit),
+            (json!("contextWindowExceeded"), Fault::ContextFull),
+            (json!("serverOverloaded"), Fault::Overloaded),
+            (
+                json!({"httpConnectionFailed":{"httpStatusCode":502}}),
+                Fault::Provider,
+            ),
+            (Value::Null, Fault::Provider),
+        ] {
+            let error = json!({"message":"usage limit","codexErrorInfo":info});
+            assert_eq!(refusal(&error), fault, "{error}");
         }
     }
 

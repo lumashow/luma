@@ -2,20 +2,21 @@ use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use sqlx::{FromRow, SqlitePool};
 
 use super::types::{EngineDjLibraryInfo, EngineDjPlaylist, EngineDjTrack};
+use crate::error::CommandError;
 use crate::models::beat_grid::BeatGrid;
 
 /// Open an Engine DJ m.db database in read-only mode.
 /// Each call creates a fresh connection — no long-lived locks on the user's library.
-pub async fn open_engine_db(library_path: &str) -> Result<SqlitePool, String> {
+/// `NotFound` when there is no library at `library_path`.
+pub async fn open_engine_db(library_path: &str) -> Result<SqlitePool, CommandError> {
     let db_path = std::path::Path::new(library_path)
         .join("Database2")
         .join("m.db");
 
     if !db_path.exists() {
-        return Err(format!(
-            "Engine DJ database not found at {}",
-            db_path.display()
-        ));
+        return Err(CommandError::NotFound(format!(
+            "No Engine DJ library in {library_path}"
+        )));
     }
 
     let options = SqliteConnectOptions::new()
@@ -27,7 +28,7 @@ pub async fn open_engine_db(library_path: &str) -> Result<SqlitePool, String> {
         .max_connections(1)
         .connect_with(options)
         .await
-        .map_err(|e| format!("Failed to open Engine DJ database: {}", e))
+        .map_err(|e| CommandError::Internal(format!("Failed to open Engine DJ database: {e}")))
 }
 
 pub async fn get_library_info(

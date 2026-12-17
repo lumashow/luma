@@ -208,6 +208,9 @@ pub struct OutputHealth {
     pub rate: Option<f32>,
     /// Every universe the patch uses, lowest first.
     pub universes: Vec<UniverseHealth>,
+    /// What keeps a driver from working fully, in words for the person, such
+    /// as another program on the Art-Net port.
+    pub notices: Vec<String>,
 }
 
 #[derive(Serialize, Clone, Debug, PartialEq)]

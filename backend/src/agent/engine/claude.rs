@@ -4,7 +4,7 @@
 use super::{
     content,
     process::{command, Cli, Process},
-    protocol, AgentError, ContentBlock, Event, Request, ToolOutcome, Usage,
+    protocol, AgentError, ContentBlock, Event, Fault, Request, ToolOutcome, Usage,
 };
 use serde_json::{json, Value};
 use std::collections::VecDeque;
@@ -45,7 +45,7 @@ const HELD_RESULT_SETTLE: Duration = Duration::from_secs(5);
 impl Session {
     pub async fn start(request: Request) -> Result<Self, AgentError> {
         if !subscribed(&auth_status(&request.cwd).await?) {
-            return Err(protocol(super::auth::SIGNED_OUT_CLAUDE));
+            return Err(Fault::SignedOut.because(super::auth::SIGNED_OUT_CLAUDE));
         }
         let mut cmd = stream_command(&request.cwd)?;
         // As a file, not an argument: the prompt is longer than the 32,767
@@ -105,8 +105,11 @@ impl Session {
     /// is an install to update, which the person can act on.
     async fn read(&mut self) -> Result<Value, AgentError> {
         match self.process.read().await {
-            Err(AgentError::Invalid(said)) if said.contains("unknown option") => {
-                Err(protocol(outdated(&cli_version(&self.request.cwd).await)))
+            Err(AgentError::Failed {
+                fault: Fault::Exited,
+                message,
+            }) if message.contains("unknown option") => {
+                Err(Fault::Outdated.because(outdated(&cli_version(&self.request.cwd).await)))
             }
             frame => frame,
         }
@@ -503,7 +506,7 @@ pub(super) async fn models(
     // start costs the CLI's extra rows and never the list.
     let live = tokio::time::timeout(Duration::from_secs(8), discover(cwd))
         .await
-        .unwrap_or_else(|_| Err(protocol("the CLI did not answer in time")));
+        .unwrap_or_else(|_| Err(Fault::TimedOut.because("the CLI did not answer in time")));
     let live = match live {
         Ok(live) => live,
         Err(error) => {
@@ -695,8 +698,10 @@ async fn auth_status(cwd: &std::path::Path) -> Result<Value, AgentError> {
     auth.args(["auth", "status", "--json"]).kill_on_drop(true);
     let status = tokio::time::timeout(Duration::from_secs(15), auth.output())
         .await
-        .map_err(|_| protocol("Claude authentication check timed out"))?
-        .map_err(|e| protocol(format!("could not check Claude authentication: {e}")))?;
+        .map_err(|_| Fault::TimedOut.because("Claude authentication check timed out"))?
+        .map_err(|e| {
+            Fault::NotStarted.because(format!("could not check Claude authentication: {e}"))
+        })?;
     serde_json::from_slice(&status.stdout)
         .map_err(|e| protocol(format!("invalid Claude authentication status: {e}")))
 }
@@ -763,7 +768,7 @@ async fn access_token() -> Result<String, AgentError> {
                 .as_str()
                 .map(str::to_string)
         })
-        .ok_or_else(|| protocol(super::auth::SIGNED_OUT_CLAUDE))
+        .ok_or_else(|| Fault::SignedOut.because(super::auth::SIGNED_OUT_CLAUDE))
 }
 
 /// The Keychain item's name: the CLI's own, with the first eight hex digits
@@ -799,7 +804,7 @@ async fn keychain_login() -> Option<Vec<u8>> {
 fn claude_error(frame: &Value) -> AgentError {
     // A login that expired or was revoked since the check at the start.
     if frame["error"] == "authentication_failed" || frame["api_error_status"] == 401 {
-        return protocol(super::auth::SIGNED_OUT_CLAUDE);
+        return Fault::SignedOut.because(super::auth::SIGNED_OUT_CLAUDE);
     }
     let messages: Vec<_> = frame["errors"]
         .as_array()
@@ -819,7 +824,13 @@ fn claude_error(frame: &Value) -> AgentError {
     } else {
         messages.join("\n")
     };
-    protocol(format!("Claude: {message}"))
+    let fault = match frame["error"].as_str() {
+        Some("rate_limit") => Fault::UsageLimit,
+        Some("billing_error") => Fault::Billing,
+        _ if frame["api_error_status"] == 529 => Fault::Overloaded,
+        _ => Fault::Provider,
+    };
+    fault.because(format!("Claude: {message}"))
 }
 
 fn count(value: &Value, key: &str) -> u64 {
@@ -904,6 +915,28 @@ mod tests {
         }
         let overloaded = json!({"is_error":true,"api_error_status":529,"result":"Overloaded"});
         assert!(!signed_out(&claude_error(&overloaded).to_string()));
+    }
+
+    #[test]
+    fn a_provider_refusal_has_a_name_of_its_own() {
+        for (frame, kind) in [
+            (
+                json!({"error":"rate_limit","result":"You've hit your limit"}),
+                "usage_limit",
+            ),
+            (json!({"error":"billing_error"}), "billing"),
+            (
+                json!({"is_error":true,"api_error_status":529,"result":"Overloaded"}),
+                "overloaded",
+            ),
+            (
+                json!({"error":"authentication_failed","result":"Please run /login"}),
+                "signed_out",
+            ),
+            (json!({"error":"a kind nobody has seen"}), "provider"),
+        ] {
+            assert_eq!(claude_error(&frame).kind(), kind, "{frame}");
+        }
     }
 
     /// The CLI's list as 2.1.321 reports it: `default` and the aliases name

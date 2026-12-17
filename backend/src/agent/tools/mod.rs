@@ -5,6 +5,7 @@
 //! workspace). There is no second builder that could drift.
 
 pub mod python;
+pub mod report;
 pub mod skill;
 pub mod subagent;
 
@@ -181,6 +182,7 @@ pub fn registry_for_context(storage: &crate::storage::StorageRoot) -> ToolRegist
     ToolRegistry::new(vec![
         Arc::new(python::PythonTool::new(storage.clone())),
         Arc::new(skill::SkillTool),
+        Arc::new(report::ReportTool),
     ])
 }
 

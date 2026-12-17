@@ -25,7 +25,7 @@ pub fn init_from(dirs: &[PathBuf]) {
         for dir in dirs {
             let candidate = dir.join(binary_name);
             if candidate.exists() {
-                eprintln!(
+                log::info!(
                     "[ffmpeg-env] Found bundled ffmpeg at: {}",
                     candidate.display()
                 );

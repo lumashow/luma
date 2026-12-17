@@ -14,10 +14,11 @@
 use std::collections::HashSet;
 use std::rc::Rc;
 
-use luma_core::Luma;
+use luma_core::{LibraryError, Luma};
 use luma_core::keymap::context;
 use luma_core::library::{SourceLibrary, SourcePlaylist, SourceTrack, TrackSource};
 use luma_core::shell::{AreaOverlay, Overlay};
+use luma_lib::error::CommandError;
 use luma_lib::models::perform::PerformSource;
 use luma_lib::models::tracks::TrackBrowserRow;
 use luma_ui::dialog::morph::{self, MorphDialog, MorphSize, RouteDescriptor};
@@ -103,6 +104,14 @@ impl ImportChoice {
             Self::Folder => "library/add-tracks-folder",
         }
     }
+}
+
+/// Why a DJ library's songs are not listed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum SourceFailure {
+    /// There is no library where Luma looked; the words say where that was.
+    Missing(String),
+    Unreadable,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -254,7 +263,7 @@ pub(crate) struct AddTracks {
     source_shown: Rc<[usize]>,
     source_sort: SourceSort,
     source_loaded: bool,
-    source_failed: bool,
+    source_failure: Option<SourceFailure>,
     source_generation: u64,
     source_row_generation: u64,
     selected: HashSet<String>,
@@ -285,9 +294,16 @@ pub(crate) struct AddTracks {
 }
 
 impl AddTracks {
-    fn fail_source(&mut self, error: impl std::fmt::Display) {
-        log::warn!("Could not read the source library: {error}");
-        self.source_failed = true;
+    /// The row read in flight is over too: there is nothing to list.
+    fn fail_source(&mut self, error: &LibraryError) {
+        self.source_loaded = true;
+        self.source_failure = Some(match error.command() {
+            Some(CommandError::NotFound(message)) => SourceFailure::Missing(message.clone()),
+            _ => {
+                log::warn!("Could not read the source library: {error}");
+                SourceFailure::Unreadable
+            }
+        });
     }
 
     fn new(instance: u64, venue_id: String, route: Route, purpose: Purpose) -> Self {
@@ -309,7 +325,7 @@ impl AddTracks {
             source_shown: Rc::from(Vec::new()),
             source_sort: SourceSort::default(),
             source_loaded: false,
-            source_failed: false,
+            source_failure: None,
             source_generation: 0,
             source_row_generation: 0,
             selected: HashSet::new(),
@@ -452,7 +468,7 @@ impl AddTracks {
             .expect("source row generation exhausted");
         self.source_scope = scope;
         self.source_loaded = false;
-        self.source_failed = false;
+        self.source_failure = None;
         self.selected.clear();
         self.source_row_generation
     }

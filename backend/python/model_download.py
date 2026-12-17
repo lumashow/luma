@@ -12,6 +12,7 @@ from __future__ import annotations
 import hashlib
 import http.client
 import pathlib
+import ssl
 import sys
 import tempfile
 import time
@@ -116,9 +117,25 @@ def _receive(checkpoint: Checkpoint, partial: pathlib.Path) -> None:
     if 0 < have < checkpoint.size:
         headers["Range"] = f"bytes={have}-"
     request = urllib.request.Request(checkpoint.url, headers=headers)
-    with urllib.request.urlopen(request, timeout=TIMEOUT_SECONDS) as response:
+    tls = _tls_context() if checkpoint.url.startswith("https:") else None
+    with urllib.request.urlopen(request, timeout=TIMEOUT_SECONDS, context=tls) as response:
         # A server that cannot resume answers 200 and sends the whole file.
         resumed = response.status == http.HTTPStatus.PARTIAL_CONTENT
         with open(partial, "ab" if resumed else "wb") as out:
             while chunk := response.read(CHUNK):
                 out.write(chunk)
+
+
+def _tls_context() -> ssl.SSLContext:
+    """Trusts the system's roots and certifi's.
+
+    Windows fetches a root certificate the first time one of its own programs
+    needs it, which Python is not: on a new machine the system's roots lack
+    the one the beat model's host uses. A company's own root is only in the
+    system's.
+    """
+    import certifi  # Installed with librosa's `requests`.
+
+    context = ssl.create_default_context()
+    context.load_verify_locations(certifi.where())
+    return context

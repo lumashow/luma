@@ -634,6 +634,7 @@ mod tests {
         OutputHealth {
             sending,
             rate: None,
+            notices: Vec::new(),
             universes: universes
                 .iter()
                 .map(|(universe, arriving)| UniverseHealth {

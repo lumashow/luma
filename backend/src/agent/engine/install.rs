@@ -5,7 +5,7 @@
 
 // Adapted from Zeron, MIT, (c) 2026 Wing: `crates/harness/src/install.rs`.
 
-use super::{antigravity, catalog::Service, claude, codex, protocol, AgentError};
+use super::{antigravity, catalog::Service, claude, codex, protocol, AgentError, Fault};
 use std::time::Duration;
 
 /// How long an installer may take: a download and, for npm, a dependency
@@ -97,15 +97,15 @@ pub async fn install(service: Service, cwd: &std::path::Path) -> Result<(), Agen
         .stdin(std::process::Stdio::null())
         .kill_on_drop(true);
     command.env("PATH", crate::runtime::user_path::search_path());
-    eprintln!("[agent] installing {label}: {}", method.text());
+    log::info!("[agent] installing {label}: {}", method.text());
     let output = tokio::time::timeout(DEADLINE, command.output())
         .await
-        .map_err(|_| protocol(format!("{label} install did not finish")))?
-        .map_err(|error| protocol(format!("{label} install: {error}")))?;
+        .map_err(|_| Fault::TimedOut.because(format!("{label} install did not finish")))?
+        .map_err(|error| Fault::NotStarted.because(format!("{label} install: {error}")))?;
     if !output.status.success() {
         let said = String::from_utf8_lossy(&output.stderr);
         let said = said.lines().rev().find(|line| !line.trim().is_empty());
-        return Err(protocol(format!(
+        return Err(Fault::Exited.because(format!(
             "{label} install failed: {}",
             said.map_or_else(|| output.status.to_string(), |line| line.trim().to_string())
         )));
@@ -114,7 +114,7 @@ pub async fn install(service: Service, cwd: &std::path::Path) -> Result<(), Agen
         return Ok(());
     }
     let (cli, dir) = where_it_lands(service);
-    Err(protocol(format!(
+    Err(Fault::NotInstalled.because(format!(
         "{label} installed, but Luma can't find `{cli}`. Add {dir} to your PATH and restart Luma."
     )))
 }
