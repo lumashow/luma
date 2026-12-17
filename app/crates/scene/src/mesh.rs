@@ -4,19 +4,21 @@
 //! draws, and one decoder is what keeps the two measurements one number.
 
 use std::collections::HashMap;
+use std::ops::Deref;
 use std::path::Path;
 use std::sync::Arc;
 
 use glam::{Mat4, Vec2, Vec3, Vec4};
 
-/// Interleaved position + normal + `TEXCOORD_0` + tangent basis.
+/// Interleaved position + normal + texture coordinates + tangent basis.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct Vertex {
     pub position: [f32; 3],
     /// Model-space normal, unit length.
     pub normal: [f32; 3],
-    /// `TEXCOORD_0`, or zero when the primitive carries none.
+    /// The `TEXCOORD` set the material's maps are laid out on, or zero when the
+    /// primitive carries none.
     pub uv: [f32; 2],
     /// Unit tangent xyz and bitangent handedness in w. Generated when glTF
     /// omits `TANGENT` so normal maps never depend on an optional attribute.
@@ -323,6 +325,11 @@ fn to_rgba8(data: &gltf::image::Data) -> Image {
 /// that a cabinet's 90 degree corners and 45 degree chamfers stay crisp.
 const CREASE_DEG: f32 = 40.0;
 
+/// Corners meeting at one point beyond which each keeps its own face's normal.
+/// Every corner looks at all the others around its point, so the work there
+/// grows with their square.
+const MAX_SMOOTHED_CORNERS: usize = 256;
+
 type Creased = (Vec<[f32; 3]>, Vec<[f32; 2]>, Vec<[f32; 3]>, Vec<u32>);
 
 /// Every `stage_lab` GLB is such a primitive (a `SketchUp` export). Drawing
@@ -365,8 +372,10 @@ fn creased_normals(positions: &[[f32; 3]], uvs: &[[f32; 2]], indices: &[u32]) ->
     let mut seen: HashMap<(u32, [i32; 3]), u32> = HashMap::new();
     for (corner, &vertex) in indices.iter().enumerate() {
         let own = unit_faces[corner / 3];
-        let normal = welded[&quantize(positions[vertex as usize])]
+        let around = &welded[&quantize(positions[vertex as usize])];
+        let normal = around
             .iter()
+            .filter(|_| around.len() <= MAX_SMOOTHED_CORNERS)
             .filter(|&&other| own.dot(unit_faces[other / 3]) >= cos_crease)
             .map(|&other| unit_faces[other / 3] * corner_angle(other))
             .sum::<Vec3>()
@@ -445,35 +454,127 @@ fn generated_tangents(
         .collect()
 }
 
-fn read_primitive(prim: &gltf::Primitive, buffers: &[gltf::buffer::Data]) -> Option<Primitive> {
-    if prim.mode() != gltf::mesh::Mode::Triangles {
-        return None;
+/// The whole triangles a primitive's corners spell, or `None` when they spell
+/// none: a primitive of points or lines, or fewer than three corners.
+fn triangles(mode: gltf::mesh::Mode, mut corners: Vec<u32>) -> Option<Vec<u32>> {
+    use gltf::mesh::Mode;
+    let triangles = match mode {
+        Mode::Triangles => {
+            corners.truncate(corners.len() / 3 * 3);
+            corners
+        }
+        Mode::TriangleStrip => corners
+            .windows(3)
+            .enumerate()
+            .flat_map(|(i, t)| [t[0], t[1 + i % 2], t[2 - i % 2]])
+            .collect(),
+        Mode::TriangleFan => corners
+            .windows(2)
+            .skip(1)
+            .flat_map(|t| [t[0], t[1], corners[0]])
+            .collect(),
+        Mode::Points | Mode::Lines | Mode::LineLoop | Mode::LineStrip => return None,
+    };
+    (!triangles.is_empty()).then_some(triangles)
+}
+
+/// A material's maps, each with the `TEXCOORD` set it is laid out on.
+struct Maps<'a> {
+    base_color: Option<(u32, gltf::Texture<'a>)>,
+    normal: Option<(u32, gltf::Texture<'a>)>,
+    metallic_roughness: Option<(u32, gltf::Texture<'a>)>,
+    occlusion: Option<(u32, gltf::Texture<'a>)>,
+    emissive: Option<(u32, gltf::Texture<'a>)>,
+}
+
+impl<'a> Maps<'a> {
+    fn of(material: &gltf::Material<'a>) -> Self {
+        let pbr = material.pbr_metallic_roughness();
+        let info = |map: gltf::texture::Info<'a>| (map.tex_coord(), map.texture());
+        Self {
+            base_color: pbr.base_color_texture().map(info),
+            normal: material
+                .normal_texture()
+                .map(|map| (map.tex_coord(), map.texture())),
+            metallic_roughness: pbr.metallic_roughness_texture().map(info),
+            occlusion: material
+                .occlusion_texture()
+                .map(|map| (map.tex_coord(), map.texture())),
+            emissive: material.emissive_texture().map(info),
+        }
     }
-    let reader = prim.reader(|b| Some(&buffers[b.index()]));
+
+    fn iter(&self) -> impl Iterator<Item = &(u32, gltf::Texture<'a>)> {
+        [
+            &self.base_color,
+            &self.normal,
+            &self.metallic_roughness,
+            &self.occlusion,
+            &self.emissive,
+        ]
+        .into_iter()
+        .flatten()
+    }
+
+    /// The one set a [`Vertex`] carries: the base colour's, or the first of
+    /// the others'. A map laid out on another set is left off, since sampling
+    /// it here would smear it.
+    fn uv_set(&self) -> u32 {
+        self.iter().next().map_or(0, |&(set, _)| set)
+    }
+}
+
+fn read_primitive(
+    prim: &gltf::Primitive,
+    buffers: &[impl Deref<Target = [u8]>],
+) -> Option<Primitive> {
+    let material = prim.material();
+    let maps = Maps::of(&material);
+    let uv_set = maps.uv_set();
+    let reader = prim.reader(|b| Some(&*buffers[b.index()]));
     let positions: Vec<[f32; 3]> = reader.read_positions()?.collect();
-    let indices: Vec<u32> = match reader.read_indices() {
+    let corners: Vec<u32> = match reader.read_indices() {
         Some(i) => i.into_u32().collect(),
         None => (0..positions.len() as u32).collect(),
     };
-    let uvs: Vec<[f32; 2]> = match reader.read_tex_coords(0) {
+    let indices = triangles(prim.mode(), corners)?;
+    let uvs: Vec<[f32; 2]> = match reader.read_tex_coords(uv_set) {
         Some(t) => t.into_f32().collect(),
         None => vec![[0.0, 0.0]; positions.len()],
     };
-    let (positions, uvs, normals, indices) = match reader.read_normals() {
-        Some(normals) => (positions, uvs, normals.collect(), indices),
+    let authored: Option<Vec<[f32; 3]>> = reader.read_normals().map(|normals| {
+        normals
+            .map(|n| Vec3::from(n).try_normalize().unwrap_or(Vec3::Z).to_array())
+            .collect()
+    });
+    // glTF has the authored tangents ignored where the normals are missing,
+    // and the creased vertices no longer line up with them.
+    let authored_tangents: Option<Vec<[f32; 4]>> = authored
+        .as_ref()
+        .zip(reader.read_tangents())
+        .and_then(|(normals, tangents)| {
+            normals
+                .iter()
+                .zip(tangents)
+                .map(|(&normal, [x, y, z, w])| {
+                    let (normal, tangent) = (Vec3::from(normal), Vec3::new(x, y, z));
+                    let tangent = (tangent - normal * normal.dot(tangent)).try_normalize()?;
+                    Some(tangent.extend(if w < 0.0 { -1.0 } else { 1.0 }).to_array())
+                })
+                .collect()
+        });
+    let (positions, uvs, normals, indices) = match authored {
+        Some(normals) => (positions, uvs, normals, indices),
         None => creased_normals(&positions, &uvs, &indices),
     };
-    let tangents: Vec<[f32; 4]> = reader
-        .read_tangents()
-        .map(Iterator::collect)
+    let tangents = authored_tangents
         .unwrap_or_else(|| generated_tangents(&positions, &normals, &uvs, &indices));
 
-    let material = prim.material();
     let pbr = material.pbr_metallic_roughness();
-    let base = pbr.base_color_factor();
-    let emissive = material.emissive_factor();
-    let normal = material.normal_texture();
-    let occlusion = material.occlusion_texture();
+    let image = |map: Option<(u32, gltf::Texture)>| {
+        map.filter(|&(set, _)| set == uv_set)
+            .map(|(_, texture)| texture.source().index())
+    };
     Some(Primitive {
         vertices: positions
             .into_iter()
@@ -489,25 +590,21 @@ fn read_primitive(prim: &gltf::Primitive, buffers: &[gltf::buffer::Data]) -> Opt
             .collect::<Vec<_>>()
             .into(),
         indices: indices.into(),
-        base_color_image: pbr
-            .base_color_texture()
-            .map(|t| t.texture().source().index()),
-        normal_image: normal.as_ref().map(|t| t.texture().source().index()),
-        metallic_roughness_image: pbr
-            .metallic_roughness_texture()
-            .map(|t| t.texture().source().index()),
-        occlusion_image: occlusion.as_ref().map(|t| t.texture().source().index()),
-        emissive_image: material
-            .emissive_texture()
-            .map(|t| t.texture().source().index()),
+        base_color_image: image(maps.base_color),
+        normal_image: image(maps.normal),
+        metallic_roughness_image: image(maps.metallic_roughness),
+        occlusion_image: image(maps.occlusion),
+        emissive_image: image(maps.emissive),
         material_name: material.name().map(str::to_owned),
         material: Material {
-            base_color: Vec4::from(base).truncate(),
+            base_color: Vec4::from(pbr.base_color_factor()).truncate(),
             metallic: pbr.metallic_factor(),
             roughness: pbr.roughness_factor(),
-            emissive: Vec3::from(emissive),
-            normal_scale: normal.map_or(1.0, |texture| texture.scale()),
-            occlusion_strength: occlusion.map_or(1.0, |texture| texture.strength()),
+            emissive: Vec3::from(material.emissive_factor()),
+            normal_scale: material.normal_texture().map_or(1.0, |map| map.scale()),
+            occlusion_strength: material
+                .occlusion_texture()
+                .map_or(1.0, |map| map.strength()),
             led: None,
             beam: None,
         },
@@ -545,6 +642,24 @@ mod tests {
         assert!(fold(0.2).iter().all(|n| (n[2] - 1.0).abs() < 1e-5));
         // A 90 degree ridge: the seam carries each face's own normal.
         assert!(fold(1.0).iter().all(|n| n[0].abs() > 0.7));
+    }
+
+    /// Smoothed over all its faces, the tip would take their number squared.
+    #[test]
+    fn a_point_every_face_shares_does_not_cost_its_square() {
+        let count = 20_000_u32;
+        let mut positions = vec![[0.0, 0.0, 1.0]];
+        positions.extend((0..count).map(|i| {
+            let turn = std::f32::consts::TAU * i as f32 / count as f32;
+            [turn.cos(), turn.sin(), 0.0]
+        }));
+        let indices: Vec<u32> = (0..count)
+            .flat_map(|i| [0, 1 + i, 1 + (i + 1) % count])
+            .collect();
+        let uvs = vec![[0.0; 2]; positions.len()];
+        let (_, _, normals, _) = creased_normals(&positions, &uvs, &indices);
+        // Up and out, like the cone they lie on.
+        assert!(normals.iter().all(|n| n[2] > 0.5));
     }
 
     #[test]
