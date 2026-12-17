@@ -246,6 +246,7 @@ pub const SYNCED_TABLES: &[SyncedTable] = &[
             "my_socket",
             "their_socket",
             "roll",
+            "transform",
             "created_at",
             "updated_at"
         ]
@@ -730,12 +731,26 @@ pub fn column_expression(column: &str) -> &'static str {
         column if BOOLEAN_COLUMNS.contains(&column) => {
             "CASE WHEN ? IN (1, '1', 'true', 'TRUE', 't') THEN 1 ELSE 0 END"
         }
-        "universe" | "address" | "num_channels" | "track_number" | "disc_number" | "head_index"
-        | "display_order" | "z_index" | "processor_version" | "beats_per_bar" | "depth"
-        | "message_count" | "rating" | "turns" | "input_tokens" | "output_tokens"
-        | "cache_creation_tokens" | "cache_read_tokens" | "duration_ms" | "subagents" => {
-            "CAST(? AS INTEGER)"
-        }
+        "universe"
+        | "address"
+        | "num_channels"
+        | "track_number"
+        | "disc_number"
+        | "head_index"
+        | "display_order"
+        | "z_index"
+        | "processor_version"
+        | "beats_per_bar"
+        | "depth"
+        | "message_count"
+        | "rating"
+        | "turns"
+        | "input_tokens"
+        | "output_tokens"
+        | "cache_creation_tokens"
+        | "cache_read_tokens"
+        | "duration_ms"
+        | "subagents" => "CAST(? AS INTEGER)",
         "axis_lr" | "axis_fb" | "axis_ab" | "roll" | "value" | "duration_seconds" | "bpm"
         | "downbeat_offset" | "start" | "duration" | "cost_usd" => "CAST(? AS REAL)",
         _ => "?",

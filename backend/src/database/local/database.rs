@@ -789,6 +789,86 @@ mod tests {
         assert_eq!(history(&db).await, expected, "and opens again unchanged");
     }
 
+    /// The table a venue's nodes are in is rebuilt to hold a transform. Every
+    /// node keeps its place, and everything that hangs off the rows stays.
+    #[tokio::test]
+    async fn free_placement_keeps_every_node_where_it_was() {
+        const FREE_PLACEMENT: i64 = 20_261_218_130_000;
+        let directory = tempfile::tempdir().unwrap();
+        let pool = SqlitePool::connect_with(
+            SqliteConnectOptions::new()
+                .filename(directory.path().join("luma.db"))
+                .create_if_missing(true)
+                .foreign_keys(false),
+        )
+        .await
+        .unwrap();
+        sqlx::migrate!("./migrations")
+            .run_to(FREE_PLACEMENT - 1, &pool)
+            .await
+            .unwrap();
+        sqlx::raw_sql(
+            "INSERT INTO venues (id, uid, name) VALUES ('v', 'user-1', 'Hall');
+             INSERT INTO venue_nodes (id, uid, venue_id, kind) VALUES ('root', 'user-1', 'v', 'venue');
+             INSERT INTO venue_nodes
+                 (id, uid, venue_id, kind, catalog_ref, label, parent_id, my_socket, their_socket, roll)
+             VALUES ('deck', 'user-1', 'v', 'stage', 'd.glb', 'Deck', 'root', 'bottom', 'floor', 0.25),
+                    ('rail', 'user-1', 'v', 'piece', 'r.glb', NULL, 'deck', 'base', 'edge_left', 0.0);
+             INSERT INTO venue_node_params (id, node_id, key, value) VALUES ('p', 'deck', 'u', 1.5);
+             INSERT INTO venue_constraints (id, node_id, my_socket, target_node, target_socket)
+             VALUES ('c', 'rail', 'end', 'deck', 'top');",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let rows = |pool: SqlitePool| async move {
+            sqlx::query_scalar::<_, String>(
+                "SELECT json_array(id, uid, venue_id, kind, catalog_ref, label, parent_id,
+                                   my_socket, their_socket, roll, created_at, updated_at)
+                 FROM venue_nodes ORDER BY id",
+            )
+            .fetch_all(&pool)
+            .await
+            .unwrap()
+        };
+        let before = rows(pool.clone()).await;
+        assert_eq!(before.len(), 3);
+        pool.close().await;
+
+        let db = init_app_db_at(directory.path()).await.unwrap();
+        assert_eq!(rows(db.0.clone()).await, before);
+        let broken: Vec<(String,)> =
+            sqlx::query_as("SELECT \"table\" FROM pragma_foreign_key_check")
+                .fetch_all(&db.0)
+                .await
+                .unwrap();
+        assert!(broken.is_empty(), "{broken:?}");
+        // The params and checks still belong to their nodes.
+        let held = |pool: SqlitePool| async move {
+            sqlx::query_as::<_, (i64, i64)>(
+                "SELECT (SELECT count(*) FROM venue_node_params),
+                        (SELECT count(*) FROM venue_constraints)",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        };
+        assert_eq!(held(db.0.clone()).await, (1, 1));
+        crate::database::local::auth::arm_write_admission(&db.0, Some("user-1"))
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM venue_nodes WHERE id = 'deck'")
+            .execute(&db.0)
+            .await
+            .unwrap();
+        assert_eq!(held(db.0.clone()).await, (0, 0));
+        assert_eq!(
+            rows(db.0.clone()).await.len(),
+            1,
+            "the rail went with its deck"
+        );
+    }
+
     #[tokio::test]
     async fn random_node_turns_every_saved_noise_node_into_a_gliding_random() {
         use luma_patterns::clip_graph::{check, ClipGraph, Input, Kind};
