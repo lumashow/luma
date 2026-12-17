@@ -13,6 +13,17 @@ pub enum TrackSource {
     Rekordbox,
 }
 
+impl TrackSource {
+    /// The Engine DJ library a person means by the folder they picked.
+    pub fn engine_dj_in(chosen: &std::path::Path) -> Self {
+        Self::EngineDj {
+            library_path: luma_lib::dispatch::engine_library_in(chosen)
+                .to_string_lossy()
+                .into_owned(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct SourceLibrary {
     pub identity: Option<String>,

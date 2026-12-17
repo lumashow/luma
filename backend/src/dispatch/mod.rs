@@ -9,7 +9,7 @@ pub mod handlers;
 mod member_tests;
 mod services;
 
-pub use crate::engine_dj::resolve_engine_path;
+pub use crate::engine_dj::{library_in as engine_library_in, resolve_engine_path};
 pub use crate::engine_dj::types::{EngineDjLibraryInfo, EngineDjPlaylist, EngineDjTrack};
 pub use crate::rekordbox::types::{RekordboxLibraryInfo, RekordboxPlaylist, RekordboxTrack};
 pub use crate::services::artwork::ArtworkRef;

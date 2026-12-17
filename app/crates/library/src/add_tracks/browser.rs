@@ -106,7 +106,11 @@ pub(super) fn row_key(track_id: &str) -> String {
 
 pub(super) fn track_browser(s: &Luma, state: &AddTracks) -> El {
     if state.browser_failed {
-        return retry_body("Could not load the songs".to_string());
+        return retry_body(
+            "Could not load the songs".to_string(),
+            |s: &mut Luma, _: &mut Tx| refresh_open_track_browser(s),
+            None,
+        );
     }
     if !state.browser_loaded {
         return loading_body("library/add-tracks-browser-skeleton", "Loading all tracks…");
