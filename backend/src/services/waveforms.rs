@@ -67,7 +67,7 @@ pub(crate) async fn ensure_track_waveform(
     let db_ms = db_started.elapsed().as_millis();
     publication.commit().await?;
 
-    eprintln!("[waveform] track {track_id} published in {db_ms}ms");
+    log::info!("[waveform] track {track_id} published in {db_ms}ms");
     Ok((waveform, gains))
 }
 
@@ -79,7 +79,7 @@ async fn compute_waveform_payload(
 ) -> Result<(TrackWaveform, BandGains), String> {
     let t_total = Instant::now();
 
-    eprintln!("[waveform] computing waveforms for track {}", track_id);
+    log::info!("[waveform] computing waveforms for track {}", track_id);
 
     let t0 = Instant::now();
     let track_hash = track_hash.to_owned();
@@ -125,7 +125,7 @@ async fn compute_waveform_payload(
     analysis.checkpoint()?;
     let bands_ms = t0.elapsed().as_millis();
 
-    eprintln!(
+    log::info!(
         "[waveform] track {} computed in {}ms (decode={}ms waveform={}ms bands={}ms)",
         track_id,
         t_total.elapsed().as_millis(),

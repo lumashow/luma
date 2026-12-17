@@ -25,7 +25,7 @@ pub fn analysis_worker_count() -> usize {
     *WORKERS.get_or_init(|| {
         let ram_gb = total_system_memory_gb();
         let workers = ((ram_gb as i64 - 4) / 3).clamp(1, 6) as usize;
-        eprintln!("[background_analysis] {ram_gb} GB RAM → {workers} parallel workers");
+        log::info!("[background_analysis] {ram_gb} GB RAM → {workers} parallel workers");
         workers
     })
 }

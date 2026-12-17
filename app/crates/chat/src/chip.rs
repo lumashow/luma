@@ -41,6 +41,11 @@ fn verb(tool: &str) -> Verb {
             past: "Read",
             noun: "skill",
         },
+        "report_problem" => Verb {
+            running: "Writing",
+            past: "Wrote",
+            noun: "problem report",
+        },
         // The words React's pill used: a subagent is *started*, and later it
         // has *finished*. The phrasing stays in this one table so the
         // automation tree and the pill's trailing line cannot drift.

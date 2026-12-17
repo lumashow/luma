@@ -48,14 +48,14 @@ impl Fixture {
 }
 
 async fn fixture() -> Fixture {
-    fixture_counting(crate::usage::Usage::off()).await
+    fixture_with(|_| ()).await
 }
 
-async fn fixture_counting(usage: crate::usage::Usage) -> Fixture {
+async fn fixture_with(adjust: impl FnOnce(&mut crate::dispatch::AppServices)) -> Fixture {
     let dir = tempfile::tempdir().expect("tempdir");
     let mut services =
         crate::test_support::signed_in(dir.path(), dir.path().join("fixtures")).await;
-    services.usage = usage;
+    adjust(&mut services);
     let services = services.into_shared();
 
     sqlx::query(
@@ -1064,7 +1064,7 @@ async fn a_live_turn_sees_an_attached_image() {
 #[tokio::test]
 async fn dropping_the_stream_stops_the_turn() {
     let (usage, mut counted) = crate::usage::Usage::kept();
-    let fixture = fixture_counting(usage).await;
+    let fixture = fixture_with(|services| services.usage = usage).await;
     let service = agent(&fixture, tool_then_reply());
     let mut stream = service.turn(&fixture.thread_id, "go".to_string().into());
     let _ = stream.next().await;
@@ -1083,6 +1083,49 @@ async fn dropping_the_stream_stops_the_turn() {
     );
     let counted: Vec<_> = counted().iter().map(crate::usage::Event::name).collect();
     assert_eq!(counted, ["agent_message_sent", "agent_turn_stopped"]);
+}
+
+/// A report an agent writes reaches the person as a draft, through the tools
+/// every turn gets. An empty one opens nothing.
+#[tokio::test]
+async fn a_problem_report_is_drafted_for_the_person() {
+    #[derive(Clone, Default)]
+    struct Drafts(Arc<std::sync::Mutex<Vec<String>>>);
+    impl crate::events::EventSink for Drafts {
+        fn emit(&self, event: crate::events::Event) {
+            if let crate::events::Event::ProblemDrafted(note) = event {
+                self.0.lock().unwrap().push(note);
+            }
+        }
+    }
+
+    let drafts = Drafts::default();
+    let events = crate::events::Events::new(drafts.clone());
+    let fixture = fixture_with(|services| services.events = events).await;
+    let service =
+        AgentService::new(fixture.services.clone()).with_model(Arc::new(ScriptedModel::new(vec![
+            call_step("call_1", "report_problem", r#"{"note":" "}"#),
+            call_step(
+                "call_2",
+                "report_problem",
+                r#"{"note":"The beat grid never finished."}"#,
+            ),
+            reply_step("It is ready to send."),
+        ])));
+    let mut stream = service.turn(&fixture.thread_id, "yes, report it".to_string().into());
+    let events = drain(&mut stream).await;
+
+    let refused: Vec<bool> = events
+        .iter()
+        .filter_map(|event| match event {
+            TurnEvent::ToolCallEnded { output, .. } => {
+                Some(matches!(output, ToolResult::Failed { .. }))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(refused, [true, false], "{events:#?}");
+    assert_eq!(*drafts.0.lock().unwrap(), ["The beat grid never finished."]);
 }
 
 /// The `python` tool is attributed to the durable *user* row, never to the

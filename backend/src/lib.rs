@@ -17,6 +17,7 @@ pub mod events;
 pub mod fixtures;
 mod inputs;
 pub mod laser;
+pub mod logs;
 /// Where a test that fakes the analysis workers puts a stand-in genre model,
 /// so the genre stage does not download the real one.
 pub use preprocessing::workers::genre::process::MODEL_FILE_NAME as GENRE_MODEL_FILE_NAME;

@@ -1,0 +1,1 @@
+Open Luma's "Report a problem" dialog with your text in it, for the people who make Luma. It sends nothing: the user reads the text, edits it, sees the app's log and presses Send or Cancel. Call it only after the user said yes to your offer, or asked to report something.

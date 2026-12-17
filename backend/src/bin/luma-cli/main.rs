@@ -23,12 +23,14 @@ const USAGE: &str = "usage: luma-cli <rpc|agent|mcp|record|render|profile> [args
 
 `luma-cli <command> --help` prints a command's flags.";
 
-/// Warnings and errors, on stderr: stdout is each command's answer.
+/// Warnings, errors and the backend's progress, on stderr: stdout is each
+/// command's answer.
 struct Stderr;
 
 impl log::Log for Stderr {
     fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
         metadata.level() <= log::Level::Warn
+            || metadata.level() == log::Level::Info && metadata.target().starts_with("luma_lib")
     }
 
     fn log(&self, record: &log::Record<'_>) {
@@ -43,7 +45,7 @@ impl log::Log for Stderr {
 #[tokio::main]
 async fn main() {
     if log::set_logger(&Stderr).is_ok() {
-        log::set_max_level(log::LevelFilter::Warn);
+        log::set_max_level(log::LevelFilter::Info);
     }
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() {

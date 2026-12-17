@@ -721,6 +721,50 @@ async fn transaction_upload_obeys_rls_and_rejects_non_sync_tables_and_columns() 
     assert_eq!(rows[0]["name"], "Before", "the RPC bypassed RLS");
 }
 
+/// A report reaches the table through the real PostgREST, by the function
+/// alone: no account reads one back, its own included, and an account that
+/// keeps sending is stopped.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the PowerSync test containers; see deploy/test-stack/run.py"]
+async fn a_report_is_filed_and_no_client_reads_it() {
+    use serde_json::json;
+    let containers = Containers::from_env().expect("test stack environment");
+    let admin = admin(&containers).await;
+    let server = super::supabase::Postgrest::new(containers.postgrest.clone(), String::new());
+    let token = mint_jwt(&containers.secret, USER);
+    let send = |note: String| {
+        let (server, token) = (&server, &token);
+        async move {
+            let report = json!({ "note": note, "details": null });
+            server.rpc::<()>("report_problem", &report, token).await
+        }
+    };
+    let note = id();
+    send(note.clone()).await.expect("the report is taken");
+    let filed: String =
+        sqlx::query_scalar("select uid::text from public.problem_reports where note = $1")
+            .bind(&note)
+            .fetch_one(&admin)
+            .await
+            .expect("the report is in the table");
+    assert_eq!(filed, USER);
+    let (status, body) = try_rest(
+        &containers,
+        USER,
+        reqwest::Method::GET,
+        "/problem_reports",
+        None,
+    )
+    .await;
+    assert!(status.is_client_error(), "a client read {body}");
+
+    let mut refused = false;
+    for _ in 0..100 {
+        refused |= send(id()).await.is_err();
+    }
+    assert!(refused, "one account can fill the table");
+}
+
 /// Replaying an acknowledged request must leave the same rows. Within each
 /// request, mixed operations stay ordered and attribution belongs to each row.
 #[tokio::test(flavor = "multi_thread")]

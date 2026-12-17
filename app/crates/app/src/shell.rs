@@ -480,6 +480,7 @@ fn dialog_label(at: &str) -> &'static str {
         context::PATTERN_INSERT => "Insert pattern dialog",
         context::FIXTURE_PICKER => "Fixture picker dialog",
         context::SHOW_EXPORT => "Export show dialog",
+        context::REPORT => "Report a problem dialog",
         context::CONFIRM => "Confirm dialog",
         context::UPDATE_READY => "Update ready dialog",
         context::QUIT_SYNC => "Quit sync dialog",

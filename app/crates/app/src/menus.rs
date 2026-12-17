@@ -69,6 +69,12 @@ fn items(overrides: &Overrides) -> Vec<MenuItem<Luma>> {
         view(MenuItem::separator()),
         view(key("Enter Full Screen", "window.fullscreen")),
         act("Zoom", "zoom", Action::Zoom).menu("Window"),
+        act(
+            "Report a Problem…",
+            "report-problem",
+            Action::ReportProblem,
+        )
+        .menu("Help"),
         act("Luma on GitHub", "source", Action::OpenSource).menu("Help"),
     ]
 }

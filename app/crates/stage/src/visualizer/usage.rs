@@ -27,6 +27,7 @@ impl Visualizer {
             // thread, and this never waits for it.
             if let Some(info) = luma_render::device::adapter_in_use() {
                 stage.told.adapter = true;
+                log::info!("the stage draws on {} ({:?})", info.name, info.backend);
                 library.usage(Event::stage_opened(Adapter {
                     name: Device::new(&info.name),
                     backend: match info.backend {

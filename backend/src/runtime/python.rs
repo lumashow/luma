@@ -457,7 +457,7 @@ fn preload_model_weights(cache_dir: &Path, python_path: &Path) -> Result<(), Str
 
     let stderr = String::from_utf8_lossy(&output.stderr);
     if !stderr.trim().is_empty() {
-        eprintln!("[python-env] {}", stderr.trim());
+        log::info!("[python-env] {}", stderr.trim());
     }
     if !output.status.success() {
         return Err(format!(
@@ -495,7 +495,7 @@ fn ensure_python_env(
     if let Some(path) = &python_path {
         if !interpreter_supported(path).unwrap_or(false) {
             if let Err(err) = fs::remove_dir_all(&env_dir) {
-                eprintln!(
+                log::info!(
                     "[python-worker] failed to remove incompatible env {}: {}",
                     env_dir.display(),
                     err
@@ -581,7 +581,7 @@ fn install_requirements(
         let pkg_args: Vec<&str> = torch_plan.packages.iter().map(|s| s.as_str()).collect();
 
         if let Some(index_url) = &torch_plan.index_url {
-            eprintln!("[python-env] Installing PyTorch ({})…", torch_plan.label);
+            log::info!("[python-env] Installing PyTorch ({})…", torch_plan.label);
 
             let result = run_command(
                 pip_install(python_path)
@@ -682,17 +682,23 @@ fn resolve_torch_install() -> TorchInstall {
 
     for tier in CUDA_TIERS {
         if driver_cuda >= tier.min_cuda && gpu_sm >= tier.min_sm {
-            eprintln!(
+            log::info!(
                 "[python-env] GPU sm_{} + CUDA driver {}.{} → {} (torch {})",
-                gpu_sm, driver_cuda.0, driver_cuda.1, tier.index_tag, tier.torch_version
+                gpu_sm,
+                driver_cuda.0,
+                driver_cuda.1,
+                tier.index_tag,
+                tier.torch_version
             );
             return TorchInstall::cuda(tier);
         }
     }
 
-    eprintln!(
+    log::info!(
         "[python-env] GPU sm_{} + CUDA {}.{} did not match any tier → CPU",
-        gpu_sm, driver_cuda.0, driver_cuda.1
+        gpu_sm,
+        driver_cuda.0,
+        driver_cuda.1
     );
     TorchInstall::default_pypi()
 }
@@ -911,7 +917,7 @@ fn resolve_bundled_python(resource_dir: Option<&Path>) -> Option<PathBuf> {
     }
 
     for python_runtime_dir in search_dirs {
-        eprintln!(
+        log::info!(
             "[python-env] Looking for bundled Python in: {}",
             python_runtime_dir.display()
         );
@@ -934,7 +940,7 @@ fn resolve_bundled_python(resource_dir: Option<&Path>) -> Option<PathBuf> {
             if candidate.exists() {
                 if let Ok(version) = interpreter_version_path(candidate) {
                     if version_in_supported_range(version) {
-                        eprintln!(
+                        log::info!(
                             "[python-env] Found bundled Python {}.{} at: {}",
                             version.0,
                             version.1,

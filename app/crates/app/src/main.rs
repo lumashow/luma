@@ -14,18 +14,25 @@ fn main() {
 
     // Without a logger the sync layer's only account of a refused token or a
     // rejected row goes nowhere. Its warnings and errors are also counted, by
-    // their line, where usage data is sent.
+    // their line, where usage data is sent, and every line is kept on disk for
+    // "Report a problem".
     let logger = env_logger::Builder::new()
         .parse_filters(
-            &std::env::var("RUST_LOG").unwrap_or_else(|_| "warn,luma_lib::sync=info".to_owned()),
+            &std::env::var("RUST_LOG")
+                .unwrap_or_else(|_| "warn,luma_lib=info,luma_stage=info".to_owned()),
         )
         .format_timestamp_millis()
         .build();
     log::set_max_level(logger.filter());
-    log::set_boxed_logger(Box::new(luma_lib::usage::log::Watched(logger)))
-        .expect("nothing set a logger before main");
-
     luma_core::runtime::Runtime::default().install();
+    let logger = luma_lib::usage::log::Watched(logger);
+    match luma_core::library::config_dir() {
+        Ok(storage) => {
+            log::set_boxed_logger(Box::new(luma_lib::logs::Kept::new(logger, storage.path())))
+        }
+        Err(_) => log::set_boxed_logger(Box::new(logger)),
+    }
+    .expect("nothing set a logger before main");
 
     let library = match Library::open_desktop() {
         Ok(library) => library,
