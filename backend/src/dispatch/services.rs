@@ -57,6 +57,7 @@ pub struct AppServices {
     /// device. Off on a windowless host, which must never probe it.
     pub(crate) audio_device: bool,
     pub(crate) track_audio: crate::sync::audio::TrackAudio,
+    pub(crate) venue_files: crate::sync::venue_files::VenueFiles,
     pub(crate) storage: StorageRoot,
     pub(crate) resources_root: PathBuf,
     /// In-memory index of the bundled fixture definitions. Held as an `Arc`
@@ -145,6 +146,8 @@ impl AppServices {
         host_audio.set_audio_output_enabled(false);
         let track_audio =
             crate::sync::audio::TrackAudio::new(db.0.clone(), state_db.0.clone(), storage.clone());
+        let venue_files =
+            crate::sync::venue_files::VenueFiles::new(db.0.clone(), state_db.0.clone(), &storage);
         let controls = Arc::new(crate::controls::ControlBanks::default());
         let inputs = Arc::new(crate::inputs::InputHub::new(
             db.0.clone(),
@@ -167,6 +170,7 @@ impl AppServices {
         ));
         Self {
             track_audio,
+            venue_files,
             db,
             state_db,
             workspaces,
@@ -503,6 +507,12 @@ impl AppServices {
     /// paint time, synchronously, and an awaited snapshot is a frame late.
     pub fn host_audio(&self) -> &HostAudioState {
         &self.host_audio
+    }
+
+    /// The files venues own, for a host that draws a venue's meshes. Call it
+    /// from the library's runtime, never from the UI thread.
+    pub fn venue_files(&self) -> &crate::sync::venue_files::VenueFiles {
+        &self.venue_files
     }
 
     pub fn storage(&self) -> &StorageRoot {

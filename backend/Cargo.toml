@@ -65,7 +65,7 @@ sha2 = "0.10"
 realfft = "3.5"
 rayon = "1.10"
 cpal = "0.15"
-tokio = { version = "1", features = ["macros", "sync", "time", "rt", "signal", "process", "io-util", "net"] }
+tokio = { version = "1", features = ["macros", "sync", "time", "rt", "signal", "process", "io-util", "net", "fs"] }
 async-trait = "0.1"
 futures-util = "0.3"
 # USB DMX dongles (`src/output/usb.rs`). Pure Rust, so no libusb to install.

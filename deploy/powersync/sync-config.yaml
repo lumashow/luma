@@ -87,3 +87,4 @@ streams:
       - SELECT * FROM perform_layouts WHERE venue_id IN accessible_venues AND deleted_at IS NULL
       - SELECT * FROM perform_controllers WHERE venue_id IN accessible_venues AND deleted_at IS NULL
       - SELECT * FROM control_bindings WHERE venue_id IN accessible_venues AND deleted_at IS NULL
+      - SELECT * FROM venue_files WHERE venue_id IN accessible_venues AND deleted_at IS NULL

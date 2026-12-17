@@ -255,6 +255,12 @@ after it. A new migration adds its line here.
 - `20261217120000_problem_reports.sql` — before the client that has "Report a
   problem": until it runs, that client says a report was not sent. Server
   only; there is no local migration
+- `20261218120000_venue_files.sql` — then redeploy
+  `powersync/sync-config.yaml`, which names `venue_files`, before a client
+  that imports files into a venue: until the migration runs, those rows are
+  refused and listed as not saved. Additive. It makes the private
+  `venue-files` bucket, whose limit is 256 MB a file. The project's own
+  upload limit (Storage settings) also applies, so raise it to that first
 
 `row_model.sql` drops the old sync schema first and builds the row model, so
 the folder starts there and runs on a project that has been reset. On an
