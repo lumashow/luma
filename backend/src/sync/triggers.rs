@@ -386,7 +386,7 @@ fn hold_new_threads() -> String {
              ELSE EXISTS (SELECT 1 FROM main.held_threads WHERE thread_id = {ORIGIN})
          END
          BEGIN
-           INSERT INTO held_threads (thread_id, uid) VALUES (NEW.id, NEW.uid);
+           INSERT INTO held_threads (thread_id) VALUES (NEW.id);
          END;"
     )
 }

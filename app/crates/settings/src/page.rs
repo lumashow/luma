@@ -13,7 +13,7 @@ use luma_core::keymap::{SHORTCUTS, Shortcut, context};
 use luma_core::runtime::Runtime;
 use luma_core::{Event, Luma};
 use luma_lib::agent::engine::{catalog::Service, plan_usage::PlanUsage, providers::Provider};
-use luma_lib::dispatch::handlers::auth::{DataChoice, DataChoices};
+use luma_lib::dispatch::handlers::auth::DataChoices;
 use luma_lib::settings::{AGENT_PROVIDERS, ApiKeyStatus, AppSettings, agent_models, key};
 use luma_ui::icons::IconName;
 use luma_ui::node::{AgentNode as _, Role};
@@ -139,12 +139,7 @@ enum Choices {
     Loading,
     /// The server could not be asked; the cause is in the log.
     Unreachable,
-    Held {
-        choices: DataChoices,
-        /// The choice a write is out for. One at a time: the answer is the
-        /// whole record.
-        saving: Option<DataChoice>,
-    },
+    Held(DataChoices),
 }
 
 /// One service's API key field. It holds only what is being typed: the
@@ -236,7 +231,7 @@ fn shown(s: &mut Luma, tx: &mut Tx) {
     tx.focus_when_shown(context::SETTINGS, false);
     reload_settings(s);
     reload_providers(s);
-    reload_choices(s);
+    data_choices(s, None, None);
 }
 
 fn hidden(s: &mut Luma, tx: &mut Tx) {
@@ -393,48 +388,19 @@ fn reload_providers(s: &mut Luma) {
     });
 }
 
-fn reload_choices(s: &mut Luma) {
+/// Ask the server what the account has chosen, after recording a change
+/// to either choice.
+fn data_choices(s: &mut Luma, sync_chats: Option<bool>, train_on_shows: Option<bool>) {
     let generation = page(s).generation;
-    s.spawn(s.library.data_choices(), move |s, result, _| {
-        with_page(s, generation, |page| {
-            page.choices = match result {
-                Ok(choices) => Choices::Held {
-                    choices,
-                    saving: None,
-                },
-                Err(error) => {
-                    log::warn!("could not read the data choices: {error}");
-                    Choices::Unreachable
-                }
-            }
-        });
-    });
-}
-
-fn choose(s: &mut Luma, choice: DataChoice, allowed: bool) {
-    let Choices::Held { saving, .. } = &mut page_mut(s).choices else {
-        return;
-    };
-    if saving.is_some() {
-        return;
-    }
-    *saving = Some(choice);
-    let generation = page(s).generation;
-    let pending = s.library.set_data_choice(choice, allowed);
-    s.spawn(pending, move |s, result, _| match result {
-        Ok(choices) => with_page(s, generation, |page| {
-            page.choices = Choices::Held {
-                choices,
-                saving: None,
-            };
-        }),
-        Err(error) => {
-            with_page(s, generation, |page| {
-                if let Choices::Held { saving, .. } = &mut page.choices {
-                    *saving = None;
-                }
-            });
+    let asked = s.library.data_choices(sync_chats, train_on_shows);
+    s.spawn(asked, move |s, result, _| match result {
+        Ok(choices) => with_page(s, generation, |page| page.choices = Choices::Held(choices)),
+        Err(error) if sync_chats.or(train_on_shows).is_some() => {
             s.report_failure("Your choice was not saved", error);
+        }
+        Err(error) => {
+            log::warn!("could not read the data choices: {error}");
+            with_page(s, generation, |page| page.choices = Choices::Unreachable);
         }
     });
 }
@@ -1123,42 +1089,39 @@ fn account(s: &Luma, state: &Page) -> Vec<Section> {
 /// The account's two choices. They are the server's to hold, so without an
 /// answer from it the rows say so and offer nothing to press.
 fn your_data(choices: &Choices) -> Section {
-    const ROWS: [(DataChoice, &str, &str, &str); 2] = [
-        (
-            DataChoice::SyncChats,
+    let (held, waiting) = match choices {
+        Choices::Held(held) => (Some(*held), ""),
+        Choices::Loading => (None, "Loading…"),
+        Choices::Unreachable => (None, "Unavailable"),
+    };
+    let row = |key, label, help, allowed: Option<bool>, change: fn(&mut Luma, bool)| match allowed {
+        Some(allowed) => toggle(key, label, allowed, Some(help), move |s: &mut Luma| {
+            change(s, !allowed);
+        }),
+        None => setting(label, Some(help), unanswered(waiting)),
+    };
+    let rows = vec![
+        row(
             "sync-chats",
             "Sync chats between devices",
-            "Off, a chat you start stays on the computer you start it on. Chats that already sync keep syncing until you delete them. A computer on an older Luma follows once it updates.",
+            "Off, a chat you start stays on the computer you start it on, for good. Chats that already sync keep syncing until you delete them. A computer on an older Luma follows once it updates.",
+            held.map(|held| held.sync_chats),
+            |s, to| data_choices(s, Some(to), None),
         ),
-        (
-            DataChoice::TrainOnShows,
+        row(
             "train-on-shows",
             "Let Luma train on my scores and venues",
             "Off, your scores and venues are left out of model training from now on. Uploaded audio is not part of this choice.",
+            held.map(|held| held.train_on_shows),
+            |s, to| data_choices(s, None, Some(to)),
         ),
     ];
-    let rows = ROWS
-        .into_iter()
-        .map(|(choice, key, label, help)| match choices {
-            Choices::Held { choices, .. } => {
-                let allowed = match choice {
-                    DataChoice::SyncChats => choices.sync_chats,
-                    DataChoice::TrainOnShows => choices.train_on_shows,
-                };
-                toggle(key, label, allowed, Some(help), move |s: &mut Luma| {
-                    choose(s, choice, !allowed);
-                })
-            }
-            Choices::Loading => setting(label, Some(help), unanswered("Loading…")),
-            Choices::Unreachable => setting(label, Some(help), unanswered("Unavailable")),
-        })
-        .collect();
     let note = match choices {
         Choices::Unreachable if agents_allowed() => {
             Some("Luma could not be reached, so these cannot be read or changed right now.")
         }
         Choices::Unreachable => Some("This library is not connected to an account."),
-        Choices::Loading | Choices::Held { .. } => None,
+        Choices::Loading | Choices::Held(_) => None,
     };
     section("Your data", rows, note)
 }

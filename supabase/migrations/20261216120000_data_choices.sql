@@ -3,19 +3,18 @@
 --
 --   sync_chats      Whether the agent conversations the account starts
 --                   sync. An app that reads `false` keeps the conversations
---                   started on it from then on out of its uploads
+--                   started on it out of its uploads, for good
 --                   (backend/src/sync/chats.rs), so this is each device's to
 --                   follow. The server refuses nothing: a conversation it
---                   already has goes on syncing, and a row it dropped would
---                   be missing under the rows that hang off it.
+--                   already has goes on syncing.
 --   train_on_shows  Whether the account's scores and venues may be used to
 --                   train models. Whatever reads `scores`, `clips` or a
 --                   venue's rows for training leaves out every row whose
 --                   `uid` holds `false` here. Uploaded audio is not part of
 --                   this choice.
 --
--- The row is reached only through the two functions below, so an account
--- reads and writes its own and nobody else's.
+-- The row is reached only through the function below, so an account reads
+-- and writes its own and nobody else's.
 --
 -- Server only: nothing here syncs, so there is no sync rule and no table of
 -- this name on a device.
@@ -32,24 +31,10 @@ create table public.data_choices (
 alter table public.data_choices enable row level security;
 revoke all on public.data_choices from anon, public, authenticated;
 
--- What the caller has chosen.
-create function public.data_choices () returns jsonb
-language sql
-stable
-security definer
-set search_path = ''
-as $$
-    select jsonb_build_object(
-        'sync_chats', coalesce(bool_and(held.sync_chats), true),
-        'train_on_shows', coalesce(bool_and(held.train_on_shows), true))
-    from public.data_choices held
-    where held.uid = auth.uid();
-$$;
-
--- Record the caller's choices and return what it now holds. A null leaves
--- that choice as it is, so a device changing one cannot undo the other with
--- a value it read before another device changed it.
-create function public.set_data_choices (
+-- Record what the caller changes and return what its account now holds. A
+-- null leaves that choice as it is, so a call with neither only reads, and
+-- a device changing one cannot undo the other with a value it read earlier.
+create function public.data_choices (
     sync_chats boolean default null,
     train_on_shows boolean default null
 ) returns jsonb
@@ -59,18 +44,21 @@ security definer
 set search_path = ''
 as $$
     insert into public.data_choices as held (uid, sync_chats, train_on_shows)
-    values (auth.uid(), coalesce($1, true), coalesce($2, true))
+    select auth.uid(), coalesce($1, true), coalesce($2, true)
+    where $1 is not null or $2 is not null
     on conflict (uid) do update
         set sync_chats = coalesce($1, held.sync_chats),
             train_on_shows = coalesce($2, held.train_on_shows),
             updated_at = now();
-    select public.data_choices();
+    select jsonb_build_object(
+        'sync_chats', coalesce(bool_and(held.sync_chats), true),
+        'train_on_shows', coalesce(bool_and(held.train_on_shows), true))
+    from public.data_choices held
+    where held.uid = auth.uid();
 $$;
 
-revoke all on function public.data_choices (), public.set_data_choices (boolean, boolean)
-    from public, anon;
-grant execute on function public.data_choices (), public.set_data_choices (boolean, boolean)
-    to authenticated;
+revoke all on function public.data_choices (boolean, boolean) from public, anon;
+grant execute on function public.data_choices (boolean, boolean) to authenticated;
 
 notify pgrst, 'reload schema';
 

@@ -1231,12 +1231,11 @@ async fn say(pool: &SqlitePool, uid: &str, thread: &str, depth: i64, role: &str)
 }
 
 /// While its account keeps chats off the server, a conversation the server
-/// already has goes on syncing and one started now stays on its device. When
-/// the account lets chats sync again that one reaches the other device
-/// whole, and the next edit to it uploads as an edit.
+/// already has goes on syncing, and one started then never leaves its
+/// device, whatever the account chooses later.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs the PowerSync test containers; see deploy/test-stack/run.py"]
-async fn a_conversation_started_while_chats_are_kept_stays_until_they_sync_again() {
+async fn a_conversation_started_while_chats_are_kept_never_leaves_its_device() {
     let Some(containers) = Containers::from_env() else {
         eprintln!("skipping: LUMA_TEST_POWERSYNC_URL / _POSTGREST_URL / _JWT_SECRET unset");
         return;
@@ -1248,17 +1247,11 @@ async fn a_conversation_started_while_chats_are_kept_stays_until_they_sync_again
     let token = mint_jwt(&containers.secret, STRANGER);
     let server = super::supabase::Postgrest::new(containers.postgrest.clone(), token.clone());
     let choose = async |sync_chats: bool| {
-        let change = Some(("sync_chats", sync_chats));
-        let chosen = super::chats::choices(&server, &a.sql, STRANGER, &token, change)
+        let change = serde_json::json!({ "sync_chats": sync_chats });
+        let chosen = super::chats::choices(&server, &a.sql, STRANGER, &token, &change)
             .await
             .expect("the choice");
         assert_eq!(chosen.sync_chats, sync_chats);
-    };
-    let roles = |thread: &str| {
-        format!(
-            "SELECT group_concat(role, ',') FROM (SELECT role FROM agent_thread_messages
-                 WHERE created_in_thread_id = '{thread}' ORDER BY depth)"
-        )
     };
 
     let shared = conversation(&a.sql, STRANGER, "Already out").await;
@@ -1266,64 +1259,36 @@ async fn a_conversation_started_while_chats_are_kept_stays_until_they_sync_again
     wait_for_upload(&a.sql).await;
 
     choose(false).await;
-    say(&a.sql, STRANGER, &shared, 1, "assistant").await;
     let kept = conversation(&a.sql, STRANGER, "Between us").await;
     say(&a.sql, STRANGER, &kept, 0, "user").await;
+    choose(true).await;
     say(&a.sql, STRANGER, &kept, 1, "assistant").await;
+    say(&a.sql, STRANGER, &shared, 1, "assistant").await;
+
+    // Written last, so everything before it has had its turn to upload.
     settles(
         &b.sql,
-        &roles(&shared),
+        &format!(
+            "SELECT group_concat(role, ',') FROM (SELECT role FROM agent_thread_messages
+                 WHERE created_in_thread_id = '{shared}' ORDER BY depth)"
+        ),
         "user,assistant",
         "a conversation the server has stopped syncing",
     )
     .await;
-    // Nothing waits to upload, so what the server lacks was never queued.
     wait_for_upload(&a.sql).await;
-    for (table, column) in [
-        ("agent_threads", "id"),
-        ("agent_thread_messages", "created_in_thread_id"),
-        ("agent_thread_transcript_heads", "thread_id"),
-    ] {
-        let on_server: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-            "select count(*) from public.{table} where {column} = $1"
-        )))
-        .bind(&kept)
-        .fetch_one(&admin)
-        .await
-        .expect("server rows");
-        assert_eq!(on_server, 0, "{table} of the kept conversation uploaded");
-    }
-
-    choose(true).await;
-    settles(
-        &b.sql,
-        &roles(&kept),
-        "user,assistant",
-        "the conversation did not arrive once its account let it sync",
+    let on_server: i64 = sqlx::query_scalar(
+        "select (select count(*) from public.agent_threads where id = $1)
+              + (select count(*) from public.agent_thread_messages
+                 where created_in_thread_id = $1)
+              + (select count(*) from public.agent_thread_transcript_heads
+                 where thread_id = $1)",
     )
-    .await;
-    settles(
-        &b.sql,
-        &format!(
-            "SELECT head_message_id FROM agent_thread_transcript_heads WHERE thread_id = '{kept}'"
-        ),
-        &format!("{kept}-m1"),
-        "the conversation arrived without where it ends",
-    )
-    .await;
-    sqlx::query("UPDATE agent_threads SET title = 'Out in the open' WHERE id = ?")
-        .bind(&kept)
-        .execute(&a.sql)
-        .await
-        .expect("rename");
-    settles(
-        &b.sql,
-        &format!("SELECT title FROM agent_threads WHERE id = '{kept}'"),
-        "Out in the open",
-        "an edit after the release did not follow",
-    )
-    .await;
-    wait_for_upload(&a.sql).await;
+    .bind(&kept)
+    .fetch_one(&admin)
+    .await
+    .expect("server rows");
+    assert_eq!(on_server, 0, "the kept conversation uploaded");
 
     a.close().await;
     b.close().await;

@@ -159,31 +159,20 @@ impl Library {
         })
     }
 
-    /// What the account lets Luma do with what it makes. A library that
-    /// talks to no server has no account to ask.
+    /// What the account lets Luma do with what it makes, after recording
+    /// each choice given. A library that talks to no server has no account
+    /// to ask.
     pub fn data_choices(
         &self,
+        sync_chats: Option<bool>,
+        train_on_shows: Option<bool>,
     ) -> impl Future<Output = Result<handlers::auth::DataChoices, LibraryError>> + use<> {
         let cloud = self.cloud;
         self.call("data_choices", move |services| async move {
             if !cloud {
                 return Err(offline());
             }
-            handlers::auth::data_choices(&services).await
-        })
-    }
-
-    pub fn set_data_choice(
-        &self,
-        choice: handlers::auth::DataChoice,
-        allowed: bool,
-    ) -> impl Future<Output = Result<handlers::auth::DataChoices, LibraryError>> + use<> {
-        let cloud = self.cloud;
-        self.call("set_data_choice", move |services| async move {
-            if !cloud {
-                return Err(offline());
-            }
-            handlers::auth::set_data_choice(&services, choice, allowed).await
+            handlers::auth::data_choices(&services, sync_chats, train_on_shows).await
         })
     }
 

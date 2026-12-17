@@ -295,7 +295,8 @@ async fn follow_chat_choice(state_pool: &SqlitePool, pool: &SqlitePool, principa
         return;
     };
     let server = super::supabase::Postgrest::from_config();
-    if let Err(error) = super::chats::choices(&server, pool, principal, &token, None).await {
+    let ask = serde_json::json!({});
+    if let Err(error) = super::chats::choices(&server, pool, principal, &token, &ask).await {
         // Offline is the usual reason, and the next poll asks again.
         log::debug!("[sync] could not read the chat choice: {error}");
     }

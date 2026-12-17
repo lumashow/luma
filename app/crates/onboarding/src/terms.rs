@@ -118,7 +118,7 @@ const SECTIONS: &[(&str, &[&str])] = &[
         "Your data",
         &[
             "Luma collects the email address you sign in with, the content you make and upload, and the technical records needed to run and sync the service.",
-            "Your agent chats sync to your account so they follow you between devices. If you turn that off in Settings, a chat you start from then on is stored only on the device you start it on, and is still sent to the AI provider that answers it. Chats that already sync keep syncing until you delete them.",
+            "Your agent chats sync to your account so they follow you between devices. If you turn that off in Settings, a chat you start while it is off is stored only on the device you start it on, for good, and is still sent to the AI provider that answers it. Chats that already sync keep syncing until you delete them.",
             "Unless you turn it off in Settings, the app also sends anonymous usage data: which screens you open, which controls you use and what kinds of changes you and the agent make, what fails, and what hardware it runs on. It carries no email address and none of your files, and it names nothing you made.",
             concat!(
                 "Luma does not sell your data. You can ask for your account and data to be deleted by writing to ",

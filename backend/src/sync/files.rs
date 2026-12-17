@@ -324,19 +324,9 @@ pub async fn upload_pending_album_art(
     Ok(())
 }
 
-/// The queued figures under a path prefix that a message outside every held
-/// conversation shows. A message names its figure by path.
-const PENDING_FIGURES: &str = "SELECT path FROM agent_figure_uploads AS queued
-     WHERE path LIKE ? AND EXISTS (
-         SELECT 1 FROM agent_thread_messages AS message
-         WHERE instr(message.parts_json, queued.path) > 0
-           AND message.created_in_thread_id NOT IN (SELECT thread_id FROM held_threads))";
-
 /// Upload the python figures this device queued for `uid`. A figure's row
 /// says where it goes and the cache holds its bytes; the row goes once the
-/// object is there. A figure goes with a message that shows it: one that
-/// only a conversation held on this device ([`super::chats`]) shows stays
-/// queued.
+/// object is there.
 pub async fn upload_pending_agent_figures(
     pool: &SqlitePool,
     remote: &Storage,
@@ -348,10 +338,11 @@ pub async fn upload_pending_agent_figures(
 ) -> Result<(), SyncError> {
     use crate::agent::figures;
 
-    let paths: Vec<String> = sqlx::query_scalar(PENDING_FIGURES)
-        .bind(format!("{}/{uid}/%", figures::BUCKET))
-        .fetch_all(pool)
-        .await?;
+    let paths: Vec<String> =
+        sqlx::query_scalar("SELECT path FROM agent_figure_uploads WHERE path LIKE ?")
+            .bind(format!("{}/{uid}/%", figures::BUCKET))
+            .fetch_all(pool)
+            .await?;
 
     progress.upload_phase("Uploading figures", Some(paths.len()), "files");
     for path in &paths {
@@ -614,51 +605,5 @@ mod tests {
                 .unwrap();
         assert!(std::path::Path::new(&path).starts_with(storage.art_dir()));
         assert_eq!(std::fs::read(&path).unwrap(), b"art");
-    }
-
-    /// A figure uploads for a message that syncs: not for one in a held
-    /// conversation, and not once no message shows it.
-    #[tokio::test]
-    async fn a_figure_waits_for_a_message_outside_every_held_conversation() {
-        let directory = tempfile::tempdir().unwrap();
-        let pool = database::init_app_db_at(directory.path()).await.unwrap().0;
-        let figure = |name: &str| format!("agent-figures/alice/{name}.png");
-        for name in ["held", "both", "open", "shown-nowhere"] {
-            sqlx::query("INSERT INTO agent_figure_uploads (path) VALUES (?)")
-                .bind(figure(name))
-                .execute(&pool)
-                .await
-                .unwrap();
-        }
-        sqlx::query("INSERT INTO held_threads (thread_id, uid) VALUES ('kept', 'alice')")
-            .execute(&pool)
-            .await
-            .unwrap();
-        for (id, thread, shown) in [
-            ("m1", "kept", ["held", "both"]),
-            ("m2", "out", ["both", "open"]),
-        ] {
-            let parts = serde_json::json!([{ "figures": shown.map(figure) }]);
-            sqlx::query(
-                "INSERT INTO agent_thread_messages
-                     (id, uid, principal_key, created_in_thread_id, depth, role, parts_json)
-                 VALUES (?, 'alice', 'signed-in:alice', ?, 0, 'assistant', ?)",
-            )
-            .bind(id)
-            .bind(thread)
-            .bind(parts.to_string())
-            .execute(&pool)
-            .await
-            .unwrap();
-        }
-
-        let mut pending: Vec<String> = sqlx::query_scalar(PENDING_FIGURES)
-            .bind("agent-figures/alice/%")
-            .fetch_all(&pool)
-            .await
-            .unwrap();
-        pending.sort();
-
-        assert_eq!(pending, [figure("both"), figure("open")]);
     }
 }

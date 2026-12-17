@@ -160,42 +160,12 @@ pub async fn set_profile_background(
 
 pub use crate::sync::chats::DataChoices;
 
-#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum DataChoice {
-    SyncChats,
-    TrainOnShows,
-}
-
-impl DataChoice {
-    /// The argument of `public.set_data_choices` that carries it.
-    const fn argument(self) -> &'static str {
-        match self {
-            Self::SyncChats => "sync_chats",
-            Self::TrainOnShows => "train_on_shows",
-        }
-    }
-}
-
-/// What the signed-in account has chosen.
-pub async fn data_choices(services: &AppServices) -> Result<DataChoices, CommandError> {
-    choices(services, None).await
-}
-
-/// Record one choice of the signed-in account and return what it now holds.
-/// The other choice is left as the server has it, which may not be what
-/// this device last read.
-pub async fn set_data_choice(
+/// What the signed-in account has chosen, after recording each choice given.
+/// One left out stays as the server has it.
+pub async fn data_choices(
     services: &AppServices,
-    choice: DataChoice,
-    allowed: bool,
-) -> Result<DataChoices, CommandError> {
-    choices(services, Some((choice.argument(), allowed))).await
-}
-
-async fn choices(
-    services: &AppServices,
-    change: Option<(&str, bool)>,
+    sync_chats: Option<bool>,
+    train_on_shows: Option<bool>,
 ) -> Result<DataChoices, CommandError> {
     use crate::database::local::auth;
 
@@ -208,7 +178,8 @@ async fn choices(
         .await?
         .ok_or_else(signed_out)?;
     let server = crate::sync::supabase::Postgrest::from_config();
-    Ok(crate::sync::chats::choices(&server, &services.db.0, &uid, &token, change).await?)
+    let change = serde_json::json!({ "sync_chats": sync_chats, "train_on_shows": train_on_shows });
+    Ok(crate::sync::chats::choices(&server, &services.db.0, &uid, &token, &change).await?)
 }
 
 async fn terms_rpc<T: serde::de::DeserializeOwned>(
