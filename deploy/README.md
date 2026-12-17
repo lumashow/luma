@@ -255,6 +255,15 @@ after it. A new migration adds its line here.
 - `20261217120000_problem_reports.sql` — before the client that has "Report a
   problem": until it runs, that client says a report was not sent. Server
   only; there is no local migration
+- `20261218130000_free_placement.sql` — before the client with
+  `SYNC_FORMAT = 8`, which uploads every `venue_nodes` row with the new
+  `transform` column and is refused without it. The sync rules do not change:
+  they select whole rows. No row changes and no format bump. The server
+  refuses a placement by transform while `data_format()` is under 8, because
+  a format 7 build's own table requires the sockets and cannot hold one. To turn
+  it on, once both stable and nightly publish `sync_format` 8, add a migration
+  that raises `data_format()` to 8, and only then ship anything that writes
+  such a placement
 
 `row_model.sql` drops the old sync schema first and builds the row model, so
 the folder starts there and runs on a project that has been reset. On an

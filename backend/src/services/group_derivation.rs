@@ -883,12 +883,13 @@ fn attachment_point<S: NodeSockets + ?Sized>(
 ) -> [f64; 3] {
     let local = graph
         .edge(&pose.node)
+        .and_then(|edge| edge.mate())
         .zip(graph.node(&pose.node))
-        .and_then(|(edge, node)| {
+        .and_then(|(mate, node)| {
             sockets
                 .sockets(node)
                 .into_iter()
-                .find(|socket| socket.name == edge.my_socket)
+                .find(|socket| socket.name == mate.my_socket)
                 .map(|socket| socket.position)
         });
     match local {
@@ -1861,12 +1862,7 @@ mod seeded_venues {
             self.graph
                 .attach(
                     id,
-                    Edge {
-                        parent: parent.into(),
-                        my_socket: my_socket.into(),
-                        their_socket: their_socket.into(),
-                        roll: 0.0,
-                    },
+                    Edge::mated(parent, my_socket, their_socket, 0.0),
                     catalog(),
                 )
                 .unwrap_or_else(|e| panic!("{id}: {e}"));

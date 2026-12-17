@@ -7,10 +7,11 @@ use std::path::Path;
 
 /// Highest sync format this build can read. Also recorded in SQLite's
 /// user_version to keep an older binary from opening a newer library.
-pub const SYNC_FORMAT: i64 = 7;
+pub const SYNC_FORMAT: i64 = 8;
 
 /// Raise only when older rows and queued uploads cannot be reused. Format
-/// seven adds optional graph fields. Every format-six row remains valid.
+/// seven adds optional graph fields and format eight a placement with no
+/// sockets. Every format-six row remains valid.
 const MIN_REUSABLE_PROJECTION: i64 = 6;
 
 const _: () = assert!(MIN_REUSABLE_PROJECTION <= SYNC_FORMAT);

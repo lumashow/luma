@@ -295,17 +295,21 @@ pub async fn relocate(
         ) => suggestion,
         None => "that place was refused".to_string(),
     })?;
-    let rehung = old.parent != seats.host_id || old.their_socket != seats.host_socket;
-    let edge = Edge {
-        parent: seats.host_id,
-        my_socket: seats.clamp,
-        their_socket: seats.host_socket,
-        roll: if rehung { 0.0 } else { old.roll },
-    };
+    let turn = old
+        .mate()
+        .filter(|_| old.is_on(&seats.host_id, &seats.host_socket))
+        .map(|mate| mate.roll);
+    let rehung = turn.is_none();
+    let edge = Edge::mated(
+        seats.host_id,
+        seats.clamp,
+        seats.host_socket,
+        turn.unwrap_or(0.0),
+    );
     graph
         .attach(node_id, edge.clone(), sockets)
         .map_err(|e| e.to_string())?;
-    venue_graph_db::set_placement(access, node_id, &(&edge).into()).await?;
+    venue_graph_db::set_placement(access, node_id, &edge).await?;
     let mut params = BTreeMap::from([
         ("u".to_string(), Some(seats.stations[0])),
         ("v".to_string(), Some(place.across_m)),
@@ -418,12 +422,7 @@ pub async fn distribute(
         ));
     }
     for (station, footprint) in stations[kept..].iter().zip(&footprints) {
-        let edge = Edge {
-            parent: host_id.clone(),
-            my_socket: clamp.clone(),
-            their_socket: host_socket.clone(),
-            roll: 0.0,
-        };
+        let edge = Edge::mated(host_id.clone(), clamp.clone(), host_socket.clone(), 0.0);
         let fixture = fixture_create::create(
             access,
             &mut numbering,
@@ -438,7 +437,7 @@ pub async fn distribute(
                     Some(label) if stations.len() == 1 => Naming::Given(label.to_string()),
                     prefix => Naming::Minted(prefix),
                 },
-                placement: (&edge).into(),
+                placement: edge.clone(),
             },
         )
         .await
@@ -655,7 +654,7 @@ fn occupied(
         .filter(|node| {
             graph
                 .edge(&node.id)
-                .is_some_and(|edge| edge.parent == host && edge.their_socket == socket)
+                .is_some_and(|edge| edge.is_on(host, socket))
         })
         .filter_map(|node| {
             let row = rows.iter().find(|row| row.id == node.id)?;

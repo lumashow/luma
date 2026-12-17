@@ -2234,6 +2234,54 @@ async fn synced_graph_fields_follow_the_server_reader_minimum() {
     a.close().await;
 }
 
+/// A node held by a transform has no sockets, which a format-seven build's own
+/// table requires. The server takes one only once every reader it admits can.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the PowerSync test containers; see deploy/test-stack/run.py"]
+async fn a_free_placement_follows_the_server_reader_minimum() {
+    use serde_json::json;
+    let containers = Containers::from_env().expect("test stack environment");
+    let directory = tempfile::tempdir().unwrap();
+    let a = device(&directory.path().join("a"), &containers, USER).await;
+    let (venue, score) = (unique("venue"), unique("score"));
+    seed(&a.sql, USER, &venue, &score, &[("one", 0.0)]).await;
+    wait_for_upload(&a.sql).await;
+    let server: i32 = sqlx::query_scalar("select public.data_format()")
+        .fetch_one(&admin(&containers).await)
+        .await
+        .unwrap();
+    let root: String =
+        sqlx::query_scalar("SELECT id FROM venue_nodes WHERE venue_id = ? AND kind = 'venue'")
+            .bind(&venue)
+            .fetch_one(&a.sql)
+            .await
+            .unwrap();
+    let mated = json!({"my_socket":"bottom","their_socket":"floor","roll":0.0});
+    let free = json!({"transform":"[0.0,1.0,0.0,0.0,0.0,0.0,1.0]"});
+    let mirrored = json!({"transform":"[0.0,1.0,0.0,0.0,0.0,0.0,0.0]"});
+    for (placement, stands) in [(&mated, true), (&free, server >= 8), (&mirrored, false)] {
+        let mut data = json!({
+            "uid": USER, "venue_id": venue, "kind": "piece", "parent_id": root,
+        });
+        data.as_object_mut()
+            .unwrap()
+            .extend(placement.as_object().unwrap().clone());
+        let (status, body) = try_rest(
+            &containers,
+            USER,
+            reqwest::Method::POST,
+            "/rpc/upload_transaction",
+            Some(&json!({"operations":[
+                {"table":"venue_nodes","op":"PUT","id":id(),"data":data}
+            ]})),
+        )
+        .await;
+        assert_eq!(status.is_success(), stands, "{placement}: {status} {body}");
+        assert!(stands || body.contains("23514"), "{placement}: {body}");
+    }
+    a.close().await;
+}
+
 /// A build behind the server's data format is turned away at both ends: its
 /// writes are refused with a 426 on every synced table, and it does not open
 /// a sync stream, so nothing it would misread reaches it. The status says an
@@ -2255,9 +2303,8 @@ async fn a_build_behind_the_servers_format_neither_writes_nor_reads() {
         .await
         .expect("the server's format");
     assert_eq!(
-        i64::from(server),
-        FORMAT,
-        "Effect Controls require the active format-seven reader"
+        server, 7,
+        "publishing the format-eight reader must leave format-seven clients online"
     );
     let guarded: Vec<String> = sqlx::query_scalar(
         "select event_object_table::text from information_schema.triggers
