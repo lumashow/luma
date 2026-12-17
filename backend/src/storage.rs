@@ -172,6 +172,21 @@ impl StorageRoot {
         self.0.join("agent-figures").join(format!("{sha}.png"))
     }
 
+    /// `<root>/attachments/<sha>` — the PDF, or the original of the picture, a
+    /// person attached to a chat message, by the SHA-256 of its bytes. Nothing
+    /// uploads the file. See
+    /// [`crate::agent::attachment`].
+    pub fn attachment_path(&self, sha: &str) -> PathBuf {
+        self.0.join("attachments").join(sha)
+    }
+
+    /// `<root>/fixture-sources/<sha>` — a manual or photo a venue's own
+    /// fixture was written from, by the SHA-256 of its bytes. See
+    /// [`crate::fixtures::sources`].
+    pub fn fixture_source_path(&self, sha: &str) -> PathBuf {
+        self.0.join("fixture-sources").join(sha)
+    }
+
     pub fn ensure_track_storage(&self) -> Result<(), String> {
         for dir in [
             self.tracks_dir(),

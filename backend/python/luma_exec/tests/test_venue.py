@@ -15,6 +15,7 @@ import math
 import os
 import sys
 import tempfile
+import importlib.util
 import unittest
 from pathlib import Path
 from typing import Any
@@ -81,6 +82,32 @@ def edit_with_one_clip():
         nodes={},
     )
     return track.edit()
+
+
+def _pdf(*pages: str) -> bytes:
+    """A PDF with one line of text on each page."""
+    kids = " ".join(f"{4 + 2 * i} 0 R" for i in range(len(pages)))
+    objects = [
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        f"<< /Type /Pages /Kids [{kids}] /Count {len(pages)} >>",
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+    ]
+    for i, words in enumerate(pages):
+        stream = f"BT /F1 18 Tf 72 720 Td ({words}) Tj ET"
+        objects.append(
+            f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents {5 + 2 * i} 0 R"
+            " /Resources << /Font << /F1 3 0 R >> >> >>"
+        )
+        objects.append(f"<< /Length {len(stream)} >>\nstream\n{stream}\nendstream")
+    out, offsets = "%PDF-1.4\n", []
+    for number, body in enumerate(objects, 1):
+        offsets.append(len(out))
+        out += f"{number} 0 obj\n{body}\nendobj\n"
+    table = "".join(f"{offset:010} 00000 n \n" for offset in offsets)
+    size = len(objects) + 1
+    out += f"xref\n0 {size}\n0000000000 65535 f \n{table}"
+    out += f"trailer\n<< /Size {size} /Root 1 0 R >>\nstartxref\n{out.index('xref')}\n%%EOF\n"
+    return out.encode("ascii")
 
 
 class Host:
@@ -630,6 +657,18 @@ class BuildHost:
                     }
                 ]
             }
+        if method == "venue.attachments":
+            return {
+                "attachments": [
+                    {"name": "par.pdf", "address": "attachment:abababababab", "kind": "manual", "here": True}
+                ]
+            }
+        if method == "venue.open_source":
+            kind, data = self.document
+            (self.workspace / "outputs").mkdir(exist_ok=True)
+            (self.workspace / "inputs").mkdir(exist_ok=True)
+            (self.workspace / "inputs" / "source-1").write_bytes(data)
+            return {"sha": "ab" * 32, "kind": kind, "artifactRel": "inputs/source-1"}
         if method == "venue.describe":
             return {"text": "root  venue\n"}
         if method == "venue.fixtures":
@@ -1227,6 +1266,55 @@ class BuildTests(unittest.TestCase):
         )
         self.assertEqual(self.host.last("venue.distribute")["modeName"], "Basic")
 
+    def test_a_web_page_is_read_as_its_words_and_cited_as_the_copy_read(self) -> None:
+        self.host.workspace = self.workspace
+        self.host.document = (
+            "webpage",
+            b"<html><script>var dmx;</script><table><tr><th>Channel</th><th>Function</th></tr>"
+            b"<tr><td>1</td><td>Red &amp; more</td></tr></table></html>",
+        )
+        page = self.venue.manual("https://maker.example/par")
+        self.assertEqual(page.pages, 1)
+        self.assertIn("1\tRed & more", page.text(1))
+        self.assertNotIn("var", page.text(1))
+        self.assertEqual(page.find("channel", "red"), [1])
+        self.assertEqual(page.named(), {"from": "https://maker.example/par", "sha": page.sha})
+
+    @unittest.skipUnless(
+        importlib.util.find_spec("pypdfium2") and importlib.util.find_spec("PIL"),
+        "reading a PDF needs the app's Python environment",
+    )
+    def test_a_pdf_page_is_read_and_shown(self) -> None:
+        self.host.workspace = self.workspace
+        self.host.document = ("manual", _pdf("Safety notes", "7CH DMX Channel 1 Dimmer"))
+        shown, kept_local = [], []
+
+        class Figures:
+            def register(self, rel: str, width: int, height: int, *, local: bool) -> None:
+                shown.append((rel, width, height))
+                kept_local.append(local)
+
+        venue = Venue(
+            record(), host_call=self.host, figures=Figures(), workspace=self.workspace
+        )
+        manual = venue.manual("https://maker.example/par.pdf")
+        self.assertEqual(manual.pages, 2)
+        self.assertEqual(manual.find("dmx", "dimmer"), [2])
+        manual.show(2)
+        ((rel, width, height),) = shown
+        self.assertTrue((self.workspace / rel).is_file())
+        self.assertGreater(height, width)
+        with self.assertRaises(IndexError):
+            manual.text(3)
+        # A page of the user's own file is a picture that stays with the file.
+        (attached,) = venue.attachments()
+        mine = venue.manual(attached)
+        mine.show(2)
+        self.assertEqual(kept_local, [False, True])
+        self.assertEqual(
+            mine.named(), {"from": "attachment:abababababab", "sha": "ab" * 32}
+        )
+
     def test_a_mode_that_is_not_there_names_the_ones_that_are(self) -> None:
         head = self.venue.fixture_library()[0]
         with self.assertRaises(LumaHostCallError) as caught:
@@ -1305,6 +1393,13 @@ class BuildTests(unittest.TestCase):
 
 
 class FigureCapTests(unittest.TestCase):
+    def test_a_picture_of_an_attached_file_is_marked_for_the_host(self) -> None:
+        sink = FigureSink()
+        sink.register("outputs/page.png", 4, 4, local=True)
+        sink.register("outputs/stage.png", 4, 4)
+        figures, _ = sink.collect(Path("."), None)
+        self.assertEqual([bool(figure.get("local")) for figure in figures], [True, False])
+
     def test_host_figures_count_against_the_per_cell_cap(self) -> None:
         workspace = Path(tempfile.mkdtemp(prefix="luma-venue-"))
         sink = FigureSink()

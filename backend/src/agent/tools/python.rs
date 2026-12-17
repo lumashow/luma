@@ -140,17 +140,14 @@ impl Tool for PythonTool {
             let png = base64::engine::general_purpose::STANDARD
                 .decode(figure.base64_png.as_bytes())
                 .map_err(|error| format!("unreadable figure {}: {error}", figure.artifact_rel))?;
+            let storage = &ctx.services().storage;
+            let pool = &ctx.services().db.0;
+            let path = figures::store(pool, storage, &principal, ctx.thread_id, &png, figure.local)
+                .await?;
             stored.push(PythonStoredFigure {
                 width: figure.width,
                 height: figure.height,
-                path: figures::store(
-                    &ctx.services().db.0,
-                    &ctx.services().storage,
-                    &principal,
-                    ctx.thread_id,
-                    &png,
-                )
-                .await?,
+                path,
             });
         }
         serde_json::to_value(to_stored_output(result, stored)).map_err(|error| error.to_string())

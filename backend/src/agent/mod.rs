@@ -1129,35 +1129,53 @@ impl AgentService {
         turn::record_stop(self, thread_id).await
     }
 
-    /// Read, bound and keep one attachment for a message not yet sent. An
-    /// image is kept on this machine only; sending its message uploads it.
+    /// Read, bound and keep one attachment for a message not yet sent. Its
+    /// bytes are kept on this machine only until its message is sent; then an
+    /// image's PNG syncs with the chat, and the file it came from does not
+    /// ([`attachment`]).
     pub async fn attach(&self, source: attachment::Source) -> Result<Attachment, AgentError> {
         let prepared = tokio::task::spawn_blocking(move || source.prepare())
             .await
             .map_err(|error| AgentError::Storage(error.to_string()))?
             .map_err(AgentError::Invalid)?;
-        match prepared {
-            attachment::Prepared::Text { name, text } => Ok(Attachment::Text { name, text }),
-            attachment::Prepared::Image {
-                name,
-                png,
-                width,
-                height,
-            } => {
-                let owner = self.principal().await?;
-                let storage = self.services.storage().clone();
-                let sha = tokio::task::spawn_blocking(move || figures::cache(&storage, &png))
-                    .await
-                    .map_err(|error| AgentError::Storage(error.to_string()))?
-                    .map_err(AgentError::Storage)?;
-                Ok(Attachment::Image {
+        let owner = self.principal().await?;
+        let storage = self.services.storage().clone();
+        tokio::task::spawn_blocking(move || {
+            Ok(match prepared {
+                attachment::Prepared::Text { name, text } => Attachment::Text { name, text },
+                attachment::Prepared::Document { name, pdf } => Attachment::Document {
                     name,
-                    path: figures::path(&owner, &sha),
+                    sha: attachment::keep(&storage, &pdf)?,
+                    bytes: pdf.len() as u64,
+                },
+                attachment::Prepared::Image {
+                    name,
+                    png,
                     width,
                     height,
-                })
-            }
-        }
+                    original,
+                } => Attachment::Image {
+                    name,
+                    path: figures::path(&owner, &figures::cache(&storage, &png)?),
+                    width,
+                    height,
+                    original: original
+                        .map(|file| attachment::keep(&storage, &file))
+                        .transpose()?,
+                },
+            })
+        })
+        .await
+        .map_err(|error| AgentError::Storage(error.to_string()))?
+        .map_err(AgentError::Storage)
+    }
+
+    /// Whether this device has the file behind `attachment`.
+    pub async fn has_attached(&self, attachment: Attachment) -> bool {
+        let storage = self.services.storage().clone();
+        tokio::task::spawn_blocking(move || attachment.file(&storage).is_some())
+            .await
+            .unwrap_or(false)
     }
 
     pub async fn figure(&self, path: &str) -> Result<Vec<u8>, AgentError> {

@@ -183,7 +183,7 @@ pub struct HostCallContext {
 }
 
 impl HostCallContext {
-    fn new(
+    pub(crate) fn new(
         cancel: CancelToken,
         deadline: Instant,
         operation_scope: Option<HostOperationScope>,
@@ -301,6 +301,8 @@ pub struct FigureRef {
     pub artifact_rel: String,
     pub width: u32,
     pub height: u32,
+    /// Made from a file that is not uploaded, so it is not either.
+    pub local: bool,
 }
 
 /// What one `exec` produced. Mirrors the worker's terminal `result` frame plus
@@ -1161,6 +1163,7 @@ fn figure_ref(value: &Value) -> Option<FigureRef> {
         artifact_rel: value.get("artifact_rel")?.as_str()?.to_string(),
         width: value.get("width").and_then(Value::as_u64).unwrap_or(0) as u32,
         height: value.get("height").and_then(Value::as_u64).unwrap_or(0) as u32,
+        local: value.get("local").and_then(Value::as_bool).unwrap_or(false),
     })
 }
 

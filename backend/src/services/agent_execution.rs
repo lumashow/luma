@@ -378,6 +378,7 @@ pub async fn run_python_cell_inner(
             tokio::runtime::Handle::current(),
             pool.clone(),
             resources_root.to_path_buf(),
+            storage.clone(),
             Arc::clone(&workspace),
             venue_id,
             attribution.clone(),
@@ -522,6 +523,7 @@ fn project(workspace: &Workspace, outcome: CellOutcome, usage: &Usage) -> Python
             width: figure.width,
             height: figure.height,
             base64_png: BASE64.encode(&bytes),
+            local: figure.local,
         });
     }
 

@@ -386,6 +386,27 @@ impl ArtifactStore {
         Ok(descriptor)
     }
 
+    /// Put a copy of a document in `inputs/` as `name`, for the worker to read
+    /// and not change. A copy and not a link: where no sandbox holds the
+    /// worker, a link would be a way to write to the original. Staged once per
+    /// name, so `name` carries the document's hash. Answers with its path from
+    /// the workspace.
+    pub fn stage_document(&self, source: &Path, name: &str) -> Result<String> {
+        let rel_path = format!("{INPUTS_DIR}/{name}");
+        let dest = self.resolve(&rel_path)?;
+        if !dest.is_file() {
+            let partial = dest.with_extension("partial");
+            fs::copy(source, &partial)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                fs::set_permissions(&partial, fs::Permissions::from_mode(0o444))?;
+            }
+            fs::rename(&partial, &dest)?;
+        }
+        Ok(rel_path)
+    }
+
     pub fn write_raw_f32(&mut self, data: &[f32]) -> Result<ArtifactDescriptor> {
         self.write_input(ArtifactEncoding::RawLe, ArtifactKind::Tensor, |path| {
             codecs::raw_le::write_f32(path, data)

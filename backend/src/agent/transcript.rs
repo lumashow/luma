@@ -1133,10 +1133,16 @@ mod tests {
                 path: "agent-figures/u1/abc.png".into(),
                 width: 1280,
                 height: 800,
+                original: None,
             },
             Attachment::Text {
                 name: "setlist.txt".into(),
                 text: "intro\ndrop".into(),
+            },
+            Attachment::Document {
+                name: "par.pdf".into(),
+                sha: "ab".repeat(32),
+                bytes: 2048,
             },
         ]
     }
@@ -1166,8 +1172,7 @@ mod tests {
         assert_eq!(reread.text(), "what is in this?");
 
         // A kind a later build adds is kept as written, not dropped.
-        let later =
-            json!([{ "type": "data-attachment", "data": { "kind": "pdf", "name": "rider.pdf" } }]);
+        let later = json!([{ "type": "data-attachment", "data": { "kind": "video", "name": "walkthrough.mp4" } }]);
         let parts = AgentChatMessage::parse_parts(&later).expect("parse");
         assert!(matches!(parts[0], AgentChatPart::Unknown(_)));
         let message = AgentChatMessage {
@@ -1228,6 +1233,7 @@ mod tests {
             path,
             width: 1280,
             height: 800,
+            original: None,
         };
         let transcript = Transcript {
             messages: vec![super::super::context::user_message(
@@ -1240,10 +1246,13 @@ mod tests {
             panic!("one user message: {messages:?}");
         };
         assert_eq!(message.role, ModelRole::User);
-        let [ContentBlock::Text(words), ContentBlock::Image { media_type, data }, ContentBlock::Text(file)] =
+        let [ContentBlock::Text(words), ContentBlock::Image { media_type, data }, ContentBlock::Text(_), ContentBlock::Text(file), ContentBlock::Text(_)] =
             message.content.as_slice()
         else {
-            panic!("words, image, file: {:?}", message.content);
+            panic!(
+                "words, image and its name, text, PDF: {:?}",
+                message.content
+            );
         };
         assert_eq!(words, "what is in this?");
         assert_eq!(media_type, "image/png");

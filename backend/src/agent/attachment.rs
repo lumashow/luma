@@ -1,16 +1,29 @@
 //! What a person adds to a message beside its words: a pasted screenshot, a
-//! dropped image, a text file.
+//! picture, a PDF, a text file.
 //!
 //! An image is bounded and re-encoded as PNG, then kept with the thread's
 //! figures ([`super::figures`]): synced rows name it by `path` and never carry
 //! its bytes. A text file travels in the row as text, under a size bound.
 //! Anything else is refused with a sentence that says why.
+//!
+//! A PDF, and the original of an image picked or dropped as a file, is copied
+//! to [`StorageRoot::attachment_path`] and never uploaded. What leaves the
+//! device is what the chat shows and what the model is sent: an image's PNG,
+//! which syncs with the chat whether it was pasted or picked, and whatever the
+//! agent reads out of a file it opens, which is part of its request as any
+//! cell's output is.
+//!
+//! Attaching a file is what lets the agent open it. The agent names it by its
+//! [`Attachment::address`], a piece of its hash and never a path, and only in
+//! the conversation it was attached to or one delegated from there
+//! ([`of_conversation`]).
 
 use std::io::Cursor;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
+use sqlx::SqlitePool;
 
 use super::figures;
 use super::model::ContentBlock;
@@ -40,19 +53,75 @@ pub enum Attachment {
         path: String,
         width: u32,
         height: u32,
+        /// The SHA-256 of the file the PNG was made from, which only the
+        /// device it was attached on has. `None` when the PNG is all there is
+        /// to open: a pasted screenshot, or a file of a kind a fixture's photo
+        /// cannot be.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        original: Option<String>,
     },
     Text {
         name: String,
         text: String,
     },
+    /// A PDF, by the SHA-256 of its bytes. Only the device it was attached on
+    /// has them.
+    Document {
+        name: String,
+        sha: String,
+        bytes: u64,
+    },
 }
+
+/// What an [`Attachment::address`] starts with.
+const ADDRESS: &str = "attachment:";
 
 impl Attachment {
     #[must_use]
     pub fn name(&self) -> &str {
         match self {
-            Attachment::Image { name, .. } | Attachment::Text { name, .. } => name,
+            Attachment::Image { name, .. }
+            | Attachment::Text { name, .. }
+            | Attachment::Document { name, .. } => name,
         }
+    }
+
+    /// The hash of the file the agent may open, or `None` for a text file,
+    /// which the message already carries whole.
+    fn sha(&self) -> Option<&str> {
+        let sha = match self {
+            Attachment::Image {
+                original: Some(sha),
+                ..
+            }
+            | Attachment::Document { sha, .. } => sha,
+            Attachment::Image { path, .. } => figures::sha_of(path),
+            Attachment::Text { .. } => return None,
+        };
+        // It comes from a synced row and is joined onto a directory.
+        (sha.len() == 64 && sha.bytes().all(|b| b.is_ascii_hexdigit())).then_some(sha)
+    }
+
+    /// What the agent calls this file. It says nothing about where it is.
+    #[must_use]
+    pub fn address(&self) -> Option<String> {
+        self.sha().map(|sha| format!("{ADDRESS}{}", &sha[..12]))
+    }
+
+    /// The file itself, when this device has it. The PNG of an image whose
+    /// original is elsewhere is not it: what is opened here is what its hash
+    /// is cited for.
+    #[must_use]
+    pub fn file(&self, storage: &StorageRoot) -> Option<PathBuf> {
+        let sha = self.sha()?;
+        [
+            storage.attachment_path(sha),
+            storage.agent_figure_path(sha),
+            // A fixture saved from it keeps its own copy.
+            storage.fixture_source_path(sha),
+        ]
+        .into_iter()
+        .find(|path| path.is_file())
     }
 
     #[must_use]
@@ -60,34 +129,182 @@ impl Attachment {
         matches!(self, Attachment::Image { .. })
     }
 
-    /// What the model reads for this attachment. An image that is not on this
-    /// machine (attached on another device and never opened here) is named
-    /// rather than sent, as a Python figure is left out.
+    /// What the model reads for this attachment: an image it sees, a text it
+    /// reads, and the address it opens a file by. An image whose PNG is not on
+    /// this machine (attached on another device and never opened here) is
+    /// named rather than sent, as a Python figure is left out, and a file that
+    /// is not here is given no address to try.
     #[must_use]
     pub fn blocks(&self, storage: &StorageRoot) -> Vec<ContentBlock> {
         match self {
-            Attachment::Image { name, path, .. } => {
-                match std::fs::read(figures::cached(storage, path)) {
-                    Ok(png) => vec![ContentBlock::Image {
-                        media_type: "image/png".into(),
-                        data: base64::engine::general_purpose::STANDARD.encode(png),
-                    }],
-                    Err(_) => vec![ContentBlock::Text(format!(
-                        "(The attached image {name} is not on this device.)"
-                    ))],
+            Attachment::Image {
+                name,
+                path,
+                original,
+                ..
+            } => {
+                let png = std::fs::read(figures::cached(storage, path)).ok();
+                let mut note = match (&png, original) {
+                    (Some(_), Some(_)) => {
+                        format!("That is a copy, made for this chat, of the picture {name}.")
+                    }
+                    (Some(_), None) => format!("That is the image {name}."),
+                    (None, _) => format!(
+                        "The attached image {name} is not shown: the chat's copy of it is not on \
+                         this device."
+                    ),
+                };
+                match (self.address(), self.file(storage)) {
+                    (Some(address), Some(_)) => {
+                        note += &format!(" luma.venue.photo(\"{address}\") opens it.");
+                    }
+                    _ if original.is_some() => note += &format!(" {}", self.elsewhere()),
+                    _ => {}
                 }
+                png.map(|png| ContentBlock::Image {
+                    media_type: "image/png".into(),
+                    data: base64::engine::general_purpose::STANDARD.encode(png),
+                })
+                .into_iter()
+                .chain([ContentBlock::Text(format!("({note})"))])
+                .collect()
+            }
+            Attachment::Document { name, bytes, .. } => {
+                let note = match (self.address(), self.file(storage)) {
+                    (Some(address), Some(_)) => format!(
+                        "(The user attached the PDF {name}, {}. Open it in Python with \
+                         luma.venue.manual(\"{address}\").)",
+                        size(*bytes)
+                    ),
+                    _ => format!("({})", self.elsewhere()),
+                };
+                vec![ContentBlock::Text(note)]
             }
             Attachment::Text { name, text } => vec![ContentBlock::Text(format!(
                 "<attachment name=\"{name}\">\n{text}\n</attachment>"
             ))],
         }
     }
+
+    /// Why this file cannot be opened here, and what would help.
+    #[must_use]
+    pub fn elsewhere(&self) -> String {
+        let name = self.name();
+        match self {
+            Attachment::Image {
+                original: Some(_), ..
+            } => format!(
+                "The original file of the picture {name} is not on this device: only the chat's \
+                 copy of it syncs, and a fixture's photo is the original. To open it here, the \
+                 user has to attach it again."
+            ),
+            Attachment::Image { .. } => format!(
+                "The attached image {name} is not on this device yet: it syncs with the chat, and \
+                 is here once the chat has shown it."
+            ),
+            _ => format!(
+                "The attached file {name} is not on this device: the chat syncs its name and not \
+                 the file. To open it here, the user has to attach it again."
+            ),
+        }
+    }
+}
+
+/// A file's size in words: `640 KB`, `2.1 MB`.
+#[must_use]
+pub fn size(bytes: u64) -> String {
+    if bytes < 1024 * 1024 {
+        format!("{} KB", bytes.div_ceil(1024))
+    } else {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    }
+}
+
+/// Copy a file's bytes to where attachments are kept. Answers with their
+/// SHA-256. Blocking.
+///
+/// # Errors
+///
+/// When they cannot be written.
+pub fn keep(storage: &StorageRoot, bytes: &[u8]) -> Result<String, String> {
+    let sha = figures::sha(bytes);
+    let path = storage.attachment_path(&sha);
+    if !path.is_file() {
+        figures::write_atomic(&path, bytes)?;
+    }
+    Ok(sha)
+}
+
+/// Every file a person attached to the conversation `thread`, or to one it
+/// was delegated from: what the agent in it may open. A delegated task is the
+/// agent's own words and carries no attachment, so nothing but a person's
+/// attaching adds to this.
+///
+/// # Errors
+///
+/// When the conversation cannot be read.
+pub async fn of_conversation(pool: &SqlitePool, thread: &str) -> Result<Vec<Attachment>, String> {
+    let rows: Vec<String> = sqlx::query_scalar(
+        "WITH RECURSIVE line(id, parent) AS (
+             SELECT id, parent_thread_id FROM agent_threads WHERE id = ?
+             UNION ALL
+             SELECT thread.id, thread.parent_thread_id
+               FROM agent_threads thread JOIN line ON thread.id = line.parent),
+         messages(parent_message_id, role, parts_json, depth) AS (
+             SELECT message.parent_message_id, message.role, message.parts_json, message.depth
+               FROM line
+               JOIN agent_thread_transcript_heads head ON head.thread_id = line.id
+               JOIN agent_thread_messages message ON message.id = head.head_message_id
+             UNION ALL
+             SELECT parent.parent_message_id, parent.role, parent.parts_json, parent.depth
+               FROM agent_thread_messages parent
+               JOIN messages child ON child.parent_message_id = parent.id)
+         SELECT json_extract(part.value, '$.data')
+           FROM messages, json_each(messages.parts_json) part
+          WHERE messages.role = 'user'
+            AND json_extract(part.value, '$.type') = 'data-attachment'
+          ORDER BY messages.depth, part.key",
+    )
+    .bind(thread)
+    .fetch_all(pool)
+    .await
+    .map_err(|error| format!("Failed to read the conversation's attachments: {error}"))?;
+    // A kind a later build added is not one this build can open.
+    Ok(rows
+        .iter()
+        .filter_map(|row| serde_json::from_str(row).ok())
+        .collect())
+}
+
+/// Delete the kept files of `attachments` that no message names any more.
+///
+/// # Errors
+///
+/// When the messages cannot be read.
+pub async fn forget(
+    pool: &SqlitePool,
+    storage: &StorageRoot,
+    attachments: &[Attachment],
+) -> Result<(), String> {
+    for sha in attachments.iter().filter_map(Attachment::sha) {
+        let named: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM agent_thread_messages WHERE instr(parts_json, ?) > 0)",
+        )
+        .bind(sha)
+        .fetch_one(pool)
+        .await
+        .map_err(|error| format!("Failed to look for an attachment's messages: {error}"))?;
+        if !named {
+            let _ = std::fs::remove_file(storage.attachment_path(sha));
+        }
+    }
+    Ok(())
 }
 
 /// Where an attachment comes from.
 #[derive(Debug)]
 pub enum Source {
-    /// A file dropped or pasted from a file manager.
+    /// A file picked in a dialog, dropped, or pasted from a file manager.
     File(std::path::PathBuf),
     /// Image bytes from the clipboard, which have no file name of their own.
     Image { name: String, bytes: Vec<u8> },
@@ -107,7 +324,7 @@ impl Source {
     }
 }
 
-/// An attachment read and bounded, before its image is stored.
+/// An attachment read and bounded, before its bytes are stored.
 #[derive(Debug, PartialEq)]
 pub enum Prepared {
     Image {
@@ -115,10 +332,16 @@ pub enum Prepared {
         png: Vec<u8>,
         width: u32,
         height: u32,
+        /// The file it was made from, when that is one to open.
+        original: Option<Vec<u8>>,
     },
     Text {
         name: String,
         text: String,
+    },
+    Document {
+        name: String,
+        pdf: Vec<u8>,
     },
 }
 
@@ -156,6 +379,7 @@ pub fn image(name: String, bytes: &[u8]) -> Result<Prepared, String> {
         png,
         width,
         height,
+        original: None,
     })
 }
 
@@ -181,7 +405,7 @@ pub fn bounded(width: u32, height: u32) -> (u32, u32) {
 ///
 /// With the sentence to show the person.
 pub fn text(name: String, bytes: &[u8]) -> Result<Prepared, String> {
-    let refused = || format!("{name} is not an image or a text file.");
+    let refused = || format!("{name} is not an image, a PDF or a text file.");
     let text = std::str::from_utf8(bytes).map_err(|_| refused())?;
     if text.contains('\0') {
         return Err(refused());
@@ -198,7 +422,8 @@ pub fn text(name: String, bytes: &[u8]) -> Result<Prepared, String> {
     })
 }
 
-/// A file from disk: an image when its bytes are one, else a text file.
+/// A file from disk: an image or a PDF when its bytes are one, else a text
+/// file.
 /// Blocking: call it off the UI thread.
 ///
 /// # Errors
@@ -217,13 +442,24 @@ pub fn file(path: &Path) -> Result<Prepared, String> {
         .and_then(|file| file.take(MAX_SOURCE_BYTES + 1).read_to_end(&mut bytes))
         .map_err(|error| format!("{name} could not be read: {error}"))?;
     if bytes.len() as u64 > MAX_SOURCE_BYTES {
-        return Err(format!("{name} is too large to attach."));
+        return Err(format!(
+            "{name} is over {} MB, the most a file can be.",
+            MAX_SOURCE_BYTES / (1024 * 1024)
+        ));
     }
-    if image::guess_format(&bytes).is_ok() {
-        image(name, &bytes)
-    } else {
-        text(name, &bytes)
+    if bytes.starts_with(b"%PDF-") {
+        return Ok(Prepared::Document { name, pdf: bytes });
     }
+    let Ok(format) = image::guess_format(&bytes) else {
+        return text(name, &bytes);
+    };
+    let mut prepared = image(name, &bytes)?;
+    if let Prepared::Image { original, .. } = &mut prepared {
+        // What a fixture's photo can be; of another kind, the PNG is opened.
+        use image::ImageFormat::{Jpeg, Png, WebP};
+        *original = matches!(format, Png | Jpeg | WebP).then_some(bytes);
+    }
+    Ok(prepared)
 }
 
 #[cfg(test)]
@@ -320,11 +556,15 @@ mod tests {
             path,
             width: 4,
             height: 4,
+            original: None,
         };
         let blocks = attached.blocks(&storage);
-        let [ContentBlock::Image { media_type, data }] = blocks.as_slice() else {
-            panic!("one image block");
+        let [ContentBlock::Image { media_type, data }, ContentBlock::Text(note)] =
+            blocks.as_slice()
+        else {
+            panic!("the image and what to call it: {blocks:?}");
         };
+        assert!(note.contains(&attached.address().unwrap()));
         assert_eq!(media_type, "image/png");
         assert_eq!(
             base64::engine::general_purpose::STANDARD
@@ -339,6 +579,54 @@ mod tests {
             panic!("one text block");
         };
         assert!(note.contains("pasted-image-1.png"));
+    }
+
+    #[test]
+    fn a_pdf_lowers_to_the_address_that_opens_it_and_never_to_its_bytes_or_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("rider.PDF");
+        std::fs::write(&file, b"%PDF-1.7 the rider").unwrap();
+        let Ok(Prepared::Document { name, pdf }) = super::file(&file) else {
+            panic!("a document");
+        };
+        let storage = StorageRoot::from_path(dir.path().join("storage"));
+        let attached = Attachment::Document {
+            name,
+            sha: keep(&storage, &pdf).unwrap(),
+            bytes: pdf.len() as u64,
+        };
+        let address = attached.address().unwrap();
+        let blocks = attached.blocks(&storage);
+        let [ContentBlock::Text(note)] = blocks.as_slice() else {
+            panic!("one text block: {blocks:?}");
+        };
+        assert!(note.contains("rider.PDF") && note.contains(&address));
+        assert!(!note.contains("the rider") && !note.contains(&*dir.path().to_string_lossy()));
+        assert_eq!(
+            std::fs::read(attached.file(&storage).unwrap()).unwrap(),
+            pdf
+        );
+
+        // On a device it was not attached on, there is no address to try.
+        let elsewhere = StorageRoot::from_path(dir.path().join("other-device"));
+        let blocks = attached.blocks(&elsewhere);
+        let [ContentBlock::Text(note)] = blocks.as_slice() else {
+            panic!("one text block: {blocks:?}");
+        };
+        assert!(note.contains("rider.PDF") && !note.contains(&address));
+    }
+
+    #[test]
+    fn a_hash_that_is_not_one_names_no_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = StorageRoot::from_path(dir.path().join("storage"));
+        std::fs::write(dir.path().join("secret"), b"x").unwrap();
+        let attached = Attachment::Document {
+            name: "a.pdf".into(),
+            sha: "../../secret".into(),
+            bytes: 1,
+        };
+        assert_eq!((attached.address(), attached.file(&storage)), (None, None));
     }
 
     #[test]
