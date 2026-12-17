@@ -58,10 +58,12 @@ pub async fn sign_in(service: Service, cwd: &std::path::Path) -> Result<(), Agen
             Service::Claude => finished(claude::sign_in_command(cwd)?, service).await,
             Service::Codex => finished(codex::sign_in_command(cwd)?, service).await,
             Service::Antigravity => antigravity::sign_in(cwd).await,
-            Service::OpenRouter | Service::Vercel => Err(AgentError::Invalid(format!(
-                "{} has no sign-in; set its API key in Settings",
-                service.label()
-            ))),
+            Service::OpenRouter | Service::Vercel | Service::Custom => {
+                Err(AgentError::Invalid(format!(
+                    "{} has no sign-in; set its API key in Settings",
+                    service.label()
+                )))
+            }
         }
     };
     tokio::time::timeout(SIGN_IN_TIMEOUT, work)

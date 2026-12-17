@@ -1,21 +1,27 @@
 //! Provider and model are separate axes. "Kimi K3 Fast" is a *model id routed
 //! over OpenRouter*, not a third implementation. [`MODELS`] is the single
 //! table every caller reads (the settings picker, the graph
-//! agent, the venue expert, a subagent's `model` override).
+//! agent, the venue expert, a subagent's `model` override), and
+//! [`provider`] is the one place a provider is described.
 
-pub mod anthropic;
-pub mod openrouter;
+pub mod completions;
+pub mod connection;
+#[cfg(test)]
+pub(crate) mod fake_server;
+pub mod provider;
 pub mod remote;
 #[cfg(test)]
 pub(crate) mod scripted;
 mod sse;
 
+use std::collections::HashMap;
 use std::fmt;
 
 use futures_util::stream::BoxStream;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sqlx::SqlitePool;
+
+pub use provider::{Endpoint, Provider};
 
 pub trait ModelClient: Send + Sync + 'static {
     /// The stream ends after [`ModelEvent::StepEnded`],
@@ -80,7 +86,7 @@ impl StopReason {
 /// not. Their sum is the whole prompt. OpenAI-shaped providers report the
 /// opposite convention — a `prompt_tokens` that already counts both the prefix
 /// the step read *and* the prefix it wrote — so their transport subtracts on
-/// the way in ([`openrouter`]) rather than leaving every reader to ask which
+/// the way in ([`completions`]) rather than leaving every reader to ask which
 /// provider it is looking at.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -240,70 +246,8 @@ impl ReasoningLevel {
     }
 }
 
-/// Where a model's tokens come from. A provider is a *transport plus key*, not
-/// a catalogue: the same model can be reachable through more than one.
-///
-/// Luma reaches models only through the two gateways: one key reaches every
-/// model.
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
-#[serde(rename_all = "kebab-case")]
-pub enum Provider {
-    VercelAiGateway,
-    OpenRouter,
-}
-
-/// Providers in preference order.
-pub const PROVIDER_PREFERENCE: [Provider; 2] = [Provider::VercelAiGateway, Provider::OpenRouter];
-
-impl Provider {
-    pub const DEFAULT: Provider = Provider::VercelAiGateway;
-
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Provider::OpenRouter => "openrouter",
-            Provider::VercelAiGateway => "vercel-ai-gateway",
-        }
-    }
-
-    #[must_use]
-    pub const fn label(self) -> &'static str {
-        match self {
-            Provider::OpenRouter => "OpenRouter",
-            Provider::VercelAiGateway => "Vercel AI Gateway",
-        }
-    }
-
-    /// An unrecognised value is
-    /// [`None`] rather than a guess, so a typo cannot silently move a user's
-    /// traffic — and their key — to another service.
-    #[must_use]
-    pub fn parse(value: &str) -> Option<Self> {
-        PROVIDER_PREFERENCE
-            .into_iter()
-            .find(|provider| provider.as_str() == value)
-    }
-
-    /// The environment variable checked before the settings table.
-    #[must_use]
-    pub fn key_env_var(self) -> &'static str {
-        match self {
-            Provider::OpenRouter => "LUMA_OPENROUTER_API_KEY",
-            Provider::VercelAiGateway => "LUMA_AI_GATEWAY_API_KEY",
-        }
-    }
-
-    #[must_use]
-    pub fn key_setting(self) -> &'static str {
-        match self {
-            Provider::OpenRouter => "openrouter_api_key",
-            Provider::VercelAiGateway => "ai_gateway_api_key",
-        }
-    }
-}
-
 /// A `None` route means "this provider does not serve this model", which is how
-/// [`ModelId::route`] can answer honestly instead of minting a plausible-looking
+/// [`ModelId::wire_id`] can answer honestly instead of minting a plausible-looking
 /// id the provider will reject.
 #[derive(Clone, Copy, Debug)]
 pub struct ModelSpec {
@@ -311,8 +255,10 @@ pub struct ModelSpec {
     /// all store.
     pub key: &'static str,
     pub display: &'static str,
-    pub openrouter: Option<&'static str>,
-    pub gateway: Option<&'static str>,
+    /// The id each provider that serves this model knows it by. Two providers
+    /// usually agree; they are listed apart because either can stop carrying
+    /// a model without the other noticing.
+    pub routes: &'static [(Provider, &'static str)],
     pub default_reasoning: ReasoningLevel,
     /// Total prompt tokens the model will accept. The denominator of every
     /// "how full is this conversation" readout, kept here so that question
@@ -324,15 +270,14 @@ pub struct ModelSpec {
     pub long_cache_retention: bool,
 }
 
-/// Both gateways address models in the same `creator/model` space, so those two
-/// columns usually agree; they are still separate because either service can
-/// stop carrying a model without the other noticing.
 pub static MODELS: &[ModelSpec] = &[
     ModelSpec {
         key: "claude-opus-5",
         display: "Claude Opus 5",
-        openrouter: Some("anthropic/claude-opus-5"),
-        gateway: Some("anthropic/claude-opus-5"),
+        routes: &[
+            (Provider::OPENROUTER, "anthropic/claude-opus-5"),
+            (Provider::VERCEL_AI_GATEWAY, "anthropic/claude-opus-5"),
+        ],
         default_reasoning: ReasoningLevel::High,
         context_window: 1_000_000,
         long_cache_retention: true,
@@ -340,8 +285,10 @@ pub static MODELS: &[ModelSpec] = &[
     ModelSpec {
         key: "kimi-k3-fast",
         display: "Kimi K3 Fast",
-        openrouter: Some("moonshotai/kimi-k3-fast"),
-        gateway: Some("moonshotai/kimi-k3-fast"),
+        routes: &[
+            (Provider::OPENROUTER, "moonshotai/kimi-k3-fast"),
+            (Provider::VERCEL_AI_GATEWAY, "moonshotai/kimi-k3-fast"),
+        ],
         default_reasoning: ReasoningLevel::Medium,
         context_window: 256_000,
         long_cache_retention: false,
@@ -349,8 +296,10 @@ pub static MODELS: &[ModelSpec] = &[
     ModelSpec {
         key: "grok-4.5",
         display: "Grok 4.5",
-        openrouter: Some("x-ai/grok-4.5"),
-        gateway: Some("xai/grok-4.5"),
+        routes: &[
+            (Provider::OPENROUTER, "x-ai/grok-4.5"),
+            (Provider::VERCEL_AI_GATEWAY, "xai/grok-4.5"),
+        ],
         default_reasoning: ReasoningLevel::Medium,
         context_window: 256_000,
         long_cache_retention: false,
@@ -359,49 +308,32 @@ pub static MODELS: &[ModelSpec] = &[
 
 pub const DEFAULT_MODEL: &str = "claude-opus-5";
 
-/// New threads snapshot this default;
-/// turns supply their saved model. Retired model IDs fall back to the default.
-pub fn configured(
-    settings: &std::collections::HashMap<String, String>,
-) -> Result<ModelId, ModelError> {
-    let requested = settings
-        .get(crate::settings::key::AGENT_MODEL)
-        .map_or(DEFAULT_MODEL, String::as_str);
-    let provider = settings
-        .get(crate::settings::key::AGENT_PROVIDER)
-        .map(String::as_str)
-        .and_then(Provider::parse)
-        .unwrap_or(Provider::DEFAULT);
-    ModelId::resolve(requested, provider)
-        .or_else(|| ModelId::parse(DEFAULT_MODEL))
-        .ok_or_else(|| ModelError::Unknown(requested.to_string()))
+/// The provider new API threads use, and the model it runs there when
+/// nothing names one: [`Provider::default_model`].
+#[must_use]
+pub fn configured(settings: &HashMap<String, String>) -> (Provider, Option<String>) {
+    let provider = Provider::configured(settings);
+    (provider, provider.default_model(settings))
 }
 
-/// The whole of "which provider, which key, which client" — a caller that only
-/// wants to run a turn should not have to know which transport a gateway
-/// speaks, or which env var backs which service.
-pub async fn configured_client(
-    settings: &std::collections::HashMap<String, String>,
-    pool: &SqlitePool,
-) -> Result<(std::sync::Arc<dyn ModelClient>, ModelId, ReasoningLevel), ModelError> {
-    let id = configured(settings)?;
-    let preferred = settings
-        .get(crate::settings::key::AGENT_PROVIDER)
-        .map(String::as_str)
-        .and_then(Provider::parse)
-        .unwrap_or(Provider::DEFAULT);
-    let (provider, _) = id.route(preferred)?;
-    let key = api_key(provider, pool).await?;
-    let client: std::sync::Arc<dyn ModelClient> = match provider {
-        Provider::VercelAiGateway => std::sync::Arc::new(anthropic::AnthropicClient::gateway(key)),
-        Provider::OpenRouter => std::sync::Arc::new(openrouter::OpenRouterClient::new(key)),
-    };
-    Ok((client, id, id.spec().default_reasoning))
+/// What a turn runs on: `provider` as this machine configures it, and `model`
+/// registered with what its saved list says. Never another provider: a model
+/// `provider` does not serve is an error, not a reroute.
+pub async fn open(
+    provider: Provider,
+    model: &str,
+    settings: &HashMap<String, String>,
+    storage: &crate::storage::StorageRoot,
+) -> Result<(Endpoint, ModelId), ModelError> {
+    let endpoint = Endpoint::configured(provider, settings)?;
+    let cache = storage.model_catalog_path(&endpoint.catalog_name());
+    let id = remote::ensure(provider, model, &cache).await?;
+    Ok((endpoint, id))
 }
 
 /// A [`ModelId`] is a `&'static` reference into the model table, and this is
 /// the table's run-time half: [`register`] leaks one [`ModelSpec`] for each
-/// gateway model a turn runs, so the id stays `Copy` and every transport keeps
+/// listed model a turn runs, so the id stays `Copy` and every transport keeps
 /// asking the one question it already asks ([`ModelId::wire_id`]). The leak is
 /// bounded by the models one session actually runs.
 static REMOTE: std::sync::Mutex<Vec<&'static ModelSpec>> = std::sync::Mutex::new(Vec::new());
@@ -416,7 +348,7 @@ pub fn register(provider: Provider, model: &remote::RemoteModel) -> Result<Model
     if let Some(id) = ModelId::resolve(&model.id, provider) {
         return Ok(id);
     }
-    if remote::url(provider).is_none() || !remote::is_wire_id(&model.id) {
+    if !provider.accepts(&model.id) {
         return Err(ModelError::Unknown(model.id.clone()));
     }
     let mut specs = remote_specs();
@@ -431,8 +363,7 @@ pub fn register(provider: Provider, model: &remote::RemoteModel) -> Result<Model
     let spec: &'static ModelSpec = Box::leak(Box::new(ModelSpec {
         key,
         display: Box::leak(model.name.clone().into_boxed_str()),
-        openrouter: (provider == Provider::OpenRouter).then_some(key),
-        gateway: (provider == Provider::VercelAiGateway).then_some(key),
+        routes: Box::leak(Box::new([(provider, key)])),
         default_reasoning: if model.reasoning {
             ReasoningLevel::Medium
         } else {
@@ -448,7 +379,7 @@ pub fn register(provider: Provider, model: &remote::RemoteModel) -> Result<Model
     Ok(ModelId(spec))
 }
 
-/// A validated entry of the model table — [`MODELS`], or a gateway model
+/// A validated entry of the model table — [`MODELS`], or a listed model
 /// [`register`]ed at run time. Constructing one is the only way to name a
 /// model, so an unvalidated free-form string cannot reach a provider.
 #[derive(Clone, Copy, Debug)]
@@ -469,37 +400,37 @@ impl Eq for ModelId {}
 impl ModelId {
     /// Look a model up by its stable Luma key, or by any provider wire id it
     /// carries — settings written by earlier builds stored wire ids.
-    /// A registered gateway model matches on any provider; use
-    /// [`ModelId::resolve`] when the provider is known.
+    /// A registered model matches on any provider; use [`ModelId::resolve`]
+    /// when the provider is known.
     #[must_use]
     pub fn parse(value: &str) -> Option<Self> {
-        Self::listed(value).or_else(|| {
-            remote_specs()
-                .iter()
-                .find(|spec| spec.key == value)
-                .map(|spec| ModelId(spec))
-        })
-    }
-
-    /// [`ModelId::parse`] for a known provider: a registered gateway model
-    /// only matches over the gateway it was registered for, since both
-    /// gateways can list one wire id.
-    #[must_use]
-    pub fn resolve(value: &str, provider: Provider) -> Option<Self> {
-        Self::listed(value).or_else(|| {
-            remote_specs()
-                .iter()
-                .find(|spec| spec.key == value && ModelId(spec).wire_id(provider).is_ok())
-                .map(|spec| ModelId(spec))
-        })
-    }
-
-    fn listed(value: &str) -> Option<Self> {
         MODELS
             .iter()
-            .find(|spec| {
-                spec.key == value || spec.openrouter == Some(value) || spec.gateway == Some(value)
+            .find(|spec| spec.key == value || spec.routes.iter().any(|(_, id)| *id == value))
+            .or_else(|| {
+                remote_specs()
+                    .iter()
+                    .copied()
+                    .find(|spec| spec.key == value)
             })
+            .map(ModelId)
+    }
+
+    /// [`ModelId::parse`] for a known provider: only a model `provider`
+    /// serves, by its key or by `provider`'s own wire id for it. Two providers
+    /// can list one wire id, and a person's server can name a model after a
+    /// table key.
+    #[must_use]
+    pub fn resolve(value: &str, provider: Provider) -> Option<Self> {
+        let routed = |spec: &&'static ModelSpec| {
+            spec.routes
+                .iter()
+                .any(|(by, id)| *by == provider && (spec.key == value || *id == value))
+        };
+        MODELS
+            .iter()
+            .find(routed)
+            .or_else(|| remote_specs().iter().copied().find(routed))
             .map(ModelId)
     }
 
@@ -526,20 +457,11 @@ impl ModelId {
     /// What a transport asks, having already been handed its provider — it must
     /// never fall back, or one service's id goes out over another's connection.
     pub fn wire_id(self, provider: Provider) -> Result<&'static str, ModelError> {
-        match provider {
-            Provider::OpenRouter => self.0.openrouter,
-            Provider::VercelAiGateway => self.0.gateway,
-        }
-        .ok_or(ModelError::Unroutable(self.0.key))
-    }
-
-    pub fn route(self, preferred: Provider) -> Result<(Provider, &'static str), ModelError> {
-        if let Ok(id) = self.wire_id(preferred) {
-            return Ok((preferred, id));
-        }
-        PROVIDER_PREFERENCE
-            .into_iter()
-            .find_map(|provider| Some((provider, self.wire_id(provider).ok()?)))
+        self.0
+            .routes
+            .iter()
+            .find(|(by, _)| *by == provider)
+            .map(|(_, id)| *id)
             .ok_or(ModelError::Unroutable(self.0.key))
     }
 }
@@ -557,6 +479,12 @@ pub enum ModelError {
     /// names.
     #[error("no API key for {0}: set {1} or store it in settings")]
     NotConfigured(&'static str, &'static str),
+    /// A provider whose address the person gives, and nobody has.
+    #[error("no address for {0}")]
+    NoAddress(&'static str),
+    /// Nothing names a model, and the provider has none of its own.
+    #[error("no model chosen for {0}")]
+    NoModel(&'static str),
     #[error("unknown model '{0}'")]
     Unknown(String),
     #[error("no provider routes model '{0}'")]
@@ -565,8 +493,12 @@ pub enum ModelError {
     /// later and without a stream, so a turn has no way to call one.
     #[error("'{0}' runs only through OpenRouter's Batch API")]
     BatchOnly(String),
-    #[error("{0}")]
-    Transport(String),
+    /// The request got no reply: nothing answered, or the connection broke.
+    #[error("{provider}: {detail}")]
+    Transport {
+        provider: &'static str,
+        detail: String,
+    },
     #[error("{provider} returned {status}: {body}")]
     Status {
         provider: &'static str,
@@ -594,17 +526,25 @@ impl ModelError {
                 "{} needs an API key. Add one in Settings, then send again.",
                 label(provider)
             ),
+            ModelError::NoAddress(provider) => format!(
+                "{} has no address. Add one in Settings, then send again.",
+                label(provider)
+            ),
+            ModelError::NoModel(provider) => format!(
+                "Choose a model for {}, then send again.",
+                label(provider)
+            ),
             ModelError::Unknown(model) => {
                 format!("Luma can't run the model '{model}'. Pick another model.")
             }
             ModelError::Unroutable(model) => {
-                format!("No provider serves the model '{model}'. Pick another model.")
+                format!("This service doesn't serve the model '{model}'. Pick another model.")
             }
             ModelError::BatchOnly(model) => format!(
                 "'{model}' only runs as an OpenRouter batch job, which a chat can't use. Pick another model."
             ),
-            ModelError::Transport(detail) => {
-                format!("Couldn't reach the model provider: {}", one_line(detail))
+            ModelError::Transport { provider, detail } => {
+                format!("Couldn't reach {}: {}", label(provider), one_line(detail))
             }
             ModelError::Status {
                 provider,
@@ -627,10 +567,11 @@ impl ModelError {
     }
 }
 
-/// What an error body says, in the shapes the gateways use: `error.message`
-/// around an HTTP failure, a bare `message` on an error frame in a stream.
-/// OpenRouter words an upstream's failure "Provider returned error" and puts
-/// the upstream's own words in `metadata.raw`, so those are preferred.
+/// What an error body says, in the shapes providers use: `error.message`
+/// around an HTTP failure, a bare `message` on an error frame in a stream, a
+/// bare string where a local server keeps it short. OpenRouter words an
+/// upstream's failure "Provider returned error" and puts the upstream's own
+/// words in `metadata.raw`, so those are preferred.
 fn said(body: &str) -> Option<String> {
     let value: Value = serde_json::from_str(body).ok()?;
     let error = match value.get("error") {
@@ -666,33 +607,22 @@ pub(crate) fn one_line(text: &str) -> String {
     cut
 }
 
-/// Resolve a provider's key: environment first (headless, CI, tests), then the
-/// settings table. A macOS keychain, if it ever lands, lands here — this is the
-/// one function that answers the question.
-pub async fn api_key(provider: Provider, pool: &SqlitePool) -> Result<String, ModelError> {
-    if let Ok(key) = std::env::var(provider.key_env_var()) {
-        if !key.trim().is_empty() {
-            return Ok(key);
-        }
-    }
-    let settings = crate::database::local::settings::get_all_settings(pool)
-        .await
-        .map_err(ModelError::Transport)?;
-    settings
-        .get(provider.key_setting())
-        .map(String::as_str)
-        .map(str::trim)
-        .filter(|key| !key.is_empty())
-        .map(str::to_string)
-        .ok_or(ModelError::NotConfigured(
-            provider.as_str(),
-            provider.key_env_var(),
-        ))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A live provider's client, with the key its environment variable holds.
+    fn live(provider: Provider) -> std::sync::Arc<dyn ModelClient> {
+        Endpoint::configured(provider, &HashMap::new())
+            .and_then(|endpoint| endpoint.client())
+            .unwrap_or_else(|_| {
+                panic!(
+                    "no {} credential: set {} to smoke-test",
+                    provider.label(),
+                    provider.spec().key_env
+                )
+            })
+    }
 
     #[test]
     fn models_resolve_by_key_and_by_wire_id() {
@@ -707,36 +637,44 @@ mod tests {
         assert!(ModelId::parse("gpt-9").is_none());
     }
 
+    /// A model runs on the provider chosen or not at all: no route through
+    /// another provider is ever taken in its place, which would send a
+    /// person's prompt, and their key, somewhere they did not choose.
     #[test]
-    fn routing_falls_back_to_a_provider_that_serves_the_model() {
+    fn a_model_runs_only_where_its_provider_serves_it() {
         let kimi = ModelId::parse("kimi-k3-fast").expect("known model");
         assert_eq!(
-            kimi.route(Provider::OpenRouter).expect("routable"),
-            (Provider::OpenRouter, "moonshotai/kimi-k3-fast")
+            kimi.wire_id(Provider::OPENROUTER).expect("routable"),
+            "moonshotai/kimi-k3-fast"
         );
-        let listed_on_openrouter = ModelId(Box::leak(Box::new(ModelSpec {
-            key: "acme/only-openrouter",
-            display: "Only OpenRouter",
-            openrouter: Some("acme/only-openrouter"),
-            gateway: None,
-            default_reasoning: ReasoningLevel::Off,
-            context_window: remote::FALLBACK_CONTEXT_WINDOW,
-            long_cache_retention: false,
-        })));
+        assert!(kimi.wire_id(Provider::CUSTOM).is_err());
+        assert!(ModelId::resolve("kimi-k3-fast", Provider::CUSTOM).is_none());
+
+        let local = register(
+            Provider::CUSTOM,
+            &remote::RemoteModel::unlisted("kimi-k3-fast"),
+        )
+        .expect("a server may name a model after a table key");
         assert_eq!(
-            listed_on_openrouter
-                .route(Provider::VercelAiGateway)
-                .expect("routable"),
-            (Provider::OpenRouter, "acme/only-openrouter")
+            local.wire_id(Provider::CUSTOM).expect("routes"),
+            "kimi-k3-fast"
+        );
+        assert!(local.wire_id(Provider::OPENROUTER).is_err());
+        assert_eq!(
+            ModelId::resolve("kimi-k3-fast", Provider::OPENROUTER),
+            Some(kimi),
+            "the table's model keeps its own routes"
         );
     }
 
     #[test]
     fn the_default_provider_routes_every_model() {
-        assert_eq!(Provider::parse("anthropic"), None);
         for spec in MODELS {
-            let (provider, _) = ModelId(spec).route(Provider::DEFAULT).expect("routable");
-            assert_eq!(provider, Provider::DEFAULT, "'{}'", spec.key);
+            assert!(
+                ModelId(spec).wire_id(Provider::DEFAULT).is_ok(),
+                "'{}'",
+                spec.key
+            );
         }
     }
 
@@ -759,7 +697,7 @@ mod tests {
     #[test]
     fn a_failure_reads_as_one_plain_line() {
         let status = |status, body: &str| ModelError::Status {
-            provider: Provider::OpenRouter.as_str(),
+            provider: Provider::OPENROUTER.as_str(),
             status,
             body: body.into(),
         };
@@ -795,8 +733,28 @@ mod tests {
             (status(200, "{}"), "OpenRouter ended the reply with an error."),
             (status(502, "<html>Bad gateway</html>"), "OpenRouter returned HTTP 502."),
             (
+                ModelError::Transport {
+                    provider: Provider::CUSTOM.as_str(),
+                    detail: "nothing answered at localhost:11434 (Connection refused)".into(),
+                },
+                "Couldn't reach Custom endpoint: nothing answered at localhost:11434 (Connection refused)",
+            ),
+            (
+                ModelError::NoAddress(Provider::CUSTOM.as_str()),
+                "Custom endpoint has no address. Add one in Settings, then send again.",
+            ),
+            // Ollama's refusal of a model without tool calling.
+            (
                 ModelError::Status {
-                    provider: Provider::VercelAiGateway.as_str(),
+                    provider: Provider::CUSTOM.as_str(),
+                    status: 400,
+                    body: r#"{"error":{"message":"registry.ollama.ai/library/gemma:2b does not support tools","type":"api_error"}}"#.into(),
+                },
+                "Custom endpoint: registry.ollama.ai/library/gemma:2b does not support tools",
+            ),
+            (
+                ModelError::Status {
+                    provider: Provider::VERCEL_AI_GATEWAY.as_str(),
                     status: 429,
                     body: r#"{"type":"error","error":{"type":"rate_limit_error","message":"Slow down"}}"#
                         .into(),
@@ -814,14 +772,6 @@ mod tests {
         assert!(long.reason().chars().count() < 250, "{}", long.reason());
     }
 
-    #[test]
-    fn a_provider_round_trips_through_its_stored_spelling() {
-        for provider in PROVIDER_PREFERENCE {
-            assert_eq!(Provider::parse(provider.as_str()), Some(provider));
-        }
-        assert_eq!(Provider::parse("vercel"), None);
-    }
-
     /// One real turn, resolved the way a turn resolves it: settings rows in,
     /// streamed text out. Only the live service can confirm the id space, the
     /// bearer header and the SSE schema all agree.
@@ -834,17 +784,8 @@ mod tests {
     async fn a_live_gateway_turn_streams_text() {
         use futures_util::StreamExt;
 
-        assert!(
-            std::env::var(Provider::VercelAiGateway.key_env_var())
-                .is_ok_and(|key| !key.trim().is_empty()),
-            "no gateway credential on this machine: set {} to smoke-test",
-            Provider::VercelAiGateway.key_env_var()
-        );
-
         let dir = tempfile::tempdir().expect("tempdir");
-        let db = crate::database::local::database::init_app_db_at(dir.path())
-            .await
-            .expect("app db");
+        let storage = crate::storage::StorageRoot::from_path(dir.path().to_path_buf());
         // Exactly the rows the settings screen writes.
         let settings = std::collections::HashMap::from([
             (
@@ -857,9 +798,17 @@ mod tests {
             ),
         ]);
 
-        let (client, id, reasoning) = configured_client(&settings, &db.0)
+        let (provider, model) = configured(&settings);
+        let (endpoint, id) = open(provider, &model.expect("a model"), &settings, &storage)
             .await
-            .expect("the settings table did not resolve to a usable client");
+            .expect("the settings table did not resolve to an endpoint");
+        let client = endpoint.client().unwrap_or_else(|_| {
+            panic!(
+                "no gateway credential on this machine: set {} to smoke-test",
+                provider.spec().key_env
+            )
+        });
+        let reasoning = id.spec().default_reasoning;
         assert_eq!(id.key(), "claude-opus-5");
 
         let mut stream = client.stream(ModelRequest {
@@ -903,9 +852,7 @@ mod tests {
     async fn a_live_openrouter_turn_reports_both_halves_of_its_usage() {
         use futures_util::StreamExt;
 
-        let key = std::env::var(Provider::OpenRouter.key_env_var())
-            .expect("no OpenRouter credential: set LUMA_OPENROUTER_API_KEY to smoke-test");
-        let client = openrouter::OpenRouterClient::new(key);
+        let client = live(Provider::OPENROUTER);
         let id = ModelId::parse(DEFAULT_MODEL).expect("known model");
 
         let mut stream = client.stream(ModelRequest {
@@ -954,9 +901,7 @@ mod tests {
         use crate::agent::tools;
         use futures_util::StreamExt;
 
-        let key = std::env::var(Provider::VercelAiGateway.key_env_var())
-            .expect("no gateway credential: set LUMA_AI_GATEWAY_API_KEY to smoke-test");
-        let client = anthropic::AnthropicClient::gateway(key);
+        let client = live(Provider::VERCEL_AI_GATEWAY);
         let id = ModelId::parse(DEFAULT_MODEL).expect("known model");
 
         // The shipped registry's own spec, not a hand-written stand-in: the
@@ -964,10 +909,13 @@ mod tests {
         let specs =
             tools::registry_for_context(&crate::storage::StorageRoot::from_path("/unused".into()))
                 .specs();
-        assert_eq!(specs.len(), 1, "the track agent declares one tool");
+        let python = specs
+            .iter()
+            .find(|spec| spec.name == "python")
+            .expect("the track agent declares python");
         println!(
             "input_schema: {}",
-            serde_json::to_string(&specs[0].schema).expect("schema")
+            serde_json::to_string(&python.schema).expect("schema")
         );
 
         let step = |messages: Vec<ModelMessage>| ModelRequest {
@@ -1121,11 +1069,12 @@ mod tests {
     #[tokio::test]
     #[ignore = "live: needs LUMA_AI_GATEWAY_API_KEY and a network"]
     async fn a_second_gateway_step_reads_the_prefix_its_first_step_wrote() {
-        let key = std::env::var(Provider::VercelAiGateway.key_env_var())
-            .expect("no gateway credential: set LUMA_AI_GATEWAY_API_KEY to smoke-test");
-        let client = anthropic::AnthropicClient::gateway(key);
-        two_steps_share_a_prefix(&client, ModelId::parse(DEFAULT_MODEL).expect("known model"))
-            .await;
+        let client = live(Provider::VERCEL_AI_GATEWAY);
+        two_steps_share_a_prefix(
+            &*client,
+            ModelId::parse(DEFAULT_MODEL).expect("known model"),
+        )
+        .await;
     }
 
     /// The OpenAI-shaped wire, where the markers ride content parts and the
@@ -1133,10 +1082,11 @@ mod tests {
     #[tokio::test]
     #[ignore = "live: needs LUMA_OPENROUTER_API_KEY and a network"]
     async fn a_second_openrouter_step_reads_the_prefix_its_first_step_wrote() {
-        let key = std::env::var(Provider::OpenRouter.key_env_var())
-            .expect("no OpenRouter credential: set LUMA_OPENROUTER_API_KEY to smoke-test");
-        let client = openrouter::OpenRouterClient::new(key);
-        two_steps_share_a_prefix(&client, ModelId::parse(DEFAULT_MODEL).expect("known model"))
-            .await;
+        let client = live(Provider::OPENROUTER);
+        two_steps_share_a_prefix(
+            &*client,
+            ModelId::parse(DEFAULT_MODEL).expect("known model"),
+        )
+        .await;
     }
 }

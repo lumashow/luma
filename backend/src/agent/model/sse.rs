@@ -1,4 +1,4 @@
-//! Both providers stream `text/event-stream`; only the payload schema differs.
+//! Both transports stream `text/event-stream`; only the payload schema differs.
 //! Framing, HTTP status handling and connection teardown are identical, so they
 //! live here and each transport supplies just a [`SseParser`].
 
@@ -82,7 +82,7 @@ pub(super) fn stream_sse<P: SseParser>(
                         Ok(bytes) => bytes,
                         Err(error) => {
                             return Some((
-                                vec![Err(ModelError::Transport(error.to_string()))],
+                                vec![Err(super::provider::unreachable(provider, &error))],
                                 Phase::Done,
                             ))
                         }
@@ -133,7 +133,7 @@ async fn connect(
 ) -> Result<BoxStream<'static, reqwest::Result<Vec<u8>>>, ModelError> {
     let response = request
         .send()
-        .map(|result| result.map_err(|error| ModelError::Transport(error.to_string())))
+        .map(|result| result.map_err(|error| super::provider::unreachable(provider, &error)))
         .await?;
     let status = response.status();
     if !status.is_success() {

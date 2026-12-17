@@ -91,9 +91,10 @@ struct Offline;
 impl ModelClient for Offline {
     fn stream(&self, _: ModelRequest) -> BoxStream<'static, Result<ModelEvent, ModelError>> {
         stream::once(async {
-            Err(ModelError::Transport(
-                "this library is offline: the agent reaches no model".to_owned(),
-            ))
+            Err(ModelError::Transport {
+                provider: "the model provider",
+                detail: "this library is offline".to_owned(),
+            })
         })
         .boxed()
     }

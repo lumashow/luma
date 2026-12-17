@@ -3,19 +3,13 @@ use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
 
 /// Services the agents can be pointed at, as `(stored value, label)`, in
-/// [`crate::agent::model::PROVIDER_PREFERENCE`] order. Both speak the same
-/// "creator/model" model ids; only the key and routing differ.
-///
-/// A gateway key reaches every model in [`crate::agent::model::MODELS`].
+/// [`crate::agent::model::Provider::ALL`] order.
 pub const AGENT_PROVIDERS: &[(&str, &str)] = &{
-    use crate::agent::model::PROVIDER_PREFERENCE;
-    let mut providers = [("", ""); PROVIDER_PREFERENCE.len()];
+    use crate::agent::model::Provider;
+    let mut providers = [("", ""); Provider::ALL.len()];
     let mut i = 0;
     while i < providers.len() {
-        providers[i] = (
-            PROVIDER_PREFERENCE[i].as_str(),
-            PROVIDER_PREFERENCE[i].label(),
-        );
+        providers[i] = (Provider::ALL[i].as_str(), Provider::ALL[i].label());
         i += 1;
     }
     providers
@@ -59,6 +53,10 @@ pub mod key {
     pub const AGENT_MODEL: &str = "agent_model";
     /// The composer's last model pick, as a serialized selection.
     pub const AGENT_SELECTION: &str = "agent_selection";
+    /// The custom endpoint's API root, as the person gave it.
+    pub const CUSTOM_BASE_URL: &str = "custom_base_url";
+    /// The model the custom endpoint runs when nothing else names one.
+    pub const CUSTOM_MODEL: &str = "custom_model";
     /// The Engine DJ library last opened from a folder the person picked. Not
     /// synced: it is a path on this computer.
     pub const ENGINE_DJ_LIBRARY: &str = "engine_dj_library";
@@ -145,7 +143,15 @@ pub struct AppSettings {
     #[serde(default)]
     pub agent_picked: bool,
     pub agent_provider: String,
+    /// The model new API threads run on [`Self::agent_provider`]; empty when
+    /// that provider has none ([`crate::agent::model::Provider::default_model`]).
     pub agent_model: String,
+    /// The custom endpoint's address, as stored; empty until one is given.
+    #[serde(default)]
+    pub custom_base_url: String,
+    /// The custom endpoint's own model; empty until one is chosen.
+    #[serde(default)]
+    pub custom_model: String,
     /// One entry per [`AGENT_PROVIDERS`] service, in that order: whether it
     /// has a key, and enough of it to recognise. Never the key itself — this
     /// struct crosses the seam whole, so a secret placed here is a secret
@@ -207,6 +213,12 @@ fn stage_quality(map: &std::collections::HashMap<String, String>) -> String {
     }
 }
 
+fn text(map: &std::collections::HashMap<String, String>, key: &str) -> String {
+    map.get(key)
+        .map(|value| value.trim().to_string())
+        .unwrap_or_default()
+}
+
 /// The chosen release channel, or `None` for a row that names none this
 /// app follows: an unknown value falls back to the build's own.
 fn update_channel(map: &std::collections::HashMap<String, String>) -> Option<String> {
@@ -219,10 +231,14 @@ fn update_channel(map: &std::collections::HashMap<String, String>) -> Option<Str
 pub struct ApiKeyStatus {
     pub provider: String,
     pub setting: String,
+    /// Whether the provider runs without a key: a local server takes none.
+    #[serde(default)]
+    pub optional: bool,
     /// A masked rendering of the stored key, `None` while none is stored.
     pub hint: Option<String>,
     /// The environment variable that, when set, is used instead of the stored
-    /// key — see [`crate::agent::model::api_key`]. `None` while it is unset.
+    /// key — see [`crate::agent::model::Endpoint::configured`]. `None` while
+    /// it is unset.
     pub overridden_by: Option<String>,
 }
 
@@ -242,12 +258,14 @@ fn api_key_statuses(map: &std::collections::HashMap<String, String>) -> Vec<ApiK
         .iter()
         .filter_map(|(id, _)| crate::agent::model::Provider::parse(id))
         .map(|provider| {
-            let env = provider.key_env_var();
+            let spec = provider.spec();
+            let env = spec.key_env;
             ApiKeyStatus {
                 provider: provider.as_str().to_string(),
-                setting: provider.key_setting().to_string(),
+                setting: spec.key_setting.to_string(),
+                optional: !spec.key_required,
                 hint: map
-                    .get(provider.key_setting())
+                    .get(spec.key_setting)
                     .map(|key| key.trim())
                     .filter(|key| !key.is_empty())
                     .map(key_hint),
@@ -279,6 +297,8 @@ impl Default for AppSettings {
             agent_picked: false,
             agent_provider: DEFAULT_AGENT_PROVIDER.to_string(),
             agent_model: DEFAULT_AGENT_MODEL.to_string(),
+            custom_base_url: String::new(),
+            custom_model: String::new(),
             agent_api_keys: api_key_statuses(&Default::default()),
             auto_update: true,
             update_channel: None,
@@ -340,10 +360,9 @@ pub async fn load_settings(pool: &SqlitePool) -> Result<AppSettings, String> {
             map.get(key::AGENT_PROVIDER),
             DEFAULT_AGENT_PROVIDER,
         ),
-        agent_model: crate::agent::model::configured(&map)
-            .map_err(|e| e.to_string())?
-            .key()
-            .into(),
+        agent_model: crate::agent::model::configured(&map).1.unwrap_or_default(),
+        custom_base_url: text(&map, key::CUSTOM_BASE_URL),
+        custom_model: text(&map, key::CUSTOM_MODEL),
         agent_api_keys: api_key_statuses(&map),
         auto_update: flag(key::AUTO_UPDATE, defaults.auto_update),
         update_channel: update_channel(&map),
@@ -411,9 +430,10 @@ mod tests {
 
     #[test]
     fn key_status_says_a_key_is_set_without_carrying_it() {
-        let provider = crate::agent::model::Provider::OpenRouter;
+        let provider = crate::agent::model::Provider::OPENROUTER;
+        let setting = provider.spec().key_setting;
         let secret = "sk-or-v1-0123456789abcdef0123456789wxyz";
-        let map = [(provider.key_setting().to_string(), secret.to_string())].into();
+        let map = [(setting.to_string(), secret.to_string())].into();
         let statuses = api_key_statuses(&map);
         assert_eq!(statuses.len(), AGENT_PROVIDERS.len());
         let status = statuses
@@ -425,12 +445,18 @@ mod tests {
         let wire = serde_json::to_string(&statuses).expect("serializable");
         assert!(!wire.contains(secret) && !wire.contains("0123456789"));
 
-        let short = [(provider.key_setting().to_string(), "short-key".to_string())].into();
+        let short = [(setting.to_string(), "short-key".to_string())].into();
         let short = api_key_statuses(&short);
         assert!(!serde_json::to_string(&short).unwrap().contains("short"));
 
-        let cleared = [(provider.key_setting().to_string(), "  ".to_string())].into();
+        let cleared = [(setting.to_string(), "  ".to_string())].into();
         assert!(api_key_statuses(&cleared).iter().all(|s| s.hint.is_none()));
+        assert!(
+            statuses.iter().any(
+                |s| s.provider == crate::agent::model::Provider::CUSTOM.as_str() && s.optional
+            ),
+            "a local server takes no key"
+        );
     }
 
     /// Same contract one axis over: the picker must not offer a service the

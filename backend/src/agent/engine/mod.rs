@@ -140,7 +140,7 @@ impl Session {
                     return Err(AgentError::Invalid("API engine has no subprocess".into()))
                 }
             };
-            let models = catalog::models(service, &request.cwd).await?;
+            let models = catalog::cli_models(service, &request.cwd).await?;
             if !models
                 .iter()
                 .any(|model| model.matches(&request.model) && model.effort_levels.contains(effort))

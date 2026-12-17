@@ -493,6 +493,20 @@ async fn a_nested_subagent_merges_into_its_parent_and_a_grandchild_is_refused() 
     assert_eq!(nested["outcome"]["status"], json!("merged"));
 }
 
+/// The Vercel AI Gateway's client, with the key its environment variable
+/// holds.
+fn live_gateway() -> Arc<dyn super::model::ModelClient> {
+    let provider = super::model::Provider::VERCEL_AI_GATEWAY;
+    super::model::Endpoint::configured(provider, &Default::default())
+        .and_then(|endpoint| endpoint.client())
+        .unwrap_or_else(|_| {
+            panic!(
+                "no gateway credential: set {} to smoke-test",
+                provider.spec().key_env
+            )
+        })
+}
+
 /// A real model reading a real tool description, delegating, and reading the
 /// child's answer back. What the scripted tests cannot reach: whether the
 /// description makes the tool *usable*, and whether a provider tolerates a
@@ -504,14 +518,10 @@ async fn a_nested_subagent_merges_into_its_parent_and_a_grandchild_is_refused() 
 #[tokio::test]
 #[ignore = "live: needs LUMA_AI_GATEWAY_API_KEY and a network"]
 async fn a_live_subagent_answers_its_parent() {
-    let key = std::env::var(super::model::Provider::VercelAiGateway.key_env_var())
-        .expect("no gateway credential: set LUMA_AI_GATEWAY_API_KEY to smoke-test");
     let fixture = fixture().await;
     let probes = Arc::new(std::sync::Mutex::new(Vec::new()));
     let service = AgentService::new(fixture.services.clone())
-        .with_model(Arc::new(super::model::anthropic::AnthropicClient::gateway(
-            key,
-        )))
+        .with_model(live_gateway())
         .with_tools(ToolRegistry::new(vec![
             Arc::new(ProbeTool(Arc::clone(&probes))),
             Arc::new(super::tools::subagent::SubagentTool),
@@ -895,13 +905,9 @@ async fn rehydration_replays_the_tool_result_to_the_model() {
 #[tokio::test]
 #[ignore = "live: needs LUMA_AI_GATEWAY_API_KEY and a network"]
 async fn a_live_turn_runs_a_tool_and_answers_from_its_result() {
-    let key = std::env::var(super::model::Provider::VercelAiGateway.key_env_var())
-        .expect("no gateway credential: set LUMA_AI_GATEWAY_API_KEY to smoke-test");
     let fixture = fixture().await;
     let service = AgentService::new(fixture.services.clone())
-        .with_model(Arc::new(super::model::anthropic::AnthropicClient::gateway(
-            key,
-        )))
+        .with_model(live_gateway())
         .with_tools(ToolRegistry::new(vec![Arc::new(EchoTool)]));
 
     let mut stream = service.turn(
@@ -1028,12 +1034,8 @@ async fn an_attached_image_reaches_the_model_and_stays_with_its_row() {
 #[tokio::test]
 #[ignore = "live: needs LUMA_AI_GATEWAY_API_KEY and a network"]
 async fn a_live_turn_sees_an_attached_image() {
-    let key = std::env::var(super::model::Provider::VercelAiGateway.key_env_var())
-        .expect("no gateway credential: set LUMA_AI_GATEWAY_API_KEY to smoke-test");
     let fixture = fixture().await;
-    let service = AgentService::new(fixture.services.clone()).with_model(Arc::new(
-        super::model::anthropic::AnthropicClient::gateway(key),
-    ));
+    let service = AgentService::new(fixture.services.clone()).with_model(live_gateway());
     let image = service
         .attach(attachment::Source::Image {
             name: "swatch.png".into(),
@@ -2263,7 +2265,7 @@ impl super::model::ModelClient for Refusing {
     ) -> futures_util::stream::BoxStream<'static, Result<ModelEvent, super::model::ModelError>>
     {
         let error = super::model::ModelError::Status {
-            provider: super::model::Provider::OpenRouter.as_str(),
+            provider: super::model::Provider::OPENROUTER.as_str(),
             status: self.0,
             body: self.1.into(),
         };
@@ -2281,7 +2283,7 @@ impl super::model::ModelClient for Cut {
     ) -> futures_util::stream::BoxStream<'static, Result<ModelEvent, super::model::ModelError>>
     {
         let error = super::model::ModelError::Status {
-            provider: super::model::Provider::OpenRouter.as_str(),
+            provider: super::model::Provider::OPENROUTER.as_str(),
             status: 200,
             body: r#"{"message":"Overloaded"}"#.into(),
         };
@@ -2470,7 +2472,7 @@ async fn a_gateway_turn_without_a_key_says_so_on_the_thread() {
     use crate::agent::model::Provider;
     let fixture = fixture().await;
     // A key in the environment would send this turn to the network.
-    std::env::remove_var(Provider::OpenRouter.key_env_var());
+    std::env::remove_var(Provider::OPENROUTER.spec().key_env);
     let service = AgentService::new(fixture.services.clone())
         .with_tools(ToolRegistry::new(vec![Arc::new(EchoTool)]));
     service
@@ -2493,6 +2495,175 @@ async fn a_gateway_turn_without_a_key_says_so_on_the_thread() {
     assert_eq!(stored.messages.len(), 2, "{stored:#?}");
     assert_eq!(stored.messages[0].role, Role::User);
     assert_eq!(stored.failure(), Some(reason));
+}
+
+/// A turn on a person's own server, end to end through the real transport:
+/// the reply streams, the tool the model calls runs, and its result goes back
+/// as a `tool` message the second request carries. Only that server is asked.
+#[tokio::test]
+async fn a_custom_endpoint_turn_streams_and_calls_a_tool() {
+    use crate::agent::engine::catalog::{Selection, Service};
+    use crate::agent::model::fake_server::{FakeServer, Reply};
+    let server = FakeServer::start(|request| {
+        let answered = request.json()["messages"]
+            .as_array()
+            .is_some_and(|messages| messages.iter().any(|m| m["role"] == "tool"));
+        if answered {
+            Reply::Sse(vec![
+                json!({ "choices": [{ "index": 0, "delta": { "content": "Dark " } }] }),
+                json!({ "choices": [{ "index": 0, "delta": { "content": "now." } }] }),
+                json!({ "choices": [{ "index": 0, "delta": {}, "finish_reason": "stop" }],
+                        "usage": { "prompt_tokens": 900, "completion_tokens": 3 } }),
+            ])
+        } else {
+            Reply::Sse(vec![
+                json!({ "choices": [{ "index": 0, "delta": { "tool_calls": [
+                    { "index": 0, "id": "call_1", "type": "function",
+                      "function": { "name": "echo", "arguments": "{\"value\":" } }
+                ]}}]}),
+                json!({ "choices": [{ "index": 0, "delta": { "tool_calls": [
+                    { "index": 0, "function": { "arguments": "\"dark\"}" } }
+                ]}}]}),
+                json!({ "choices": [{ "index": 0, "delta": {}, "finish_reason": "tool_calls" }] }),
+            ])
+        }
+    })
+    .await;
+    let fixture = fixture().await;
+    crate::database::local::settings::update_setting(
+        fixture.pool(),
+        crate::settings::key::CUSTOM_BASE_URL,
+        &server.url(),
+    )
+    .await
+    .expect("saved");
+    let service = AgentService::new(fixture.services.clone())
+        .with_tools(ToolRegistry::new(vec![Arc::new(EchoTool)]));
+    service
+        .set_thread_selection(
+            &fixture.thread_id,
+            Selection {
+                service: Service::Custom,
+                model: Some("llama3.1:8b".into()),
+                effort: None,
+            },
+        )
+        .await
+        .expect("a model the server names");
+
+    let events =
+        drain(&mut service.turn(&fixture.thread_id, "make it dark".to_string().into())).await;
+    assert!(
+        matches!(
+            events.last(),
+            Some(TurnEvent::TurnEnded {
+                outcome: TurnOutcome::Completed
+            })
+        ),
+        "{events:#?}"
+    );
+    let text: String = events
+        .iter()
+        .filter_map(|event| match event {
+            TurnEvent::TextDelta { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(text.ends_with("Dark now."), "{text}");
+    assert!(events.iter().any(|event| matches!(
+        event,
+        TurnEvent::ToolCallStarted { name, input, .. } if name == "echo" && input["value"] == "dark"
+    )));
+
+    let requests = server.requests();
+    let asked: Vec<_> = requests
+        .iter()
+        .map(|r| (r.method.as_str(), r.path.as_str()))
+        .collect();
+    assert_eq!(
+        asked,
+        [
+            ("POST", "/v1/chat/completions"),
+            ("POST", "/v1/chat/completions")
+        ]
+    );
+    let first = requests[0].json();
+    assert_eq!(first["model"], "llama3.1:8b");
+    assert_eq!(first["stream"], true);
+    assert_eq!(first["tools"][0]["function"]["name"], "echo");
+    let reply = requests[1].json()["messages"]
+        .as_array()
+        .and_then(|messages| messages.iter().find(|m| m["role"] == "tool").cloned())
+        .expect("the tool's result went back");
+    assert_eq!(reply["tool_call_id"], "call_1");
+}
+
+/// An endpoint that is down fails the turn with where nothing answered. No
+/// other provider is tried in its place: keeping prompts on a person's own
+/// machine is why they chose it.
+#[tokio::test]
+async fn an_unreachable_custom_endpoint_says_so_and_runs_nowhere_else() {
+    use crate::agent::engine::catalog::{Selection, Service};
+    use crate::agent::model::fake_server::FakeServer;
+    let address = FakeServer::closed_address().await;
+    let fixture = fixture().await;
+    crate::database::local::settings::update_setting(
+        fixture.pool(),
+        crate::settings::key::CUSTOM_BASE_URL,
+        &format!("http://{address}/v1"),
+    )
+    .await
+    .expect("saved");
+    let service = AgentService::new(fixture.services.clone())
+        .with_tools(ToolRegistry::new(vec![Arc::new(EchoTool)]));
+    service
+        .set_thread_selection(
+            &fixture.thread_id,
+            Selection {
+                service: Service::Custom,
+                model: Some("llama3.1:8b".into()),
+                effort: None,
+            },
+        )
+        .await
+        .expect("a model the server names");
+
+    let events =
+        drain(&mut service.turn(&fixture.thread_id, "make it dark".to_string().into())).await;
+    let reason = failure_of(&events);
+    assert!(
+        reason.starts_with(&format!(
+            "Couldn't reach Custom endpoint: nothing answered at {address}"
+        )),
+        "{reason}"
+    );
+    assert_eq!(rows_on_disk(&fixture).await.failure(), Some(reason));
+}
+
+/// A custom endpoint nobody gave an address is said so, before any request.
+#[tokio::test]
+async fn a_custom_endpoint_without_an_address_says_so() {
+    use crate::agent::engine::catalog::{Selection, Service};
+    let fixture = fixture().await;
+    let service = AgentService::new(fixture.services.clone())
+        .with_tools(ToolRegistry::new(vec![Arc::new(EchoTool)]));
+    service
+        .set_thread_selection(
+            &fixture.thread_id,
+            Selection {
+                service: Service::Custom,
+                model: Some("llama3.1:8b".into()),
+                effort: None,
+            },
+        )
+        .await
+        .expect("a model the server names");
+    let events =
+        drain(&mut service.turn(&fixture.thread_id, "make it dark".to_string().into())).await;
+    assert_eq!(
+        failure_of(&events),
+        "Custom endpoint has no address. Add one in Settings, then send again."
+    );
 }
 
 #[tokio::test]

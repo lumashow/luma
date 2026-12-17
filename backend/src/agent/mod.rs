@@ -47,6 +47,7 @@ pub use transcript::{
     ToolPart, ToolState, Transcript,
 };
 
+use std::collections::HashMap;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -672,10 +673,12 @@ impl AgentError {
             AgentError::Storage(_) => "storage",
             AgentError::HeadMoved => "head_moved",
             AgentError::Model(ModelError::NotConfigured(..)) => "no_api_key",
+            AgentError::Model(ModelError::NoAddress(_)) => "no_endpoint_address",
+            AgentError::Model(ModelError::NoModel(_)) => "no_model",
             AgentError::Model(ModelError::Unknown(_)) => "unknown_model",
             AgentError::Model(ModelError::Unroutable(_)) => "unroutable_model",
             AgentError::Model(ModelError::BatchOnly(_)) => "batch_only_model",
-            AgentError::Model(ModelError::Transport(_)) => "transport",
+            AgentError::Model(ModelError::Transport { .. }) => "transport",
             AgentError::Model(ModelError::Protocol { .. }) => "malformed_stream",
             AgentError::Model(ModelError::Status { status, .. }) => match status {
                 401 | 403 => "provider_auth",
@@ -795,16 +798,25 @@ impl AgentService {
         }
     }
 
-    /// `service`'s models. A gateway's list is read fresh every call — the
+    /// `service`'s models. A provider's list is read fresh every call — the
     /// picker asks each time it opens — and saved for [`Self::cached_models`].
     pub async fn models(
         &self,
         service: engine::catalog::Service,
     ) -> Result<Vec<engine::catalog::ModelChoice>, AgentError> {
-        if let Some((provider, cache)) = self.gateway_cache(service) {
-            return engine::catalog::refresh_gateway(provider, &cache).await;
+        if let Some(provider) = service.provider() {
+            let settings = self.settings().await?;
+            let Some((endpoint, cache)) = self.listed(provider, &settings)? else {
+                return Ok(Vec::new());
+            };
+            let models = engine::catalog::refresh_listed(&endpoint, &cache).await?;
+            return Ok(engine::catalog::with_default(
+                provider,
+                models,
+                provider.default_model(&settings),
+            ));
         }
-        let read = engine::catalog::models(service, self.services.storage().path()).await;
+        let read = engine::catalog::cli_models(service, self.services.storage().path()).await;
         let Some(cache) = self.cli_cache(service) else {
             return read;
         };
@@ -839,7 +851,9 @@ impl AgentService {
             engine::catalog::Service::Claude => "claude-cli",
             engine::catalog::Service::Codex => "codex-cli",
             engine::catalog::Service::Antigravity => "antigravity-cli",
-            engine::catalog::Service::OpenRouter | engine::catalog::Service::Vercel => return None,
+            engine::catalog::Service::OpenRouter
+            | engine::catalog::Service::Vercel
+            | engine::catalog::Service::Custom => return None,
         };
         Some(self.services.storage().model_catalog_path(name))
     }
@@ -877,21 +891,84 @@ impl AgentService {
         if let Some(cache) = self.cli_cache(service) {
             return engine::catalog::saved_choices(&cache).await;
         }
-        let (provider, cache) = self.gateway_cache(service)?;
-        engine::catalog::cached_gateway(provider, &cache).await
+        let provider = service.provider()?;
+        let settings = self.settings().await.ok()?;
+        let (_, cache) = self.listed(provider, &settings).ok()??;
+        let models = engine::catalog::cached_listed(provider, &cache).await?;
+        Some(engine::catalog::with_default(
+            provider,
+            models,
+            provider.default_model(&settings),
+        ))
     }
 
-    fn gateway_cache(
+    /// Where `provider` answers and where its list is saved; `None` for an
+    /// endpoint nobody has given an address, which lists nothing.
+    fn listed(
         &self,
-        service: engine::catalog::Service,
-    ) -> Option<(model::Provider, std::path::PathBuf)> {
-        let provider = service.provider().filter(|_| service.lists_models())?;
-        Some((
-            provider,
-            self.services
-                .storage()
-                .model_catalog_path(provider.as_str()),
-        ))
+        provider: model::Provider,
+        settings: &HashMap<String, String>,
+    ) -> Result<Option<(model::Endpoint, std::path::PathBuf)>, AgentError> {
+        match model::Endpoint::configured(provider, settings) {
+            Ok(endpoint) => {
+                let cache = self
+                    .services
+                    .storage()
+                    .model_catalog_path(&endpoint.catalog_name());
+                Ok(Some((endpoint, cache)))
+            }
+            Err(ModelError::NoAddress(_)) => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    async fn settings(&self) -> Result<HashMap<String, String>, AgentError> {
+        crate::database::local::settings::get_all_settings(&self.services.db().0)
+            .await
+            .map_err(AgentError::Storage)
+    }
+
+    /// Test the API service new conversations use, as saved: its address,
+    /// key and model. A list it returns is saved, so the picker shows the
+    /// same models.
+    pub async fn test_connection(&self) -> model::connection::Report {
+        let settings = match self.settings().await {
+            Ok(settings) => settings,
+            Err(error) => {
+                return model::connection::Report::Failed {
+                    reason: error.reason(),
+                }
+            }
+        };
+        let provider = model::Provider::configured(&settings);
+        let (endpoint, cache) = match self.listed(provider, &settings) {
+            Ok(Some(listed)) => listed,
+            Ok(None) => {
+                return model::connection::Report::Failed {
+                    reason: ModelError::NoAddress(provider.as_str()).reason(),
+                }
+            }
+            Err(error) => {
+                return model::connection::Report::Failed {
+                    reason: error.reason(),
+                }
+            }
+        };
+        let model = provider.default_model(&settings);
+        let report = model::connection::probe(&endpoint, model.as_deref()).await;
+        if let model::connection::Report::Ready {
+            models: Some(models),
+            ..
+        } = &report
+        {
+            if let Err(error) = model::remote::write_cache(&cache, models).await {
+                log::warn!(
+                    "[models] could not save {}'s list: {error}",
+                    provider.label()
+                );
+            }
+        }
+        report
     }
 
     pub async fn set_thread_selection(

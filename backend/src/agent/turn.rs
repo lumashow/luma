@@ -1148,10 +1148,6 @@ impl Turn {
         &self,
         thread: &crate::models::agent_threads::AgentThread,
     ) -> Result<Execution, AgentError> {
-        let mut settings =
-            crate::database::local::settings::get_all_settings(&self.service.services().db().0)
-                .await
-                .map_err(AgentError::Storage)?;
         let engine = Engine::parse(&thread.engine)?;
         // A stand-in model replaces the API engine's provider. On a CLI
         // engine it would be skipped and the real CLI run in its place.
@@ -1161,37 +1157,11 @@ impl Turn {
                 engine.key()
             )));
         }
-        if let Some(provider) = &thread.provider {
-            settings.insert(
-                crate::settings::key::AGENT_PROVIDER.into(),
-                provider.clone(),
-            );
+        let mut selection = engine::catalog::Selection::from_thread(thread)?;
+        if let Some(model) = &self.service.model_name {
+            selection.model = Some(model.clone());
         }
-        if let Some(model) = self.service.model_name.as_ref().or(thread.model.as_ref()) {
-            if engine == Engine::Api {
-                let provider = settings
-                    .get(crate::settings::key::AGENT_PROVIDER)
-                    .map(String::as_str)
-                    .and_then(model::Provider::parse)
-                    .unwrap_or(model::Provider::DEFAULT);
-                let cache = self
-                    .service
-                    .services()
-                    .storage()
-                    .model_catalog_path(provider.as_str());
-                model::remote::ensure(provider, model, &cache).await?;
-            }
-            let key = match engine {
-                Engine::Api => crate::settings::key::AGENT_MODEL.to_string(),
-                _ => format!("agent_{}_model", engine.key()),
-            };
-            settings.insert(key, model.clone());
-        }
-        if engine != Engine::Api {
-            let mut selection = engine::catalog::Selection::from_thread(thread)?;
-            if let Some(model) = &self.service.model_name {
-                selection.model = Some(model.clone());
-            }
+        let Some(provider) = selection.service.provider() else {
             // A thread that names no model runs the one its picker shows
             // first, never whatever the CLI falls back to.
             if selection.model.is_none() {
@@ -1203,19 +1173,42 @@ impl Turn {
                 model: selection.model,
                 effort: selection.effort,
             });
+        };
+        let settings =
+            crate::database::local::settings::get_all_settings(&self.service.services().db().0)
+                .await
+                .map_err(AgentError::Storage)?;
+        // A thread saved before threads kept their provider runs on the
+        // configured one.
+        let provider = match thread.provider {
+            Some(_) => provider,
+            None => model::Provider::configured(&settings),
+        };
+        // A thread that names no model runs its provider's own, else the one
+        // its picker shows first.
+        if selection.model.is_none() {
+            selection.model = provider.default_model(&settings);
         }
-        let (client, model, reasoning) = if let Some(client) = &self.service.client {
-            let model = model::configured(&settings)?;
-            (Arc::clone(client), model, model.spec().default_reasoning)
-        } else {
-            model::configured_client(&settings, &self.service.services().db().0).await?
+        if selection.model.is_none() {
+            let models = self.service.models(selection.service).await?;
+            selection = selection.resolve(&models);
+        }
+        let name = selection
+            .model
+            .as_deref()
+            .ok_or(model::ModelError::NoModel(provider.as_str()))?;
+        let (endpoint, model) =
+            model::open(provider, name, &settings, self.service.services().storage()).await?;
+        let client = match &self.service.client {
+            Some(client) => Arc::clone(client),
+            None => endpoint.client()?,
         };
         Ok(Execution::Api {
             client,
             model,
-            reasoning: engine::catalog::Selection::from_thread(thread)?
+            reasoning: selection
                 .api_reasoning()?
-                .unwrap_or(reasoning),
+                .unwrap_or(model.spec().default_reasoning),
         })
     }
 

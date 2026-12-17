@@ -1,17 +1,19 @@
-//! Both are public, unauthenticated GETs of every model the gateway carries.
-//! Neither is searched on the server: the Vercel AI Gateway has no search, and
-//! one shape for both gateways is one code path. The picker filters the whole
-//! list as the user types.
+//! Each provider's model list: `GET /models` in OpenAI's shape. OpenAI's own
+//! list says only the id; the gateways and servers that copy it add what they
+//! know under names of their own, and one parser reads each where it is
+//! there. The gateways' lists are public, unauthenticated GETs of every model
+//! they carry; a person's own server lists what it has loaded. The picker
+//! filters the whole list as the user types.
 //!
-//! The last list each gateway returned is saved to disk, so the picker has rows
-//! to show while the next read is still on the wire.
+//! The last list each endpoint returned is saved to disk, so the picker has
+//! rows to show while the next read is still on the wire.
 
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::{ModelError, ModelId, Provider};
+use super::{Endpoint, ModelError, ModelId, Provider};
 
 /// The reasoning levels a turn can send, in slider order. A model's own list
 /// is cut down to these, because [`super::ReasoningLevel`] has no others.
@@ -44,7 +46,8 @@ pub struct RemoteModel {
 
 impl RemoteModel {
     /// A stand-in for a model a thread names but no saved list describes:
-    /// the gateway still knows it, only its details are unknown.
+    /// the provider still knows it, only its details are unknown. It is sent
+    /// no reasoning setting, which every server accepts.
     #[must_use]
     pub fn unlisted(id: &str) -> Self {
         Self {
@@ -53,58 +56,20 @@ impl RemoteModel {
             context_window: 0,
             price: None,
             efforts: Vec::new(),
-            reasoning: true,
+            reasoning: false,
             released: 0,
             images: None,
         }
     }
 }
 
-#[must_use]
-pub fn url(provider: Provider) -> Option<&'static str> {
-    match provider {
-        // Filtered on the server to what a turn can use: text out, tools in.
-        Provider::OpenRouter => Some(
-            "https://openrouter.ai/api/v1/models?supported_parameters=tools&output_modalities=text&limit=1000",
-        ),
-        Provider::VercelAiGateway => Some("https://ai-gateway.vercel.sh/v1/models"),
-    }
-}
-
-/// Whether `value` has the shape of a gateway wire id: `creator/model`, in the
-/// characters both gateways use. Only the gateway can say whether the model
-/// exists; this keeps a free-form string from reaching it.
-#[must_use]
-pub fn is_wire_id(value: &str) -> bool {
-    let Some((creator, model)) = value.split_once('/') else {
-        return false;
-    };
-    let part = |text: &str| {
-        !text.is_empty()
-            && text
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':' | '~'))
-    };
-    part(creator) && part(model)
-}
-
-/// Whether `id` is one of OpenRouter's `:batch` rows. Its Batch API runs
-/// those, hours later and with `stream: true` refused, so no turn can call
-/// one. The model list carries them beside the rows a turn can run.
-#[must_use]
-pub fn is_batch_only(provider: Provider, id: &str) -> bool {
-    provider == Provider::OpenRouter && id.ends_with(":batch")
-}
-
-pub async fn fetch(provider: Provider) -> Result<Vec<RemoteModel>, ModelError> {
-    let url = url(provider).ok_or_else(|| ModelError::Unknown(provider.as_str().into()))?;
-    let response = reqwest::Client::new()
-        .get(url)
-        .header("HTTP-Referer", "https://luma.show")
-        .header("X-Title", "Luma")
+pub async fn fetch(endpoint: &Endpoint) -> Result<Vec<RemoteModel>, ModelError> {
+    let provider = endpoint.provider();
+    let response = endpoint
+        .get(provider.spec().models_path)
         .send()
         .await
-        .map_err(|error| ModelError::Transport(error.to_string()))?;
+        .map_err(|error| super::provider::unreachable(provider.as_str(), &error))?;
     let status = response.status();
     if !status.is_success() {
         return Err(ModelError::Status {
@@ -123,70 +88,112 @@ pub async fn fetch(provider: Provider) -> Result<Vec<RemoteModel>, ModelError> {
     Ok(parse(provider, &body))
 }
 
-/// An entry
-/// this build cannot read is skipped rather than failing the whole list.
+/// An entry this build cannot read is skipped rather than failing the whole
+/// list.
 #[must_use]
 pub fn parse(provider: Provider, body: &Value) -> Vec<RemoteModel> {
     let entries = body.get("data").and_then(Value::as_array);
     let mut models: Vec<_> = entries
         .into_iter()
         .flatten()
-        .filter_map(|entry| match provider {
-            Provider::OpenRouter => openrouter(entry),
-            Provider::VercelAiGateway => vercel(entry),
-        })
-        .filter(|model| is_wire_id(&model.id) && !is_batch_only(provider, &model.id))
+        .filter_map(entry)
+        .filter(|model| provider.accepts(&model.id) && !batch_only(&model.id))
         .collect();
     models.sort_by(|a, b| b.released.cmp(&a.released));
     models
 }
 
-fn openrouter(entry: &Value) -> Option<RemoteModel> {
-    let parameters = strings(entry.get("supported_parameters"));
-    if !parameters.iter().any(|p| p == "tools") {
-        return None;
-    }
-    let reasoning = entry.get("reasoning").filter(|r| !r.is_null());
-    let name = text(entry, "name")?;
-    Some(RemoteModel {
-        id: text(entry, "id")?,
-        // "MoonshotAI: Kimi K3" — the creator is already in the id.
-        name: name
-            .split_once(": ")
-            .map_or(name.as_str(), |(_, rest)| rest)
-            .to_string(),
-        context_window: window(entry.get("context_length")),
-        price: price(entry.get("pricing"), "prompt", "completion"),
-        efforts: efforts(reasoning.and_then(|r| r.get("supported_efforts"))),
-        reasoning: reasoning.is_some() || parameters.iter().any(|p| p == "reasoning"),
-        released: entry.get("created").and_then(Value::as_u64).unwrap_or(0),
-        images: reads_images(entry.pointer("/architecture/input_modalities")),
-    })
+/// Rows that run only through a provider's Batch API, hours later and with
+/// `stream: true` refused, so no turn can call one: OpenRouter spells them
+/// `:batch`, the Vercel AI Gateway `-batch`. The lists carry them beside the
+/// rows a turn can run.
+#[must_use]
+pub fn batch_only(id: &str) -> bool {
+    id.ends_with(":batch") || id.ends_with("-batch")
 }
 
-fn vercel(entry: &Value) -> Option<RemoteModel> {
+/// One model a turn can run, from whichever names its server uses: the
+/// gateways' `supported_parameters`, `pricing` and modalities, Fireworks'
+/// `supports_*` flags and `context_length`, vLLM's `max_model_len`, LM
+/// Studio's `type`, and the `capabilities` Ollama and LM Studio keep. A model
+/// the list says cannot chat or call tools is left out, since the agent works
+/// through tools; one it says nothing about stays, and Test connection asks
+/// it. Reasoning is claimed only where the list says so: a reasoning setting
+/// sent to a model that does not reason can fail the request.
+fn entry(entry: &Value) -> Option<RemoteModel> {
+    let flag = |key: &str| entry.get(key).and_then(Value::as_bool);
+    let parameters = entry
+        .get("supported_parameters")
+        .filter(|value| value.is_array())
+        .map(|value| strings(Some(value)));
     let tags = strings(entry.get("tags"));
-    if text(entry, "type").as_deref() != Some("language") || !tags.iter().any(|t| t == "tool-use") {
+    let capabilities = strings(entry.get("capabilities"));
+    let says =
+        |list: &[String], names: &[&str]| list.iter().any(|item| names.contains(&item.as_str()));
+    // Image, speech and embedding models share the gateways' lists; a server
+    // that names no type lists only models it chats with.
+    let chats = text(entry, "type")
+        .is_none_or(|kind| matches!(kind.as_str(), "language" | "llm" | "vlm"))
+        && !says(&capabilities, &["embedding"])
+        && flag("supports_chat") != Some(false);
+    let tools = parameters
+        .as_ref()
+        .map(|parameters| says(parameters, &["tools"]))
+        .or_else(|| (!tags.is_empty()).then(|| says(&tags, &["tool-use"])))
+        .or_else(|| flag("supports_tools"))
+        .or_else(|| {
+            (!capabilities.is_empty()).then(|| says(&capabilities, &["tools", "tool_use"]))
+        });
+    if !chats || tools == Some(false) {
         return None;
     }
-    let effort = entry
+    let id = text(entry, "id")?;
+    // "MoonshotAI: Kimi K3": OpenRouter puts the creator, already in the id,
+    // before the name.
+    let name = text(entry, "name").map_or_else(
+        || id.clone(),
+        |name| {
+            name.split_once(": ")
+                .map_or(name.as_str(), |(_, rest)| rest)
+                .to_string()
+        },
+    );
+    let reasoning_object = entry.get("reasoning").filter(|value| value.is_object());
+    let effort_option = entry
         .get("reasoning_options")
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
         .find(|option| option.get("type").and_then(Value::as_str) == Some("effort"));
     Some(RemoteModel {
-        id: text(entry, "id")?,
-        name: text(entry, "name")?,
-        context_window: window(entry.get("context_window")),
-        price: price(entry.get("pricing"), "input", "output"),
-        efforts: efforts(effort.and_then(|option| option.get("values"))),
-        reasoning: tags.iter().any(|t| t == "reasoning"),
+        name,
+        context_window: ["context_length", "context_window", "max_model_len"]
+            .iter()
+            .map(|key| window(entry.get(*key)))
+            .find(|window| *window > 0)
+            .unwrap_or_else(|| window(entry.pointer("/meta/n_ctx_train"))),
+        price: price(entry.get("pricing"), "prompt", "completion")
+            .or_else(|| price(entry.get("pricing"), "input", "output")),
+        efforts: efforts(
+            reasoning_object
+                .and_then(|reasoning| reasoning.get("supported_efforts"))
+                .or_else(|| effort_option.and_then(|option| option.get("values"))),
+        ),
+        reasoning: reasoning_object.is_some()
+            || says(parameters.as_deref().unwrap_or_default(), &["reasoning"])
+            || says(&tags, &["reasoning"]),
         released: ["released", "created"]
             .iter()
             .find_map(|key| entry.get(*key).and_then(Value::as_u64))
             .unwrap_or(0),
-        images: reads_images(entry.pointer("/modalities/input")),
+        images: reads_images(
+            entry
+                .pointer("/architecture/input_modalities")
+                .or_else(|| entry.pointer("/modalities/input")),
+        )
+        .or_else(|| flag("supports_image_input"))
+        .or_else(|| (!capabilities.is_empty()).then(|| says(&capabilities, &["vision"]))),
+        id,
     })
 }
 
@@ -276,11 +283,11 @@ pub async fn ensure(provider: Provider, value: &str, cache: &Path) -> Result<Mod
     if let Some(id) = ModelId::resolve(value, provider) {
         return Ok(id);
     }
-    if url(provider).is_none() || !is_wire_id(value) {
+    if !provider.accepts(value) {
         return Err(ModelError::Unknown(value.to_string()));
     }
     // A thread may name one from a list read before they were left out.
-    if is_batch_only(provider, value) {
+    if batch_only(value) {
         return Err(ModelError::BatchOnly(value.to_string()));
     }
     let listed = read_cache(cache)
@@ -323,7 +330,7 @@ mod tests {
 
     #[test]
     fn openrouter_entries_become_runnable_models_newest_first() {
-        let models = parse(Provider::OpenRouter, &openrouter_body());
+        let models = parse(Provider::OPENROUTER, &openrouter_body());
         assert_eq!(
             models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
             [
@@ -361,9 +368,11 @@ mod tests {
             { "id": "google/gemini-3-pro-image", "name": "Nano Banana Pro", "type": "language",
               "tags": ["image-generation"] },
             { "id": "openai/text-embedding-3", "name": "Embedding", "type": "embedding",
-              "tags": ["tool-use"] }
+              "tags": ["tool-use"] },
+            { "id": "moonshotai/kimi-k3-batch", "name": "Kimi K3 (Batch)", "type": "language",
+              "released": 1_780_000_000, "tags": ["tool-use"] }
         ]});
-        let models = parse(Provider::VercelAiGateway, &body);
+        let models = parse(Provider::VERCEL_AI_GATEWAY, &body);
         assert_eq!(
             models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
             ["moonshotai/kimi-k3", "spacexai/grok-4.5"]
@@ -397,7 +406,7 @@ mod tests {
             read
         };
         assert_eq!(
-            images(Provider::OpenRouter, &openrouter),
+            images(Provider::OPENROUTER, &openrouter),
             [
                 ("a/blind".into(), Some(false)),
                 ("a/sees".into(), Some(true)),
@@ -405,7 +414,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            images(Provider::VercelAiGateway, &vercel),
+            images(Provider::VERCEL_AI_GATEWAY, &vercel),
             [
                 ("b/blind".into(), Some(false)),
                 ("b/sees".into(), Some(true))
@@ -413,18 +422,44 @@ mod tests {
         );
     }
 
+    /// Three servers' lists, trimmed from their docs: Ollama says only the
+    /// id, Fireworks flags what each model does, and LM Studio's list carries
+    /// an embedding model beside the chat ones.
     #[test]
-    fn a_wire_id_is_creator_slash_model() {
-        for good in [
-            "openai/gpt-5.6-sol",
-            "moonshotai/kimi-k3:batch",
-            "~moonshotai/kimi-latest",
-        ] {
-            assert!(is_wire_id(good), "{good}");
-        }
-        for bad in ["gpt-5", "a/", "/b", "a/b/c", "a/b c", ""] {
-            assert!(!is_wire_id(bad), "{bad}");
-        }
+    fn an_openai_shaped_list_reads_what_each_server_says() {
+        let body = json!({ "object": "list", "data": [
+            { "id": "llama3.1:8b", "object": "model", "created": 1_721_260_800, "owned_by": "library" },
+            { "id": "accounts/fireworks/models/llama-v3p1-70b-instruct", "object": "model",
+              "created": 1_730_000_000, "supports_chat": true, "supports_tools": true,
+              "supports_image_input": false, "context_length": 131_072 },
+            { "id": "accounts/fireworks/models/flux-1", "object": "model", "supports_chat": false },
+            { "id": "accounts/fireworks/models/old-chat", "object": "model",
+              "created": 1_600_000_000, "supports_chat": true, "supports_tools": false },
+            { "id": "text-embedding-nomic-embed-text-v1.5", "object": "model", "type": "embeddings" },
+            { "id": "qwen2.5-vl", "object": "model", "max_model_len": 32_768,
+              "capabilities": ["completion", "vision", "tools"] },
+            { "id": "", "object": "model" }
+        ]});
+        let models = parse(Provider::CUSTOM, &body);
+        let read: Vec<_> = models
+            .iter()
+            .map(|m| (m.id.as_str(), m.images, m.context_window))
+            .collect();
+        assert_eq!(
+            read,
+            [
+                (
+                    "accounts/fireworks/models/llama-v3p1-70b-instruct",
+                    Some(false),
+                    131_072
+                ),
+                ("llama3.1:8b", None, 0),
+                ("qwen2.5-vl", Some(true), 32_768),
+            ],
+            "a model said to chat without tools is left out; one that says nothing stays"
+        );
+        assert!(models.iter().all(|m| !m.reasoning && m.efforts.is_empty()));
+        assert_eq!(models[1].name, "llama3.1:8b");
     }
 
     #[tokio::test]
@@ -432,7 +467,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("nested/openrouter.json");
         assert!(read_cache(&path).await.is_none());
-        let models = parse(Provider::OpenRouter, &openrouter_body());
+        let models = parse(Provider::OPENROUTER, &openrouter_body());
         write_cache(&path, &models).await.expect("written");
         assert_eq!(read_cache(&path).await, Some(models));
     }
@@ -442,8 +477,9 @@ mod tests {
     #[tokio::test]
     #[ignore = "live: needs a network"]
     async fn both_live_lists_parse() {
-        for provider in [Provider::OpenRouter, Provider::VercelAiGateway] {
-            let models = fetch(provider).await.expect("the list was read");
+        for provider in [Provider::OPENROUTER, Provider::VERCEL_AI_GATEWAY] {
+            let endpoint = Endpoint::configured(provider, &Default::default()).expect("fixed");
+            let models = fetch(&endpoint).await.expect("the list was read");
             let priced = models.iter().filter(|m| m.price.is_some()).count();
             println!(
                 "{}: {} models, {priced} priced, newest {:?}",
@@ -465,21 +501,21 @@ mod tests {
     async fn a_turn_registers_its_model_from_the_saved_list() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("openrouter.json");
-        write_cache(&path, &parse(Provider::OpenRouter, &openrouter_body()))
+        write_cache(&path, &parse(Provider::OPENROUTER, &openrouter_body()))
             .await
             .expect("written");
 
-        let listed = ensure(Provider::OpenRouter, "openai/gpt-4o-mini", &path)
+        let listed = ensure(Provider::OPENROUTER, "openai/gpt-4o-mini", &path)
             .await
             .expect("registered");
         assert_eq!(listed.key(), "openai/gpt-4o-mini");
         assert_eq!(listed.context_window(), 128_000);
         assert_eq!(
-            listed.wire_id(Provider::OpenRouter).expect("routes"),
+            listed.wire_id(Provider::OPENROUTER).expect("routes"),
             "openai/gpt-4o-mini"
         );
         assert!(
-            listed.wire_id(Provider::VercelAiGateway).is_err(),
+            listed.wire_id(Provider::VERCEL_AI_GATEWAY).is_err(),
             "registered for one gateway only"
         );
         assert_eq!(
@@ -487,23 +523,23 @@ mod tests {
             super::super::ReasoningLevel::Off
         );
 
-        let unlisted = ensure(Provider::OpenRouter, "acme/unlisted-model", &path)
+        let unlisted = ensure(Provider::OPENROUTER, "acme/unlisted-model", &path)
             .await
             .expect("registered");
         assert_eq!(unlisted.context_window(), FALLBACK_CONTEXT_WINDOW);
 
-        assert!(ensure(Provider::OpenRouter, "not a model", &path)
+        assert!(ensure(Provider::OPENROUTER, "not a model", &path)
             .await
             .is_err());
         assert!(
             matches!(
-                ensure(Provider::OpenRouter, "moonshotai/kimi-k3:batch", &path).await,
+                ensure(Provider::OPENROUTER, "moonshotai/kimi-k3:batch", &path).await,
                 Err(ModelError::BatchOnly(_))
             ),
             "a batch row cannot answer a turn"
         );
         assert_eq!(
-            ensure(Provider::OpenRouter, "moonshotai/kimi-k3-fast", &path)
+            ensure(Provider::OPENROUTER, "moonshotai/kimi-k3-fast", &path)
                 .await
                 .expect("known")
                 .key(),
