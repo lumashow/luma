@@ -214,12 +214,17 @@ async fn sessions(
                 )
                 .await
                 {
-                    Ok(true) => events.emit(Event::ReplicaChanged {
-                        tables: schema::SYNCED_TABLES
-                            .iter()
-                            .map(|table| table.name.to_string())
-                            .collect(),
-                    }),
+                    Ok(true) => {
+                        if let Err(error) = crate::fixtures::custom::read(&database.sql).await {
+                            log::warn!("{error}");
+                        }
+                        events.emit(Event::ReplicaChanged {
+                            tables: schema::SYNCED_TABLES
+                                .iter()
+                                .map(|table| table.name.to_string())
+                                .collect(),
+                        });
+                    }
                     Ok(false) => {}
                     Err(error) => log::error!("[sync] {error}"),
                 }
@@ -545,6 +550,14 @@ async fn replicas(database: Arc<Database>, events: Events, mut shutdown: watch::
                     .into_iter()
                     .filter(|table| schema::table(table).is_some()),
             );
+        }
+        // Before the rig is told: a rig derived from the new patch rows
+        // resolves the fixtures a venue wrote for itself. A venue that left
+        // this device took its own with it.
+        if changed.contains("fixture_specs") || changed.contains("venues") {
+            if let Err(error) = crate::fixtures::custom::read(&database.sql).await {
+                log::warn!("{error}");
+            }
         }
         // After the drain, so a reader that refilled the rig cache from rows
         // the download was replacing drops what it read.

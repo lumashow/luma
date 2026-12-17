@@ -560,6 +560,13 @@ pub const SYNCED_TABLES: &[SyncedTable] = &[
     )
     .slot(&["fixture_id"]),
     table!(
+        "fixture_specs",
+        Source,
+        "@.id",
+        "uid",
+        ["id", "uid", "venue_id", "spec", "created_at", "updated_at"]
+    ),
+    table!(
         "folder_tracks",
         Source,
         "@.id",

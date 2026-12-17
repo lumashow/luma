@@ -316,3 +316,40 @@ fn a_flat_led_panel_paints_the_leds_its_cell_lists() {
     }
     assert!(panels > 0, "no sample fixture has a flat LED panel");
 }
+
+#[test]
+fn a_count_no_fixture_has_is_refused_before_it_is_built() {
+    use serde_json::json;
+    let huge = json!(4_000_000_000_u32);
+    let led = json!({ "emitter": { "kind": "led", "colour": "rgb" } });
+    let grid = |rows: &serde_json::Value, child: &serde_json::Value| {
+        json!([{ "root": { "layout": { "kind": "grid", "rows": rows, "cols": rows },
+                           "child": child } }])
+    };
+    // Each level asks for little; together they ask for 100^4.
+    let nested = (0..3).fold(led.clone(), |child, _| {
+        json!({ "cell": true, "layout": { "kind": "grid", "rows": 10, "cols": 10 },
+                "child": child })
+    });
+    let faces = [
+        grid(&huge, &led),
+        json!([{ "root": { "layout": { "kind": "line", "n": huge }, "child": led } }]),
+        grid(&json!(10), &nested),
+        json!([{ "zones": [{ "region": [0, 0, 1, 1], "cells": { "rows": huge, "cols": huge },
+                             "emitter": { "kind": "led", "rows": huge, "cols": huge } }] }]),
+        // 5,000 cells of one LED: fewer LEDs than the limit, more cells.
+        json!([{ "root": { "layout": { "kind": "line", "n": 5000 },
+                           "child": { "cell": true, "emitter": led["emitter"] } } }]),
+    ];
+    let (_, text) = common::sample().remove(0);
+    for face in faces {
+        let mut spec: serde_json::Value = serde_json::from_str(&text).unwrap();
+        spec["faces"] = face;
+        let built = build(&Fixture::from_json(&spec.to_string()).unwrap());
+        assert!(
+            matches!(built, Err(luma_fixture::Error::Build(_))),
+            "{}",
+            spec["faces"]
+        );
+    }
+}

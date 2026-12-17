@@ -8,7 +8,7 @@ use glam::DVec3;
 
 use crate::face::Geom;
 use crate::mesh;
-use crate::rig::{fail, int, rx, ry, tr, Axis, Res, Rig, Size};
+use crate::rig::{fail, fits, int, rx, ry, tr, Axis, Res, Rig, Size};
 use crate::spec::{
     CellFlag, Diffuser, Dir, EmitterKind, LayoutKind, MaterialSlot as M, Node, NodeEmitter,
     NodeOutline,
@@ -45,15 +45,16 @@ fn inside(outline: Option<NodeOutline>, x: f64, y: f64, w: f64, h: f64) -> bool 
 }
 
 /// The child slots of `node` laid out in `w x h`, in canonical slot order.
-fn slots(node: &Node, w: f64, h: f64) -> Vec<Slot> {
+fn slots(node: &Node, w: f64, h: f64) -> Res<Vec<Slot>> {
     let Some(l) = &node.layout else {
-        return vec![(0.0, 0.0, w, h)];
+        return Ok(vec![(0.0, 0.0, w, h)]);
     };
     let gap = l.gap.unwrap_or(0.0);
-    match l.kind {
+    Ok(match l.kind {
         LayoutKind::Single => vec![(0.0, 0.0, w, h)],
         LayoutKind::Line => {
             let n = int(l.n.unwrap_or(1.0)).max(1);
+            fits(n)?;
             let dir = l.dir.unwrap_or(if w >= h { Dir::X } else { Dir::Y });
             if dir == Dir::X {
                 let p = w / n as f64;
@@ -70,6 +71,7 @@ fn slots(node: &Node, w: f64, h: f64) -> Vec<Slot> {
         LayoutKind::Grid => {
             let r = int(l.rows.unwrap_or(1.0)).max(1);
             let c = int(l.cols.unwrap_or(1.0)).max(1);
+            fits(r * c)?;
             let st = l.stagger.unwrap_or(false);
             let px = w / (c as f64 + if st { 0.5 } else { 0.0 });
             let py = h / r as f64;
@@ -112,6 +114,7 @@ fn slots(node: &Node, w: f64, h: f64) -> Vec<Slot> {
             let phase = l.phase.unwrap_or(90.0).to_radians();
             let mut out = Vec::new();
             for (&n, &rr) in counts.iter().zip(&radii) {
+                fits(out.len() as i64 + n)?;
                 for j in 0..n.max(0) {
                     let a = 2.0 * PI * j as f64 / n.max(1) as f64 + phase;
                     let (x, y) = if n > 1 {
@@ -125,7 +128,9 @@ fn slots(node: &Node, w: f64, h: f64) -> Vec<Slot> {
             out
         }
         LayoutKind::Hex => {
-            let n = int(l.n.unwrap_or(1.0)).max(1) as usize;
+            let n = int(l.n.unwrap_or(1.0)).max(1);
+            fits(n)?;
+            let n = n as usize;
             let ol = node.outline;
             let area = w
                 * h
@@ -140,6 +145,8 @@ fn slots(node: &Node, w: f64, h: f64) -> Vec<Slot> {
                 pts.clear();
                 let rows = int(h / (p * 0.866)) + 2;
                 let cols = int(w / p) + 2;
+                // About twice `n`, unless the area is degenerate and `p` with it.
+                fits(rows * cols / 8)?;
                 for i in -rows..=rows {
                     for j in -cols..=cols {
                         let x = (j as f64 + i.rem_euclid(2) as f64 * 0.5) * p;
@@ -207,7 +214,7 @@ fn slots(node: &Node, w: f64, h: f64) -> Vec<Slot> {
                 .map(|&[px, py]| (px * w / 2.0, py * h / 2.0, sz * w, sz * h))
                 .collect()
         }
-    }
+    })
 }
 
 struct Ctx {
@@ -280,6 +287,7 @@ fn build(
     cell: Option<u32>,
     key: &mut Vec<usize>,
 ) -> Res {
+    b.room()?;
     let tilt = node.tilt.as_ref().filter(|t| !t.is_empty());
     let raise = node.z.filter(|&z| z != 0.0);
     if tilt.is_some() || raise.is_some() {
@@ -423,7 +431,7 @@ fn build(
             .and_then(|c| c.emitter.as_ref())
             .and_then(|e| e.colours.as_ref())
             .is_some_and(|cs| cs.iter().enumerate().all(|(i, c)| !cs[..i].contains(c)));
-    for (i, (sx, sy, sw, sh)) in slots(node, w, h).into_iter().enumerate() {
+    for (i, (sx, sy, sw, sh)) in slots(node, w, h)?.into_iter().enumerate() {
         let child = match kids {
             Some(k) => Some(&k[i % k.len()]),
             None => node.child.as_deref(),
@@ -525,7 +533,7 @@ fn led_panel(
     };
     let span = [cols as f64 + if stagger { 0.5 } else { 0.0 }, rows as f64];
     let (px, py) = (w / span[0], h / span[1]);
-    let slots = slots(node, w, h);
+    let slots = slots(node, w, h)?;
     let (fx, fy) = fill(led, true)?;
     let (lw, lh) = (slots[0].2 * fx, slots[0].3 * fy);
     let d = lw.min(lh);
@@ -650,7 +658,7 @@ mod tests {
             "outline": "circle", "layout": {"kind": "hex", "n": 180}
         }))
         .unwrap();
-        let slots = slots(&node, 0.18, 0.18);
+        let slots = slots(&node, 0.18, 0.18).unwrap();
         let pitch = slots[0].2;
         let pts: Vec<(f64, f64)> = slots.iter().map(|&(x, y, _, _)| (x, y)).collect();
         let mut pairs = 0;

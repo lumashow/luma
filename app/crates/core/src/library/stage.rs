@@ -84,12 +84,14 @@ impl Library {
     /// keystroke.
     pub fn search_fixtures(
         &self,
+        venue: Option<&str>,
         query: &str,
         offset: usize,
         limit: usize,
     ) -> impl Future<Output = Result<Vec<FixtureEntry>, LibraryError>> + use<> {
         let indexed = Arc::clone(&self.fixtures_indexed);
         let query = query.to_owned();
+        let venue = venue.map(str::to_owned);
         self.task("search_fixtures", move |services| async move {
             if !indexed.swap(true, std::sync::atomic::Ordering::SeqCst) {
                 let built = handlers::fixtures::initialize_fixtures(&services).await;
@@ -98,7 +100,7 @@ impl Library {
                 }
                 built.map_err(refused("initialize_fixtures"))?;
             }
-            handlers::fixtures::search_fixtures(&services, query, offset, limit)
+            handlers::fixtures::search_fixtures(&services, venue, query, offset, limit)
                 .await
                 .map_err(refused("search_fixtures"))
         })

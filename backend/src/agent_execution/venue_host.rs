@@ -465,16 +465,25 @@ impl VenueHost {
     /// The fixtures a `distribute` can name, matched by the same rule the patch
     /// page's search field uses.
     ///
-    /// A read of the library, not of the venue: the vocabulary half of
-    /// `catalog()`, which answers for structure and cannot answer for lights.
+    /// The library and the fixtures this venue wrote for itself: the
+    /// vocabulary half of `catalog()`, which answers for structure and cannot
+    /// answer for lights.
     fn fixture_library(&self, request: FixturesRequest) -> Result<Value, HostCallError> {
         let found = crate::services::fixtures::library(
             &self.resources_root,
+            Some(&self.venue_id),
             request.query.as_deref().unwrap_or_default(),
             request.limit.min(FIXTURE_PAGE_MAX),
         )
         .map_err(|error| HostCallError::new("internal", error))?;
         Ok(json!({ "fixtures": found }))
+    }
+
+    /// One fixture's spec, to read or to start another from.
+    fn fixture_spec(&self, request: FixtureSpecRequest) -> Result<Value, HostCallError> {
+        let spec = crate::fixtures::spec(&self.resources_root, &request.path)
+            .map_err(|error| HostCallError::new("invalid_fixture", error))?;
+        Ok(json!({ "spec": spec }))
     }
 
     /// Open a fixture's manual or a photo of it, and put a copy where the cell
@@ -587,6 +596,40 @@ impl VenueHost {
             })
             .collect();
         Ok(json!({ "attachments": files }))
+    }
+
+    /// Add a fixture the library does not have to this venue, or change one
+    /// the venue wrote. Answers with the fixture as `fixture_library` lists
+    /// it, ready for `distribute`.
+    async fn save_fixture(&self, request: SaveFixtureRequest) -> Result<Value, HostCallError> {
+        let invalid = |error: String| HostCallError::new("invalid_fixture", error);
+        let mut kept = Vec::new();
+        let offered = request
+            .manual
+            .iter()
+            .map(|named| (named, Offered::Manual))
+            .chain(request.photos.iter().map(|named| (named, Offered::Photo)));
+        for (named, offered) in offered {
+            kept.push(self.keep_source(named, offered).await?);
+        }
+        let access = self.write_access().await.map_err(invalid)?;
+        let path = crate::services::fixture_specs::save(
+            &self.pool,
+            access,
+            &request.spec,
+            request.replace.as_deref(),
+            &kept,
+        )
+        .await
+        .map_err(invalid)?;
+        let fixture = crate::services::fixtures::library_fixture(&self.resources_root, &path)
+            .ok_or_else(|| HostCallError::new("internal", format!("{path} did not resolve")))?;
+        let spec = crate::fixtures::spec(&self.resources_root, &path)
+            .map_err(|error| HostCallError::new("internal", error))?;
+        Ok(json!({
+            "fixture": fixture,
+            "photos": sources::photos(&spec["meta"]["provenance"]["sources"]),
+        }))
     }
 
     /// The tree as text — the channel a program reads after every mutation.
@@ -1476,8 +1519,10 @@ impl HostCallHandler for VenueHost {
                     "venue.haze" => self.haze(decode(payload)?).await,
                     "venue.catalog" => self.catalog(),
                     "venue.fixture_library" => self.fixture_library(decode(payload)?),
+                    "venue.fixture_spec" => self.fixture_spec(decode(payload)?),
                     "venue.attachments" => self.attachments().await,
                     "venue.open_source" => self.open_source(decode(payload)?).await,
+                    "venue.save_fixture" => self.save_fixture(decode(payload)?).await,
                     "venue.describe" => self.describe(decode(payload)?).await,
                     "venue.open" => self.open().await,
                     "venue.groups" => self.groups().await,
@@ -1815,6 +1860,24 @@ fn patched(value: Option<f64>, current: f32) -> f32 {
 /// A page, not the library: the answer is read by a model, and a thousand
 /// fixtures is a context window rather than an answer.
 const FIXTURE_PAGE_MAX: usize = 100;
+
+#[derive(Deserialize)]
+struct FixtureSpecRequest {
+    path: String,
+}
+
+/// A `luma-fixture/0` spec to keep on the venue, the documents it was
+/// written from, and with `replace` the `custom:` path of the fixture it
+/// corrects.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SaveFixtureRequest {
+    spec: Value,
+    replace: Option<String>,
+    manual: Option<Named>,
+    #[serde(default)]
+    photos: Vec<Named>,
+}
 
 /// A document as the cell names it: its `https://` or `attachment:` address,
 /// and once it has been opened, the hash it was kept under.

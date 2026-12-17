@@ -71,6 +71,10 @@ impl FixtureDefinitions for BundledFixtures {
             .ok()
             .map(|def| luma_scene::definition::Definition::from(&*def))
     }
+
+    fn revision(&self) -> u64 {
+        crate::fixtures::custom::revision()
+    }
 }
 
 pub async fn resolved(
@@ -291,6 +295,36 @@ mod tests {
             }],
             memberships: Vec::new(),
         }
+    }
+
+    /// A light hung before its venue's spec arrived, or before the spec was
+    /// corrected, hangs by what the spec says now.
+    #[test]
+    fn a_venue_fixture_hangs_by_the_spec_it_has_now() {
+        use crate::fixtures::custom;
+        use luma_scene::venue::NodeSockets;
+        let root = crate::resources::source_resources_root().expect("the shipped bundle");
+        let id = uuid::Uuid::new_v4().to_string();
+        let light = Node {
+            id: "light".into(),
+            kind: NodeKind::Fixture,
+            catalog_ref: Some(custom::fixture_path(&id)),
+            label: None,
+            params: Params::default(),
+        };
+        let clamp = || sockets(&root).unwrap().sockets(&light)[0].position.length();
+        let absent = clamp();
+
+        let mut spec = custom::par_for_tests();
+        custom::hold(&id, "venue", &spec.to_string());
+        let first = clamp();
+        assert!(first > absent, "{first} vs {absent}");
+
+        // The head turns 20 cm further from the clamp than was written.
+        let pivot = spec["rig"]["body"]["tilt_y"].as_f64().unwrap();
+        spec["rig"]["body"]["tilt_y"] = (pivot + 0.2).into();
+        custom::hold(&id, "venue", &spec.to_string());
+        assert!(clamp() > first + 0.1, "{} vs {first}", clamp());
     }
 
     /// Each resources root answers with its own housings: a second root is not

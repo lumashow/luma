@@ -452,11 +452,21 @@ impl Control {
             .iter()
             .find(|m| m.name == name)
             .ok_or_else(|| ResolveError(format!("no mode {name:?}")))?;
+        if !(1..=UNIVERSE).contains(&mode.footprint) {
+            return Err(ResolveError(format!(
+                "mode {name:?} has footprint {}; a mode has 1 to {UNIVERSE} channels",
+                mode.footprint
+            )));
+        }
         let flat = expand(&mode.channels);
         if flat.len() != mode.footprint {
             return Err(ResolveError(format!(
                 "mode {name:?} expands to {} slots, footprint {}",
-                flat.len(),
+                if flat.len() > UNIVERSE {
+                    format!("more than {UNIVERSE}")
+                } else {
+                    flat.len().to_string()
+                },
                 mode.footprint
             )));
         }
@@ -569,9 +579,17 @@ impl Control {
     }
 }
 
+/// The most channels a mode has.
+const UNIVERSE: usize = 512;
+
+/// The channels of `entries` in DMX order, stopping once there are more than a
+/// universe: a `repeat` is a few bytes that can name any number of cells.
 fn expand(entries: &[Entry]) -> Vec<Channel> {
     let mut out = Vec::new();
     for entry in entries {
+        if out.len() > UNIVERSE {
+            break;
+        }
         match entry {
             Entry::Channel(c) => out.push(c.clone()),
             Entry::Repeat { repeat } => {
@@ -599,7 +617,7 @@ fn targets(t: &Targets) -> Vec<CellRef> {
             let mut at = i64::from(from);
             let step = if up { 1 } else { -1 };
             let end = i64::from(to);
-            while if up { at <= end } else { at >= end } {
+            while out.len() <= UNIVERSE && if up { at <= end } else { at >= end } {
                 let a = at as u32;
                 out.push(if size == 1 {
                     CellRef::One(a)
@@ -697,5 +715,18 @@ mod tests {
         assert!(c.resolve("a").is_err());
         assert!(c.resolve("b").is_err());
         assert!(c.resolve("c").is_err());
+    }
+
+    #[test]
+    fn a_mode_past_a_universe_is_refused_without_being_expanded() {
+        let repeat = |footprint: usize| {
+            control(&format!(
+                r#"{{"modes": [{{"name": "m", "footprint": {footprint}, "channels": [
+                    {{"repeat": {{"cells": {{"from": 0, "to": 4000000000}},
+                                  "channels": [{{"attr": "dimmer"}}]}}}}]}}]}}"#
+            ))
+        };
+        assert!(repeat(512).resolve("m").is_err());
+        assert!(repeat(4_000_000_001).resolve("m").is_err());
     }
 }

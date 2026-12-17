@@ -7,7 +7,7 @@ use glam::DVec3;
 
 use crate::mesh::{self, Mesh};
 use crate::nodes;
-use crate::rig::{fail, int, ry, Axis, Res, Rig, Size};
+use crate::rig::{fail, fits, int, ry, Axis, Res, Rig, Size};
 use crate::spec::{
     EmitterKind, Face, FaceSide, MaterialSlot as M, Zone, ZoneCells, ZoneLayout, ZoneRegion,
 };
@@ -71,6 +71,9 @@ pub(crate) fn layout_pts(lay: &ZoneLayout, fw: f64, fh: f64, rnd: bool) -> (Vec<
         };
         let mut pl = Vec::new();
         for (i, &m) in rg.iter().enumerate() {
+            if pl.len() >= n {
+                break;
+            }
             if m == 1 && i == 0 {
                 pl.push([0.0, 0.0]);
                 continue;
@@ -142,7 +145,7 @@ fn grid(lay: &ZoneLayout, n: usize, fw: f64, fh: f64, stag: bool) -> Vec<[f64; 2
     let pos = |v: Option<f64>| v.map(int).filter(|&v| v != 0);
     let (mut rows, mut cols) = (pos(lay.rows), pos(lay.cols));
     if let (Some(r), Some(c)) = (rows, cols) {
-        if r * c < n as i64 {
+        if r * c < n as i64 || fits(r * c).is_err() {
             rows = None;
             cols = None;
         }
@@ -218,6 +221,7 @@ pub(crate) fn build_face(b: &mut Rig, face: &Face, geom: Geom) -> Res {
 
 pub(crate) fn faces_on(b: &mut Rig, faces: &[Face], geom: Geom) -> Res {
     for f in faces {
+        b.room()?;
         build_face(b, f, geom)?;
     }
     Ok(())
@@ -236,6 +240,7 @@ fn pattern_zones(b: &mut Rig, zones: &[Zone], g: Geom) -> Res {
     b.colour = None;
     let Geom { fw, fh, z, rnd } = g;
     for zone in zones {
+        b.room()?;
         let Some(lay) = &zone.layout else {
             return fail("pattern zone without a layout");
         };
@@ -451,6 +456,10 @@ fn resolve_zone(zone: &Zone, fw: f64, fh: f64, scale: f64) -> Res<Resolved> {
         ),
     };
     let (cr, cc) = (int(rows), int(cols));
+    if cr < 1 || cc < 1 {
+        return fail("panel zone without cells {rows, cols}");
+    }
+    fits(cr * cc)?;
     let (cw, ch) = ((x1 - x0) / cc as f64, (yt - yb) / cr as f64);
     let kind = e.kind.unwrap_or(EmitterKind::Led);
     let runs = zone.runs.as_ref().filter(|r| !r.is_empty());
@@ -459,7 +468,10 @@ fn resolve_zone(zone: &Zone, fw: f64, fh: f64, scale: f64) -> Res<Resolved> {
         r.iter().map(|q| (x1 - x0) * q / sum).collect()
     });
     let mut pitch_rc = None;
-    let cells = (cr * cc).max(0) as usize;
+    if runs.is_some_and(|r| r.len() < cc as usize) {
+        return fail("zone runs shorter than its cells");
+    }
+    let cells = (cr * cc) as usize;
     let counts = if let Some(p) = zone.points.as_ref().filter(|p| !p.is_empty()) {
         vec![1; p.len()]
     } else if matches!(kind, EmitterKind::Tube | EmitterKind::Strip) {
@@ -639,6 +651,7 @@ fn build_zones(b: &mut Rig, zones: &[Zone], g: Geom) -> Res {
             .map_or((e.rows, e.cols), |(r, c)| (Some(r), Some(c)));
         for ri in 0..cr {
             for ci in 0..cc {
+                b.room()?;
                 let Some(&k) = cid.get(ri * cc + ci) else {
                     return fail("zone cell_ids shorter than its cells");
                 };
@@ -661,6 +674,7 @@ fn build_zones(b: &mut Rig, zones: &[Zone], g: Geom) -> Res {
                 let n = *g.counts.get(ri * cc + ci).ok_or_else(|| {
                     crate::rig::BuildError("zone runs shorter than its cells".into())
                 })?;
+                fits(n)?;
                 if kind == EmitterKind::Tube {
                     let r = (rh / 2.0 * 0.8).min(rw / 2.0);
                     let mut m: Mesh = mesh::cylinder(r.max(1e-4), (rw * 0.98).max(1e-3), 16);

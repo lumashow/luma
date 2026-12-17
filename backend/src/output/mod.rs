@@ -21,7 +21,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
-use crate::fixtures::engine;
+use crate::fixtures::{custom, engine};
 use crate::laser::LaserRig;
 use crate::models::fixtures::{FixtureDefinition, PatchedFixture};
 use crate::models::hue::{HueOutput, HueRoute};
@@ -118,8 +118,63 @@ pub(crate) trait OutputDriver: Send + Sync {
 struct Render {
     patched_fixtures: Vec<PatchedFixture>,
     fixture_definitions: HashMap<String, FixtureDefinition>,
+    /// The [`custom::revision`] the `custom:` ones were read at.
+    custom_revision: u64,
     last_universe_buffers: HashMap<i64, [u8; 512]>,
     resources_root: PathBuf,
+}
+
+impl Render {
+    /// Read the definitions the patch names and this does not have. A venue's
+    /// own fixtures are read again when any of them changed.
+    fn read_definitions(&mut self) {
+        let revision = custom::revision();
+        if self.custom_revision != revision {
+            self.fixture_definitions
+                .retain(|path, _| custom::id(path).is_none());
+            self.custom_revision = revision;
+        }
+        for fixture in &self.patched_fixtures {
+            let path = &fixture.fixture_path;
+            if self.fixture_definitions.contains_key(path) {
+                continue;
+            }
+            if let Ok(def) = crate::fixtures::definition(&self.resources_root, path) {
+                self.fixture_definitions
+                    .insert(path.clone(), (*def).clone());
+            }
+        }
+    }
+
+    fn dmx(&mut self, state: &UniverseState, master: f32) -> HashMap<i64, [u8; 512]> {
+        if self.custom_revision != custom::revision() {
+            self.read_definitions();
+        }
+        // The strobe gate runs on the process's strobe clock, the one the
+        // live view draws strobes on, so the screen flashes in phase with
+        // the rig.
+        let mut universes = engine::generate_dmx(
+            state,
+            &self.patched_fixtures,
+            &self.fixture_definitions,
+            Some(&self.last_universe_buffers),
+            master,
+            luma_scene::strobe::clock(),
+        );
+        // A device holds the last frame it was sent. One that plays only a
+        // venue's fixture whose definition is gone is sent dark, not left on
+        // what the old definition said.
+        for fixture in &self.patched_fixtures {
+            let path = &fixture.fixture_path;
+            if custom::id(path).is_some() && !self.fixture_definitions.contains_key(path) {
+                universes.entry(fixture.universe).or_insert([0; 512]);
+            }
+        }
+        if !universes.is_empty() {
+            self.last_universe_buffers = universes.clone();
+        }
+        universes
+    }
 }
 
 /// Physical output, installed only by the desktop host.
@@ -186,6 +241,7 @@ impl OutputHub {
             render: Mutex::new(Render {
                 patched_fixtures: Vec::new(),
                 fixture_definitions: HashMap::new(),
+                custom_revision: 0,
                 last_universe_buffers: HashMap::new(),
                 resources_root,
             }),
@@ -232,18 +288,7 @@ impl OutputHub {
         let mut render = self.render.lock().unwrap_or_else(|e| e.into_inner());
         render.patched_fixtures = fixtures;
         self.plan_hue(&render.patched_fixtures);
-
-        let missing: Vec<String> = render
-            .patched_fixtures
-            .iter()
-            .map(|f| f.fixture_path.clone())
-            .filter(|p| !render.fixture_definitions.contains_key(p))
-            .collect();
-        for path in missing {
-            if let Ok(def) = crate::fixtures::definition(&render.resources_root, &path) {
-                render.fixture_definitions.insert(path, (*def).clone());
-            }
-        }
+        render.read_definitions();
     }
 
     /// Whether any transport is on. With all of them off [`Self::publish`]
@@ -269,21 +314,10 @@ impl OutputHub {
             return;
         }
         let mut render = self.render.lock().unwrap_or_else(|e| e.into_inner());
-        // The strobe gate runs on the process's strobe clock, the one the
-        // live view draws strobes on, so the screen flashes in phase with
-        // the rig.
-        let universes = engine::generate_dmx(
-            state,
-            &render.patched_fixtures,
-            &render.fixture_definitions,
-            Some(&render.last_universe_buffers),
-            master,
-            luma_scene::strobe::clock(),
-        );
+        let universes = render.dmx(state, master);
         if universes.is_empty() {
             return;
         }
-        render.last_universe_buffers = universes.clone();
         drop(render);
         self.shared.frames.publish(DmxFrame { universes });
     }
@@ -510,6 +544,7 @@ pub async fn reload_settings(hub: &OutputHub, pool: &sqlx::SqlitePool) -> Result
 mod tests {
     use super::*;
     use crate::models::patch::DeviceKind;
+    use crate::models::universe::PrimitiveState;
 
     fn route(universe: i64, device: &str) -> DmxRoute {
         DmxRoute {
@@ -532,6 +567,62 @@ mod tests {
             any_port: false,
             problem: None,
         }
+    }
+
+    #[test]
+    fn a_corrected_fixture_is_sent_its_new_channels() {
+        let id = uuid::Uuid::new_v4().to_string();
+        let hold = |channels: serde_json::Value| {
+            let mut spec = custom::par_for_tests();
+            spec["control"]["modes"] =
+                serde_json::json!([{ "name": "m", "footprint": 2, "channels": channels }]);
+            custom::hold(&id, "venue", &spec.to_string());
+        };
+        let (dimmer, unused) = (
+            serde_json::json!({ "attr": "dimmer" }),
+            serde_json::json!({ "attr": "none" }),
+        );
+        hold(serde_json::json!([dimmer, unused]));
+        let mut render = Render {
+            patched_fixtures: vec![PatchedFixture {
+                id: "fx".into(),
+                uid: None,
+                venue_id: "venue".into(),
+                universe: 1,
+                address: 1,
+                num_channels: 2,
+                manufacturer: "Luma".into(),
+                model: "Par".into(),
+                mode_name: "m".into(),
+                fixture_path: custom::fixture_path(&id),
+                label: None,
+                address_pinned: false,
+            }],
+            fixture_definitions: HashMap::new(),
+            custom_revision: 0,
+            last_universe_buffers: HashMap::new(),
+            resources_root: PathBuf::new(),
+        };
+        render.read_definitions();
+        let full = PrimitiveState {
+            dimmer: 1.0,
+            color: [1.0; 3],
+            strobe: 0.0,
+            position: [0.0; 2],
+            speed: 0.0,
+            aim: None,
+        };
+        let state = UniverseState {
+            primitives: HashMap::from([("fx".into(), full.clone()), ("fx:0".into(), full)]),
+            lasers: Vec::new(),
+        };
+        let mut sent = || render.dmx(&state, 1.0)[&1][..2].to_vec();
+        assert_eq!(sent(), [255, 0]);
+        hold(serde_json::json!([unused, dimmer]));
+        assert_eq!(sent(), [0, 255]);
+        // Gone, or replaced by a spec this build cannot read.
+        custom::hold(&id, "venue", "{}");
+        assert_eq!(sent(), [0, 0]);
     }
 
     #[test]

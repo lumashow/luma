@@ -33,8 +33,11 @@ pub async fn initialize_fixtures(services: &AppServices) -> Result<usize, Comman
 /// directory that does not change while the app runs, so there was never a
 /// decision behind it. [`initialize_fixtures`] stays as the way to *rebuild*
 /// one deliberately.
+///
+/// With a venue, the fixtures it wrote for itself are searched too.
 pub async fn search_fixtures(
     services: &AppServices,
+    venue_id: Option<String>,
     query: String,
     offset: usize,
     limit: usize,
@@ -43,6 +46,7 @@ pub async fn search_fixtures(
         fixture_service::initialize_fixtures(&services.resources_root, &services.fixtures).await?;
     }
     Ok(fixture_service::search_fixtures(
+        venue_id.as_deref(),
         query,
         offset,
         limit,

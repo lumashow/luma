@@ -256,6 +256,10 @@ after it. A new migration adds its line here.
   problem": until it runs, that client says a report was not sent. Server
   only; there is no local migration
 
+- `20261215140000_fixture_specs.sql` — then redeploy
+  `powersync/sync-config.yaml`, which names `fixture_specs`, before a
+  client that syncs it. Additive.
+
 `row_model.sql` drops the old sync schema first and builds the row model, so
 the folder starts there and runs on a project that has been reset. On an
 empty project run the first push by hand: the release would refuse the

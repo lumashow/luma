@@ -77,7 +77,7 @@ pub(crate) fn close_menu(s: &mut Luma) {
     page_mut(s).menu = None;
 }
 
-fn venue(s: &Luma) -> Option<String> {
+pub(super) fn venue(s: &Luma) -> Option<String> {
     crate::area(s)
         .visualizer
         .as_ref()

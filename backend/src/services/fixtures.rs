@@ -66,7 +66,10 @@ pub fn catalogue(root: &Path) -> Result<FixtureIndex, String> {
     Ok(FixtureIndex { entries })
 }
 
+/// With a `venue`, the fixtures it wrote for itself are searched too, and
+/// among entries as near they come first.
 pub fn search_fixtures(
+    venue: Option<&str>,
     query: String,
     offset: usize,
     limit: usize,
@@ -78,12 +81,20 @@ pub fn search_fixtures(
         .as_ref()
         .ok_or("Fixtures not initialized. Call initialize_fixtures first.")?;
 
-    Ok(best_first(&index.entries, &query)
+    let entries = with_custom(venue, &index.entries);
+    Ok(best_first(&entries, &query)
         .into_iter()
         .skip(offset)
         .take(limit)
         .cloned()
         .collect())
+}
+
+/// `venue`'s own fixtures, then `entries`.
+fn with_custom(venue: Option<&str>, entries: &[FixtureEntry]) -> Vec<FixtureEntry> {
+    let mut all = venue.map_or_else(Vec::new, crate::fixtures::custom::entries);
+    all.extend_from_slice(entries);
+    all
 }
 
 /// The one match rule, shared by the patch page's search field and the agent's
@@ -208,13 +219,36 @@ pub struct LibraryFixture {
 /// A definition that will not parse is dropped rather than failing the call:
 /// the answer to "what can I use" must not be an error because of a file
 /// nobody asked about.
-pub fn library(root: &Path, query: &str, limit: usize) -> Result<Vec<LibraryFixture>, String> {
-    let index = catalogue(root)?;
-    Ok(best_first(&index.entries, query)
+///
+/// With a `venue`, the fixtures it wrote for itself are searched too.
+pub fn library(
+    root: &Path,
+    venue: Option<&str>,
+    query: &str,
+    limit: usize,
+) -> Result<Vec<LibraryFixture>, String> {
+    let entries = with_custom(venue, &catalogue(root)?.entries);
+    Ok(best_first(&entries, query)
         .into_iter()
         .filter_map(|entry| resolve_entry(root, entry))
         .take(limit)
         .collect())
+}
+
+/// One fixture as the agent surface hands it out, or `None` for a path that
+/// names no fixture.
+#[must_use]
+pub fn library_fixture(root: &Path, path: &str) -> Option<LibraryFixture> {
+    let definition = crate::fixtures::definition(root, path).ok()?;
+    resolve_entry(
+        root,
+        &FixtureEntry {
+            manufacturer: definition.manufacturer.clone(),
+            model: definition.model.clone(),
+            path: path.to_owned(),
+            library: None,
+        },
+    )
 }
 
 fn emitter_colours(

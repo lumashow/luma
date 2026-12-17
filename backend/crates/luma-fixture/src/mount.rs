@@ -406,6 +406,7 @@ fn add_parts(b: &mut Rig, f: Option<&Fixture>, attach: Attach) -> Res {
         return Ok(());
     };
     for (i, q) in parts.iter().enumerate() {
+        b.room()?;
         if q.attach.unwrap_or(Attach::Head) != attach {
             continue;
         }
@@ -940,7 +941,7 @@ pub(crate) fn build_array(b: &mut Rig, f: &Fixture) -> Res {
             let (Some(cols), Some(rows)) = (c.cols, c.rows) else {
                 return fail("grid carrier without rows and cols");
             };
-            let (cols, rows) = (int(cols), int(rows));
+            let (cols, rows) = (int(cols).max(1), int(rows).max(1));
             (0..n as i64)
                 .map(|i| {
                     let x = ((i % cols) as f64 - (cols as f64 - 1.0) / 2.0) * (w / cols as f64);
@@ -957,6 +958,7 @@ pub(crate) fn build_array(b: &mut Rig, f: &Fixture) -> Res {
     }
     let elements = |b: &mut Rig| -> Res {
         for (i, &(x, y, z, yaw)) in pos.iter().enumerate() {
+            b.room()?;
             b.at(tr(x, y, z) * rot(yaw, DVec3::Y), |b| {
                 b.joint(&format!("element_{i}"), None, Some(i), None, |b| {
                     let names = [

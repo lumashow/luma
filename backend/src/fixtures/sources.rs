@@ -65,6 +65,28 @@ impl Source {
     }
 }
 
+/// Whether `sources` (a spec's `meta.provenance.sources`) names a manual.
+#[must_use]
+pub fn names_a_manual(sources: Option<&Value>) -> bool {
+    sources.and_then(Value::as_array).is_some_and(|sources| {
+        sources.iter().any(|source| {
+            matches!(source["kind"].as_str(), Some("manual" | "webpage"))
+                && source["sha"].as_str().is_some_and(|sha| sha.len() == 64)
+        })
+    })
+}
+
+/// How many photos `sources` names.
+#[must_use]
+pub fn photos(sources: &Value) -> usize {
+    sources.as_array().map_or(0, |sources| {
+        sources
+            .iter()
+            .filter(|source| source["kind"] == "photo")
+            .count()
+    })
+}
+
 /// Where a document is read from.
 #[derive(Debug, Clone, Copy)]
 pub enum Origin<'a> {
@@ -223,6 +245,24 @@ fn sniff(bytes: &[u8]) -> Option<Sniffed> {
 }
 
 #[cfg(test)]
+pub(crate) fn manual_for_tests() -> Source {
+    Source {
+        sha: format!("{:x}", Sha256::digest(b"a manual")),
+        kind: "manual",
+        url: None,
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn photo_for_tests() -> Source {
+    Source {
+        sha: format!("{:x}", Sha256::digest(b"a photo")),
+        kind: "photo",
+        url: None,
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -246,6 +286,7 @@ mod tests {
             std::fs::read(storage.fixture_source_path(kept.sha())).unwrap(),
             bytes
         );
+        assert!(names_a_manual(Some(&json!([kept.json()]))));
 
         // What was read is what is cited, though the address is not reachable.
         let url = "https://maker.invalid/chart.pdf";
@@ -305,5 +346,6 @@ mod tests {
             .await
             .unwrap();
         assert!(!photo.is_manual());
+        assert!(!names_a_manual(Some(&json!([photo.json()]))));
     }
 }

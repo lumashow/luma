@@ -51,6 +51,7 @@ pub fn rig_changed() {
 /// downloaded by sync, moves [`rig_generation`].
 pub const RIG_TABLES: &[&str] = &[
     "fixtures",
+    "fixture_specs",
     "fixture_groups",
     "fixture_group_members",
     "venue_nodes",

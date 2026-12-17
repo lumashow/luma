@@ -1712,7 +1712,9 @@ class Venue:
         return Catalog(self._verb("venue.catalog", {})["catalog"])
 
     def fixture_library(self, query: str | None = None, *, limit: int = 20) -> Library:
-        """The lights `distribute` can name, searched by manufacturer and model.
+        """The lights `distribute` can name, searched by manufacturer and model:
+        the library's, and the ones this venue wrote for itself (`custom:`
+        paths, see `save_fixture`).
 
         `catalog()` is the structure half of the vocabulary; this is the other
         half. Every term in `query` must appear somewhere in "manufacturer
@@ -1737,6 +1739,18 @@ class Venue:
             },
         )
         return Library(LibraryFixture(row) for row in response["fixtures"])
+
+    def fixture_spec(self, fixture: Any) -> dict[str, Any]:
+        """One fixture's `luma-fixture/0` spec, as a dict you may edit.
+
+        The way to start a fixture the library lacks: take the spec of the
+        nearest one it has (same maker's sibling, or the same kind of light),
+        change what differs, and `save_fixture` the result.
+
+            spec = v.fixture_spec(v.fixture_library("slimpar 64")[0])
+        """
+        path = getattr(fixture, "path", fixture)
+        return dict(self._verb("venue.fixture_spec", {"path": str(path)})["spec"])
 
     def attachments(self) -> list[Attachment]:
         """The PDFs and images the user attached to this conversation, or to
@@ -1763,12 +1777,16 @@ class Venue:
             m                         # page count, and where the DMX charts are
             print(m.text(12))         # the words on page 12
             m.show(12)                # page 12 as a picture
+
+        This is how to read a PDF here. Pass what it returns to
+        `save_fixture(spec, manual=m)`.
         """
         return self._source(Manual, address)
 
     def photo(self, address: str | Attachment) -> Photo:
         """Open and show a photo of a fixture (PNG, JPEG or WebP), by its
-        `https://` address or as the user attached it to the chat."""
+        `https://` address or as the user attached it to the chat. Pass what it
+        returns in `save_fixture(spec, photos=[...])`."""
         return self._source(Photo, address)
 
     def _source(self, kind: Any, address: str | Attachment) -> Any:
@@ -1783,6 +1801,72 @@ class Venue:
             object.__getattribute__(self, "_workspace"),
             object.__getattribute__(self, "_figures"),
         )
+
+    def save_fixture(
+        self,
+        spec: Mapping[str, Any],
+        *,
+        manual: Manual | None = None,
+        photos: Sequence[Photo] = (),
+        replace: Any = None,
+    ) -> LibraryFixture:
+        """Add a fixture the library does not have to this venue.
+
+        `spec` is a `luma-fixture/0` document as a dict: the fixture's body,
+        its cells and its DMX modes. Read the `fixture-specs` skill before
+        writing one. `manual=` is the document you read its DMX modes from,
+        as `manual()` opened it, and is required. `photos=` are pictures of
+        the fixture from `photo()`, when there are any. The spec records each
+        by the hash of its bytes. Cite only what you read: a chart taken from
+        somewhere else is not the manual's.
+
+        The fixture is saved on the venue and syncs with it, so everyone the
+        venue is shared with can draw and drive it. It comes back as
+        `fixture_library()` lists it, ready for `distribute`:
+
+            par = v.save_fixture(spec, manual=m)
+            v.distribute(par, 4, on=beam, face=(0, 0, -1), mode=par.mode(7))
+
+        A spec that does not build, or a manual that cannot be read, is
+        refused with the reason, and nothing is saved. To correct a fixture
+        the venue already wrote, pass it (or its `custom:` path) as
+        `replace=`; it keeps its manual unless you pass another, and may not
+        drop or resize a mode a patched light is in. Search
+        `fixture_library()` first: a fixture the library has is better
+        checked than one written here.
+        """
+        if not isinstance(spec, Mapping):
+            raise LumaHostCallError(
+                "invalid_argument", "save_fixture takes the spec as a dict, not text or a path"
+            )
+        photos = (photos,) if isinstance(photos, (str, Photo)) else tuple(photos)
+        if not isinstance(manual, (Manual, type(None))) or not all(
+            isinstance(photo, Photo) for photo in photos
+        ):
+            raise LumaHostCallError(
+                "invalid_argument",
+                "a fixture cites documents you opened: manual=v.manual(address), "
+                "photos=[v.photo(address)]",
+            )
+        path = getattr(replace, "path", replace)
+        response = self._verb(
+            "venue.save_fixture",
+            {
+                "spec": dict(spec),
+                "replace": None if path is None else str(path),
+                "manual": None if manual is None else manual.named(),
+                "photos": [photo.named() for photo in photos],
+            },
+        )
+        object.__getattribute__(self, "_cache").pop("heads", None)
+        fixture = LibraryFixture(response["fixture"])
+        if not response["photos"]:
+            print(
+                f"{fixture.model} is saved with no photo, so its body and cells are unchecked. "
+                "Find a picture of its front, look at it with photo(address), correct the spec, "
+                "and save_fixture(spec, photos=[...], replace=...)."
+            )
+        return fixture
 
     def describe(self, *, detail: bool = False) -> str:
         """Compact live spatial summary, ordered upstage to downstage.
@@ -2686,7 +2770,7 @@ class Venue:
             # hands back and the docstrings tell a caller to pass. Named with a
             # mode it needs no lookup at all; named without one it is looked up
             # by the last part of its id, because the mode has to come from somewhere.
-            if name.startswith(("lib:", "builtin:")):
+            if name.startswith(("lib:", "builtin:", "custom:")):
                 if mode is not None:
                     return name, str(mode)
                 stem = name.replace(":", "/").rsplit("/", 1)[-1].replace("-", " ")

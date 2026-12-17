@@ -177,6 +177,7 @@ pub async fn init_app_db_at(app_dir: &Path) -> Result<Db, String> {
             )
         })?;
     migrate_pool.close().await;
+    crate::fixtures::custom::read(&pool).await?;
     Ok(Db(pool))
 }
 
@@ -217,6 +218,7 @@ pub async fn open_app_db_at(app_dir: &Path) -> Result<(Db, Connections), String>
     migrate_pool.close().await;
     create_sync_tables(connections.sql()).await?;
     reset_stale_projection(connections.sql()).await?;
+    crate::fixtures::custom::read(connections.sql()).await?;
 
     Ok((Db(connections.sql().clone()), connections))
 }

@@ -42,9 +42,37 @@ pub(crate) fn cl(v: f64, lo: f64, hi: f64) -> f64 {
     lo.max(hi.min(v))
 }
 
-/// Python's `int()` on a float: truncation toward zero.
+/// The most a spec may ask for of any one thing: LEDs in a layout, ribs on a
+/// body, heads on a bar.
+///
+/// A spec says "this, n times", so a few bytes of one can ask for more than a
+/// machine holds, and a venue's specs come from whoever the venue is shared
+/// with. This, [`MAX_CELLS`] and [`MAX_SIZE`] are several times what the
+/// biggest fixture in the library needs (its LEDs reach 3,000).
+const MAX_COUNT: i64 = 16_384;
+
+/// The most cells a fixture has. The library's biggest has 490.
+const MAX_CELLS: u32 = 4096;
+
+/// The most geometry a fixture has: its meshes' vertices, and one for each
+/// mesh or LED. The library's biggest has 32,000.
+const MAX_SIZE: usize = 400_000;
+
+/// Python's `int()` on a float: truncation toward zero. Every count in a spec
+/// is read through this, so none gets far past [`MAX_COUNT`]: one past it,
+/// which [`fits`] refuses.
 pub(crate) fn int(v: f64) -> i64 {
-    v as i64
+    (v as i64).clamp(-MAX_COUNT, MAX_COUNT + 1)
+}
+
+/// Whether a layout may have `n` slots.
+pub(crate) fn fits(n: i64) -> Res {
+    if n > MAX_COUNT {
+        return fail(format!(
+            "a layout has more than {MAX_COUNT} slots, which no fixture has"
+        ));
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy)]
@@ -132,6 +160,8 @@ pub(crate) struct Rig {
     names: HashSet<String>,
     next_suffix: HashMap<String, u32>,
     pub items: Vec<Item>,
+    /// What [`MAX_SIZE`] limits, of everything added so far.
+    size: usize,
     pub next_cell: u32,
     pub next_src: u32,
     cell_em: HashMap<u32, u32>,
@@ -158,6 +188,7 @@ impl Rig {
             names,
             next_suffix: HashMap::new(),
             items: Vec::new(),
+            size: 0,
             next_cell: 0,
             next_src: 0,
             cell_em: HashMap::new(),
@@ -165,6 +196,18 @@ impl Rig {
             lenses: Vec::new(),
             colour: None,
         }
+    }
+
+    /// Refuse a fixture that has outgrown the limits. Whatever builds a part
+    /// that can repeat asks before each one.
+    pub fn room(&self) -> Res {
+        if self.next_cell > MAX_CELLS {
+            return fail(format!("more than {MAX_CELLS} cells"));
+        }
+        if self.size > MAX_SIZE {
+            return fail("more geometry than any fixture has");
+        }
+        Ok(())
     }
 
     fn uniq(&mut self, name: &str) -> String {
@@ -286,6 +329,7 @@ impl Rig {
     }
 
     fn add_named(&mut self, name: &str, mesh: &mut Mesh, _mat: MaterialSlot, local: DMat4) {
+        self.size += 1 + mesh.v.len();
         mesh.transform(&(self.node_from_rest() * local));
         self.uniq(name);
     }

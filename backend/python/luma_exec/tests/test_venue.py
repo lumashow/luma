@@ -657,6 +657,8 @@ class BuildHost:
                     }
                 ]
             }
+        if method == "venue.fixture_spec":
+            return {"spec": {"format": "luma-fixture/0", "meta": {"id": payload["path"]}}}
         if method == "venue.attachments":
             return {
                 "attachments": [
@@ -669,6 +671,18 @@ class BuildHost:
             (self.workspace / "inputs").mkdir(exist_ok=True)
             (self.workspace / "inputs" / "source-1").write_bytes(data)
             return {"sha": "ab" * 32, "kind": kind, "artifactRel": "inputs/source-1"}
+        if method == "venue.save_fixture":
+            return {
+                "photos": len(payload["photos"]),
+                "fixture": {
+                    "path": payload["replace"] or "custom:0b1c",
+                    "manufacturer": payload["spec"]["meta"]["manufacturer"],
+                    "model": payload["spec"]["meta"]["model"],
+                    "kind": "Color Changer",
+                    "moves": False,
+                    "modes": [{"name": "7ch", "channels": 7, "moves": False, "role": "wash"}],
+                }
+            }
         if method == "venue.describe":
             return {"text": "root  venue\n"}
         if method == "venue.fixtures":
@@ -1266,6 +1280,27 @@ class BuildTests(unittest.TestCase):
         )
         self.assertEqual(self.host.last("venue.distribute")["modeName"], "Basic")
 
+    def test_a_saved_fixture_is_one_distribute_takes(self) -> None:
+        spec = {"format": "luma-fixture/0", "meta": {"manufacturer": "U King", "model": "Par"}}
+        par = self.venue.save_fixture(spec)
+        self.assertEqual(
+            self.host.last("venue.save_fixture"),
+            {"spec": spec, "replace": None, "manual": None, "photos": []},
+        )
+        self.venue.distribute(par, 2, on="run-1", face=(0, 0, -1), mode=par.mode(7))
+        placed = self.host.last("venue.distribute")
+        self.assertEqual((placed["fixturePath"], placed["modeName"]), ("custom:0b1c", "7ch"))
+        # A correction names what it corrects, by the fixture or by its path.
+        self.venue.save_fixture(spec, replace=par)
+        self.assertEqual(self.host.last("venue.save_fixture")["replace"], "custom:0b1c")
+        self.venue.distribute("custom:0b1c", 1, on="run-1", face=(0, 0, -1), mode="7ch")
+        self.assertEqual(self.host.last("venue.distribute")["fixturePath"], "custom:0b1c")
+
+    def test_a_spec_is_read_by_the_fixture_or_its_path(self) -> None:
+        head = self.venue.fixture_library()[0]
+        for named in (head, head.path):
+            self.assertEqual(self.venue.fixture_spec(named)["meta"]["id"], head.path)
+
     def test_a_web_page_is_read_as_its_words_and_cited_as_the_copy_read(self) -> None:
         self.host.workspace = self.workspace
         self.host.document = (
@@ -1278,7 +1313,16 @@ class BuildTests(unittest.TestCase):
         self.assertIn("1\tRed & more", page.text(1))
         self.assertNotIn("var", page.text(1))
         self.assertEqual(page.find("channel", "red"), [1])
-        self.assertEqual(page.named(), {"from": "https://maker.example/par", "sha": page.sha})
+        spec = {"format": "luma-fixture/0", "meta": {"manufacturer": "U King", "model": "Par"}}
+        self.venue.save_fixture(spec, manual=page)
+        self.assertEqual(
+            self.host.last("venue.save_fixture")["manual"],
+            {"from": "https://maker.example/par", "sha": page.sha},
+        )
+        # An address nobody opened is not something the spec was read from.
+        for cited in ({"manual": "https://maker.example/par"}, {"photos": ["a.png"]}):
+            with self.assertRaises(LumaHostCallError):
+                self.venue.save_fixture(spec, **cited)
 
     @unittest.skipUnless(
         importlib.util.find_spec("pypdfium2") and importlib.util.find_spec("PIL"),
@@ -1314,6 +1358,11 @@ class BuildTests(unittest.TestCase):
         self.assertEqual(
             mine.named(), {"from": "attachment:abababababab", "sha": "ab" * 32}
         )
+
+    def test_a_spec_is_a_dict(self) -> None:
+        with self.assertRaises(LumaHostCallError):
+            self.venue.save_fixture('{"format": "luma-fixture/0"}')
+        self.assertEqual(self.host.calls, [])
 
     def test_a_mode_that_is_not_there_names_the_ones_that_are(self) -> None:
         head = self.venue.fixture_library()[0]

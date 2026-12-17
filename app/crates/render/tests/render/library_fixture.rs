@@ -47,6 +47,17 @@ fn definition(built: Option<Arc<luma_fixture::Built>>) -> Definition {
 
 /// One lit head of `path` at `position` degrees.
 fn frame(path: &str, position: [f32; 2]) -> Frame {
+    let mut library = Library::new(luma_scene::meshes_root());
+    frame_of(path, position, sharpy(), &mut library)
+}
+
+/// [`frame`], with `built` as what `LIBRARY` names.
+fn frame_of(
+    path: &str,
+    position: [f32; 2],
+    built: Arc<luma_fixture::Built>,
+    library: &mut Library,
+) -> Frame {
     let mut state = BTreeMap::new();
     state.insert(
         "head:0".to_string(),
@@ -83,15 +94,48 @@ fn frame(path: &str, position: [f32; 2]) -> Frame {
         state,
     };
     let mut definitions = BTreeMap::new();
-    definitions.insert(LIBRARY.to_string(), definition(Some(sharpy())));
+    definitions.insert(LIBRARY.to_string(), definition(Some(built)));
     definitions.insert(BUNDLED.to_string(), definition(None));
-    build_frame(
-        &scene,
-        &definitions,
-        0.0,
-        &mut Library::new(luma_scene::meshes_root()),
+    build_frame(&scene, &definitions, 0.0, library).expect("the scene builds")
+}
+
+/// A venue corrects its own fixture under the path it already has.
+#[test]
+fn a_fixture_corrected_under_its_path_is_drawn_from_the_new_spec() {
+    let text = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../harness/fixture-specs/claypaky/sharpy.luma.json"),
     )
-    .expect("the scene builds")
+    .unwrap();
+    let mut spec: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let width = spec["rig"]["body"]["w"].as_f64().expect("a body width");
+    spec["rig"]["body"]["w"] = (width * 1.5).into();
+    let spec = luma_fixture::Fixture::from_json(&spec.to_string()).unwrap();
+    let corrected = Arc::new(luma_fixture::build(&spec).unwrap());
+
+    let mut kept = Library::new(luma_scene::meshes_root());
+    let before = frame_of(LIBRARY, [0.0; 2], sharpy(), &mut kept);
+    let after = frame_of(LIBRARY, [0.0; 2], corrected.clone(), &mut kept);
+    let fresh = frame_of(
+        LIBRARY,
+        [0.0; 2],
+        corrected,
+        &mut Library::new(luma_scene::meshes_root()),
+    );
+    let shape = |frame: &Frame| -> Vec<Vec<[f32; 3]>> {
+        frame
+            .meshes
+            .iter()
+            .map(|mesh| mesh.vertices.iter().map(|v| v.position).collect())
+            .collect()
+    };
+    assert!(shape(&before) != shape(&after));
+    assert!(shape(&after) == shape(&fresh));
+    // The GPU keeps a mesh by its key.
+    let keys = |frame: &Frame| -> std::collections::BTreeSet<String> {
+        frame.meshes.iter().map(|mesh| mesh.key.clone()).collect()
+    };
+    assert!(keys(&before) != keys(&after));
 }
 
 #[test]

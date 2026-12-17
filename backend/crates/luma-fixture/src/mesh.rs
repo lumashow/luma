@@ -118,7 +118,8 @@ pub(crate) fn interp(x: f64, xp: &[f64], fp: &[f64]) -> f64 {
     if x >= xp[n - 1] {
         return fp[n - 1];
     }
-    let j = xp.partition_point(|&p| p <= x) - 1;
+    // A venue's own spec may list an `xp` that does not increase.
+    let j = xp.partition_point(|&p| p <= x).clamp(1, n - 1) - 1;
     let slope = (fp[j + 1] - fp[j]) / (xp[j + 1] - xp[j]);
     slope * (x - xp[j]) + fp[j]
 }

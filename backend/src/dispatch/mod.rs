@@ -170,7 +170,12 @@ commands! {
 
     fixtures::get_patched_fixtures(venue_id: String) -> Vec<PatchedFixture>;
     fixtures::initialize_fixtures() -> usize;
-    fixtures::search_fixtures(query: String, offset: usize, limit: usize) -> Vec<FixtureEntry>;
+    fixtures::search_fixtures(
+        venue_id: Option<String>,
+        query: String,
+        offset: usize,
+        limit: usize,
+    ) -> Vec<FixtureEntry>;
     fixtures::get_fixture_definition(path: String) -> FixtureDefinition;
     fixtures::set_fixture_address(
         venue_id: String,

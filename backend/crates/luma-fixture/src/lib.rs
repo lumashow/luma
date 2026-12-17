@@ -101,9 +101,23 @@ pub fn build(f: &Fixture) -> Result<Built, Error> {
         spec::Template::Array => mount::build_array(&mut b, f),
         _ => mount::build_luminaire(&mut b, &mount::fixture_chain(f)),
     }
+    .and_then(|()| b.room())
     .map_err(Error::Build)?;
     if b.items.is_empty() {
         b.box_("fallback", [0.2; 3], [0.0, 0.1, 0.0], MaterialSlot::Body);
     }
-    Ok(built::assemble(f, b))
+    let built = built::assemble(f, b);
+    let finite = built.nodes.iter().all(|n| {
+        n.local.is_finite()
+            && n.meshes
+                .iter()
+                .flat_map(|m| m.positions.iter().flatten())
+                .all(|x| x.is_finite())
+    });
+    if !finite {
+        return Err(Error::Build(BuildError(
+            "a size in the spec is not one a body can have".into(),
+        )));
+    }
+    Ok(built)
 }

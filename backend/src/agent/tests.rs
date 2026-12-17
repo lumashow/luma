@@ -1837,6 +1837,82 @@ async fn a_venue_turn_that_changes_the_room_says_so() {
     assert!(changed(&built), "{built:#?}");
 }
 
+/// Corrects the body of the fixture `path` of `venue`.
+struct CorrectFixture {
+    venue: String,
+    path: String,
+}
+
+#[async_trait]
+impl Tool for CorrectFixture {
+    fn name(&self) -> &'static str {
+        "correct_fixture"
+    }
+    fn description(&self) -> std::borrow::Cow<'static, str> {
+        "Correct the venue's own fixture.".into()
+    }
+    fn schema(&self) -> Value {
+        json!({"type": "object"})
+    }
+    async fn call(&self, ctx: &ToolContext<'_>, _: Value) -> Result<Value, String> {
+        let mut spec = crate::fixtures::custom::par_for_tests();
+        spec["dims"]["size"][0] = 0.5.into();
+        save_fixture(ctx.services(), &self.venue, &spec, Some(&self.path)).await?;
+        Ok(json!({"corrected": true}))
+    }
+}
+
+async fn save_fixture(
+    services: &AppServices,
+    venue: &str,
+    spec: &Value,
+    replace: Option<&str>,
+) -> Result<String, String> {
+    use crate::database::local::venue_access::{VenueAccess, VenueResource, Write};
+    let access = VenueAccess::<Write>::write(&services.db().0, VenueResource::Venue(venue)).await?;
+    let manual = [crate::fixtures::sources::manual_for_tests()];
+    crate::services::fixture_specs::save(&services.db().0, access, spec, replace, &manual).await
+}
+
+/// No row of the rig changes with a correction, only the spec they name, and
+/// the stage still has to draw it again.
+#[tokio::test]
+async fn a_venue_turn_that_corrects_a_fixture_says_so() {
+    let fixture = fixture().await;
+    let created =
+        crate::dispatch::handlers::venues::create_venue(&fixture.services, "Room".into(), None)
+            .await
+            .expect("venue");
+    let spec = crate::fixtures::custom::par_for_tests();
+    let path = save_fixture(&fixture.services, &created.id, &spec, None)
+        .await
+        .unwrap();
+    let scope = ThreadScope::venue(&created.id);
+    let service = AgentService::new(fixture.services.clone());
+    let thread = service.new_thread(&scope).await.unwrap().thread;
+    let service = service
+        .with_model(Arc::new(ScriptedModel::new(vec![
+            call_step("fix-1", "correct_fixture", "{}"),
+            reply_step("It is wider now."),
+        ])))
+        .with_tools(ToolRegistry::new(vec![Arc::new(CorrectFixture {
+            venue: created.id,
+            path,
+        })]));
+    let prompt = UserPrompt {
+        text: "It is wider than that".into(),
+        context: Some(TurnContext {
+            scope: Some(scope),
+            editor: None,
+            perform: None,
+            comments: Vec::new(),
+        }),
+        attachments: Vec::new(),
+    };
+    let events = drain(&mut service.turn(&thread.id, prompt)).await;
+    assert!(events.contains(&TurnEvent::DocumentChanged), "{events:#?}");
+}
+
 struct WriteScoreClip;
 
 #[async_trait]

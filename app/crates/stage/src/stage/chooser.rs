@@ -167,14 +167,15 @@ pub(super) fn fixture_query(s: &mut Luma, query: String, _tx: &mut Tx) {
 }
 
 fn fetch_fixture_page(s: &mut Luma) {
+    let venue = super::page::venue(s);
     let library = &mut page_mut(s).library;
     let generation = library.generation();
     let Some((query, offset)) = library.next_page() else {
         return;
     };
-    let pending = s
-        .library
-        .search_fixtures(&query, offset, fixture_library::PAGE);
+    let pending =
+        s.library
+            .search_fixtures(venue.as_deref(), &query, offset, fixture_library::PAGE);
     s.spawn(pending, move |s, page, _| {
         page_mut(s).library.landed(generation, page);
     });

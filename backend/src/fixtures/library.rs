@@ -318,11 +318,18 @@ pub fn spec_path(root: &Path, id: &str) -> PathBuf {
 }
 
 pub fn load(path: &Path) -> Result<FixtureDefinition, String> {
-    let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
-    let fixture = Fixture::from_json(&text).map_err(|e| e.to_string())?;
+    parse(&std::fs::read_to_string(path).map_err(|e| e.to_string())?)
+}
+
+/// A spec's text as a [`FixtureDefinition`].
+pub fn parse(spec: &str) -> Result<FixtureDefinition, String> {
+    let fixture = Fixture::from_json(spec).map_err(|e| e.to_string())?;
     let built = luma_fixture::build(&fixture).map_err(|e| e.to_string())?;
     lower(&fixture, built)
 }
+
+/// Each mode is lowered with a head per cell. The library's most is 20.
+const MOST_MODES: usize = 128;
 
 /// A spec as a [`FixtureDefinition`].
 pub fn lower(fixture: &Fixture, built: Built) -> Result<FixtureDefinition, String> {
@@ -335,6 +342,12 @@ pub fn lower(fixture: &Fixture, built: Built) -> Result<FixtureDefinition, Strin
             modes: Vec::new(),
         },
     };
+    if control.modes.len() > MOST_MODES {
+        return Err(format!(
+            "{} modes; a fixture has at most {MOST_MODES}",
+            control.modes.len()
+        ));
+    }
     let cell_count = built.cells.len();
     let travel = travel(&built, &control);
     let mut channels = Vec::new();

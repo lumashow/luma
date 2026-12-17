@@ -75,6 +75,7 @@ streams:
       - SELECT * FROM venues WHERE id IN accessible_venues AND deleted_at IS NULL
       - SELECT * FROM venue_members WHERE venue_id IN accessible_venues AND deleted_at IS NULL
       - SELECT * FROM fixtures WHERE venue_id IN accessible_venues AND deleted_at IS NULL
+      - SELECT * FROM fixture_specs WHERE venue_id IN accessible_venues AND deleted_at IS NULL
       - SELECT * FROM fixture_groups WHERE venue_id IN accessible_venues AND deleted_at IS NULL
       - SELECT * FROM fixture_group_members WHERE venue_id IN accessible_venues AND deleted_at IS NULL
       - SELECT * FROM venue_nodes WHERE venue_id IN accessible_venues AND deleted_at IS NULL

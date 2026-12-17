@@ -1,4 +1,5 @@
 pub mod built_in;
+pub mod custom;
 pub mod engine;
 pub mod layout;
 pub mod library;
@@ -20,7 +21,8 @@ use crate::models::fixtures::FixtureDefinition;
 /// A `builtin:` path names a fixture written in the app ([`built_in`]). A
 /// `lib:<id>` path names a fixture of the library under `resources_root`
 /// ([`crate::resources::fixture_library_root`]): its spec is read, built and
-/// lowered ([`library::load`]). Nothing else is a fixture.
+/// lowered ([`library::load`]). A `custom:<id>` path names a fixture a venue
+/// wrote for itself ([`custom`]). Nothing else is a fixture.
 ///
 /// `fixture_path` comes from synced rows and from callers on the seam, and
 /// its id is joined onto a directory, so one that would escape the library is
@@ -47,6 +49,9 @@ pub fn definition(
     if let Some(built_in) = built_in::definition(fixture_path) {
         return Ok(built_in);
     }
+    if let Some(custom) = custom::definition(fixture_path) {
+        return custom;
+    }
 
     let id = library::id(fixture_path)
         .ok_or_else(|| format!("{fixture_path}: not a fixture of the library"))?;
@@ -65,6 +70,26 @@ pub fn definition(
     let built = Arc::new(library::load(&path).map_err(|error| format!("{fixture_path}: {error}"))?);
     cache().insert(path, (changed, built.clone()));
     Ok(built)
+}
+
+/// The `luma-fixture/0` spec behind `fixture_path`: a library fixture's file
+/// or the document a venue saved. A built-in has none.
+///
+/// # Errors
+/// The path names no fixture with a spec, or its file cannot be read.
+pub fn spec(resources_root: &Path, fixture_path: &str) -> Result<serde_json::Value, String> {
+    let text = if let Some(saved) = custom::spec(fixture_path) {
+        saved
+    } else {
+        let id = library::id(fixture_path)
+            .ok_or_else(|| format!("{fixture_path}: not a fixture with a spec"))?;
+        confined(id).ok_or_else(|| format!("fixture path escapes the library: {fixture_path}"))?;
+        let library = crate::resources::fixture_library_root(Some(resources_root))
+            .ok_or_else(|| format!("{fixture_path}: no fixture library is installed"))?;
+        std::fs::read_to_string(library::spec_path(&library, id))
+            .map_err(|error| format!("{fixture_path}: {error}"))?
+    };
+    serde_json::from_str(&text).map_err(|error| format!("{fixture_path}: {error}"))
 }
 
 /// `path`, if it stays inside the directory it is joined onto.

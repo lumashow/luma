@@ -222,7 +222,9 @@ async fn venue_stamp(pool: &sqlx::SqlitePool, venue_id: &str) -> Result<String, 
              FROM (SELECT * FROM fixture_group_members WHERE venue_id = ?1
                    ORDER BY group_id, fixture_id, head_index)), '')
          || char(10) || coalesce((SELECT group_concat(fixture_id || '|' || points, ',')
-             FROM (SELECT * FROM laser_limits WHERE venue_id = ?1 ORDER BY fixture_id)), '')",
+             FROM (SELECT * FROM laser_limits WHERE venue_id = ?1 ORDER BY fixture_id)), '')
+         || char(10) || coalesce((SELECT group_concat(id || '|' || spec, ',')
+             FROM (SELECT * FROM fixture_specs WHERE venue_id = ?1 ORDER BY id)), '')",
     )
     .bind(venue_id)
     .fetch_optional(pool)

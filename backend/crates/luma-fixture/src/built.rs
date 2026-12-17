@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
 
 use glam::{DMat4, DVec3, Mat4, Vec3};
 
@@ -10,6 +11,10 @@ use crate::spec::{Drive, Fixture, MaterialSlot, Template};
 /// (see the crate docs); nodes are parents-first.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Built {
+    /// A hash of the spec this was built from. A venue corrects its own
+    /// fixture under the same path, so whoever keeps something made from a
+    /// build keys it by this as well.
+    pub revision: u64,
     /// `nodes[0]` is the fixture root, whose frame is housing
     /// space itself.
     pub nodes: Vec<Node>,
@@ -664,7 +669,10 @@ pub(crate) fn assemble(f: &Fixture, mut b: Rig) -> Built {
             cells: s.cells.clone(),
         })
         .collect();
+    let mut revision = DefaultHasher::new();
+    f.to_json().hash(&mut revision);
     Built {
+        revision: revision.finish(),
         nodes,
         joints,
         cells,

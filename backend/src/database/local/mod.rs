@@ -4,6 +4,7 @@ pub mod beat_validations;
 pub mod database;
 pub mod deletes;
 pub mod feedback;
+pub mod fixture_specs;
 pub mod fixtures;
 pub mod folders;
 pub mod groups;

@@ -19,6 +19,7 @@ pub mod composable_patterns;
 pub mod distribute;
 pub(crate) mod drafts;
 pub mod fixture_create;
+pub mod fixture_specs;
 pub mod fixtures;
 pub mod graph_scores;
 pub mod group_derivation;

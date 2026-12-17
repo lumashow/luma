@@ -1097,6 +1097,12 @@ pub trait FixtureDefinitions: Send + Sync {
     /// The definition `fixture_path` names, or `None` when the bundle no longer
     /// has it — a venue outlives a fixture library.
     fn definition(&self, fixture_path: &str) -> Option<Definition>;
+
+    /// Changes whenever a path may have come to name something else, so an
+    /// answer worked out from a definition is good for one revision.
+    fn revision(&self) -> u64 {
+        0
+    }
 }
 
 /// A supply for a caller with no fixture bundle at all: every fixture is
@@ -1167,7 +1173,8 @@ impl FixtureDefinitions for StatedHousing {
 struct Housings {
     meshes: HashMap<&'static str, DAabb>,
     definitions: Arc<dyn FixtureDefinitions>,
-    standoffs: RwLock<HashMap<String, f64>>,
+    /// Good for the revision of `definitions` beside them.
+    standoffs: RwLock<(u64, HashMap<String, f64>)>,
 }
 
 impl Housings {
@@ -1189,18 +1196,19 @@ impl Housings {
         Ok(Self {
             meshes,
             definitions,
-            standoffs: RwLock::new(HashMap::new()),
+            standoffs: RwLock::default(),
         })
     }
 
     /// How far above its own origin `fixture_path`'s clamp sits, in metres.
     fn standoff(&self, fixture_path: &str) -> f64 {
-        if let Some(known) = self
-            .standoffs
-            .read()
-            .ok()
-            .and_then(|memo| memo.get(fixture_path).copied())
-        {
+        // Read before the definition: a change during the work below leaves the
+        // answer under the revision it replaced.
+        let revision = self.definitions.revision();
+        if let Some(known) = self.standoffs.read().ok().and_then(|memo| {
+            let (of, known) = &*memo;
+            known.get(fixture_path).filter(|_| *of == revision).copied()
+        }) {
             return known;
         }
         let answer = self
@@ -1208,7 +1216,10 @@ impl Housings {
             .definition(fixture_path)
             .map_or(0.0, |def| self.measure_definition(&def));
         if let Ok(mut memo) = self.standoffs.write() {
-            memo.insert(fixture_path.to_string(), answer);
+            if memo.0 != revision {
+                *memo = (revision, HashMap::new());
+            }
+            memo.1.insert(fixture_path.to_string(), answer);
         }
         answer
     }

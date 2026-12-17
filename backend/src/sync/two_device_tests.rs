@@ -344,6 +344,11 @@ async fn rig(pool: &SqlitePool, user: &str, venue: &str) -> Rig {
     let root = id();
     for statement in [
         format!(
+            "INSERT INTO fixture_specs (id, uid, venue_id, spec)
+             VALUES ('{}', '{user}', '{venue}', '{{\"format\":\"luma-fixture/0\"}}')",
+            id()
+        ),
+        format!(
             "INSERT INTO venue_nodes
                  (id, uid, venue_id, kind, parent_id, my_socket, their_socket, roll)
              VALUES ('{root}', '{user}', '{venue}', 'venue', NULL, NULL, NULL, NULL),
@@ -1534,6 +1539,7 @@ async fn a_stranger_reaches_nothing_of_a_shared_venue() {
     let code = unique("code");
     seed(&a.sql, USER, &venue, &score, &[("one", 0.0)]).await;
     let track = format!("{venue}-track");
+    rig(&a.sql, USER, &venue).await;
     sqlx::query("UPDATE venues SET share_code = ? WHERE id = ?")
         .bind(&code)
         .bind(&venue)
@@ -1546,6 +1552,7 @@ async fn a_stranger_reaches_nothing_of_a_shared_venue() {
         format!("/venues?id=eq.{venue}&select=id"),
         format!("/tracks?id=eq.{track}&select=id"),
         format!("/clips?score_id=eq.{score}&select=id"),
+        format!("/fixture_specs?venue_id=eq.{venue}&select=id"),
     ] {
         assert_eq!(
             get(&containers, STRANGER, &path).await,
@@ -1854,6 +1861,7 @@ async fn every_venue_child_shape_reaches_a_member() {
         ("venue_node_params", "venue_id", venue.as_str()),
         ("venue_constraints", "venue_id", venue.as_str()),
         ("fixtures", "venue_id", venue.as_str()),
+        ("fixture_specs", "venue_id", venue.as_str()),
         ("fixture_groups", "venue_id", venue.as_str()),
         ("fixture_group_members", "venue_id", venue.as_str()),
         ("scores", "venue_id", venue.as_str()),
@@ -1929,6 +1937,20 @@ async fn a_member_edits_the_venue_but_not_its_door() {
     .execute(&b.sql)
     .await
     .expect("member fixture");
+    let spec = unique("spec");
+    for text in ["{}", r#"{"corrected":true}"#] {
+        sqlx::query(
+            "INSERT INTO fixture_specs (id, uid, venue_id, spec) VALUES (?, ?, ?, ?)
+             ON CONFLICT (id) DO UPDATE SET spec = excluded.spec",
+        )
+        .bind(&spec)
+        .bind(OTHER)
+        .bind(&venue)
+        .bind(text)
+        .execute(&b.sql)
+        .await
+        .expect("member fixture spec");
+    }
     wait_for_upload(&b.sql).await;
     settles(
         &a.sql,
@@ -1942,6 +1964,13 @@ async fn a_member_edits_the_venue_but_not_its_door() {
         &count("fixtures", "id", &fixture),
         "1",
         "the owner never saw the member's fixture",
+    )
+    .await;
+    settles(
+        &a.sql,
+        &format!("SELECT max(spec) FROM fixture_specs WHERE id = '{spec}'"),
+        r#"{"corrected":true}"#,
+        "the owner never saw the fixture the member wrote, as they corrected it",
     )
     .await;
 
@@ -2356,6 +2385,20 @@ async fn a_build_behind_the_servers_format_neither_writes_nor_reads() {
     a.close().await;
 }
 
+async fn refuse_author_deletion(admin: &sqlx::PgPool, member: &str) {
+    let refused = sqlx::query("DELETE FROM auth.users WHERE id = $1::uuid")
+        .bind(member)
+        .execute(admin)
+        .await
+        .expect_err("deleting an author's auth user must be refused");
+    assert!(
+        refused
+            .as_database_error()
+            .is_some_and(|error| error.code().as_deref() == Some("23503")),
+        "refused for the wrong reason: {refused}"
+    );
+}
+
 /// A member's fixture outlives the member: nothing cascades from `auth.users`
 /// into a shared venue, so deleting the member's auth user is refused while
 /// they authored anything there, and the fixture stays in the owner's venue.
@@ -2369,7 +2412,7 @@ async fn a_members_fixtures_survive_deleting_the_member() {
         return;
     };
     let admin = admin(&containers).await;
-    // An account of its own: this test deletes it.
+    // An account of its own: this test attempts to delete it.
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .expect("clock")
@@ -2405,6 +2448,26 @@ async fn a_members_fixtures_survive_deleting_the_member() {
     )
     .await;
 
+    // Try the spec first, while no patched fixture could block deletion on
+    // its behalf. The second attempt below exercises the patch as well.
+    let spec = unique("spec");
+    sqlx::query("INSERT INTO fixture_specs (id, uid, venue_id, spec) VALUES (?, ?, ?, '{}')")
+        .bind(&spec)
+        .bind(&member)
+        .bind(&venue)
+        .execute(&b.sql)
+        .await
+        .expect("member fixture spec");
+    wait_for_upload(&b.sql).await;
+    settles(
+        &a.sql,
+        &count("fixture_specs", "id", &spec),
+        "1",
+        "the owner never saw the member's fixture definition",
+    )
+    .await;
+    refuse_author_deletion(&admin, &member).await;
+
     let fixture = unique("fixture");
     sqlx::query(
         "INSERT INTO fixtures
@@ -2427,18 +2490,28 @@ async fn a_members_fixtures_survive_deleting_the_member() {
     )
     .await;
 
-    // An admin deleting the auth user outright is refused: the fixture names
-    // its author, and nothing cascades from auth.users into a shared venue.
-    let refused = sqlx::query("DELETE FROM auth.users WHERE id = $1::uuid")
-        .bind(&member)
-        .execute(&admin)
-        .await
-        .expect_err("deleting an author's auth user must be refused");
+    refuse_author_deletion(&admin, &member).await;
+    // The fixture above is one table's answer; this is every table's. What
+    // may go with the account is private. Data choices and reports are
+    // server-only tables, inaccessible to clients even via a direct query.
+    let cascading: Vec<String> = sqlx::query_scalar(
+        "SELECT t.relname::text
+         FROM pg_constraint c JOIN pg_class t ON t.oid = c.conrelid
+         WHERE c.contype = 'f' AND c.confrelid = 'auth.users'::regclass
+           AND c.confdeltype = 'c' AND t.relnamespace = 'public'::regnamespace
+           AND t.relname <> ALL (ARRAY['venue_members', 'agent_threads',
+               'agent_thread_messages', 'agent_thread_transcript_heads',
+               'agent_thread_usage', 'drafts', 'feedback', 'terms_acceptances'])
+           AND NOT (t.relname IN ('data_choices', 'problem_reports')
+                    AND NOT has_table_privilege('authenticated', t.oid, 'SELECT')
+                    AND NOT has_table_privilege('anon', t.oid, 'SELECT'))",
+    )
+    .fetch_all(&admin)
+    .await
+    .expect("the foreign keys to auth.users");
     assert!(
-        refused
-            .as_database_error()
-            .is_some_and(|error| error.code().as_deref() == Some("23503")),
-        "refused for the wrong reason: {refused}"
+        cascading.is_empty(),
+        "deleting an account deletes its rows of {cascading:?} from shared venues"
     );
 
     assert_eq!(
@@ -2453,6 +2526,7 @@ async fn a_members_fixtures_survive_deleting_the_member() {
     );
     for (table, column, scope) in [
         ("fixtures", "id", fixture.as_str()),
+        ("fixture_specs", "id", spec.as_str()),
         ("venue_members", "venue_id", venue.as_str()),
     ] {
         settles(
