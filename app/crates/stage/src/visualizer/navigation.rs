@@ -177,22 +177,18 @@ impl Visualizer {
     }
 
     pub(super) fn pivot_at(&mut self, at: Vec2) -> Vec3 {
-        let pivot = self.surface_under(at).map_or_else(
-            || self.camera.position() + self.pointer_ray(at).dir * self.camera.radius,
-            |hit| hit.point,
-        );
+        let pivot = self
+            .camera
+            .pivot(self.pointer_ray(at), self.surface_under(at));
         self.pivot_dot = Some((pivot, Instant::now()));
         pivot
     }
 
     fn pan_depth(&mut self, at: Vec2) -> f32 {
-        let Some(hit) = self.surface_under(at) else {
-            return self.camera.radius;
-        };
-        self.pivot_dot = Some((hit.point, Instant::now()));
-        let eye = self.camera.position();
-        let forward = (self.camera.target - eye).normalize();
-        (hit.point - eye).dot(forward).max(self.zoom_limits().near)
+        let grabbed = self.pivot_at(at);
+        (grabbed - self.camera.position())
+            .dot(self.camera.forward())
+            .max(self.zoom_limits().near)
     }
 
     pub(super) fn pivot_dot_at(&self, now: Instant) -> Option<(Vec2, f32)> {
@@ -413,11 +409,8 @@ impl Visualizer {
             // cursor. The target's depth was too fast whenever the target lay
             // beyond what the pointer held.
             Drag::Pan { depth } => {
-                let extent = 2.0 * depth * (FOV_Y_DEG.to_radians() / 2.0).tan();
-                let forward = (self.camera.target - self.camera.position()).normalize();
-                let right = forward.cross(Vec3::Z).normalize();
-                let up = right.cross(forward);
-                self.camera.target += (right * -dx + up * dy) * (extent / height);
+                self.camera
+                    .pan(delta / height, depth, self.framing.floor_z());
                 self.toured(tour::Move::Pan);
             }
         }
