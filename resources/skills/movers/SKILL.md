@@ -101,9 +101,9 @@ the shape and let the rig place it.
 
 On a ring, a circle of pods or a dome, the best looks go round the circle;
 a ring pointed one way is rarely its best picture. Open it and close it
-with `spread`, swirl it with `twist`, and send a wave round it with the
-angle on the clock's phase, so each beam tips a little after the one before
-it. Yaw and pitch are for
+with `spread`, and send a wave round it with the angle on the clock's
+phase, so each beam tips a little after the one before it. A `twist` swirl
+is an accent: save it for a moment that wants it. Yaw and pitch are for
 turning a shape toward somewhere; from an aim that points straight down
 they tip the beams over, they do not carry them round. When a rig is
 several rings or trusses, `split(by="group")` gives each its own middle to
