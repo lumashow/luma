@@ -100,6 +100,18 @@ impl Session {
         }
     }
 
+    /// The CLI's next frame. A CLI that refuses one of the flags
+    /// [`Session::start`] passes exits at once and says so on stderr: that
+    /// is an install to update, which the person can act on.
+    async fn read(&mut self) -> Result<Value, AgentError> {
+        match self.process.read().await {
+            Err(AgentError::Invalid(said)) if said.contains("unknown option") => {
+                Err(protocol(outdated(&cli_version(&self.request.cwd).await)))
+            }
+            frame => frame,
+        }
+    }
+
     pub async fn next(&mut self) -> Result<Event, AgentError> {
         loop {
             if let Some(text) = self.final_answer.take() {
@@ -109,9 +121,9 @@ impl Session {
                 return Ok(Event::Done);
             }
             let frame = match self.held.as_ref().map(|held| held.deadline) {
-                None => self.process.read().await?,
+                None => self.read().await?,
                 Some(deadline) => {
-                    match tokio::time::timeout_at(deadline, self.process.read()).await {
+                    match tokio::time::timeout_at(deadline, self.read()).await {
                         Ok(frame) => {
                             // Still producing: not the quiet end the hold waits for.
                             if let Some(held) = &mut self.held {
@@ -615,6 +627,21 @@ async fn initialize(process: &mut Process) -> Result<(), AgentError> {
     process.send(json!({"type":"control_request","request_id":"initialize","request":{"subtype":"initialize","hooks":null}})).await
 }
 
+/// What to do about a CLI too old for the flags Luma passes, given its
+/// `--version` output ("2.1.100 (Claude Code)").
+fn outdated(version: &str) -> String {
+    let version = version
+        .split_whitespace()
+        .next()
+        .filter(|number| number.starts_with(|c: char| c.is_ascii_digit()));
+    format!(
+        "Claude Code{} is too old for Luma. Run `claude update` in a terminal, then send again.",
+        version
+            .map(|number| format!(" {number}"))
+            .unwrap_or_default()
+    )
+}
+
 /// The installed CLI's own `--version` output, best-effort. Only called on
 /// an initialization-failure path, so a slow or failing version check never
 /// costs the happy path anything.
@@ -827,6 +854,18 @@ pub(super) fn reply_frame(id: Value, outcome: ToolOutcome) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_outdated_cli_is_named_by_its_version_when_it_gives_one() {
+        let named = outdated("2.1.100 (Claude Code)");
+        assert!(
+            named.starts_with("Claude Code 2.1.100 is too old"),
+            "{named}"
+        );
+        assert!(named.contains("claude update"), "{named}");
+        let unknown = outdated("(version unknown)");
+        assert!(unknown.starts_with("Claude Code is too old"), "{unknown}");
+    }
 
     #[test]
     fn a_long_unicode_system_prompt_lives_until_its_owner_drops() {
