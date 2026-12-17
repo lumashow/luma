@@ -110,7 +110,6 @@ pub fn base_command(
     // matplotlib config dir all point inside scratch so nothing the analysis
     // stack writes at import time escapes the workspace.
     cmd.env_clear()
-        .env("PATH", "/usr/bin:/bin")
         .env("PYTHONUNBUFFERED", "1")
         .env("PYTHONDONTWRITEBYTECODE", "1")
         .env("MPLBACKEND", "Agg")
@@ -130,6 +129,21 @@ pub fn base_command(
     // audio/MERT scratch buffers to the OS instead of retaining 100+ MB each.
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     cmd.env("MALLOC_ARENA_MAX", "2");
+    #[cfg(not(windows))]
+    cmd.env("PATH", "/usr/bin:/bin");
+    // Windows finds its own DLLs through `SystemRoot`: without it Winsock does
+    // not load, so importing asyncio fails (WinError 10106), and no system
+    // program starts. `USERPROFILE`, `TEMP` and `TMP` are its HOME and TMPDIR.
+    #[cfg(windows)]
+    {
+        let root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+        cmd.env("PATH", Path::new(&root).join("System32"))
+            .env("SystemRoot", &root)
+            .env("WINDIR", &root)
+            .env("USERPROFILE", &scratch)
+            .env("TEMP", &scratch)
+            .env("TMP", &scratch);
+    }
     for (key, value) in &policy.env {
         cmd.env(key, value);
     }

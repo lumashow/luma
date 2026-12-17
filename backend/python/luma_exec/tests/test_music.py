@@ -7,6 +7,7 @@ import re
 import sys
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 
@@ -222,6 +223,18 @@ class MusicUnitTests(unittest.TestCase):
         features = LumaRecord({"beats": Unavailable("beat detection has not run")}, "luma.features")
         audio = LumaRecord({"rest": Unavailable("no stems")}, "luma.audio")
         self.assertIsInstance(Music.from_bindings(features, audio), Unavailable)
+
+    def test_stems_without_a_beat_grid_are_missing_music_not_an_error(self):
+        # Every cell builds luma.music as it starts, so raising here would fail
+        # every cell on a song whose beats could not be found.
+        features = LumaRecord({"beats": Unavailable("the model did not download", "luma.features.beats"),
+                               "drum_onsets": LumaRecord({}, "luma.features.drum_onsets"),
+                               "mert": Unavailable("not run", "luma.features.mert")}, "luma.features")
+        rest = SimpleNamespace(sample_rate_hz=48000.0)
+        audio = LumaRecord({"rest": rest, "vocals": Unavailable("no stems")}, "luma.audio")
+        music = Music.from_bindings(features, audio)
+        self.assertIsInstance(music, Unavailable)
+        self.assertIn("the model did not download", repr(music))
 
 
 if __name__ == "__main__":
