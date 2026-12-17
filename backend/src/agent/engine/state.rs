@@ -3,7 +3,7 @@
 //! checkpointed at. A turn checkpoints at every commit, so a turn that was
 //! quit part way is continuable from the last step it made durable.
 
-use super::{AgentError, Engine, Usage};
+use super::{AgentError, Engine, Fault, Usage};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -74,7 +74,7 @@ impl RunLease {
             .open(directory.join("run.lock"))
             .map_err(storage)?;
         lock.try_lock()
-            .map_err(|e| AgentError::Invalid(format!("cannot acquire thread execution: {e}")))?;
+            .map_err(|e| Fault::Busy.because(format!("cannot acquire thread execution: {e}")))?;
         Ok(Self { directory, lock })
     }
 

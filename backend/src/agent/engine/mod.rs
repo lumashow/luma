@@ -19,7 +19,7 @@ use super::{
     model::{ContentBlock, ToolSpec, Usage},
     tools::{ToolOutcome, ToolRegistry},
     transcript::Transcript,
-    AgentError,
+    AgentError, Fault,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -136,14 +136,16 @@ impl Session {
                 Engine::Claude => catalog::Service::Claude,
                 Engine::Codex => catalog::Service::Codex,
                 Engine::Antigravity => catalog::Service::Antigravity,
-                Engine::Api => return Err(protocol("API engine has no subprocess")),
+                Engine::Api => {
+                    return Err(AgentError::Invalid("API engine has no subprocess".into()))
+                }
             };
             let models = catalog::models(service, &request.cwd).await?;
             if !models
                 .iter()
                 .any(|model| model.matches(&request.model) && model.effort_levels.contains(effort))
             {
-                return Err(protocol(format!(
+                return Err(AgentError::Invalid(format!(
                     "Effort {effort} is not supported by the selected model"
                 )));
             }
@@ -309,7 +311,7 @@ fn content(outcome: ToolOutcome) -> (Vec<ContentBlock>, bool) {
 }
 
 fn protocol(message: impl Into<String>) -> AgentError {
-    AgentError::Invalid(message.into())
+    Fault::Protocol.because(message)
 }
 
 #[cfg(test)]

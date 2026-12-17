@@ -1,7 +1,7 @@
 //! Dropping it closes the pipe and terminates the
 //! process group on Unix. The provider process has the same lifetime as its turn.
 
-use super::{protocol, AgentError};
+use super::{protocol, AgentError, Fault};
 use serde_json::Value;
 use std::{
     collections::VecDeque,
@@ -35,7 +35,7 @@ impl Input {
             .await
             .write_all(&bytes)
             .await
-            .map_err(|e| protocol(format!("agent stdin: {e}")))
+            .map_err(|e| Fault::Exited.because(format!("agent stdin: {e}")))
     }
 }
 
@@ -49,7 +49,7 @@ impl Process {
         #[cfg(unix)]
         command.process_group(0);
         let mut child = command.spawn().map_err(|e| {
-            protocol(format!(
+            Fault::NotStarted.because(format!(
                 "could not start agent {}: {e}",
                 command.as_std().get_program().to_string_lossy()
             ))
@@ -102,7 +102,7 @@ impl Process {
                         .cloned()
                         .collect::<Vec<_>>()
                         .join("\n");
-                    return Err(protocol(format!(
+                    return Err(Fault::Exited.because(format!(
                         "agent stream ended before completion ({result:?}): {tail}"
                     )));
                 }
@@ -214,7 +214,7 @@ fn command_in(
                     cli.label,
                     search_path.to_string_lossy()
                 );
-                return Err(protocol(format!(
+                return Err(Fault::NotInstalled.because(format!(
                     "{} (`{}`){NOT_FOUND} Install it or set {}.",
                     cli.label,
                     cli.name,

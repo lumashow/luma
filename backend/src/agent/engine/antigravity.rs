@@ -19,7 +19,7 @@ use super::{
     catalog::ModelChoice,
     mcp_http,
     process::{command, Cli, Process},
-    protocol, AgentError, ContentBlock, Event, Request, Usage,
+    protocol, AgentError, ContentBlock, Event, Fault, Request, Usage,
 };
 use serde_json::{json, Value};
 use std::collections::VecDeque;
@@ -181,9 +181,9 @@ impl Session {
         let id = frame["id"].as_u64();
         if let Some(error) = frame.get("error") {
             if error["code"] == AUTH_REQUIRED {
-                return Err(protocol(super::auth::SIGNED_OUT_ANTIGRAVITY));
+                return Err(Fault::SignedOut.because(super::auth::SIGNED_OUT_ANTIGRAVITY));
             }
-            return Err(protocol(format!(
+            return Err(Fault::Provider.because(format!(
                 "Antigravity: {}",
                 error["message"].as_str().unwrap_or("request failed")
             )));
@@ -368,7 +368,7 @@ pub(super) async fn sign_in(cwd: &std::path::Path) -> Result<(), AgentError> {
             continue;
         }
         if let Some(error) = frame.get("error") {
-            return Err(protocol(format!(
+            return Err(Fault::Provider.because(format!(
                 "Antigravity sign-in failed: {}",
                 error["message"].as_str().unwrap_or("request failed")
             )));
@@ -398,13 +398,15 @@ pub(super) async fn usage(cwd: &std::path::Path) -> Result<Value, AgentError> {
     let output = cmd
         .output()
         .await
-        .map_err(|error| protocol(format!("Antigravity usage: {error}")))?;
+        .map_err(|error| Fault::NotStarted.because(format!("Antigravity usage: {error}")))?;
     let mut answer: Value = serde_json::from_slice(&output.stdout).map_err(|_| {
         let said = String::from_utf8_lossy(&output.stderr);
-        protocol(match said.trim() {
-            said if super::auth::signed_out(said) => super::auth::SIGNED_OUT_ANTIGRAVITY.into(),
-            said => format!("Antigravity usage: {said}"),
-        })
+        match said.trim() {
+            said if super::auth::signed_out(said) => {
+                Fault::SignedOut.because(super::auth::SIGNED_OUT_ANTIGRAVITY)
+            }
+            said => Fault::Provider.because(format!("Antigravity usage: {said}")),
+        }
     })?;
     Ok(answer["command"]["data"].take())
 }
@@ -436,15 +438,17 @@ pub(super) async fn models(cwd: &std::path::Path) -> Result<Vec<ModelChoice>, Ag
     let output = cmd
         .output()
         .await
-        .map_err(|error| protocol(format!("Antigravity models: {error}")))?;
+        .map_err(|error| Fault::NotStarted.because(format!("Antigravity models: {error}")))?;
     let listed = catalog(&String::from_utf8_lossy(&output.stdout));
     if listed.is_empty() {
         let said = String::from_utf8_lossy(&output.stderr);
-        return Err(protocol(match said.trim() {
-            "" => "Antigravity listed no models".to_string(),
-            said if super::auth::signed_out(said) => super::auth::SIGNED_OUT_ANTIGRAVITY.into(),
-            said => format!("Antigravity models: {said}"),
-        }));
+        return Err(match said.trim() {
+            "" => protocol("Antigravity listed no models"),
+            said if super::auth::signed_out(said) => {
+                Fault::SignedOut.because(super::auth::SIGNED_OUT_ANTIGRAVITY)
+            }
+            said => Fault::Provider.because(format!("Antigravity models: {said}")),
+        });
     }
     Ok(listed)
 }
