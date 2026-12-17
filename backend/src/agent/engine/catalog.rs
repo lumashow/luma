@@ -1,5 +1,5 @@
 use super::{AgentError, Engine};
-use crate::agent::model::{self, remote, ModelId, Provider};
+use crate::agent::model::{self, remote, Endpoint, ModelId, Provider};
 use crate::models::agent_threads::AgentThread;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -15,15 +15,18 @@ pub enum Service {
     /// (`"anthropic"`) lands.
     #[serde(alias = "anthropic")]
     Vercel,
+    /// The person's own OpenAI-compatible server.
+    Custom,
 }
 
 impl Service {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Claude,
         Self::Codex,
         Self::Antigravity,
         Self::OpenRouter,
         Self::Vercel,
+        Self::Custom,
     ];
 
     pub fn label(self) -> &'static str {
@@ -33,6 +36,7 @@ impl Service {
             Self::Antigravity => "Antigravity",
             Self::OpenRouter => "OpenRouter",
             Self::Vercel => "Vercel AI Gateway",
+            Self::Custom => "Custom endpoint",
         }
     }
 
@@ -41,22 +45,25 @@ impl Service {
             Self::Claude => Engine::Claude,
             Self::Codex => Engine::Codex,
             Self::Antigravity => Engine::Antigravity,
-            Self::OpenRouter | Self::Vercel => Engine::Api,
+            Self::OpenRouter | Self::Vercel | Self::Custom => Engine::Api,
         }
     }
 
+    /// The provider an API service's turns go to; `None` for a CLI's.
     pub fn provider(self) -> Option<Provider> {
         match self {
-            Self::OpenRouter => Some(Provider::OpenRouter),
-            Self::Vercel => Some(Provider::VercelAiGateway),
-            _ => None,
+            Self::OpenRouter => Some(Provider::OPENROUTER),
+            Self::Vercel => Some(Provider::VERCEL_AI_GATEWAY),
+            Self::Custom => Some(Provider::CUSTOM),
+            Self::Claude | Self::Codex | Self::Antigravity => None,
         }
     }
 
-    /// Whether this service's models come from a list its gateway publishes
-    /// — long, priced, and searched in the picker.
-    pub fn lists_models(self) -> bool {
-        self.provider().and_then(remote::url).is_some()
+    fn api(provider: Provider) -> Self {
+        Self::ALL
+            .into_iter()
+            .find(|service| service.provider() == Some(provider))
+            .expect("every provider is a service")
     }
 
     fn of(engine: Engine, provider: Option<&str>) -> Self {
@@ -64,13 +71,11 @@ impl Service {
             Engine::Claude => Self::Claude,
             Engine::Codex => Self::Codex,
             Engine::Antigravity => Self::Antigravity,
-            Engine::Api => match provider
-                .and_then(Provider::parse)
-                .unwrap_or(Provider::DEFAULT)
-            {
-                Provider::OpenRouter => Self::OpenRouter,
-                Provider::VercelAiGateway => Self::Vercel,
-            },
+            Engine::Api => Self::api(
+                provider
+                    .and_then(Provider::parse)
+                    .unwrap_or(Provider::DEFAULT),
+            ),
         }
     }
 }
@@ -101,22 +106,17 @@ impl Selection {
             return Ok(selection);
         }
         let engine = Engine::configured(settings)?;
-        let mut service = Service::of(
-            engine,
-            settings
-                .get(crate::settings::key::AGENT_PROVIDER)
-                .map(String::as_str),
-        );
-        let model = if engine == Engine::Api {
-            let model = model::configured(settings)?;
-            let provider = model.route(service.provider().expect("API provider"))?.0;
-            service = Service::of(engine, Some(provider.as_str()));
-            Some(model.spec().key.to_string())
+        let (service, model) = if engine == Engine::Api {
+            let (provider, model) = model::configured(settings);
+            (Service::api(provider), model)
         } else {
-            settings
-                .get(&format!("agent_{}_model", engine.key()))
-                .filter(|s| !s.trim().is_empty())
-                .cloned()
+            (
+                Service::of(engine, None),
+                settings
+                    .get(&format!("agent_{}_model", engine.key()))
+                    .filter(|s| !s.trim().is_empty())
+                    .cloned(),
+            )
         };
         Ok(Self {
             service,
@@ -139,14 +139,10 @@ impl Selection {
                 .model
                 .as_deref()
                 .ok_or_else(|| AgentError::Invalid("Choose an API model".into()))?;
-            match ModelId::resolve(model, provider) {
-                Some(id) => {
-                    id.wire_id(provider)?;
-                }
-                // Picked from the gateway's own list; the gateway checks it
-                // exists when a turn sends it.
-                None if remote::url(provider).is_some() && remote::is_wire_id(model) => {}
-                None => return Err(AgentError::Invalid("Choose an API model".into())),
+            // One the provider serves, or picked from its own list: the
+            // provider checks it exists when a turn sends it.
+            if ModelId::resolve(model, provider).is_none() && !provider.accepts(model) {
+                return Err(AgentError::Invalid("Choose an API model".into()));
             }
         } else if self
             .model
@@ -207,6 +203,10 @@ pub struct ModelChoice {
     /// Whether the model reads images, when its list says.
     #[serde(default)]
     pub images: Option<bool>,
+    /// Whether the model calls tools, when its list says. A CLI's models
+    /// always do.
+    #[serde(default)]
+    pub tools: Option<bool>,
 }
 
 /// Whether a message with images may go to `model`, the selected row of its
@@ -216,6 +216,14 @@ pub struct ModelChoice {
 #[must_use]
 pub fn takes_images(model: Option<&ModelChoice>) -> bool {
     model.and_then(|model| model.images).unwrap_or(true)
+}
+
+/// Whether `model`, the selected row of its service's list, is known to call
+/// no tools: the agent works through tools, so the picker says so before the
+/// person writes to it. A model whose list does not say is not warned about.
+#[must_use]
+pub fn lacks_tools(model: Option<&ModelChoice>) -> bool {
+    model.and_then(|model| model.tools) == Some(false)
 }
 
 impl ModelChoice {
@@ -244,7 +252,9 @@ impl ModelChoice {
     }
 }
 
-pub async fn models(
+/// A CLI service's models, read from the CLI. An API service's come from its
+/// provider's list ([`refresh_listed`]).
+pub async fn cli_models(
     service: Service,
     cwd: &std::path::Path,
 ) -> Result<Vec<ModelChoice>, AgentError> {
@@ -253,7 +263,9 @@ pub async fn models(
             Service::Claude => super::claude::models(cwd).await,
             Service::Codex => super::codex::models(cwd).await,
             Service::Antigravity => super::antigravity::models(cwd).await,
-            _ => Ok(table_choices(service.provider().expect("API service"))),
+            Service::OpenRouter | Service::Vercel | Service::Custom => Err(AgentError::Invalid(
+                format!("{} has no CLI", service.label()),
+            )),
         }
     };
     tokio::time::timeout(std::time::Duration::from_secs(15), models)
@@ -263,20 +275,21 @@ pub async fn models(
         })?
 }
 
-/// When the
-/// gateway cannot be reached, it reads the saved copy, so the picker is never empty
-/// only because the network is.
-pub async fn refresh_gateway(
-    provider: Provider,
+/// `endpoint`'s list, read fresh and saved to `cache`. When the endpoint
+/// cannot be reached, it reads the saved copy, so the picker is never empty
+/// only because the network is; a turn still says the endpoint is down.
+pub async fn refresh_listed(
+    endpoint: &Endpoint,
     cache: &std::path::Path,
 ) -> Result<Vec<ModelChoice>, AgentError> {
-    let read = tokio::time::timeout(std::time::Duration::from_secs(15), remote::fetch(provider))
+    let provider = endpoint.provider();
+    let read = tokio::time::timeout(std::time::Duration::from_secs(15), remote::fetch(endpoint))
         .await
         .unwrap_or_else(|_| {
-            Err(model::ModelError::Transport(format!(
-                "{} model list timed out",
-                provider.as_str()
-            )))
+            Err(model::ModelError::Transport {
+                provider: provider.as_str(),
+                detail: "the model list took too long".into(),
+            })
         });
     match read {
         Ok(models) => {
@@ -297,13 +310,39 @@ pub async fn refresh_gateway(
     }
 }
 
-pub async fn cached_gateway(
+pub async fn cached_listed(
     provider: Provider,
     cache: &std::path::Path,
 ) -> Option<Vec<ModelChoice>> {
     remote::read_cache(cache)
         .await
         .map(|models| api_choices(provider, models))
+}
+
+/// `choices` with `default`, the provider's own model, at the top when its
+/// list does not carry it: a server that keeps no list, or a model typed in
+/// rather than picked.
+#[must_use]
+pub fn with_default(
+    provider: Provider,
+    mut choices: Vec<ModelChoice>,
+    default: Option<String>,
+) -> Vec<ModelChoice> {
+    let Some(default) = default else {
+        return choices;
+    };
+    if !choices
+        .iter()
+        .any(|choice| choice.matches(&Some(default.clone())))
+    {
+        let listed = remote::RemoteModel {
+            name: ModelId::resolve(&default, provider)
+                .map_or_else(|| default.clone(), |id| id.display().to_string()),
+            ..remote::RemoteModel::unlisted(&default)
+        };
+        choices.insert(0, api_choices(provider, vec![listed]).remove(0));
+    }
+    choices
 }
 
 pub async fn saved_choices(cache: &std::path::Path) -> Option<Vec<ModelChoice>> {
@@ -331,24 +370,6 @@ pub async fn save_choices(cache: &std::path::Path, models: &[ModelChoice]) -> Re
         .map_err(|error| error.to_string())
 }
 
-fn table_choices(provider: Provider) -> Vec<ModelChoice> {
-    model::MODELS
-        .iter()
-        .filter_map(|spec| {
-            ModelId::parse(spec.key)?.wire_id(provider).ok()?;
-            Some(ModelChoice {
-                id: spec.key.into(),
-                label: spec.display.into(),
-                resolved_model: spec.key.into(),
-                effort_levels: remote::EFFORTS.map(str::to_string).into(),
-                context_window: Some(spec.context_window),
-                price: None,
-                images: None,
-            })
-        })
-        .collect()
-}
-
 /// A row the model table also carries is chosen under the table's key,
 /// so a thread that saved that key still finds its row.
 fn api_choices(provider: Provider, listed: Vec<remote::RemoteModel>) -> Vec<ModelChoice> {
@@ -366,6 +387,7 @@ fn api_choices(provider: Provider, listed: Vec<remote::RemoteModel>) -> Vec<Mode
                 context_window: (model.context_window > 0).then_some(model.context_window),
                 price: model.price,
                 images: model.images,
+                tools: model.tools,
             }
         })
         .collect()
@@ -385,6 +407,7 @@ mod tests {
             context_window: None,
             price: None,
             images: None,
+            tools: None,
         };
         let previous = Selection {
             service: Service::Claude,
@@ -437,6 +460,7 @@ mod tests {
             context_window: None,
             price: None,
             images: None,
+            tools: None,
         };
         let models = [row("first", &["low", "high"]), row("second", &["max"])];
         let unset = |effort: Option<&str>| Selection {
@@ -514,7 +538,7 @@ mod tests {
     #[test]
     fn gateway_rows_are_only_what_the_gateway_lists() {
         let listed = remote::parse(
-            Provider::OpenRouter,
+            Provider::OPENROUTER,
             &serde_json::json!({ "data": [
                 { "id": "moonshotai/kimi-k3-fast", "name": "MoonshotAI: Kimi K3 Fast",
                   "created": 2, "context_length": 256_000,
@@ -527,7 +551,7 @@ mod tests {
                   "supported_parameters": ["tools"] }
             ]}),
         );
-        let choices = api_choices(Provider::OpenRouter, listed);
+        let choices = api_choices(Provider::OPENROUTER, listed);
         let ids: Vec<_> = choices.iter().map(|c| c.id.as_str()).collect();
         assert_eq!(ids, ["openai/gpt-5.6-sol", "moonshotai/kimi-k3-fast"]);
         let kimi = &choices[1];
@@ -554,7 +578,7 @@ mod tests {
                 .as_deref(),
             Some("openai/gpt-5.6-sol")
         );
-        assert!(api_choices(Provider::VercelAiGateway, Vec::new()).is_empty());
+        assert!(api_choices(Provider::VERCEL_AI_GATEWAY, Vec::new()).is_empty());
     }
 
     #[tokio::test]
@@ -562,7 +586,7 @@ mod tests {
     async fn installed_cli_catalogs_are_discoverable_without_starting_a_turn() {
         let cwd = tempfile::tempdir().unwrap();
         for service in [Service::Claude, Service::Codex] {
-            let models = models(service, cwd.path()).await.unwrap();
+            let models = cli_models(service, cwd.path()).await.unwrap();
             assert!(!models.is_empty());
             assert!(models.iter().all(|model| !model.label.is_empty()));
             assert!(models.iter().any(|model| !model.effort_levels.is_empty()));

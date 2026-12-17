@@ -138,7 +138,7 @@ impl Session {
                 Engine::Antigravity => catalog::Service::Antigravity,
                 Engine::Api => return Err(protocol("API engine has no subprocess")),
             };
-            let models = catalog::models(service, &request.cwd).await?;
+            let models = catalog::cli_models(service, &request.cwd).await?;
             if !models
                 .iter()
                 .any(|model| model.matches(&request.model) && model.effort_levels.contains(effort))

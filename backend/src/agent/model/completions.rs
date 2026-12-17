@@ -1,72 +1,64 @@
-//! The `openai-completions` transport, as OpenRouter serves it.
+//! The `openai-completions` transport: OpenAI's `/chat/completions`, as
+//! OpenRouter serves it and as every OpenAI-compatible server copies it
+//! (Ollama, LM Studio, llama.cpp, vLLM, Fireworks).
 //!
-//! This is where Kimi, Grok and anything else non-Anthropic is reached.
+//! What one provider adds to the wire is that provider's data
+//! ([`super::provider::ProviderSpec`]), never a check here of which provider
+//! this is.
 
 use futures_util::stream::BoxStream;
 use serde_json::{json, Value};
 
 use super::sse::{stream_sse, SseParser};
 use super::{
-    ContentBlock, ModelClient, ModelError, ModelEvent, ModelMessage, ModelRequest, ModelRole,
-    Provider, ReasoningLevel, StopReason, Usage,
+    ContentBlock, Endpoint, ModelClient, ModelError, ModelEvent, ModelMessage, ModelRequest,
+    ModelRole, ReasoningLevel, StopReason, Usage,
 };
 
-const PROVIDER: &str = Provider::OpenRouter.as_str();
-
-pub struct OpenRouterClient {
-    http: reqwest::Client,
-    api_key: String,
-    base_url: String,
+pub struct CompletionsClient {
+    endpoint: Endpoint,
 }
 
-impl OpenRouterClient {
+impl CompletionsClient {
     #[must_use]
-    pub fn new(api_key: String) -> Self {
-        Self {
-            http: reqwest::Client::new(),
-            api_key,
-            base_url: "https://openrouter.ai/api".into(),
-        }
-    }
-
-    #[must_use]
-    pub fn with_base_url(mut self, base_url: impl Into<String>) -> Self {
-        self.base_url = base_url.into();
-        self
+    pub fn new(endpoint: Endpoint) -> Self {
+        Self { endpoint }
     }
 }
 
-impl ModelClient for OpenRouterClient {
+impl ModelClient for CompletionsClient {
     fn stream(&self, request: ModelRequest) -> BoxStream<'static, Result<ModelEvent, ModelError>> {
-        let wire_id = match request.model.wire_id(super::Provider::OpenRouter) {
+        let provider = self.endpoint.provider();
+        let wire_id = match request.model.wire_id(provider) {
             Ok(id) => id,
             Err(error) => {
                 return Box::pin(futures_util::stream::once(async move { Err(error) }));
             }
         };
+        let markers = provider.spec().cache_markers;
         let http = self
-            .http
-            .post(format!("{}/v1/chat/completions", self.base_url))
-            .bearer_auth(&self.api_key)
-            .header("HTTP-Referer", "https://luma.show")
-            .header("X-Title", "Luma")
-            .json(&body(wire_id, &request));
-        stream_sse(PROVIDER, http, CompletionsParser::default())
+            .endpoint
+            .post("/chat/completions")
+            .json(&body(wire_id, &request, markers));
+        stream_sse(
+            provider.as_str(),
+            http,
+            CompletionsParser::new(provider.as_str()),
+        )
     }
 }
 
-/// The one auto-detection: OpenRouter forwards per-block `cache_control` to
-/// Anthropic verbatim, and every other upstream either caches implicitly on a
-/// stable prefix or rejects the field. The wire id is the whole test.
-fn cache_control(wire_id: &str, request: &ModelRequest) -> Option<Value> {
-    wire_id
-        .starts_with("anthropic/")
+/// A provider that forwards per-block `cache_control` (`markers`) passes it
+/// to Anthropic verbatim, and every other upstream either caches implicitly on
+/// a stable prefix or rejects the field. The wire id says which upstream.
+fn cache_control(wire_id: &str, request: &ModelRequest, markers: bool) -> Option<Value> {
+    (markers && wire_id.starts_with("anthropic/"))
         .then(|| request.cache_retention.control(request.model))
         .flatten()
 }
 
-fn body(wire_id: &str, request: &ModelRequest) -> Value {
-    let control = cache_control(wire_id, request);
+fn body(wire_id: &str, request: &ModelRequest, markers: bool) -> Value {
+    let control = cache_control(wire_id, request, markers);
     let mut messages = vec![system(request, control.as_ref())];
     for message in &request.messages {
         messages.extend(lower(message));
@@ -259,8 +251,8 @@ fn image_content(media_type: &str, data: &str) -> Value {
     json!({"type":"image_url", "image_url":{"url":format!("data:{media_type};base64,{data}")}})
 }
 
-#[derive(Default)]
 struct CompletionsParser {
+    provider: &'static str,
     /// `tool_calls[].index` → id, since only the first chunk carries the id.
     open_tools: Vec<(u64, String)>,
     usage: Usage,
@@ -268,15 +260,27 @@ struct CompletionsParser {
     ended: bool,
 }
 
+impl CompletionsParser {
+    fn new(provider: &'static str) -> Self {
+        Self {
+            provider,
+            open_tools: Vec::new(),
+            usage: Usage::default(),
+            stop_reason: None,
+            ended: false,
+        }
+    }
+}
+
 impl SseParser for CompletionsParser {
     fn event(&mut self, data: &str) -> Result<Vec<ModelEvent>, ModelError> {
         let frame: Value = serde_json::from_str(data).map_err(|error| ModelError::Protocol {
-            provider: PROVIDER,
+            provider: self.provider,
             detail: error.to_string(),
         })?;
         if let Some(error) = frame.get("error") {
             return Err(ModelError::Status {
-                provider: PROVIDER,
+                provider: self.provider,
                 status: 200,
                 body: error.to_string(),
             });
@@ -333,16 +337,22 @@ impl SseParser for CompletionsParser {
             if let Some(calls) = delta.get("tool_calls").and_then(Value::as_array) {
                 for call in calls {
                     let index = call.get("index").and_then(Value::as_u64).unwrap_or(0);
-                    if let Some(id) = call.get("id").and_then(Value::as_str) {
+                    let name = call.pointer("/function/name").and_then(Value::as_str);
+                    // A call opens on the chunk that names it. Some local
+                    // servers send no id with it; the call still needs one to
+                    // be answered by.
+                    let opened = call
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .filter(|id| !id.is_empty())
+                        .map(str::to_string)
+                        .or_else(|| name.map(|_| format!("call_{}", self.open_tools.len())));
+                    if let Some(id) = opened {
                         if !self.open_tools.iter().any(|(at, _)| *at == index) {
-                            self.open_tools.push((index, id.to_string()));
+                            self.open_tools.push((index, id.clone()));
                             events.push(ModelEvent::ToolCallStarted {
-                                id: id.to_string(),
-                                name: call
-                                    .pointer("/function/name")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or_default()
-                                    .to_string(),
+                                id,
+                                name: name.unwrap_or_default().to_string(),
                             });
                         }
                     }
@@ -389,8 +399,14 @@ impl SseParser for CompletionsParser {
             .into_iter()
             .map(|(_, id)| ModelEvent::ToolCallEnded { id })
             .collect();
+        // Some servers finish a step of tool calls with `stop`: the calls
+        // are what the step ended on, whatever it was called.
+        let stop_reason = match self.stop_reason {
+            None | Some(StopReason::EndTurn) if !events.is_empty() => StopReason::ToolUse,
+            stop_reason => stop_reason.unwrap_or_default(),
+        };
         events.push(ModelEvent::StepEnded {
-            stop_reason: self.stop_reason.unwrap_or_default(),
+            stop_reason,
             usage: self.usage,
         });
         events
@@ -408,7 +424,7 @@ mod tests {
     /// token count yet, and reports zeros.
     #[test]
     fn the_step_closes_after_the_trailing_usage_frame_not_at_the_finish_reason() {
-        let mut parser = CompletionsParser::default();
+        let mut parser = CompletionsParser::new("test");
         assert!(parser
             .event(r#"{"choices":[{"index":0,"delta":{"content":"Hi","role":"assistant"},"finish_reason":null}]}"#)
             .expect("frame")
@@ -448,7 +464,7 @@ mod tests {
     /// for the counter OpenAI spells `cache_creation_tokens`.
     #[test]
     fn a_cached_openai_shaped_usage_lands_in_the_anthropic_convention() {
-        let mut parser = CompletionsParser::default();
+        let mut parser = CompletionsParser::new("test");
         assert!(parser
             .event(
                 r#"{"choices":[{"delta":{"content":"hi"},"finish_reason":"stop"}],
@@ -474,7 +490,7 @@ mod tests {
 
     #[test]
     fn an_uncached_usage_is_all_fresh_input() {
-        let mut parser = CompletionsParser::default();
+        let mut parser = CompletionsParser::new("test");
         assert!(parser
             .event(
                 r#"{"choices":[{"delta":{},"finish_reason":"stop"}],
@@ -498,7 +514,7 @@ mod tests {
 
     #[test]
     fn a_streamed_tool_call_closes_when_the_body_ends() {
-        let mut parser = CompletionsParser::default();
+        let mut parser = CompletionsParser::new("test");
         let events = parser
             .event(
                 r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"python","arguments":"{\"a\""}}]}}]}"#,
@@ -543,6 +559,12 @@ mod tests {
         }
     }
 
+    /// The body as OpenRouter's preset sends it: with cache markers for an
+    /// Anthropic upstream.
+    fn openrouter_body(wire_id: &str, request: &ModelRequest) -> Value {
+        body(wire_id, request, true)
+    }
+
     fn request(key: &str, messages: Vec<ModelMessage>) -> ModelRequest {
         ModelRequest {
             model: super::super::ModelId::parse(key).expect("known model"),
@@ -575,7 +597,7 @@ mod tests {
 
     #[test]
     fn an_anthropic_wire_id_gets_three_markers() {
-        let body = body(
+        let body = openrouter_body(
             "anthropic/claude-opus-5",
             &request("claude-opus-5", user(ContentBlock::Text("hi".into()))),
         );
@@ -596,7 +618,7 @@ mod tests {
 
     #[test]
     fn the_tail_marker_follows_a_tool_result_onto_its_own_message() {
-        let body = body(
+        let body = openrouter_body(
             "anthropic/claude-opus-5",
             &request(
                 "claude-opus-5",
@@ -616,7 +638,7 @@ mod tests {
 
     #[test]
     fn an_assistant_tail_gets_no_message_marker() {
-        let body = body(
+        let body = openrouter_body(
             "anthropic/claude-opus-5",
             &request(
                 "claude-opus-5",
@@ -634,12 +656,51 @@ mod tests {
     /// system message stays the plain-string form those upstreams expect.
     #[test]
     fn a_non_anthropic_wire_id_gets_no_markers_at_all() {
-        let body = body(
+        let body = openrouter_body(
             "moonshotai/kimi-k3-fast",
             &request("kimi-k3-fast", user(ContentBlock::Text("hi".into()))),
         );
         assert_eq!(markers(&body), 0, "{body:#}");
         assert_eq!(body["messages"][0]["content"], "sys");
+    }
+
+    /// A server that is not OpenRouter gets no marker even for a model named
+    /// like an Anthropic one: a proxy in front of Claude may reject the field.
+    #[test]
+    fn a_provider_without_markers_sends_none() {
+        let body = body(
+            "anthropic/claude-opus-5",
+            &request("claude-opus-5", user(ContentBlock::Text("hi".into()))),
+            false,
+        );
+        assert_eq!(markers(&body), 0, "{body:#}");
+        assert_eq!(body["messages"][0]["content"], "sys");
+    }
+
+    /// llama.cpp and some LM Studio builds name a call without an id, and
+    /// end the step with `stop`. The call is still a call: it gets an id to
+    /// be answered by, and the step ends on it.
+    #[test]
+    fn a_call_without_an_id_still_opens_and_ends_the_step_on_tools() {
+        let mut parser = CompletionsParser::new("test");
+        let events = parser
+            .event(r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"python","arguments":"{}"}}]}}]}"#)
+            .expect("frame");
+        let Some(ModelEvent::ToolCallStarted { id, name }) = events.first() else {
+            panic!("no call opened: {events:?}");
+        };
+        assert_eq!(name, "python");
+        assert!(!id.is_empty());
+        parser
+            .event(r#"{"choices":[{"delta":{},"finish_reason":"stop"}]}"#)
+            .expect("frame");
+        assert!(matches!(
+            parser.finish().last(),
+            Some(ModelEvent::StepEnded {
+                stop_reason: StopReason::ToolUse,
+                ..
+            })
+        ));
     }
 
     #[test]

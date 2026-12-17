@@ -13,6 +13,8 @@ use luma_core::keymap::{SHORTCUTS, Shortcut, context};
 use luma_core::runtime::Runtime;
 use luma_core::{Event, Luma};
 use luma_lib::agent::engine::{catalog::Service, plan_usage::PlanUsage, providers::Provider};
+use luma_lib::agent::model::connection::{self, Connection, Phase, Tone};
+use luma_lib::agent::model::provider::normalize_base_url;
 use luma_lib::dispatch::handlers::auth::DataChoices;
 use luma_lib::settings::{AGENT_PROVIDERS, ApiKeyStatus, AppSettings, agent_models, key};
 use luma_ui::icons::IconName;
@@ -93,6 +95,9 @@ pub(crate) struct Page {
     open_menu: Option<&'static str>,
     /// One key field per [`AGENT_PROVIDERS`] service, in that order.
     keys: Vec<KeyField>,
+    custom: CustomFields,
+    /// The custom endpoint's Test connection.
+    connection: Connection,
     search: TextInput,
     pub(crate) recording: Option<&'static str>,
     /// The last refused key, on the row that refused it.
@@ -121,6 +126,8 @@ impl Default for Page {
                 .iter()
                 .map(|(provider, label)| KeyField::new(provider, label))
                 .collect(),
+            custom: CustomFields::default(),
+            connection: Connection::default(),
             search,
             recording: None,
             refused: None,
@@ -165,6 +172,66 @@ impl KeyField {
 
     fn has_draft(&self) -> bool {
         !self.input.is_empty()
+    }
+}
+
+/// The custom endpoint's address and model as they are being typed. Each
+/// starts as what is stored, and differs from it while it is a draft.
+struct CustomFields {
+    address: TextInput,
+    model: TextInput,
+    /// Why the typed address was not saved.
+    refused: Option<String>,
+}
+
+impl Default for CustomFields {
+    fn default() -> Self {
+        let field = |placeholder| {
+            let mut input = TextInput::search(placeholder);
+            input.set_text_size(12.);
+            input
+        };
+        Self {
+            address: field("http://localhost:11434/v1"),
+            model: field("llama3.1:8b"),
+            refused: None,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum CustomField {
+    Address,
+    Model,
+}
+
+impl CustomField {
+    fn input(self, page: &mut Page) -> &mut TextInput {
+        match self {
+            CustomField::Address => &mut page.custom.address,
+            CustomField::Model => &mut page.custom.model,
+        }
+    }
+
+    fn stored(self, values: &AppSettings) -> &str {
+        match self {
+            CustomField::Address => &values.custom_base_url,
+            CustomField::Model => &values.custom_model,
+        }
+    }
+
+    fn setting(self) -> &'static str {
+        match self {
+            CustomField::Address => key::CUSTOM_BASE_URL,
+            CustomField::Model => key::CUSTOM_MODEL,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            CustomField::Address => "address",
+            CustomField::Model => "model",
+        }
     }
 }
 
@@ -354,6 +421,7 @@ fn write_api_key(
     let pending = s.library.set_setting(&setting, &value);
     s.spawn(pending, move |s, result, _| match result {
         Ok(()) => {
+            connection::step(&mut page_mut(s).connection, connection::Event::Edited);
             if drafted {
                 if let Some(key) = key_field(s, provider) {
                     key.input.set_text("");
@@ -363,6 +431,77 @@ fn write_api_key(
         }
         Err(error) => s.report_failure("The key was not saved", error),
     });
+}
+
+/// Whether `field` holds something other than what is stored.
+fn custom_draft(state: &Page, values: &AppSettings, field: CustomField) -> bool {
+    let input = match field {
+        CustomField::Address => &state.custom.address,
+        CustomField::Model => &state.custom.model,
+    };
+    input.text().trim() != field.stored(values)
+}
+
+/// Store the typed address or model. An address is stored as the root
+/// requests join to, and one that is not an address is refused on its row.
+fn save_custom(s: &mut Luma, field: CustomField) {
+    let typed = field.input(page_mut(s)).text().trim().to_string();
+    let value = match field {
+        CustomField::Address if !typed.is_empty() => match normalize_base_url(&typed) {
+            Ok(root) => root,
+            Err(refused) => {
+                page_mut(s).custom.refused = Some(refused);
+                return;
+            }
+        },
+        _ => typed,
+    };
+    choose_custom(s, field, value);
+}
+
+fn choose_custom(s: &mut Luma, field: CustomField, value: String) {
+    let page = page_mut(s);
+    page.custom.refused = None;
+    field.input(page).set_text(value.clone());
+    let event = match field {
+        CustomField::Address => connection::Event::Edited,
+        CustomField::Model => connection::Event::ModelChosen,
+    };
+    connection::step(&mut page.connection, event);
+    write_setting(s, field.setting(), value);
+}
+
+/// Put the stored address and model in their fields, once the first read
+/// lands: later reads would overwrite what is being typed.
+fn show_custom(page: &mut Page, values: &AppSettings) {
+    for field in [CustomField::Address, CustomField::Model] {
+        let stored = field.stored(values).to_string();
+        field.input(page).set_text(stored);
+    }
+}
+
+/// Press Test connection: the machine says whether a probe starts.
+fn test_connection(s: &mut Luma) {
+    if !agents_allowed() {
+        return;
+    }
+    let effects = connection::step(&mut page_mut(s).connection, connection::Event::Test);
+    let generation = page(s).generation;
+    for effect in effects {
+        let connection::Effect::Probe { attempt } = effect;
+        let (agent, _) = s.library.agent_service();
+        s.spawn(
+            async move { agent.test_connection().await },
+            move |s, report, _| {
+                with_page(s, generation, |page| {
+                    connection::step(
+                        &mut page.connection,
+                        connection::Event::Answered { attempt, report },
+                    );
+                });
+            },
+        );
+    }
 }
 
 fn show_key_hints(page: &mut Page, values: &AppSettings) {
@@ -465,6 +604,9 @@ fn reload_settings(s: &mut Luma) {
         with_page(s, generation, |page| match result {
             Ok(values) => {
                 show_key_hints(page, &values);
+                if page.values.is_none() {
+                    show_custom(page, &values);
+                }
                 page.values = Some(Arc::new(values));
                 page.load_failed = false;
             }
@@ -844,55 +986,235 @@ fn ai(state: &Page, values: &AppSettings, cx: &mut Cx<Luma>) -> Vec<Section> {
             providers,
         ];
     }
-    let defaults = section(
-        "Defaults",
-        vec![
-            engine,
-            setting(
-                "Default API service",
-                Some("Used for new API conversations. Each service keeps its own API key."),
-                select(
-                    state,
-                    key::AGENT_PROVIDER,
-                    AGENT_PROVIDERS,
-                    &values.agent_provider,
-                    cx,
-                ),
+    let custom = Service::Custom.provider().map(|provider| provider.as_str());
+    let mut defaults = vec![
+        engine,
+        setting(
+            "Default API service",
+            Some("Used for new API conversations. Each service keeps its own API key."),
+            select(
+                state,
+                key::AGENT_PROVIDER,
+                AGENT_PROVIDERS,
+                &values.agent_provider,
+                cx,
             ),
-            setting(
-                "Default API model",
-                Some("Used for new API conversations."),
-                select(
-                    state,
-                    key::AGENT_MODEL,
-                    &agent_models(),
-                    &values.agent_model,
-                    cx,
-                ),
+        ),
+    ];
+    // The custom endpoint's model is its own row, below.
+    if Some(values.agent_provider.as_str()) != custom {
+        defaults.push(setting(
+            "Default API model",
+            Some("Used for new API conversations."),
+            select(
+                state,
+                key::AGENT_MODEL,
+                &agent_models(),
+                &values.agent_model,
+                cx,
             ),
-        ],
-        None,
-    );
-    let keys = state
+        ));
+    }
+    let key_row = |key: &KeyField| {
+        let status = values
+            .agent_api_keys
+            .iter()
+            .find(|status| status.provider == key.provider)?;
+        Some(api_key(key, status))
+    };
+    let (custom_key, keys): (Vec<&KeyField>, Vec<&KeyField>) = state
         .keys
         .iter()
-        .filter_map(|key| {
-            let status = values
-                .agent_api_keys
-                .iter()
-                .find(|status| status.provider == key.provider)?;
-            Some(api_key(key, status))
-        })
-        .collect();
+        .partition(|key| Some(key.provider) == custom);
     vec![
-        defaults,
+        section("Defaults", defaults, None),
         providers,
         section(
             "API keys",
-            keys,
+            keys.into_iter().filter_map(key_row).collect(),
             Some("Keys are kept on this device only. They are not synced to your account."),
         ),
+        custom_endpoint(
+            state,
+            values,
+            custom_key.into_iter().filter_map(key_row).collect(),
+            cx,
+        ),
     ]
+}
+
+/// The person's own OpenAI-compatible server: where it is, its key if it
+/// takes one, its model, and a test of all three.
+fn custom_endpoint(
+    state: &Page,
+    values: &AppSettings,
+    key: Vec<Row>,
+    cx: &mut Cx<Luma>,
+) -> Section {
+    let mut rows = vec![custom_row(
+        state,
+        values,
+        CustomField::Address,
+        "Address",
+        state.custom.refused.as_deref().unwrap_or(
+            "Where the server answers: http://localhost:11434/v1 for Ollama, http://localhost:1234/v1 for LM Studio.",
+        ),
+    )];
+    rows.extend(key);
+    rows.push(custom_row(
+        state,
+        values,
+        CustomField::Model,
+        "Model",
+        "The model new conversations on this endpoint use. Type its name, or test the connection to pick one the server lists.",
+    ));
+    let listed = match state.connection.phase() {
+        Phase::Tested(connection::Report::Ready {
+            models: Some(models),
+            ..
+        }) if !models.is_empty() => Some(models),
+        _ => None,
+    };
+    if let Some(models) = listed {
+        let options: Vec<(&str, &str)> = models
+            .iter()
+            .map(|model| (model.id.as_str(), model.name.as_str()))
+            .collect();
+        rows.push(setting(
+            "Listed models",
+            Some("What the server has loaded."),
+            select_with(
+                state,
+                key::CUSTOM_MODEL,
+                &options,
+                &values.custom_model,
+                |s, id| choose_custom(s, CustomField::Model, id),
+                cx,
+            ),
+        ));
+    }
+    rows.push(connection_row(state, values));
+    section(
+        "Custom endpoint",
+        rows,
+        Some(
+            "Any OpenAI-compatible server: Ollama, LM Studio, llama.cpp, vLLM or Fireworks. Conversations on it go only to this address. The agent needs a model that calls tools, with room for 32K tokens or more.",
+        ),
+    )
+}
+
+fn custom_row(
+    state: &Page,
+    values: &AppSettings,
+    field: CustomField,
+    label: &str,
+    help: &str,
+) -> Row {
+    let name = field.name();
+    let input = match field {
+        CustomField::Address => &state.custom.address,
+        CustomField::Model => &state.custom.model,
+    };
+    let draft = custom_draft(state, values, field);
+    let edited = input
+        .view(move |s: &mut Luma| field.input(page_mut(s)))
+        .key(format!("settings/custom-{name}"))
+        .draft(draft)
+        .on_event(move |s: &mut Luma, event, _| match event {
+            text_input::Event::Submitted => save_custom(s, field),
+            text_input::Event::Cancelled => {
+                let stored = page(s)
+                    .values
+                    .as_ref()
+                    .map(|values| field.stored(values).to_string())
+                    .unwrap_or_default();
+                let page = page_mut(s);
+                page.custom.refused = None;
+                field.input(page).set_text(stored);
+            }
+            _ => {}
+        })
+        .build();
+    let controls = row()
+        .items_center()
+        .gap(8.)
+        .child(
+            luma_ui::field()
+                .w(CONTROL_WIDTH)
+                .child(el().grow(1.0).min_w(0.0).child(edited))
+                .agent_node(Role::Input, format!("Custom endpoint {name}")),
+        )
+        .child(
+            luma_ui::button("Save", Enabled::from(draft))
+                .key(format!("settings/save-custom-{name}"))
+                .on_press(move |s: &mut Luma| save_custom(s, field))
+                .agent_node(Role::Button, format!("Save custom endpoint {name}"))
+                .el(),
+        );
+    setting(label, Some(help), controls)
+}
+
+fn connection_row(state: &Page, values: &AppSettings) -> Row {
+    let model = Some(values.custom_model.as_str()).filter(|model| !model.is_empty());
+    let (tone, words) = match state.connection.phase() {
+        Phase::Untested if values.custom_base_url.is_empty() => {
+            (None, "Add the server's address to test it.".to_string())
+        }
+        Phase::Untested if !agents_allowed() => {
+            (None, "Not tested while the cloud is off.".to_string())
+        }
+        Phase::Untested => (
+            None,
+            "Checks the server answers, streams a reply, and that the model calls tools."
+                .to_string(),
+        ),
+        Phase::Testing { .. } => (None, "Testing…".to_string()),
+        Phase::Tested(report) => {
+            let (tone, words) = report.summary(model);
+            (Some(tone), words)
+        }
+    };
+    let testing = matches!(state.connection.phase(), Phase::Testing { .. });
+    let ready = !values.custom_base_url.is_empty() && !testing && agents_allowed();
+    let label = if testing {
+        "Testing…"
+    } else {
+        "Test connection"
+    };
+    let button = luma_ui::button(label, Enabled::from(ready))
+        .key("settings/custom-test")
+        .on_press(test_connection)
+        .agent_node(Role::Button, "Test connection")
+        .el();
+    let color = match tone {
+        Some(Tone::Good) => ladder::status_ok(),
+        Some(Tone::Warn) => ladder::status_warn(),
+        Some(Tone::Bad) => ladder::status_bad(),
+        None => ladder::muted_foreground(),
+    };
+    let element = card_row()
+        .child(
+            col()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .gap(2.)
+                .child(
+                    text("Connection")
+                        .font(fonts::sans(13., fonts::MEDIUM))
+                        .color(ladder::foreground()),
+                )
+                .child(
+                    text(words.clone())
+                        .wrap()
+                        .w_full()
+                        .font(fonts::sans(12., fonts::REGULAR))
+                        .color(color)
+                        .agent_node(Role::Text, format!("Connection · {words}")),
+                ),
+        )
+        .child(control_slot(button));
+    Row::new(element, "Connection", Some("Test connection"))
 }
 
 fn provider_row(provider: &Provider, state: &Page) -> Row {
@@ -1043,10 +1365,14 @@ fn api_key(key: &KeyField, status: &ApiKeyStatus) -> Row {
                 .el(),
         );
     }
-    let help = status
-        .overridden_by
-        .as_ref()
-        .map(|env| format!("{env} is set in the environment and is used instead of this key."));
+    let help = match &status.overridden_by {
+        Some(env) => Some(format!(
+            "{env} is set in the environment and is used instead of this key."
+        )),
+        None => status
+            .optional
+            .then(|| "Optional. A server on your own machine usually takes none.".to_string()),
+    };
     setting(&label, help.as_deref(), controls)
 }
 
@@ -1438,6 +1764,25 @@ fn select(
     key: &'static str,
     options: &[(&str, &str)],
     value: &str,
+    cx: &mut Cx<Luma>,
+) -> El {
+    select_with(
+        state,
+        key,
+        options,
+        value,
+        move |s, id| write_setting(s, key, id),
+        cx,
+    )
+}
+
+/// [`select`], with what choosing an option does.
+fn select_with(
+    state: &Page,
+    key: &'static str,
+    options: &[(&str, &str)],
+    value: &str,
+    choose: impl Fn(&mut Luma, String) + Clone + 'static,
     _cx: &mut Cx<Luma>,
 ) -> El {
     let labels: Vec<&str> = options.iter().map(|(_, label)| *label).collect();
@@ -1450,7 +1795,8 @@ fn select(
         move |s: &mut Luma, _| toggle_menu(s, key),
         move |s: &mut Luma, index, _| {
             if let Some(id) = ids.get(index).cloned() {
-                write_setting(s, key, id);
+                page_mut(s).open_menu = None;
+                choose(s, id);
             }
         },
     )
@@ -1483,5 +1829,5 @@ fn label_of<'a>(options: &'a [(&'a str, &'a str)], value: &'a str) -> &'a str {
         .iter()
         .find(|(id, _)| *id == value)
         .map(|(_, label)| *label)
-        .unwrap_or(value)
+        .unwrap_or(if value.is_empty() { "Choose…" } else { value })
 }

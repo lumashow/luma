@@ -1,62 +1,42 @@
-//! The `anthropic-messages` transport, as the Vercel AI Gateway speaks it.
-//!
-//! The gateway exposes Anthropic's `/v1/messages` wire protocol — same request
-//! body, same SSE frames — with a bearer token and `creator/model` ids.
+//! The `anthropic-messages` transport: Anthropic's `/messages`, as the Vercel
+//! AI Gateway speaks it — same request body, same SSE frames — with a bearer
+//! token and `creator/model` ids.
 
 use futures_util::stream::BoxStream;
 use serde_json::{json, Map, Value};
 
 use super::sse::{stream_sse, SseParser};
 use super::{
-    ContentBlock, ModelClient, ModelError, ModelEvent, ModelMessage, ModelRequest, ModelRole,
-    Provider, ReasoningLevel, StopReason, Usage,
+    ContentBlock, Endpoint, ModelClient, ModelError, ModelEvent, ModelMessage, ModelRequest,
+    ModelRole, Provider, ReasoningLevel, StopReason, Usage,
 };
 
 const API_VERSION: &str = "2023-06-01";
 
 pub struct AnthropicClient {
-    http: reqwest::Client,
-    api_key: String,
-    base_url: String,
-    provider: Provider,
+    endpoint: Endpoint,
 }
 
 impl AnthropicClient {
-    /// The Vercel AI Gateway, which is how Luma reaches Anthropic models by
-    /// default: one key, and the gateway's own routing behind it.
     #[must_use]
-    pub fn gateway(api_key: String) -> Self {
-        Self {
-            http: reqwest::Client::new(),
-            api_key,
-            base_url: "https://ai-gateway.vercel.sh".into(),
-            provider: Provider::VercelAiGateway,
-        }
-    }
-
-    #[must_use]
-    pub fn with_base_url(mut self, base_url: impl Into<String>) -> Self {
-        self.base_url = base_url.into();
-        self
+    pub fn new(endpoint: Endpoint) -> Self {
+        Self { endpoint }
     }
 }
 
 impl ModelClient for AnthropicClient {
     fn stream(&self, request: ModelRequest) -> BoxStream<'static, Result<ModelEvent, ModelError>> {
-        let provider = self.provider;
+        let provider = self.endpoint.provider();
         let wire_id = match request.model.wire_id(provider) {
             Ok(id) => id,
             Err(error) => return once_err(error),
         };
         let http = self
-            .http
-            .post(format!("{}/v1/messages", self.base_url))
+            .endpoint
+            .post("/messages")
             .header("anthropic-version", API_VERSION)
             .header("content-type", "application/json")
-            .json(&body(wire_id, &request))
-            // The gateway rejects `x-api-key` cross-origin and authenticates
-            // the bearer form.
-            .bearer_auth(&self.api_key);
+            .json(&body(wire_id, &request));
         stream_sse(provider.as_str(), http, MessagesParser::new(provider))
     }
 }
@@ -383,7 +363,7 @@ mod tests {
     /// [`Usage`] rather than the later frame clearing the earlier one.
     #[test]
     fn a_cached_usage_accumulates_across_the_frames_that_carry_it() {
-        let mut parser = MessagesParser::new(Provider::VercelAiGateway);
+        let mut parser = MessagesParser::new(Provider::VERCEL_AI_GATEWAY);
         assert!(parse(
             &mut parser,
             r#"{"type":"message_start","message":{"usage":{
@@ -412,7 +392,7 @@ mod tests {
 
     #[test]
     fn a_tool_call_arrives_as_start_args_end() {
-        let mut parser = MessagesParser::new(Provider::VercelAiGateway);
+        let mut parser = MessagesParser::new(Provider::VERCEL_AI_GATEWAY);
         assert!(parse(
             &mut parser,
             r#"{"type":"message_start","message":{"usage":{"input_tokens":7}}}"#

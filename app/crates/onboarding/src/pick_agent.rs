@@ -271,6 +271,7 @@ fn service_logo(service: Service, size: f32) -> El {
         Service::Antigravity => &ANTIGRAVITY,
         Service::OpenRouter => &OPENROUTER,
         Service::Vercel => &VERCEL,
+        Service::Custom => luma_ui::icons::IconName::Network.svg(),
     };
     rune::icon(icon, size).icon_one_color()
 }

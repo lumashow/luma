@@ -73,7 +73,7 @@ pub async fn read(
             Service::Antigravity => antigravity::usage(cwd)
                 .await
                 .map(|usage| antigravity_windows(&usage)),
-            Service::OpenRouter | Service::Vercel => {
+            Service::OpenRouter | Service::Vercel | Service::Custom => {
                 unreachable!("only the CLI subscriptions are asked")
             }
         }
