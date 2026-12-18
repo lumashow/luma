@@ -64,7 +64,6 @@ pub fn band(s: &Luma, cx: &mut Cx<Luma>, bare: bool) -> El {
     };
     let mut trail = row()
         .key("title-bar/trail")
-        .h_full()
         .grow(1.0)
         .shrink()
         .items_center()

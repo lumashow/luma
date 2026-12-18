@@ -12,30 +12,22 @@ use luma_ui::icons::IconName;
 use luma_ui::menu::ContextMenu;
 use luma_ui::node::{AgentNode as _, Role};
 use luma_ui::{float, fonts, glass, ladder};
-use rune::{Cx, El, ElementShader, ShaderSpec, Transition, Tx, el};
+use rune::{Cx, El, Transition, Tx, el};
 use rune_kit::Kit;
-use rune_kit::shell::{
-    TabBreak, TabItem, TabItemStatus, TabOrientation, TabOverflow, TabReorder, TabStrip,
-};
+use rune_kit::shell::{TabItem, TabItemStatus, TabOrientation, TabOverflow, TabReorder, TabStrip};
 
 const KEY: &str = "song-tabs";
 /// The song list's tab's id; a song's is its track id.
 const SONGS: &str = "songs";
-/// From the band's bottom edge, where the front tab meets the page, to just
-/// under the window's lights.
-const HEIGHT: f32 = 34.0;
-/// The front tab's top corners, and the flares that carry it into the page.
-const FLARE: f32 = 8.0;
+const HEIGHT: f32 = 28.0;
 const COVER: f32 = 16.0;
 
 thread_local! {
-    static FUSED: LazyCell<ShaderSpec> = LazyCell::new(|| ShaderSpec::new(include_str!("fused_tab.wgsl")));
     /// The strip draws in the kit's tokens; these are the band's own.
     static KIT: LazyCell<Kit> = LazyCell::new(|| {
         let mut k = Kit::neutral(true);
         k.c.hover = glass::wash(glass::WASH_SUBTLE);
-        // The front tab is the page's colour; `fused` flares it into the page.
-        k.c.pressed = glass::page_ground();
+        k.c.pressed = glass::wash(glass::WASH_REST);
         k.c.text_base = glass::ink(0.95);
         k.c.text_faint = glass::ink(glass::TEXT_SECONDARY);
         k.c.icon_base = glass::ink(0.95);
@@ -118,8 +110,8 @@ pub(crate) fn on_action(s: &mut Luma, action: Action, tx: &mut Tx) -> bool {
     true
 }
 
-/// Where a tab key goes from the tab at `front` of `count`, the Songs tab
-/// first: next and previous wrap round, and a digit names a place, which a
+/// Where a tab key goes from the tab at `front` of `count`: next and
+/// previous wrap round, and a digit names a place, which a
 /// strip with fewer tabs does not have.
 fn destination(action: Action, front: usize, count: usize) -> Option<usize> {
     let last = count.checked_sub(1)?;
@@ -138,22 +130,6 @@ fn destination(action: Action, front: usize, count: usize) -> Option<usize> {
         _ => return None,
     };
     (to < count).then_some(to)
-}
-
-/// A tab over the ground the front tab stands on: the page's own, flaring
-/// into the page under the band as a browser's front tab does. Every tab
-/// has one, so the ground fades across when another comes to the front.
-/// A dragged tab leaves it behind, so it goes while the drag lasts.
-fn fused(tab: El, front: bool) -> El {
-    let shader = FUSED.with(|spec| ElementShader::new(&**spec).uniform_f32(FLARE));
-    let ground = el()
-        .key("ground")
-        .pin(Some(-FLARE), Some(0.0), Some(-FLARE), Some(0.0))
-        .fill(glass::page_ground())
-        .shader(shader)
-        .opacity(if front { 1.0 } else { 0.0 })
-        .a11y_hidden();
-    el().child(ground).child(tab)
 }
 
 /// The plus after the tabs; its help follows a rebind of New tab.
@@ -250,30 +226,22 @@ pub fn strip(s: &Luma, cx: &mut Cx<Luma>) -> Option<El> {
         Some(slot) => track(&slot.target),
         None => SONGS,
     };
-    let count = s.workspace.tabs().count();
-    let alone = count == 1;
-    let dragging = crate::arrange_ref(s).tab_drag.dragging().is_some();
-    let front = s.workspace.front();
-    let tabs = s.workspace.tabs().enumerate().map(|(at, target)| {
-        let ground = move |tab, _| fused(tab, at == front && !dragging);
+    let alone = s.workspace.tabs().count() == 1;
+    let tabs = s.workspace.tabs().map(|target| {
         let Some(target) = target else {
-            return TabItem::new(SONGS, "Songs")
+            return TabItem::new(SONGS, "Library")
                 .icon(IconName::List.svg())
                 .closable(!alone)
-                .help("Songs")
-                .decorate(ground);
+                .help("Library");
         };
         let id = track(target).to_owned();
         let item = |title| {
             TabItem::new(track(target), title)
                 .status(status(s.chat_status(target)))
-                .decorate(move |tab, density| {
-                    ground(
-                        tab.on_secondary_press(move |s: &mut Luma, at, _| {
-                            open_menu(s, id.clone(), (at.x, at.y))
-                        }),
-                        density,
-                    )
+                .decorate(move |tab, _| {
+                    tab.on_secondary_press(move |s: &mut Luma, at, _| {
+                        open_menu(s, id.clone(), (at.x, at.y))
+                    })
                 })
         };
         match s.songs.get(track(target)) {
@@ -289,12 +257,6 @@ pub fn strip(s: &Luma, cx: &mut Cx<Luma>) -> Option<El> {
     let strip = KIT.with(|k| {
         TabStrip::new(KEY, TabOrientation::Horizontal)
             .tabs(tabs)
-            // Room at either end for the front tab's flares, which the
-            // strip's scroll would cut off.
-            .breaks(
-                [0, count]
-                    .map(|before| TabBreak::new(format!("flare-{before}"), before, el().w(FLARE), FLARE)),
-            )
             .trailing_action(new_tab(s))
             .active(Some(active))
             .overflow(TabOverflow::ShrinkThenScroll {
@@ -306,7 +268,10 @@ pub fn strip(s: &Luma, cx: &mut Cx<Luma>) -> Option<El> {
             .row_height(HEIGHT)
             .gap(2.0)
             .viewport_width(cx.layout_size(KEY).map(|size| size[0]))
-            .fill(glass::window_trim())
+            // The front tab's close slot paints this opaque, then the tab over
+            // it: the band's own translucent trim there doubles up into a
+            // darker square.
+            .fill(ladder::frame())
             .close_icon(IconName::Close.svg())
             .busy_indicator(working)
             .drag_state(drag, |s: &mut Luma| &mut crate::arrange(s).tab_drag)
@@ -334,7 +299,6 @@ pub fn strip(s: &Luma, cx: &mut Cx<Luma>) -> Option<El> {
             .grow(1.0)
             .shrink()
             .min_w(0.0)
-            .self_end()
             .animated_changes()
             .motion(rune_motion::motion::REFLOW)
             .transition(Transition::none()),
