@@ -7,6 +7,7 @@ use luma_lib::models::distribute::{DistributeLayout, DistributeReport};
 use luma_lib::models::fixtures::{FixtureDefinition, FixtureEntry, PatchedFixture};
 use luma_lib::models::venue_graph::{PlacementReport, Reach, ResolvedVenue, VenueGraphRows};
 use luma_scene::environment::{VenueEnvironment, VenueHaze};
+use luma_scene::venue::LocalTransform;
 
 use super::{Library, LibraryError, refused};
 
@@ -312,6 +313,18 @@ impl Library {
         let (venue_id, rows, patch) = (venue_id.to_owned(), rows.clone(), patch.to_vec());
         self.call("restore_graph", |services| async move {
             handlers::stage::restore_graph(&services, venue_id, rows, patch).await
+        })
+    }
+
+    /// Move nodes that are held by a transform, each in its parent's frame.
+    pub fn move_free(
+        &self,
+        venue_id: &str,
+        moves: Vec<(String, LocalTransform)>,
+    ) -> impl Future<Output = Result<PlacementReport, LibraryError>> + use<> {
+        let venue_id = venue_id.to_owned();
+        self.call("move_free", |services| async move {
+            handlers::stage::move_free(&services, venue_id, moves).await
         })
     }
 

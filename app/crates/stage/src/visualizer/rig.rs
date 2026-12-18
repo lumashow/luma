@@ -269,10 +269,8 @@ impl Visualizer {
             self.rig_loaded(loaded, None);
             return;
         }
-        let framing = self.framing.clone();
         let camera = self.camera;
         self.rig_loaded(loaded, None);
-        self.framing = framing;
         self.camera = camera;
         self.owes_opening_pose = false;
     }
@@ -481,5 +479,23 @@ pub fn scene(
             .filter_map(stage_render::piece_of)
             .collect(),
         state: BTreeMap::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::visualizer::test_support::{empty_pick, empty_rig, visualizer};
+
+    #[test]
+    fn a_reloaded_rig_keeps_the_view_and_is_what_framing_shows() {
+        let camera = Camera::default();
+        let mut state = visualizer(None, empty_pick(camera));
+        state.status = Status::Live;
+        let gone = luma_scene::aabb::Aabb::new(Vec3::splat(-50.), Vec3::splat(50.));
+        state.framing = Framing::of([], [gone]);
+        state.rig_reloaded(Ok(empty_rig()));
+        assert_eq!(state.camera, camera);
+        assert_eq!(state.framing.bounds(), Framing::of([], []).bounds());
     }
 }

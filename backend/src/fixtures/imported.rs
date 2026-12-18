@@ -21,7 +21,7 @@ use once_cell::sync::Lazy;
 
 use crate::database::local::venue_access::AuthorizedVenue;
 use crate::models::fixtures::{FixtureDefinition, FixtureEntry};
-use crate::sync::venue_files::{is_path_segment, FileHash, MAX_FILE_BYTES};
+use crate::sync::venue_files::{is_path_segment, FileHash, MAX_FILE_BYTES, ORPHAN};
 
 pub const PREFIX: &str = "gdtf:";
 
@@ -204,6 +204,9 @@ fn file_on_device(venue_id: &str, hash: &FileHash) -> Option<PathBuf> {
         .unwrap_or_else(PoisonError::into_inner)
         .iter()
         .map(|folder| folder.join(venue_id).join(hash.as_str()))
+        // A returning account can read its file before the next media
+        // pass restores its name. Only venue-authorized paths reach here.
+        .flat_map(|path| [path.clone(), path.with_extension(ORPHAN)])
         .find(|path| path.is_file())
 }
 
