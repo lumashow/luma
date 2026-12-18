@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
+use crate::agent::Page;
 use crate::models::tracks::TrackImportProgress;
 
 /// Everything the backend pushes to a host — the only push channel; there is
@@ -20,38 +21,22 @@ pub enum Event {
     /// The server refused the stored session for good. Nothing retried can
     /// change that; only a new sign-in replaces it.
     SessionRevoked,
-    /// An agent's chat sends the person, and what they asked for, to the place
-    /// that request belongs.
-    AgentHandoff(Handoff),
+    /// The agent shows the person a page (`luma.views`).
+    AgentShows(Show),
     /// An agent wrote a problem report for the person to read, change and send
     /// or drop. A host with no window ignores it, and nothing is sent.
     ProblemDrafted(String),
 }
 
-/// A request made in a chat that cannot do it, on its way to the chat that
-/// can: a venue's chat asked for a show on a song, say. The host shows
-/// `place` and gives that place's chat `brief` as its next message, so the
-/// work starts there without the person asking twice. With no brief it only
-/// shows the place.
-///
-/// What the hand-off needs is already saved when this is sent (the song's
-/// score exists), so a host with no window loses nothing by ignoring it.
+/// `luma.views`: the host shows `page` on `venue_id`. It moves the person's
+/// screen and nothing else; what the page needs is already saved when this
+/// is sent (a track's score exists), so a host with no window loses nothing
+/// by ignoring it.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
-pub struct Handoff {
+pub struct Show {
     pub venue_id: String,
-    pub place: HandoffPlace,
-    pub brief: Option<String>,
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
-#[serde(tag = "kind", rename_all = "camelCase")]
-pub enum HandoffPlace {
-    /// One song's score in the venue: its timeline.
-    #[serde(rename_all = "camelCase")]
-    Song { track_id: String, score_id: String },
-    /// The venue's Perform set.
-    Perform,
+    pub page: Page,
 }
 
 /// Where a command's push notifications go. The desktop adapter forwards to

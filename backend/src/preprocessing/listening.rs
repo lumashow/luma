@@ -1,9 +1,9 @@
-//! Whether a song can be listened to yet: everything its chat hears it with
+//! Whether a track can be listened to yet: everything its chat hears it with
 //! has been made once.
 //!
 //! Not the same as having no analysis in flight. A newer version of a step
-//! runs on every song in the library again, and until it does a song keeps
-//! what it had: such a song is worked on as before.
+//! runs on every track in the library again, and until it does a track keeps
+//! what it had: such a track is worked on as before.
 
 use std::collections::HashSet;
 
@@ -12,8 +12,8 @@ use sqlx::SqlitePool;
 use crate::preprocessing::artifact::Artifact;
 use crate::preprocessing::registry;
 
-/// What a song's chat cannot do without. Named one by one, so a step added
-/// later does not hold up every song already in the library.
+/// What a track's chat cannot do without. Named one by one, so a step added
+/// later does not hold up every track already in the library.
 const HEARD_WITH: [Artifact; 5] = [
     Artifact::BeatGrid,
     Artifact::Stems,
@@ -50,5 +50,5 @@ pub async fn unheard(pool: &SqlitePool, track_ids: &[&str]) -> Result<HashSet<St
         .fetch_all(pool)
         .await
         .map(|ids| ids.into_iter().collect())
-        .map_err(|error| format!("Failed to read what songs are analysed: {error}"))
+        .map_err(|error| format!("Failed to read what tracks are analysed: {error}"))
 }

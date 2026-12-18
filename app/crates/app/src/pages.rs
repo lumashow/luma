@@ -21,8 +21,8 @@ pub fn live_controls_height(s: &Luma) -> Option<f32> {
     luma_live::controls_height(s)
 }
 
-pub fn song_list(s: &Luma, cx: &mut Cx<Luma>) -> El {
-    luma_library::song_list(s, cx)
+pub fn track_list(s: &Luma, cx: &mut Cx<Luma>) -> El {
+    luma_library::track_list(s, cx)
 }
 
 pub fn agent_panel(s: &Luma, cx: &mut Cx<Luma>) -> El {
@@ -56,8 +56,8 @@ pub fn welcome_sign_out(s: &Luma, cx: &mut Cx<Luma>) -> El {
     luma_onboarding::welcome_sign_out(s, cx)
 }
 
-pub fn song_tabs(s: &Luma, cx: &mut Cx<Luma>) -> Option<El> {
-    luma_arrange::song_tabs(s, cx)
+pub fn track_tabs(s: &Luma, cx: &mut Cx<Luma>) -> Option<El> {
+    luma_arrange::track_tabs(s, cx)
 }
 
 pub fn venue_crumb(s: &Luma, cx: &mut Cx<Luma>) -> El {

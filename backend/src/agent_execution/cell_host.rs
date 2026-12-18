@@ -1,10 +1,9 @@
 //! Python names a method; this decides which domain owns it and whether that
 //! domain is in scope at all. Keeping the split here — rather than letting one
-//! domain handler grow a second domain's methods — is what lets a graph thread
-//! have `venue.render` without also having `track.apply`, and a Perform thread
-//! have `perform.add` without either. Every thread with a venue has the
-//! `library` domain, which edits none of them: it is how a request reaches the
-//! thread that does.
+//! domain handler grow a second domain's methods — is what lets a cell with
+//! no score open have `venue.render` and `perform.add` without `track.apply`.
+//! Every cell with a venue has the venue, its Perform set and the `library`
+//! domain, which is also how a turn opens the score it edits.
 
 use std::future::Future;
 use std::time::Duration;
@@ -154,14 +153,14 @@ impl CellHost {
                 Some(perform) => perform.handle(method, payload, context),
                 None => Err(HostCallError::new(
                     "forbidden",
-                    "this thread has no Perform set in scope; luma.open_perform(brief=...) takes the request to the Perform tab's chat",
+                    "this conversation has no venue open, so no Perform set",
                 )),
             },
             Some("library") => match &self.library {
                 Some(library) => library.handle(method, payload, context),
                 None => Err(HostCallError::new(
                     "forbidden",
-                    "this thread has no venue in scope, so no songs to open on one",
+                    "this thread has no venue in scope, so no tracks to open on one",
                 )),
             },
             _ => Err(HostCallError::new(

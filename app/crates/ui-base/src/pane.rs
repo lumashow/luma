@@ -95,7 +95,10 @@ fn reveal_stops(opening: bool) -> &'static [[f32; 2]] {
     Box::leak(stops.into_boxed_slice())
 }
 
-fn surface_openness(x: f32) -> f32 {
+/// How open a pane is `x` of the way through a slide, on the spring a
+/// [`pane`]'s width rides.
+#[must_use]
+pub fn surface_openness(x: f32) -> f32 {
     const DAMPING: f32 = 0.9;
     const FREQUENCY: f32 = 8.480_845;
     if x >= 1.0 {
@@ -106,6 +109,23 @@ fn surface_openness(x: f32) -> f32 {
     let remaining =
         (-DAMPING * FREQUENCY * x).exp() * (phase.cos() + DAMPING / damped * phase.sin());
     (1.0 - remaining).clamp(0.0, 1.0)
+}
+
+/// A [`pane`] `openness` of the way open, landing where it is put: its
+/// caller moves it frame by frame along [`surface_openness`], so what sits
+/// beside it is laid out at every width on the way and not only at the last.
+pub fn driven_pane(openness: f32, content: f32, inner: El) -> El {
+    let inner = el()
+        .w_full()
+        .h_full()
+        .opacity(motion::reveal_opacity(openness))
+        .opacity_motion(Anim::INSTANT)
+        .child(inner);
+    el().h_full()
+        .clip_soft(0.0)
+        .w(content * openness)
+        .frame_motion(Anim::INSTANT)
+        .child(col().h_full().w(content).child(inner))
 }
 
 pub fn opaque_pane(width: f32, content: f32, inner: El) -> El {

@@ -7,7 +7,7 @@
 //! loads from 0.0, which is why the two coincide in the track editor.
 //!
 //! The native editor polls `host_snapshot`. Every control and snapshot names
-//! the playback session, so delayed work cannot operate on another song.
+//! the playback session, so delayed work cannot operate on another track.
 
 use std::path::Path;
 
@@ -73,7 +73,7 @@ pub const PREVIEW_OVERVIEW_BUCKETS: usize = 160;
 /// Load an audio file that is not a library track — a DJ library's row being
 /// auditioned — onto the one host player, as `session`.
 ///
-/// The same player the track editor uses, so a preview and a song cannot play
+/// The same player the track editor uses, so a preview and a track cannot play
 /// over each other: loading this unloads whatever was playing. `Ok(None)`
 /// means a newer session took the player before this one finished decoding.
 ///

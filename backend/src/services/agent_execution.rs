@@ -15,7 +15,7 @@ use sqlx::SqlitePool;
 use crate::agent::transcript::Role;
 use crate::agent_execution::artifacts::{ArtifactEncoding, ArtifactKind};
 use crate::agent_execution::bindings::providers::{assemble_bindings, BindingScope};
-use crate::agent_execution::library_host::{Here, ImportHandles, LibraryHost};
+use crate::agent_execution::library_host::{ImportHandles, LibraryHost, Shown, Turn};
 use crate::agent_execution::perform_host::PerformHost;
 use crate::agent_execution::track_host::TrackHost;
 use crate::agent_execution::track_host::{TrackEditScope, TrackScope};
@@ -72,6 +72,7 @@ pub struct LiveHandles {
     pub(crate) controls: Arc<crate::controls::ControlBanks>,
     pub(crate) usage: Usage,
     pub(crate) import: ImportHandles,
+    pub(crate) shown: Shown,
 }
 
 pub fn cancel_python_cell_inner(service: &PythonWorkspaceService, thread_id: &str) -> bool {
@@ -98,113 +99,122 @@ pub fn resolve_execution_id(
 
 struct ResolvedScope {
     bindings: BindingScope,
-    /// Present for every durable track thread — the route guarantees track,
-    /// venue and score together. It permits high-fidelity read-only candidate
-    /// rendering, never mutation.
+    /// The score the cell works on: the one this turn opened for the person
+    /// ([`Shown`]), else the one its message was sent from. It permits
+    /// high-fidelity read-only candidate rendering, never mutation.
     track: Option<TrackScope>,
-    /// Present only when the durable thread scope pins the score and the
-    /// venue's admission lets the principal edit it — anyone with access to
-    /// the venue, whoever wrote the score. Python never supplies any field of
-    /// this capability.
+    /// Present only when the venue's admission lets the principal edit that
+    /// score: anyone with access to the venue, whoever wrote it. Python never
+    /// supplies any field of this capability.
     track_edit: Option<TrackEditScope>,
-    /// The venue whose Perform set the cell may read and change: a Perform
-    /// thread's, and no other thread's.
-    perform: Option<String>,
+    /// The venue whose rig, library and Perform set the cell may read and
+    /// change, whichever page the message came from.
+    venue: Option<String>,
 }
 
+/// `shown` is the score this turn opened with `luma.views`, which wins over
+/// the page its message was sent from.
 async fn resolve_scope(
     pool: &SqlitePool,
     thread: &AgentThread,
     requested: PythonScopeInput,
+    shown: Option<TrackScope>,
 ) -> Result<ResolvedScope, String> {
-    match thread.route()? {
-        ThreadRoute::Unbound => Ok(ResolvedScope {
-            bindings: BindingScope {
-                agent_kind: "venue_rig".into(),
-                track_id: None,
-                venue_id: None,
-                score_id: None,
-                track_editable: false,
-                track_document: None,
-                window: None,
-            },
-            track: None,
-            track_edit: None,
-            perform: None,
-        }),
+    let (venue_id, sent_with) = match thread.route()? {
+        ThreadRoute::Unbound => (None, None),
         ThreadRoute::Venue { venue_id } | ThreadRoute::Perform { venue_id } => {
-            assert_pinned("venue", requested.venue_id.as_deref(), Some(venue_id))?;
-            assert_pinned("track", requested.track_id.as_deref(), None)?;
-            assert_pinned("score", requested.score_id.as_deref(), None)?;
-            Ok(ResolvedScope {
-                bindings: BindingScope {
-                    agent_kind: thread.agent_kind.clone(),
-                    track_id: None,
-                    venue_id: Some(venue_id.to_string()),
-                    score_id: None,
-                    track_editable: false,
-                    track_document: None,
-                    window: requested.window,
-                },
-                track: None,
-                track_edit: None,
-                perform: matches!(thread.route()?, ThreadRoute::Perform { .. })
-                    .then(|| venue_id.to_string()),
-            })
+            (Some(venue_id), None)
         }
         ThreadRoute::Track {
             track_id,
             venue_id,
             score_id,
-        } => {
-            if crate::database::local::tracks::get_track_by_id(pool, track_id)
-                .await?
-                .is_none()
-            {
-                return Err("pinned track is not available".into());
-            }
-            assert_pinned("track", requested.track_id.as_deref(), Some(track_id))?;
-            assert_pinned("venue", requested.venue_id.as_deref(), Some(venue_id))?;
-            assert_pinned("score", requested.score_id.as_deref(), Some(score_id))?;
-
-            let mut access = VenueAccess::<Read>::read(pool, VenueResource::Score(score_id))
-                .await
-                .map_err(|error| format!("pinned score '{score_id}' is not available: {error}"))?;
-            access.require_venue(venue_id)?;
-            let score = crate::database::local::scores::get_score(&mut access, score_id)
-                .await
-                .map_err(|error| format!("pinned score '{score_id}' is not available: {error}"))?;
-            if score.track_id != track_id || score.venue_id != venue_id {
-                return Err(format!(
-                    "pinned score '{score_id}' does not belong to track '{track_id}' and venue '{venue_id}'"
-                ));
-            }
-            let track_edit = score.editable.then(|| TrackEditScope {
-                score_id: score_id.to_string(),
-                track_id: track_id.to_string(),
-                venue_id: venue_id.to_string(),
-            });
-
-            Ok(ResolvedScope {
-                bindings: BindingScope {
-                    agent_kind: thread.agent_kind.clone(),
-                    track_id: Some(track_id.to_string()),
-                    venue_id: Some(venue_id.to_string()),
-                    score_id: Some(score_id.to_string()),
-                    track_editable: track_edit.is_some(),
-                    track_document: None,
-                    window: requested.window,
+        } => (
+            Some(venue_id),
+            Some(TrackScope {
+                score_id: score_id.to_owned(),
+                track_id: track_id.to_owned(),
+                venue_id: venue_id.to_owned(),
+            }),
+        ),
+    };
+    assert_pinned("venue", requested.venue_id.as_deref(), venue_id)?;
+    let sent = sent_with.as_ref();
+    assert_pinned(
+        "track",
+        requested.track_id.as_deref(),
+        sent.map(|score| score.track_id.as_str()),
+    )?;
+    assert_pinned(
+        "score",
+        requested.score_id.as_deref(),
+        sent.map(|score| score.score_id.as_str()),
+    )?;
+    let track = shown
+        .filter(|shown| Some(shown.venue_id.as_str()) == venue_id)
+        .or(sent_with);
+    let Some(track) = track else {
+        return Ok(ResolvedScope {
+            bindings: BindingScope {
+                agent_kind: if venue_id.is_some() {
+                    thread.agent_kind.clone()
+                } else {
+                    "venue_rig".into()
                 },
-                track: Some(TrackScope {
-                    score_id: score_id.to_string(),
-                    track_id: track_id.to_string(),
-                    venue_id: venue_id.to_string(),
-                }),
-                track_edit,
-                perform: None,
-            })
-        }
+                track_id: None,
+                venue_id: venue_id.map(str::to_owned),
+                score_id: None,
+                track_editable: false,
+                track_document: None,
+                window: venue_id.and(requested.window),
+            },
+            track: None,
+            track_edit: None,
+            venue: venue_id.map(str::to_owned),
+        });
+    };
+    let TrackScope {
+        score_id,
+        track_id,
+        venue_id,
+    } = &track;
+    if crate::database::local::tracks::get_track_by_id(pool, track_id)
+        .await?
+        .is_none()
+    {
+        return Err("the track is not available".into());
     }
+    let mut access = VenueAccess::<Read>::read(pool, VenueResource::Score(score_id))
+        .await
+        .map_err(|error| format!("score '{score_id}' is not available: {error}"))?;
+    access.require_venue(venue_id)?;
+    let score = crate::database::local::scores::get_score(&mut access, score_id)
+        .await
+        .map_err(|error| format!("score '{score_id}' is not available: {error}"))?;
+    if &score.track_id != track_id || &score.venue_id != venue_id {
+        return Err(format!(
+            "score '{score_id}' does not belong to track '{track_id}' and venue '{venue_id}'"
+        ));
+    }
+    let track_edit = score.editable.then(|| TrackEditScope {
+        score_id: score_id.clone(),
+        track_id: track_id.clone(),
+        venue_id: venue_id.clone(),
+    });
+    Ok(ResolvedScope {
+        bindings: BindingScope {
+            agent_kind: "track_copilot".into(),
+            track_id: Some(track_id.clone()),
+            venue_id: Some(venue_id.clone()),
+            score_id: Some(score_id.clone()),
+            track_editable: track_edit.is_some(),
+            track_document: None,
+            window: requested.window,
+        },
+        venue: Some(venue_id.clone()),
+        track: Some(track),
+        track_edit,
+    })
 }
 
 fn assert_pinned(field: &str, requested: Option<&str>, pinned: Option<&str>) -> Result<(), String> {
@@ -280,9 +290,12 @@ pub async fn run_python_cell_inner(
         }
         None => None,
     };
-    let thread = crate::agent::context::execution_thread(pool, &thread_id, current_user_id).await?;
-
-    let mut resolved = resolve_scope(pool, &thread, requested_scope).await?;
+    let (thread, sent_with) =
+        crate::agent::context::execution_turn(pool, &thread_id, current_user_id).await?;
+    let shown = turn_message_id
+        .as_deref()
+        .and_then(|turn| live.shown.get(&thread_id, turn));
+    let mut resolved = resolve_scope(pool, &thread, requested_scope, shown).await?;
     if let Some(draft) = draft_id.as_deref() {
         let mut connection = pool
             .acquire()
@@ -325,7 +338,7 @@ pub async fn run_python_cell_inner(
     }
     if cancel.is_cancelled() {
         // A stopped cell has no use for bindings, and assembling them can
-        // decode a song's audio while a sign-out waits for this cell. The
+        // decode a track's audio while a sign-out waits for this cell. The
         // workspace reports a cancelled cell interrupted without touching
         // Python.
         let outcome = workspace.run_cell(&code, DEFAULT_CELL_TIMEOUT, &cancel);
@@ -384,7 +397,17 @@ pub async fn run_python_cell_inner(
             track.clone(),
         )
     });
-    let library = Here::of(&thread)?.map(|(venue_id, here)| {
+    // Only the conversation the person is in may change what they see.
+    let turn = match (&turn_message_id, thread.parent_thread_id.is_some()) {
+        (Some(message), false) => Some(Turn {
+            shown: live.shown.clone(),
+            thread: thread_id.clone(),
+            message: message.clone(),
+            tabs: sent_with.map(|context| context.tabs).unwrap_or_default(),
+        }),
+        _ => None,
+    };
+    let library = resolved.venue.clone().map(|venue_id| {
         LibraryHost::new(
             tokio::runtime::Handle::current(),
             pool.clone(),
@@ -392,11 +415,11 @@ pub async fn run_python_cell_inner(
             live.import.clone(),
             current_user_id.to_owned(),
             venue_id,
-            here,
+            turn,
             attribution.clone(),
         )
     });
-    let perform = resolved.perform.map(|venue_id| {
+    let perform = resolved.venue.map(|venue_id| {
         PerformHost::new(
             tokio::runtime::Handle::current(),
             pool.clone(),
@@ -765,7 +788,7 @@ mod tests {
     async fn track_scope_is_derived_from_the_thread_and_auth() {
         let (_directory, pool) = scope_pool().await;
         let thread = pinned_track_thread();
-        let resolved = resolve_scope(&pool, &thread, PythonScopeInput::default())
+        let resolved = resolve_scope(&pool, &thread, PythonScopeInput::default(), None)
             .await
             .unwrap();
         assert_eq!(resolved.bindings.track_id.as_deref(), Some("track"));
@@ -777,7 +800,7 @@ mod tests {
         crate::database::local::auth::arm_write_admission(&pool, Some("outsider"))
             .await
             .unwrap();
-        let refused = resolve_scope(&pool, &thread, PythonScopeInput::default())
+        let refused = resolve_scope(&pool, &thread, PythonScopeInput::default(), None)
             .await
             .err()
             .expect("an account without the venue reached its score");
@@ -808,9 +831,14 @@ mod tests {
             .unwrap();
         download.commit().await.unwrap();
 
-        let resolved = resolve_scope(&pool, &pinned_track_thread(), PythonScopeInput::default())
-            .await
-            .unwrap();
+        let resolved = resolve_scope(
+            &pool,
+            &pinned_track_thread(),
+            PythonScopeInput::default(),
+            None,
+        )
+        .await
+        .unwrap();
         assert_eq!(
             resolved.track.map(|track| track.score_id).as_deref(),
             Some("score"),
@@ -830,7 +858,7 @@ mod tests {
             track_id: Some("another-track".into()),
             ..Default::default()
         };
-        let error = resolve_scope(&pool, &pinned_track_thread(), requested)
+        let error = resolve_scope(&pool, &pinned_track_thread(), requested, None)
             .await
             .err()
             .unwrap();

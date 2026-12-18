@@ -1,32 +1,30 @@
-"""The song library, and the way from one chat to another.
+"""The track library, and the user's screen.
 
-    songs = luma.songs()
-    song = luma.import_song("/Users/me/Music/My Song.wav")
-    luma.open_song(song, brief="Make a light show for this song.")
-    luma.open_perform(brief="Store four static looks as pads.")
+    tracks = luma.tracks()
+    track = luma.import_track("/Users/me/Music/My Track.wav")
+    luma.views.arrange.open(track)    # show its score; edit it from the next cell
+    luma.views.arrange.tabs           # Arrange's open tabs
+    luma.views.show("live")           # or "rig", "tracks"
 
-A chat works on one thing: a venue's rig, its Perform set, or one song's
-score. A request for another of them is neither done here nor refused: the
-song is found or imported, then `open_song` opens its score on this venue,
-shows the user its timeline and gives that song's chat the request as its
-next message. `open_perform` does the same for the Perform tab. The work
-starts there without the user asking twice.
+Everything is reachable from any page: the venue, its Perform set and the
+library. `luma.views` changes only what the user sees, never what a cell can
+do, with one exception: the score a turn edits is the one on screen. Opening
+a track on Arrange makes its score `luma.track` from the next cell on.
 
-A song is analysed after it is imported (bars, stems, features), which takes
-from under a minute to a few. `open_song` waits for that before it hands a
-request over, because the song's chat cannot hear a song that is not
-analysed.
+A track is analysed after it is imported (bars, stems, features), which takes
+from under a minute to a few. `arrange.open` waits for that, because a score
+cannot follow a track that is not analysed.
 """
 from __future__ import annotations
 
 from typing import Any
 
-#: The longest one host call waits; `open_song` asks again within its budget.
+#: The longest one host call waits; `arrange.open` asks again within its budget.
 _WAIT_SLICE_S = 20.0
 
 
-class Song:
-    """One song in the library, as `luma.songs()` and `luma.import_song()` give it."""
+class Track:
+    """One track in the library, as `luma.tracks()` and `luma.import_track()` give it."""
 
     __slots__ = ("id", "title", "artist", "duration_s", "bpm", "score", "analysis")
 
@@ -73,21 +71,55 @@ class Song:
         return " · ".join(parts)
 
 
-class Songs(tuple):
-    """What `luma.songs()` returned. Index it, and pass an item to `open_song`."""
+class Tracks(tuple):
+    """What `luma.tracks()` returned. Index it, and pass an item to `luma.views.arrange.open`."""
 
     def __repr__(self):
         if not self:
-            return ("no songs match: luma.import_song(path) adds an audio file, "
-                    "or the user drops one on Arrange's song list")
-        lines = [f"{len(self)} song{'' if len(self) == 1 else 's'}"]
-        lines += [f"  [{index}] {song!r}" for index, song in enumerate(self)]
-        lines.append('open one with luma.open_song(songs[0], brief="what the user asked for")')
+            return ("no tracks match: luma.import_track(path) adds an audio file, "
+                    "or the user drops one on Arrange's track list")
+        lines = [f"{len(self)} track{'' if len(self) == 1 else 's'}"]
+        lines += [f"  [{index}] {track!r}" for index, track in enumerate(self)]
+        lines.append("open one with luma.views.arrange.open(tracks[0])")
+        return "\n".join(lines)
+
+
+#: The pages `luma.views.show` names.
+PAGES = {"tracks": "Arrange's track list", "rig": "Rig", "live": "Live"}
+
+
+class Tab:
+    """One of Arrange's tabs: the track list, or a track's score."""
+
+    __slots__ = ("track", "score_id")
+
+    def __init__(self, row):
+        page = row.get("page") or {}
+        #: The track whose score the tab shows, or None for the track list.
+        self.track = Track(row["track"]) if row.get("track") else None
+        self.score_id = page.get("scoreId")
+
+    def __repr__(self):
+        if self.score_id is None:
+            return "the track list"
+        if self.track is None:
+            return f"a track no longer in the library (score {self.score_id})"
+        return repr(self.track)
+
+
+class Tabs(tuple):
+    """Arrange's tabs, in the order they are shown."""
+
+    def __repr__(self):
+        if not self:
+            return "no tabs are known for this turn"
+        lines = [f"{len(self)} tab{'' if len(self) == 1 else 's'} on Arrange"]
+        lines += [f"  [{index}] {tab!r}" for index, tab in enumerate(self)]
         return "\n".join(lines)
 
 
 class Library:
-    """The verbs behind `luma.songs`, `import_song`, `open_song` and `open_perform`."""
+    """The verbs behind `luma.tracks`, `import_track` and `luma.views`."""
 
     def __init__(self, host_call):
         self._host_call = host_call
@@ -95,64 +127,109 @@ class Library:
     def _call(self, method, payload=None):
         return self._host_call(method, payload or {})
 
-    def songs(self, text=None):
-        found = [Song(row) for row in self._call("library.songs")["songs"]]
+    def tracks(self, text=None):
+        found = [Track(row) for row in self._call("library.tracks")["tracks"]]
         words = str(text or "").lower().split()
-        return Songs(song for song in found
-                     if all(word in f"{song.title} {song.artist}".lower() for word in words))
+        return Tracks(track for track in found
+                     if all(word in f"{track.title} {track.artist}".lower() for word in words))
 
-    def import_song(self, path):
-        return Song(self._call("library.import", {"path": str(path)})["song"])
+    def import_track(self, path):
+        return Track(self._call("library.import", {"path": str(path)})["track"])
 
-    def _song(self, song):
-        if isinstance(song, Song):
-            return song
-        songs = self.songs()
-        wanted = str(song)
-        named = ([s for s in songs if s.id == wanted]
-                 or [s for s in songs if s.title.lower() == wanted.lower()]
-                 or [s for s in songs if wanted.lower() in s.title.lower()])
+    def _track(self, track):
+        if isinstance(track, Track):
+            return track
+        if isinstance(track, Tab) and track.track is not None:
+            return track.track
+        tracks = self.tracks()
+        wanted = str(track)
+        named = ([s for s in tracks if s.id == wanted]
+                 or [s for s in tracks if s.title.lower() == wanted.lower()]
+                 or [s for s in tracks if wanted.lower() in s.title.lower()])
         if len(named) == 1:
             return named[0]
         if not named:
-            raise LookupError(f"no song {wanted!r} in the library; luma.songs() lists them")
-        raise LookupError(f"{len(named)} songs match {wanted!r}: "
-                          + "; ".join(s.title for s in named) + ". Pass one from luma.songs().")
+            raise LookupError(f"no track {wanted!r} in the library; luma.tracks() lists them")
+        raise LookupError(f"{len(named)} tracks match {wanted!r}: "
+                          + "; ".join(s.title for s in named) + ". Pass one from luma.tracks().")
 
-    def open_song(self, song, brief=None, *, wait=60):
-        song = self._song(song)
-        budget = float(wait) if brief else 0.0
-        while budget > 0 and song.analysing:
-            answer = self._call("library.song",
-                                {"id": song.id, "wait_s": min(budget, _WAIT_SLICE_S)})
-            song = Song(answer["song"])
+    def show(self, page):
+        kind = str(page).strip().lower()
+        if kind not in PAGES:
+            raise ValueError(f"luma.views.show takes {', '.join(map(repr, PAGES))}; "
+                             "a track opens with luma.views.arrange.open(track)")
+        self._call("library.show", {"to": {"kind": kind}})
+        print(f"The user sees {PAGES[kind]} now.")
+
+    def open(self, track, *, wait=60):
+        track = self._track(track)
+        answer = self._call("library.show", {"to": {"kind": "track", "id": track.id}})
+        made = " (made its score on this venue)" if answer.get("created") else ""
+        print(f"The user sees {track.title!r} on Arrange{made}. From your next cell on, "
+              "luma.track is its score.")
+        budget = float(wait)
+        while budget > 0 and track.analysing:
+            answer = self._call("library.track",
+                                {"id": track.id, "wait_s": min(budget, _WAIT_SLICE_S)})
+            track = Track(answer["track"])
             waited = float(answer.get("waited_s") or 0.0)
             if waited <= 0:
                 break
             budget -= waited
-        if brief and wait > 0 and song.analysing:
-            print(f"{song.title!r} is not ready: {song.status()}. Nothing was opened and "
-                  "nothing was handed over. Tell the user you are waiting for its analysis, "
-                  "then call luma.open_song again with the same brief.")
-            return False
-        answer = self._call("library.open_song", {"id": song.id, "brief": brief})
-        made = "made its score on this venue, " if answer.get("created") else ""
-        if answer.get("handed"):
-            print(f"{song.title!r}: {made}opened its timeline for the user and gave its chat "
-                  "the brief. The work happens there, not in this chat: say so in one line "
-                  "and stop.")
-        else:
-            print(f"{song.title!r}: {made}opened its timeline for the user.")
-        if song.analysis["state"] == "missing":
-            print("It has no analysis and none is queued, so its chat has no beats to work "
+        if track.analysing:
+            print(f"It is still {track.status()}: tell the user you are waiting for it, and "
+                  "check again with luma.tracks() before you write to the score.")
+        elif track.analysis["state"] == "missing":
+            print("It has no analysis and none is queued, so there are no beats to work "
                   "with: tell the user.")
-        return True
+        return track
 
-    def open_perform(self, brief=None):
-        answer = self._call("library.open_perform", {"brief": brief})
-        if answer.get("handed"):
-            print("Opened the Perform tab for the user and gave its chat the brief. The work "
-                  "happens there, not in this chat: say so in one line and stop.")
-        else:
-            print("Opened the Perform tab for the user.")
-        return True
+    def tabs(self):
+        return Tabs(Tab(row) for row in self._call("library.tabs")["tabs"])
+
+
+class Arrange:
+    """Arrange, on the user's screen: its tabs, and a track's score opened in one."""
+
+    def __init__(self, library_of):
+        self._library = library_of
+
+    def open(self, track, *, wait: float = 60):
+        """Show `track`'s score on this venue in its tab on Arrange.
+
+        `track` is one from `luma.tracks()`, `luma.import_track()` or
+        `tabs`, or a title or id. Its score is made when the venue has none
+        the user may edit. From your next cell on, `luma.track` is that
+        score, so open a track before you change it: the user watches you
+        work. Waits up to `wait` seconds for an analysis still running, after
+        the user is already looking. Returns the track.
+        """
+        return self._library().open(track, wait=wait)
+
+    @property
+    def tabs(self):
+        """Arrange's open tabs, in order: those open when the user wrote, then
+        the track this reply opened. Each prints its track; pass one to `open`."""
+        return self._library().tabs()
+
+    def __repr__(self):
+        return "luma.views.arrange: open(track) shows a track's score; tabs lists the open tabs"
+
+
+class Views:
+    """The user's screen. These verbs move what the user sees and nothing else:
+    every other part of `luma` works the same from any page. Show the user the
+    page you are about to change, so they watch it happen."""
+
+    def __init__(self, library_of):
+        self._library = library_of
+        self.arrange = Arrange(library_of)
+
+    def show(self, page: str) -> None:
+        """Show the user "tracks" (Arrange's track list), "rig" or "live".
+        A track's score opens with `luma.views.arrange.open(track)`."""
+        self._library().show(page)
+
+    def __repr__(self):
+        return ('luma.views: show("tracks" | "rig" | "live"); arrange.open(track); '
+                "arrange.tabs. Moves the user's screen only.")

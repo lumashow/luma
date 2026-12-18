@@ -89,15 +89,15 @@ struct Deck {
     /// Bumped on every track change, so a late match for the last one is
     /// dropped.
     generation: u64,
-    /// Bumped when the loaded song changes, and only then: a match can run
-    /// again for the same song, whose copy is still good.
+    /// Bumped when the loaded track changes, and only then: a match can run
+    /// again for the same track, whose copy is still good.
     load: u64,
     audio: DeckAudio,
     media: Option<Arc<DeckMedia>>,
-    /// Fetching this load's song. Replacing or dropping it cancels the fetch.
+    /// Fetching this load's track. Replacing or dropping it cancels the fetch.
     fetch: Option<Fetch>,
-    /// Light the model made from this load's song, which the deck plays when
-    /// the song has no score in the venue.
+    /// Light the model made from this load's track, which the deck plays when
+    /// the track has no score in the venue.
     made: Made,
     light_status: LightStatus,
     /// What light was last asked for.
@@ -140,7 +140,7 @@ struct Made {
     /// beat `through`.
     clips: Clips,
     through: f64,
-    /// What it made for the same song before (on another grid, or with
+    /// What it made for the same track before (on another grid, or with
     /// another checkpoint), played past `through` until the new light has
     /// reached the end.
     kept: Clips,
@@ -184,7 +184,7 @@ struct State {
     /// The venue whose Perform set is open. It outlives any source:
     /// following nothing, the set runs on the tapped tempo.
     set_venue: Option<String>,
-    /// The deck and song the set was compiled on, or `None` for the tapped
+    /// The deck and track the set was compiled on, or `None` for the tapped
     /// tempo.
     set_track: Option<(u8, String)>,
     /// The clock the open set runs on, `None` until it has compiled.
@@ -195,7 +195,7 @@ struct State {
     /// Kept for the session.
     light_model: Option<String>,
     /// Light is judged: made as candidates the judges pick from, which waits
-    /// for the whole song. Kept for the session.
+    /// for the whole track. Kept for the session.
     light_judged: bool,
 }
 
@@ -394,8 +394,8 @@ impl PerformSession {
     }
 
     /// End a running source's task and connection, leaving the state alone.
-    /// The virtual deck's song stops with it, unless `next` is a virtual deck
-    /// that takes the song on.
+    /// The virtual deck's track stops with it, unless `next` is a virtual deck
+    /// that takes the track on.
     async fn stop_source(&self, running: Option<Running>, next: Option<&PerformSource>) {
         let Some(running) = running else {
             return;
@@ -409,7 +409,7 @@ impl PerformSession {
                 task.abort();
                 let _ = task.await;
                 if !matches!(next, Some(PerformSource::Virtual)) {
-                    virtual_deck::stop_song(&self.shared.host);
+                    virtual_deck::stop_track(&self.shared.host);
                 }
             }
         }
@@ -956,7 +956,7 @@ impl Shared {
             shared.push(&state);
         }
         shared.follow_tempo(&state);
-        // The set follows the master deck's song.
+        // The set follows the master deck's track.
         let master = master(&state);
         if state.set_venue.is_some() && master != state.set_track {
             state.set_track = master;
@@ -1096,7 +1096,7 @@ impl Shared {
         }
     }
 
-    /// `job`'s song is here. `library_track` is the library track with the
+    /// `job`'s track is here. `library_track` is the library track with the
     /// same audio: when the deck is on another, match it again, unless someone
     /// picked that one by hand.
     fn media_ready(
@@ -1123,8 +1123,8 @@ impl Shared {
         self.want_light(&mut state, job.deck);
     }
 
-    /// Ask for light for `deck` if its song has a grid and no score to play
-    /// here, unless light was asked for that song on that grid already. A
+    /// Ask for light for `deck` if its track has a grid and no score to play
+    /// here, unless light was asked for that track on that grid already. A
     /// grid edited on the player moves the light made on the old grid onto
     /// the new one at once; the light made for the new grid replaces it.
     fn want_light(self: &Arc<Self>, state: &mut State, id: u8) {
@@ -1152,7 +1152,7 @@ impl Shared {
         let Some(venue_id) = venue_id else {
             return;
         };
-        // A song with no score is lit from its audio; when it cannot be, the
+        // A track with no score is lit from its audio; when it cannot be, the
         // deck says why. Audio still being copied says so itself.
         let unlit = |deck: &mut Deck, message: &str| {
             deck.light_for = None;
@@ -1162,12 +1162,12 @@ impl Shared {
         };
         let Some(media) = deck.media.clone() else {
             if !matches!(deck.audio, DeckAudio::Fetching { .. }) {
-                unlit(deck, "No audio of this song to make light from");
+                unlit(deck, "No audio of this track to make light from");
             }
             return;
         };
         let Some(grid) = media.beats.clone() else {
-            unlit(deck, "This song has no beat grid to make light on");
+            unlit(deck, "This track has no beat grid to make light on");
             return;
         };
         let wanted = LightFor {
@@ -1179,7 +1179,7 @@ impl Shared {
         if deck.light_for.as_ref() == Some(&wanted) {
             return;
         }
-        // The same song asked again (on an edited grid, or of another
+        // The same track asked again (on an edited grid, or of another
         // checkpoint) keeps what it has, placed on its grid now, until the
         // new light reaches past it.
         let same_song = deck
@@ -1254,7 +1254,7 @@ impl Shared {
     }
 
     /// Compile deck `id`'s made clips and play them, after any compile
-    /// already running: clips stream in faster than a song's worth
+    /// already running: clips stream in faster than a track's worth
     /// compiles, so each compile takes everything that came while the last
     /// one ran.
     fn compile_made(self: &Arc<Self>, state: &mut State, id: u8) {
@@ -1276,7 +1276,7 @@ impl Shared {
         }
     }
 
-    /// The files of every song on a deck, which the cache must keep.
+    /// The files of every track on a deck, which the cache must keep.
     fn media_in_use(&self) -> std::collections::HashSet<PathBuf> {
         self.lock()
             .decks
@@ -1310,7 +1310,7 @@ impl Shared {
 
 /// One deck to resolve: match its track (or take the pinned one) and compile
 /// that track's scores into the deck's layer.
-/// The deck the Perform set follows: the loudest playing deck whose song
+/// The deck the Perform set follows: the loudest playing deck whose track
 /// matched the library, else any matched deck. `None` puts it on the tapped
 /// tempo.
 fn master(state: &State) -> Option<(u8, String)> {
@@ -1388,9 +1388,9 @@ async fn resolve(shared: Arc<Shared>, job: Job) {
         Ok(resolved) => resolved,
         Err(message) => (None, DeckMatch::Failed { message }),
     };
-    // A library song with no score here makes its light from the library's
+    // A library track with no score here makes its light from the library's
     // copy and grid, whatever the deck is: a source that hands over no file
-    // of its own (the Virtual Deck, Pro DJ Link) has its song in the library.
+    // of its own (the Virtual Deck, Pro DJ Link) has its track in the library.
     let library_media = match &matched {
         DeckMatch::Matched {
             track_id,
@@ -1416,7 +1416,7 @@ async fn resolve(shared: Arc<Shared>, job: Job) {
             deck.media = Some(media);
         }
     }
-    // A score wins; without one, the light made from the song plays.
+    // A score wins; without one, the light made from the track plays.
     let built = match (scene, &deck.made.scene) {
         (Some(scene), _) if !scene.is_empty() => Built::Scene(scene),
         (_, Some(made)) => Built::Made(made.clone()),
@@ -1457,7 +1457,7 @@ async fn library_media(shared: &Shared, track_id: &str) -> Option<Arc<DeckMedia>
     }))
 }
 
-/// What a deck asked light for: its song, the song's grid (its
+/// What a deck asked light for: its track, the track's grid (its
 /// fingerprint), the checkpoint and whether it is judged.
 #[derive(Clone, Debug, PartialEq)]
 struct LightFor {
@@ -1486,7 +1486,7 @@ struct LightJob {
 }
 
 /// Compile deck `id`'s made clips until they stop changing, playing each
-/// compile unless the song has a score by then.
+/// compile unless the track has a score by then.
 async fn compile_made(shared: Arc<Shared>, run: u64, id: u8, load: u64) {
     loop {
         let (score, media, venue_id) = {

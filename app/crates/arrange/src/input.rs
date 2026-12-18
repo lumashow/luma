@@ -273,7 +273,9 @@ impl Editor {
         }
 
         if y < TRACK_AREA_Y {
-            let start = self.snapped(time).clamp(0., f64::from(self.transport.duration));
+            let start = self
+                .snapped(time)
+                .clamp(0., f64::from(self.transport.duration));
             self.put_audio_cursor(start);
             self.gesture = Some(Gesture::AudioMarquee { start });
             return None;

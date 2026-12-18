@@ -28,7 +28,11 @@ pub(crate) struct Onboarding {
     pub(crate) door: door::Door,
     pub(crate) picker: Option<picker::VenuePicker>,
     pub(crate) picker_generation: u64,
-    pub(crate) menu: Option<menu::VenueMenu>,
+    /// The venue menu is up.
+    pub(crate) menu: bool,
+    /// The venues as last read, so the dialog lists them the moment it opens
+    /// while they are read again.
+    pub(crate) catalogue: Option<Vec<luma_lib::models::venues::Venue>>,
     pub(crate) arriving: Option<String>,
     pub(crate) open: Option<menu::OpenVenue>,
     pub(crate) saved: saved_venues::SavedVenues,
@@ -54,7 +58,7 @@ fn install(s: &mut Luma) {
 fn on_action(s: &mut Luma, action: Action, tx: &mut Tx) -> bool {
     if action == Action::DismissOverlay
         && s.shell.overlay.is_none()
-        && me_mut(s).menu.take().is_some()
+        && std::mem::take(&mut me_mut(s).menu)
     {
         return true;
     }

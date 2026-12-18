@@ -8,7 +8,7 @@
 //! into its output's alpha, so the graph fades itself in and out and the set
 //! scales it by its level × the Perform master. A pattern with no pad plays
 //! at its level whenever the set is open. The set recompiles when its patterns
-//! change or when the clock it runs on moves to another song. A fader wired
+//! change or when the clock it runs on moves to another track. A fader wired
 //! into a clock's period is a speed: each pattern's prepared graph is played
 //! live on the set's bars, keeping that clock's line from frame to frame
 //! ([`luma_patterns::PreparedGraph::played_live`]), so the speed changes with
@@ -26,8 +26,8 @@
 //!
 //! A pattern is a score's pattern placed from long before now and running
 //! for hours, so whenever it is turned on it is already in step. On the
-//! master deck's song it is compiled against that song's beat grid and lands
-//! on the song's bars. With no such deck it runs on the tapped tempo: the
+//! master deck's track it is compiled against that track's beat grid and lands
+//! on the track's bars. With no such deck it runs on the tapped tempo: the
 //! set is compiled on a fixed grid of [`TAP_GRID_BPM`], and the engine feeds
 //! it the tapped beat converted to that grid's seconds, so a new tempo is a
 //! new clock, never a new compile.
@@ -46,7 +46,7 @@ use crate::models::universe::UniverseState;
 use crate::storage::StorageRoot;
 
 /// Bars of pickup before the first downbeat, so a pattern is already
-/// running when the song's grid starts. Whole bars, so its clocks count
+/// running when the track's grid starts. Whole bars, so its clocks count
 /// from a bar.
 const PICKUP_BARS: f64 = 4.;
 /// Far past any set: about nine hours at 180 BPM.
@@ -56,7 +56,7 @@ const TAP_GRID_BPM: f64 = 120.;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum LiveClock {
-    /// The deck's song position: the set was compiled on its beat grid.
+    /// The deck's track position: the set was compiled on its beat grid.
     Deck(u8),
     /// The venue's tapped tempo.
     Tap,
@@ -311,7 +311,7 @@ impl Build {
                     crate::eval::track_features::prepare(access, storage, track_id, grid, &requests)
                         .await?
                 }
-                // No song to listen to: every band pulses on the beat.
+                // No track to listen to: every band pulses on the beat.
                 _ => Arc::new(crate::services::graph_scores::BeatPulse),
             };
             prepared
@@ -476,8 +476,8 @@ async fn group_lights(
 }
 
 /// Compile the venue's set as build `id`, each pattern where and how
-/// `controls` plays it. `track` is the master deck's song; `None` puts it
-/// on the tapped tempo, as does a song with no beat grid. Answers the clock
+/// `controls` plays it. `track` is the master deck's track; `None` puts it
+/// on the tapped tempo, as does a track with no beat grid. Answers the clock
 /// the set runs on, and the set with its build. The set asks on `wants` for
 /// what the bank changes after.
 #[allow(clippy::too_many_arguments)]
@@ -494,7 +494,7 @@ pub(crate) async fn compile(
 ) -> Result<(LiveClock, (LiveSet, Build)), String> {
     let grid = match track {
         Some((_, track_id)) => {
-            // A deck plays a song, not a score: the song's current grid.
+            // A deck plays a track, not a score: the track's current grid.
             crate::database::local::tracks::get_track_beats_for_connection(
                 access.connection(),
                 crate::database::local::tracks::Grid::current(track_id),

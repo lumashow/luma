@@ -8,14 +8,15 @@ use luma_ui::icons::IconName;
 use luma_ui::node::{AgentNode as _, Role};
 use luma_ui::{fonts, glass, ladder};
 use rune::{
-    Cursor, Drag, El, FileDialogOptions, GrowthSpec, Phase, ScrollSpec, Shape, Tx, canvas_with, col, el, row, text,
+    Cursor, Drag, El, FileDialogOptions, GrowthSpec, Phase, ScrollSpec, Shape, Tx, canvas_with,
+    col, el, row, text,
 };
 
 use super::rows::{empty_body, loading_body, retry_body, row_shell, source_title};
 use super::{
     ART_SIZE, AddTracks, Route, SortKey, SourceFailure, SourceRowScope, dialog, dialog_mut,
 };
-use crate::songs;
+use crate::library;
 
 pub(super) fn choose_source(s: &mut Luma, engine: bool, tx: &mut Tx) {
     if !engine {
@@ -29,7 +30,7 @@ pub(super) fn choose_source(s: &mut Luma, engine: bool, tx: &mut Tx) {
     });
 }
 
-/// Open the source's page and fill it. The library is read before its songs,
+/// Open the source's page and fill it. The library is read before its tracks,
 /// so one that is missing is asked for once.
 fn read_source(s: &mut Luma, source: TrackSource, tx: &mut Tx) {
     let Some(state) = dialog_mut(s) else {
@@ -207,7 +208,7 @@ pub(super) fn toggle_source_track(s: &mut Luma, track_id: &str) {
 }
 
 pub(super) fn import_source_selection(s: &mut Luma, tx: &mut Tx) {
-    if songs(s)
+    if library(s)
         .import
         .as_ref()
         .is_some_and(|activity| activity.active)
@@ -263,7 +264,10 @@ pub(super) fn source_library(s: &Luma, state: &AddTracks) -> El {
                 .min_w(0.0)
                 .shrink()
                 .h_full()
-                .children((state.source_loaded && state.source_failure.is_none()).then(|| sort_header(state)))
+                .children(
+                    (state.source_loaded && state.source_failure.is_none())
+                        .then(|| sort_header(state)),
+                )
                 .child(list),
         )
         .child(source_rail(state))
@@ -338,11 +342,11 @@ fn source_row(s: &Luma, state: &AddTracks, index: usize) -> El {
     let key = row_key(&id);
     // Asked for here, at layout, so only rows the list actually lays out —
     // the visible ones — are read.
-    let cover = songs(s).art.lookup(track);
+    let cover = library(s).art.lookup(track);
     if cover.asked {
         super::art::pump_source_art(s);
     }
-    let previewing = songs(s)
+    let previewing = library(s)
         .preview
         .as_ref()
         .filter(|preview| preview.track_id == id);
@@ -543,8 +547,8 @@ fn scrub_line(preview: &super::SourcePreview) -> El {
     };
     if preview.failed {
         return line
-            .child(small("Cannot play this song".into()).truncate())
-            .agent_node(Role::Text, "Cannot play this song");
+            .child(small("Cannot play this track".into()).truncate())
+            .agent_node(Role::Text, "Cannot play this track");
     }
     let Some(loaded) = &preview.loaded else {
         return line

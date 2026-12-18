@@ -29,7 +29,7 @@ pub(super) fn track_row(
     // The same square whether or not there is art to put in it, so a list
     // where only some tracks have covers keeps one left edge.
     row_shell(state, key, selectable)
-        .child(s.songs.cover(art, ART_SIZE, true))
+        .child(s.tracks.cover(art, ART_SIZE, true))
         .child(float::row_text(title.to_string(), subtitle))
 }
 
@@ -76,11 +76,7 @@ pub(super) fn loading_body(key: &'static str, label: &'static str) -> El {
 }
 
 /// `other` is another way on, beside Retry.
-pub(super) fn retry_body(
-    message: String,
-    retry: fn(&mut Luma, &mut Tx),
-    other: Option<El>,
-) -> El {
+pub(super) fn retry_body(message: String, retry: fn(&mut Luma, &mut Tx), other: Option<El>) -> El {
     float::viewport().child(
         float::list().child(
             col()

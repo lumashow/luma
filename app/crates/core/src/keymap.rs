@@ -10,7 +10,7 @@ pub mod context {
     pub const ROOT: &str = "Luma";
     pub const THREAD: &str = "Thread";
     pub const WORKSPACE: &str = "Workspace";
-    pub const SONGS: &str = "Songs";
+    pub const TRACKS: &str = "Tracks";
     pub const TRACK_EDITOR: &str = "TrackEditor";
     pub const CLIP_GRAPH: &str = "ClipGraph";
     pub const VISUALIZER: &str = "Visualizer";
@@ -81,7 +81,7 @@ actions!(
     ShowRig,
     ShowArrange,
     ShowLive,
-    ShowSongList,
+    ShowTrackList,
     OpenClipGraph,
     OpenSettings,
     ToggleVisualizer,
@@ -99,7 +99,7 @@ actions!(
     CheckForUpdates,
     OpenSource,
     ReportProblem,
-    AddSongs,
+    AddTracks,
     NewScore,
     Undo,
     Redo,
@@ -133,6 +133,7 @@ actions!(
     ShareVenue,
     CopyShareCode,
     ImportTracks,
+    NewTab,
     NextTab,
     PreviousTab,
     ShowTab1,
@@ -228,7 +229,7 @@ pub const SHORTCUTS: &[Shortcut] = &[
     row!("app.settings", "Open settings", "General", ["secondary-,"], Shell, OpenSettings),
     row!("app.quit", "Quit Luma", "General", ["secondary-q"], App, Quit),
     row!("view.agent", "Show or hide the agent panel", "View", ["secondary-b"], Shell, ToggleAgent),
-    row!("view.song_list", "Song list", "View", ["secondary-p"], Shell, ShowSongList),
+    row!("view.song_list", "Track list", "View", ["secondary-p"], Shell, ShowTrackList),
     // Not a bare letter: the track editor's alphabet is already spoken for,
     // and this reshapes the column that editor sits in.
     row!("view.visualizer", "Show or hide the visualizer", "View", ["secondary-shift-v"], Shell, ToggleVisualizer),
@@ -239,7 +240,7 @@ pub const SHORTCUTS: &[Shortcut] = &[
     row!("app.hide", "Hide Luma", "Window", ["secondary-h"], App, HideLuma),
     row!("app.hide_others", "Hide other apps", "Window", ["alt-secondary-h"], App, HideOthers),
     // The shell's, not the app's: over a dialog or the fullscreen room the
-    // chord belongs to what is up. Over an open song it closes the song's
+    // chord belongs to what is up. Over an open track it closes the track's
     // tab, as a browser's does.
     row!("window.close", "Close the tab or the window", "Window", ["secondary-w"], Shell, CloseWindow),
     row!("window.minimize", "Minimize the window", "Window", ["secondary-m"], App, Minimize),
@@ -275,6 +276,7 @@ pub const SHORTCUTS: &[Shortcut] = &[
     row!("venues.share", "Share a venue", "Venues", ["secondary-i"], Venues, ShareVenue),
     row!("venues.copy_code", "Copy the share code", "Venues", ["secondary-c"], VenuesUntyped, CopyShareCode),
     row!("add_tracks.import", "Import", "Add tracks", ["secondary-enter"], AddTracks, ImportTracks),
+    row!("tabs.new", "New tab", "Tabs", ["secondary-t"], Shell, NewTab),
     row!("tabs.next", "Next tab", "Tabs", ["ctrl-tab", "secondary-shift-]"], Shell, NextTab),
     row!("tabs.previous", "Previous tab", "Tabs", ["ctrl-shift-tab", "secondary-shift-["], Shell, PreviousTab),
 ];

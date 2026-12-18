@@ -113,7 +113,7 @@ fn source_bar(state: &Perform, target: &Target) -> Option<El> {
 }
 
 /// The light model's chip and, while open, its choices: one of its
-/// checkpoints, and whether light waits for the whole song to be judged.
+/// checkpoints, and whether light waits for the whole track to be judged.
 fn light_model(
     state: &Perform,
     follow: &luma_lib::models::perform::PerformState,
@@ -144,7 +144,7 @@ fn light_model(
             .child(
                 float::menu_row(RowState::of(judged, false), format!("{LIGHT_MENU}-judged"))
                     .child(float::check(judged))
-                    .child(float::row_label("Best of 8, after the whole song"))
+                    .child(float::row_label("Best of 8, after the whole track"))
                     .on_press(move |s: &mut Luma| backend::judge_light(s, !judged))
                     .agent_node(Role::Toggle, "Judge the light")
                     .agent_focused(judged),
@@ -292,14 +292,14 @@ fn decks(s: &Luma, state: &Perform, target: &Target, cx: &mut Cx<Luma>) -> El {
                 .justify_center()
                 .gap(10.0)
                 .child(
-                    text("No song loaded")
+                    text("No track loaded")
                         .font(fonts::sans(12., fonts::REGULAR))
                         .color(ladder::foreground_alpha(0.45)),
                 )
                 .child(
-                    luma_ui::float::btn("Choose song", "live/virtual-pick")
-                        .on_press_tx(|s: &mut Luma, tx| s.emit(Event::ChooseSongToPlay, tx))
-                        .agent_node(Role::Button, "Choose song"),
+                    luma_ui::float::btn("Choose track", "live/virtual-pick")
+                        .on_press_tx(|s: &mut Luma, tx| s.emit(Event::ChooseTrackToPlay, tx))
+                        .agent_node(Role::Button, "Choose track"),
                 ),
         );
     }
@@ -421,7 +421,7 @@ fn deck_transport(player: &HostAudioSnapshot) -> El {
                 .grow(1.0)
                 .min_w(0.0)
                 .child(key_text("Load track", false))
-                .on_press_tx(|s: &mut Luma, tx| s.emit(Event::ChooseSongToPlay, tx))
+                .on_press_tx(|s: &mut Luma, tx| s.emit(Event::ChooseTrackToPlay, tx))
                 .agent_node(Role::Button, "Load track"),
         )
 }

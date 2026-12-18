@@ -45,7 +45,7 @@ pub async fn report_problem(
 }
 
 /// `text` without what names the person or lets another in: the user folder
-/// in a path, an email address, a key or a token. File and song names stay;
+/// in a path, an email address, a key or a token. File and track names stay;
 /// the dialog says so.
 fn without_names(text: &str) -> String {
     let mut out = String::with_capacity(text.len());

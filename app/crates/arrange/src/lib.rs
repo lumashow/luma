@@ -44,17 +44,17 @@ mod playback_clock;
 mod preview;
 mod score_switcher;
 mod sheet_host;
-mod song_tabs;
 mod tab;
 mod timeline_menu;
 mod toolbar;
+mod track_tabs;
 mod waveform;
 mod zoom_motion;
 
 use canvas::live_view;
 use editor::Editor;
 
-pub use song_tabs::strip as song_tabs;
+pub use track_tabs::strip as track_tabs;
 
 pub struct Arrange {
     inspector_hidden: bool,
@@ -62,7 +62,7 @@ pub struct Arrange {
     pub(crate) held: Vec<Target>,
     pub(crate) switcher: score_switcher::Switcher,
     pub(crate) tab_drag: rune_kit::shell::TabDragState,
-    pub(crate) tab_menu: Option<song_tabs::Menu>,
+    pub(crate) tab_menu: Option<track_tabs::Menu>,
     pub(crate) previewing: bool,
     /// One field: one comment is written at a time.
     pub(crate) comment_field: luma_ui::text_input::TextInput,
@@ -165,7 +165,7 @@ pub fn view(s: &Luma, cx: &mut Cx<Luma>) -> El {
 }
 
 fn on_action(s: &mut Luma, action: Action, tx: &mut Tx) -> bool {
-    if song_tabs::on_action(s, action, tx) {
+    if track_tabs::on_action(s, action, tx) {
         return true;
     }
     if active(s).is_none() {
@@ -206,7 +206,7 @@ fn on_event(s: &mut Luma, event: &Event, tx: &mut Tx) {
             reload_all(s, tx);
         }
         // The beat grid comes out of an analysis that may still be running
-        // when the song is opened.
+        // when the track is opened.
         Event::AnalysisMoved(tracks) => {
             let targets: Vec<Target> = arrange_ref(s)
                 .editors

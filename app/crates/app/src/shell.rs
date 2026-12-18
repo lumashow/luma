@@ -5,7 +5,7 @@ use std::rc::Rc;
 use luma_core::shell::{Confirm, Overlay};
 use luma_core::workspace::{Mode, Target};
 use luma_core::{Action, Area, Event, Luma};
-use luma_lib::events::HandoffPlace;
+use luma_lib::agent::Page;
 use luma_ui::dialog::{Host, ScrimDismiss};
 use luma_ui::glass;
 use luma_ui::node::{AgentNode as _, Role};
@@ -33,7 +33,7 @@ pub const AREA: Area = Area::new("shell")
             s.venues.name(&venue.id, &venue.name);
             s.library.usage(luma_lib::usage::Event::venue_opened());
         }
-        Event::SongsImported => status::look_at_background(s),
+        Event::TracksImported => status::look_at_background(s),
         _ => {}
     })
     .on_frame(|s, clock, tx| {
@@ -82,16 +82,16 @@ pub fn start(s: &mut Luma) {
     s.watch(replica, |s, tables, tx| {
         s.emit(Event::ReplicaChanged(tables), tx)
     });
-    let handoffs = s.library.agent_handoffs();
-    s.watch(handoffs, |s, handoff, tx| {
-        // A chat of a venue the window has since left moves nobody.
-        if s.venues.current() != Some(handoff.venue_id.as_str()) {
+    let shows = s.library.agent_shows();
+    s.watch(shows, |s, show, tx| {
+        // A turn on a venue the window has since left moves nobody.
+        if s.venues.current() != Some(show.venue_id.as_str()) {
             return;
         }
-        let leaves_live = matches!(handoff.place, HandoffPlace::Song { .. });
+        let leaves_live = show.page != Page::Live;
         let follow = move |s: &mut Luma, tx: &mut Tx| {
             s.shell.settings_open = false;
-            luma_chat::hand_over(s, handoff.clone(), tx);
+            luma_chat::show(s, show.clone(), tx);
         };
         if leaves_live {
             leaving_live(s, tx, follow);
@@ -172,7 +172,7 @@ fn live_running(s: &Luma) -> bool {
 }
 
 /// Rig and Live always have something to show, so the first visit asks their
-/// area to open the body; Arrange with no score open shows the song list.
+/// area to open the body; Arrange with no score open shows the track list.
 pub fn show_mode(s: &mut Luma, mode: Mode, tx: &mut Tx) {
     let Some(venue) = s.venues.current().map(str::to_owned) else {
         return;
@@ -195,25 +195,25 @@ pub fn show_mode(s: &mut Luma, mode: Mode, tx: &mut Tx) {
     }
 }
 
-pub fn song_list_shown(s: &Luma) -> bool {
+pub fn track_list_shown(s: &Luma) -> bool {
     s.venues.current().is_some()
         && s.workspace.mode() == Mode::Arrange
         && s.workspace.active().is_none()
 }
 
-/// The song list and settings are pages without an agent panel: it is not put
-/// away there, it is not part of them.
+/// Settings is the one page without an agent panel: it is not put away
+/// there, it is not part of it.
 pub fn page_has_agent(s: &Luma) -> bool {
-    !s.shell.settings_open && !song_list_shown(s)
+    !s.shell.settings_open
 }
 
-/// The one change that slides the panel, so it animates even when no input
-/// in the window caused it (a script's action).
-pub fn toggle_agent(s: &mut Luma, tx: &mut Tx) {
+/// The one change that slides the panel. The shell moves it frame by frame,
+/// so it slides whether or not input in the window caused it (a script's
+/// action).
+pub fn toggle_agent(s: &mut Luma, _: &mut Tx) {
     if page_has_agent(s) {
         s.shell.agent_hidden = !s.shell.agent_hidden;
         panes::slide_agent(s);
-        tx.animated();
     }
 }
 
@@ -313,41 +313,37 @@ fn page_plate(content: El, named: bool) -> El {
 fn working_row(s: &Luma, cx: &mut Cx<Luma>) -> El {
     let window_width = cx.window_size().0;
     let agent = panes::agent_width(s, window_width);
-    let sliding = panes::sliding(s);
+    let openness = panes::agent_openness(s);
     let mut row = row().key("working-row").grow(1.0).min_h(0.0).w_full();
-    let open = panes::agent_open_width(s, window_width).filter(|_| agent.is_some() || sliding);
+    let open = panes::agent_open_width(s, window_width).filter(|_| openness > 0.0);
     if let Some(open) = open {
         // Laid out at its open width throughout, so a slide reveals the
         // chat rather than re-wrapping it.
-        let panel = pane::pane(agent.unwrap_or(0.0), open, pages::agent_panel(s, cx))
+        let panel = pane::driven_pane(openness, open, pages::agent_panel(s, cx))
             .key(context::THREAD)
             .agent_node(Role::Card, "Agent");
         row = row
             .child(panel)
             .child(el().w(SEAM_WIDTH).h_full().fill(glass::window_trim()));
     }
-    let row = row
-        .child(
-            col()
-                .key(context::WORKSPACE)
-                .grow(1.0)
-                .min_w(0.0)
-                .h_full()
-                .child(content(s, cx)),
-        )
-        .children(agent.map(|width| panes::agent_grip(width, panes::page_width(window_width))));
-    // The whole row, not the panel alone: the page beside a closing panel
-    // snapped to its full width and covered the panel as it shrank.
-    if sliding { row.animated_changes() } else { row }
+    row.child(
+        col()
+            .key(context::WORKSPACE)
+            .grow(1.0)
+            .min_w(0.0)
+            .h_full()
+            .child(content(s, cx)),
+    )
+    .children(agent.map(|width| panes::agent_grip(width, panes::page_width(window_width))))
 }
 
 fn content(s: &Luma, cx: &mut Cx<Luma>) -> El {
-    if song_list_shown(s) {
+    if track_list_shown(s) {
         return col()
-            .key(context::SONGS)
+            .key(context::TRACKS)
             .grow(1.0)
             .min_h(0.0)
-            .child(pages::song_list(s, cx));
+            .child(pages::track_list(s, cx));
     }
     let body = match s.workspace.mode() {
         // The Rig body carries the Stage, Visualizer and Patch contexts on

@@ -14,10 +14,10 @@
 use std::collections::HashSet;
 use std::rc::Rc;
 
-use luma_core::{LibraryError, Luma};
 use luma_core::keymap::context;
 use luma_core::library::{SourceLibrary, SourcePlaylist, SourceTrack, TrackSource};
 use luma_core::shell::{AreaOverlay, Overlay};
+use luma_core::{LibraryError, Luma};
 use luma_lib::error::CommandError;
 use luma_lib::models::perform::PerformSource;
 use luma_lib::models::tracks::TrackBrowserRow;
@@ -26,7 +26,7 @@ use luma_ui::node::AgentNode as _;
 use luma_ui::text_input::TextInput;
 use rune::{Cx, El, Tx};
 
-use crate::{songs, songs_mut};
+use crate::{library, library_mut};
 
 mod art;
 mod browser;
@@ -106,7 +106,7 @@ impl ImportChoice {
     }
 }
 
-/// Why a DJ library's songs are not listed.
+/// Why a DJ library's tracks are not listed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum SourceFailure {
     /// There is no library where Luma looked; the words say where that was.
@@ -475,14 +475,14 @@ impl AddTracks {
 }
 
 pub(crate) fn dialog(s: &Luma) -> Option<&AddTracks> {
-    ours(s).then(|| songs(s).dialog.as_ref()).flatten()
+    ours(s).then(|| library(s).dialog.as_ref()).flatten()
 }
 
 pub(crate) fn dialog_mut(s: &mut Luma) -> Option<&mut AddTracks> {
     if !ours(s) {
         return None;
     }
-    songs_mut(s).dialog.as_mut()
+    library_mut(s).dialog.as_mut()
 }
 
 fn ours(s: &Luma) -> bool {
@@ -493,7 +493,7 @@ fn open(s: &mut Luma, route: Route, purpose: Purpose, tx: &mut Tx) {
     let Some(venue_id) = crate::tracks::page(s).map(|tracks| tracks.venue_id().to_string()) else {
         return;
     };
-    let me = songs_mut(s);
+    let me = library_mut(s);
     me.next_dialog = me.next_dialog.wrapping_add(1);
     let mut state = AddTracks::new(me.next_dialog, venue_id, route, purpose);
     state.focus_route(tx);
@@ -510,17 +510,17 @@ fn open(s: &mut Luma, route: Route, purpose: Purpose, tx: &mut Tx) {
 /// belongs to the dialog.
 pub(crate) fn close(s: &mut Luma, tx: &mut Tx) {
     if !ours(s) {
-        songs_mut(s).dialog = None;
+        library_mut(s).dialog = None;
         return;
     }
     deck_sources::abandon_source_trial(s, tx);
-    songs_mut(s).dialog = None;
+    library_mut(s).dialog = None;
     s.shell.overlay = None;
     preview::reap_preview(s, tx);
 }
 
 fn view(s: &Luma, _cx: &mut Cx<Luma>) -> El {
-    let Some(state) = songs(s).dialog.as_ref() else {
+    let Some(state) = library(s).dialog.as_ref() else {
         return rune::el();
     };
     // A modal: the keyboard is always inside the card — on a route's field
@@ -532,7 +532,7 @@ fn view(s: &Luma, _cx: &mut Cx<Luma>) -> El {
 }
 
 fn route_content(s: &Luma, state: &AddTracks, route: Route) -> El {
-    let activity = songs(s).import.as_ref();
+    let activity = library(s).import.as_ref();
     let source_view = deck_sources::source_view(s);
     let body = match route {
         Route::TrackBrowser => browser::track_browser(s, state),

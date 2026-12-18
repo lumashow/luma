@@ -1,7 +1,7 @@
-//! The workspace's Arrange tabs across the title bar, one per open song, with
+//! The workspace's Arrange tabs across the title bar, one per open track, with
 //! the agent's working and needs-review lights in the slot a hover turns into
-//! a close button. The song list is the tab pinned before them, so everything
-//! on that side of the title bar is a tab.
+//! a close button. The track list is a tab like a browser's new tab: a track
+//! picked in it takes its place, and the plus after the tabs opens it again.
 
 use std::cell::LazyCell;
 
@@ -10,14 +10,15 @@ use luma_core::workspace::{Mode, Target};
 use luma_core::{Action, Event, Luma};
 use luma_ui::icons::IconName;
 use luma_ui::menu::ContextMenu;
+use luma_ui::node::{AgentNode as _, Role};
 use luma_ui::{float, fonts, glass, ladder};
 use rune::{Cx, El, Transition, Tx, el};
 use rune_kit::Kit;
 use rune_kit::shell::{TabItem, TabItemStatus, TabOrientation, TabOverflow, TabReorder, TabStrip};
 
-const KEY: &str = "song-tabs";
-/// The pinned tab's id; a song's is its track id.
-const SONGS: &str = "songs";
+const KEY: &str = "track-tabs";
+/// The track list's tab's id; a track's is its track id.
+const TRACKS: &str = "tracks";
 const HEIGHT: f32 = 28.0;
 const COVER: f32 = 16.0;
 
@@ -47,11 +48,15 @@ fn track(target: &Target) -> &str {
 }
 
 fn tab(s: &Luma, id: &str) -> Option<Target> {
-    s.workspace.tabs().find(|tab| track(tab) == id).cloned()
+    s.workspace
+        .tabs()
+        .flatten()
+        .find(|tab| track(tab) == id)
+        .cloned()
 }
 
 fn select(s: &mut Luma, id: &str, tx: &mut Tx) {
-    if id == SONGS {
+    if id == TRACKS {
         return home(s, tx);
     }
     if let Some(target) = tab(s, id) {
@@ -66,33 +71,35 @@ fn select(s: &mut Luma, id: &str, tx: &mut Tx) {
 }
 
 fn close(s: &mut Luma, id: &str, tx: &mut Tx) {
-    let closed = tab(s, id).and_then(|target| s.workspace.close_tab(&target));
-    if let Some(closed) = closed {
+    let Some(at) = ids(s).iter().position(|tab| tab == id) else {
+        return;
+    };
+    if let Some(closed) = s.workspace.close(at) {
         crate::document::commit(s, closed.target.clone(), tx);
         s.emit(Event::Closed(closed.target), tx);
     }
 }
 
-/// The strip's ids in order, the Songs tab first.
+/// The strip's ids in order.
 fn ids(s: &Luma) -> Vec<String> {
-    std::iter::once(SONGS.to_owned())
-        .chain(s.workspace.tabs().map(|target| track(target).to_owned()))
+    s.workspace
+        .tabs()
+        .map(|target| target.map_or(TRACKS, track).to_owned())
         .collect()
 }
 
-/// A browser's tab keys, live while the strip is up. Closing the window over
-/// an open song closes its tab instead; over the song list it is the window's.
+/// A browser's tab keys, live while the strip is up. Closing the window
+/// closes the front tab instead, unless it is the track list alone.
 pub(crate) fn on_action(s: &mut Luma, action: Action, tx: &mut Tx) -> bool {
     if s.workspace.mode() != Mode::Arrange || s.venues.current().is_none() {
         return false;
     }
     let ids = ids(s);
-    let front = s
-        .workspace
-        .of_mode(Mode::Arrange)
-        .and_then(|slot| ids.iter().position(|id| id == track(&slot.target)))
-        .unwrap_or(0);
-    if action == Action::CloseWindow && front > 0 {
+    let front = s.workspace.front();
+    if action == Action::CloseWindow {
+        if ids.len() == 1 && ids[0] == TRACKS {
+            return false;
+        }
         close(s, &ids[front], tx);
         return true;
     }
@@ -103,8 +110,8 @@ pub(crate) fn on_action(s: &mut Luma, action: Action, tx: &mut Tx) -> bool {
     true
 }
 
-/// Where a tab key goes from the tab at `front` of `count`, the Songs tab
-/// first: next and previous wrap round, and a digit names a place, which a
+/// Where a tab key goes from the tab at `front` of `count`: next and
+/// previous wrap round, and a digit names a place, which a
 /// strip with fewer tabs does not have.
 fn destination(action: Action, front: usize, count: usize) -> Option<usize> {
     let last = count.checked_sub(1)?;
@@ -125,7 +132,26 @@ fn destination(action: Action, front: usize, count: usize) -> Option<usize> {
     (to < count).then_some(to)
 }
 
-/// A song tab's right-click menu, by the tab it was opened on.
+/// The plus after the tabs; its help follows a rebind of New tab.
+fn new_tab(s: &Luma) -> El {
+    let help = match luma_core::keymap::Shortcut::of(Action::NewTab)
+        .and_then(|row| row.keys(s.shell.shortcuts.value()).into_iter().next())
+        .and_then(luma_ui::shortcut::Keystroke::parse)
+    {
+        Some(key) => format!("New tab · {}", luma_ui::shortcut::binding_text(&[key])),
+        None => "New tab".to_owned(),
+    };
+    luma_ui::icon_button(IconName::Plus, luma_ui::Enabled::Yes)
+        .key("track-tabs/new")
+        .on_press_tx(|s: &mut Luma, tx: &mut Tx| {
+            s.act(Action::NewTab, tx);
+        })
+        .el()
+        .help(help)
+        .agent_node(Role::Button, "New tab")
+}
+
+/// A track tab's right-click menu, by the tab it was opened on.
 pub(crate) struct Menu {
     at: (f32, f32),
     id: String,
@@ -142,12 +168,12 @@ fn close_all(s: &mut Luma, ids: &[String], tx: &mut Tx) {
 }
 
 fn menu_float(s: &Luma, menu: &Menu) -> Option<El> {
-    let ids: Vec<String> = ids(s).split_off(1);
+    let ids = ids(s);
     let at = ids.iter().position(|id| *id == menu.id)?;
     let (left, right) = (ids[..at].to_vec(), ids[at + 1..].to_vec());
     let others: Vec<String> = left.iter().chain(&right).cloned().collect();
     let (id, track) = (menu.id.clone(), menu.id.clone());
-    let mut items = ContextMenu::<Luma>::new("song-tab-menu", menu.at)
+    let mut items = ContextMenu::<Luma>::new("track-tab-menu", menu.at)
         .item("Close tab", move |s, tx| close(s, &id, tx));
     if !others.is_empty() {
         items = items.item("Close other tabs", move |s, tx| close_all(s, &others, tx));
@@ -162,24 +188,21 @@ fn menu_float(s: &Luma, menu: &Menu) -> Option<El> {
             close_all(s, &right, tx)
         });
     }
-    let items = items.separator().item("Show in song list", move |s, tx| {
-        s.emit(Event::RevealSong(track.clone()), tx)
+    let items = items.separator().item("Show in track list", move |s, tx| {
+        s.emit(Event::RevealTrack(track.clone()), tx)
     });
     Some(items.render(|s, _| crate::arrange(s).tab_menu = None))
 }
 
-/// The strip counts the pinned Songs tab; nothing moves it, or past it.
 fn reorder(s: &mut Luma, moved: TabReorder, _: &mut Tx) {
-    if moved.from > 0 {
-        s.workspace.move_tab(moved.from - 1, moved.to.max(1) - 1);
-    }
+    s.workspace.move_tab(moved.from, moved.to);
 }
 
-/// Back to the venue's song list, the front song picked out in it.
+/// To the track list's tab, the front track picked out in it.
 fn home(s: &mut Luma, tx: &mut Tx) {
     if let Some(slot) = s.workspace.of_mode(Mode::Arrange) {
         let track = track(&slot.target).to_owned();
-        s.emit(Event::RevealSong(track), tx);
+        s.emit(Event::RevealTrack(track), tx);
     }
 }
 
@@ -194,21 +217,23 @@ fn working(k: &Kit) -> El {
     el().size(7.0, 7.0).radius(3.5).fill(k.c.warning.fg)
 }
 
-/// The Songs tab and the venue's open songs while its Arrange is up.
+/// The venue's tabs while its Arrange is up.
 pub fn strip(s: &Luma, cx: &mut Cx<Luma>) -> Option<El> {
     if s.workspace.mode() != Mode::Arrange || s.venues.current().is_none() {
         return None;
     }
     let active = match s.workspace.of_mode(Mode::Arrange) {
         Some(slot) => track(&slot.target),
-        None => SONGS,
+        None => TRACKS,
     };
-    let home = TabItem::new(SONGS, "Songs")
-        .icon(IconName::List.svg())
-        .pinned(true)
-        .closable(false)
-        .help("Songs");
-    let songs = s.workspace.tabs().map(|target| {
+    let alone = s.workspace.tabs().count() == 1;
+    let tabs = s.workspace.tabs().map(|target| {
+        let Some(target) = target else {
+            return TabItem::new(TRACKS, "Library")
+                .icon(IconName::List.svg())
+                .closable(!alone)
+                .help("Library");
+        };
         let id = track(target).to_owned();
         let item = |title| {
             TabItem::new(track(target), title)
@@ -219,19 +244,20 @@ pub fn strip(s: &Luma, cx: &mut Cx<Luma>) -> Option<El> {
                     })
                 })
         };
-        match s.songs.get(track(target)) {
-            Some(song) => item(luma_core::songs::name(song)).avatar(s.songs.cover(
-                song.album_art_path.as_deref(),
+        match s.tracks.get(track(target)) {
+            Some(row) => item(luma_core::tracks::name(row)).avatar(s.tracks.cover(
+                row.album_art_path.as_deref(),
                 COVER,
                 true,
             )),
-            None => item("Song".to_owned()).icon(IconName::Music.svg()),
+            None => item("Track".to_owned()).icon(IconName::Music.svg()),
         }
     });
     let drag = &crate::arrange_ref(s).tab_drag;
     let strip = KIT.with(|k| {
         TabStrip::new(KEY, TabOrientation::Horizontal)
-            .tabs(std::iter::once(home).chain(songs))
+            .tabs(tabs)
+            .trailing_action(new_tab(s))
             .active(Some(active))
             .overflow(TabOverflow::ShrinkThenScroll {
                 min_width: 28.0,
@@ -242,14 +268,17 @@ pub fn strip(s: &Luma, cx: &mut Cx<Luma>) -> Option<El> {
             .row_height(HEIGHT)
             .gap(2.0)
             .viewport_width(cx.layout_size(KEY).map(|size| size[0]))
-            .fill(glass::window_trim())
+            // The front tab's close slot paints this opaque, then the tab over
+            // it: the band's own translucent trim there doubles up into a
+            // darker square.
+            .fill(ladder::frame())
             .close_icon(IconName::Close.svg())
             .busy_indicator(working)
             .drag_state(drag, |s: &mut Luma| &mut crate::arrange(s).tab_drag)
             .on_select(select)
             .on_close(close)
             .on_reorder(reorder)
-            .label("Open songs")
+            .label("Open tracks")
             .build(k)
     });
     // Mounted here, as the strip is built once a frame.
@@ -281,7 +310,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn next_and_previous_wrap_round_through_the_song_list() {
+    fn next_and_previous_wrap_round_through_the_track_list() {
         assert_eq!(destination(Action::NextTab, 3, 4), Some(0));
         assert_eq!(destination(Action::NextTab, 0, 4), Some(1));
         assert_eq!(destination(Action::PreviousTab, 0, 4), Some(3));
