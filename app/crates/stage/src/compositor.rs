@@ -58,6 +58,9 @@ pub trait Host: 'static {
 pub struct Compositor {
     device: Option<Device>,
     animating: bool,
+    /// The completeness bar's fog, while a frame shows it; it starts over
+    /// empty each time the bar appears.
+    fog: Option<crate::fog::Sim>,
 }
 
 struct Device {
@@ -67,6 +70,7 @@ struct Device {
     /// the next device lent.
     lent: Option<Arc<AtomicBool>>,
     paint: Paint,
+    fog: crate::fog::Paint,
 }
 
 impl Default for Compositor {
@@ -86,6 +90,7 @@ impl Compositor {
         Self {
             device: None,
             animating: false,
+            fog: None,
         }
     }
 
@@ -129,6 +134,7 @@ impl Compositor {
             key: f.device_key(),
             lent,
             paint: Paint::new(f.device),
+            fog: crate::fog::Paint::new(f.device),
         });
     }
 
@@ -275,10 +281,36 @@ impl Compositor {
                 shows.push((index, source, place));
             }
         }
-        if shows.is_empty() {
+        let fog = f
+            .effect_slots()
+            .find(|slot| slot.mark == luma_core::stage_links::fog::MARK)
+            .map(|slot| (slot.index, slot.data));
+        let fog = match fog {
+            Some((index, data)) => {
+                let sim = self.fog.get_or_insert_with(crate::fog::Sim::new);
+                if luma_ui::runtime::Runtime::with(|runtime| runtime.reduced_motion) {
+                    sim.still();
+                } else {
+                    sim.advance(f.dt as f32);
+                    self.animating = true;
+                }
+                device.fog.upload(f.queue, sim);
+                Some(crate::fog::Shown::new(index, data, sim))
+            }
+            None => {
+                self.fog = None;
+                None
+            }
+        };
+        if shows.is_empty() && fog.is_none() {
             return f.draw_ui();
         }
         let (gpu, queue, clear) = (f.device, f.queue, f.rt.clear_color());
+        if fog.is_some() {
+            device.fog.pipeline(gpu, f.format);
+            device.fog.pipeline(gpu, wgpu::TextureFormat::Rgba16Float);
+        }
+        let fog_paint = &device.fog;
         let paint = &mut device.paint;
         paint.keep(shows.len());
         for (_, source, _) in &shows {
@@ -293,6 +325,9 @@ impl Compositor {
             if let Some((_, source, place)) = shows.iter().find(|(index, ..)| *index == site.index)
             {
                 paint.draw(pass, site, source, *place);
+            }
+            if let Some(shown) = fog.as_ref().filter(|shown| shown.index == site.index) {
+                fog_paint.draw(pass, site, shown);
             }
         });
     }
