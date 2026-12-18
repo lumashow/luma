@@ -45,6 +45,12 @@ impl StorageRoot {
         self.0.join("fixture-library")
     }
 
+    /// `<root>/venue-files` — the files venues own, `<venue>/<sha256>`. The
+    /// layout under it belongs to [`crate::sync::venue_files`].
+    pub fn venue_files_dir(&self) -> PathBuf {
+        self.0.join("venue-files")
+    }
+
     pub fn luma_db_path(&self) -> PathBuf {
         self.0.join("luma.db")
     }

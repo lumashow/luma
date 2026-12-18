@@ -25,12 +25,22 @@ impl SyncError {
     /// object its read policy hides.
     #[must_use]
     pub fn is_missing_object(&self) -> bool {
+        self.storage_says(404)
+    }
+
+    /// Storage answered that an object is already there.
+    #[must_use]
+    pub fn is_existing_object(&self) -> bool {
+        self.storage_says(409)
+    }
+
+    fn storage_says(&self, code: u16) -> bool {
         let SyncError::Api { status, message } = self else {
             return false;
         };
-        *status == 404
+        *status == code
             || serde_json::from_str::<serde_json::Value>(message)
-                .is_ok_and(|body| body["statusCode"] == "404")
+                .is_ok_and(|body| body["statusCode"] == *code.to_string())
     }
 }
 

@@ -1,0 +1,235 @@
+//! Writes a new MVR 1.6 archive. Editing one that was read is
+//! [`Mvr::with_matrices`](crate::Mvr::with_matrices).
+
+use std::collections::{BTreeMap, HashSet};
+use std::fmt::Write as _;
+use std::io::{Cursor, Write as _};
+
+use zip::write::SimpleFileOptions;
+use zip::{CompressionMethod, DateTime, ZipWriter};
+
+use crate::{error, Address, Error, Matrix, Mvr, MAX_DEPTH, MAX_ENTRIES, MAX_FILE, SCENE};
+
+/// The layer a new scene is in. Every UUID is the caller's, so that exporting
+/// the same thing again names it the same.
+#[derive(Debug, Clone)]
+pub struct Layer {
+    pub uuid: String,
+    pub name: String,
+    pub children: Vec<SceneNode>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SceneNode {
+    pub uuid: String,
+    pub name: String,
+    /// In MVR space, relative to the parent. See [`Matrix`].
+    pub matrix: Matrix,
+    pub content: Content,
+}
+
+#[derive(Debug, Clone)]
+pub enum Content {
+    Group(Vec<SceneNode>),
+    /// A `SceneObject` of these `.glb` files, each at the object's origin.
+    SceneObject(Vec<String>),
+    Fixture(Fixture),
+}
+
+#[derive(Debug, Clone)]
+pub struct Fixture {
+    /// The `.gdtf` file that describes it.
+    pub gdtf: String,
+    /// The name of a DMX mode in that file.
+    pub mode: String,
+    pub fixture_id: String,
+    /// One per DMX break. None for a fixture that is not patched.
+    pub addresses: Vec<Address>,
+}
+
+impl Mvr {
+    /// A new archive: the scene, and `files` by the names its objects use for
+    /// them. The same input gives the same bytes. The files are stored as they
+    /// are; whether a GDTF has the mode named is not checked.
+    pub fn new(layer: &Layer, files: &BTreeMap<String, Vec<u8>>) -> Result<Self, Error> {
+        check_files(files)?;
+        let mut xml = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+             <GeneralSceneDescription verMajor=\"1\" verMinor=\"6\" provider=\"Luma\" \
+             providerVersion=\"{}\"><Scene><Layers><Layer uuid=\"{}\" name=\"{}\"><ChildList>",
+            env!("CARGO_PKG_VERSION"),
+            guid(&layer.uuid)?,
+            escape(&layer.name)?,
+        );
+        for node in &layer.children {
+            write_node(&mut xml, node, files, 1)?;
+        }
+        xml.push_str("</ChildList></Layer></Layers></Scene></GeneralSceneDescription>\n");
+
+        // Fixed, so that the clock is not in the output.
+        let options = SimpleFileOptions::default()
+            .compression_method(CompressionMethod::Deflated)
+            .last_modified_time(DateTime::default());
+        let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+        let scene = (SCENE, xml.as_bytes());
+        let files = files.iter().map(|(n, d)| (n.as_str(), d.as_slice()));
+        for (name, data) in std::iter::once(scene).chain(files) {
+            zip.start_file(name, options)?;
+            zip.write_all(data)?;
+        }
+        // Reading it back holds it to every limit a reader has, and refuses
+        // two objects with one UUID and a matrix that is not finite.
+        Self::read(zip.finish()?.into_inner())
+    }
+}
+
+fn check_files(files: &BTreeMap<String, Vec<u8>>) -> Result<(), Error> {
+    if files.len() >= MAX_ENTRIES {
+        return error("the archive has too many entries");
+    }
+    let mut names = HashSet::from([SCENE.to_lowercase()]);
+    for (name, data) in files {
+        // Files sit at the root, under names FAT32 and NTFS can hold.
+        let plain = name.trim() == name
+            && name.len() <= 255
+            && !name.contains(|c: char| c.is_control() || "<>:\"/\\|?*".contains(c))
+            && name
+                .rsplit_once('.')
+                .is_some_and(|(base, kind)| !base.is_empty() && matches!(kind, "gdtf" | "glb"));
+        if !plain {
+            return error(format!("not a .gdtf or .glb file name: {name:?}"));
+        }
+        if !names.insert(name.to_lowercase()) {
+            return error(format!("two files are named {name:?} but for case"));
+        }
+        if data.len() as u64 > MAX_FILE {
+            return error(format!("{name:?} is too large"));
+        }
+    }
+    Ok(())
+}
+
+fn write_node(
+    xml: &mut String,
+    node: &SceneNode,
+    files: &BTreeMap<String, Vec<u8>>,
+    depth: usize,
+) -> Result<(), Error> {
+    // The reader has the same limit; this one keeps the recursion off the end
+    // of the stack.
+    if depth > MAX_DEPTH {
+        return error("the scene is nested too deeply");
+    }
+    let file = |name: &str, kind: &str| {
+        if name.ends_with(kind) && files.contains_key(name) {
+            escape(name)
+        } else {
+            error(format!(
+                "{:?} needs {name:?}, which is not a {kind} file given",
+                node.name
+            ))
+        }
+    };
+    let tag = match node.content {
+        Content::Group(_) => "GroupObject",
+        Content::SceneObject(_) => "SceneObject",
+        Content::Fixture(_) => "Fixture",
+    };
+    // Writing to a string cannot fail.
+    let _ = write!(
+        xml,
+        "<{tag} uuid=\"{}\" name=\"{}\"><Matrix>{}</Matrix>",
+        guid(&node.uuid)?,
+        escape(&node.name)?,
+        node.matrix,
+    );
+    match &node.content {
+        Content::Group(children) => {
+            xml.push_str("<ChildList>");
+            for child in children {
+                write_node(xml, child, files, depth + 1)?;
+            }
+            xml.push_str("</ChildList>");
+        }
+        Content::SceneObject(geometry) => {
+            xml.push_str("<Geometries>");
+            for name in geometry {
+                let _ = write!(xml, "<Geometry3D fileName=\"{}\"/>", file(name, ".glb")?);
+            }
+            xml.push_str("</Geometries><FixtureID/><FixtureIDNumeric>0</FixtureIDNumeric>");
+        }
+        Content::Fixture(fixture) => {
+            if fixture.mode.trim().is_empty() || fixture.fixture_id.trim().is_empty() {
+                return error(format!("{:?} needs a mode and a fixture ID", node.name));
+            }
+            let _ = write!(
+                xml,
+                "<GDTFSpec>{}</GDTFSpec><GDTFMode>{}</GDTFMode><Addresses>",
+                file(&fixture.gdtf, ".gdtf")?,
+                escape(&fixture.mode)?,
+            );
+            let mut breaks = HashSet::new();
+            for &Address {
+                dmx_break,
+                absolute,
+            } in &fixture.addresses
+            {
+                if absolute == 0 || !breaks.insert(dmx_break) {
+                    return error(format!(
+                        "{:?} has two addresses for one break, or address 0",
+                        node.name
+                    ));
+                }
+                let _ = write!(xml, "<Address break=\"{dmx_break}\">{absolute}</Address>");
+            }
+            // Preserve the full ID and expose the numeric part of IDs like A101 or 101A.
+            let number = fixture
+                .fixture_id
+                .trim_matches(|c: char| !c.is_ascii_digit());
+            let _ = write!(
+                xml,
+                "</Addresses><FixtureID>{}</FixtureID><FixtureIDNumeric>{}</FixtureIDNumeric>\
+                 <UnitNumber>0</UnitNumber>",
+                escape(&fixture.fixture_id)?,
+                number.parse::<u32>().unwrap_or(0),
+            );
+        }
+    }
+    let _ = write!(xml, "</{tag}>");
+    Ok(())
+}
+
+/// `8-4-4-4-12` hex digits, which is what other readers parse.
+fn guid(uuid: &str) -> Result<&str, Error> {
+    let groups = uuid.split('-').map(str::len);
+    if uuid != "00000000-0000-0000-0000-000000000000"
+        && groups.eq([8, 4, 4, 4, 12])
+        && uuid.chars().all(|c| c == '-' || c.is_ascii_hexdigit())
+    {
+        Ok(uuid)
+    } else {
+        error(format!("not a UUID: {uuid:?}"))
+    }
+}
+
+/// Text for an element or an attribute. White space other than a space is
+/// written as a reference, or a parser would turn it into one.
+fn escape(text: &str) -> Result<String, Error> {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\t' | '\n' | '\r' => {
+                let _ = write!(out, "&#{};", u32::from(c));
+            }
+            '\0'..='\x1f' | '\u{fffe}' | '\u{ffff}' => {
+                return error(format!("XML cannot hold {c:?} in {text:?}"))
+            }
+            _ => out.push(c),
+        }
+    }
+    Ok(out)
+}

@@ -18,6 +18,7 @@ use crate::sync::supabase::Storage;
 use super::files::{self, FileSyncStats};
 use super::legacy_audio;
 use super::progress::Progress;
+use super::venue_files::VenueFiles;
 
 /// Media is bulk, not interactive.
 const INTERVAL: Duration = Duration::from_secs(60);
@@ -29,12 +30,14 @@ pub struct Media {
     remote: Arc<Storage>,
     progress: Arc<Progress>,
     storage: StorageRoot,
+    venue_files: Arc<VenueFiles>,
 }
 
 impl Media {
     #[must_use]
     pub fn new(pool: SqlitePool, state_pool: SqlitePool, storage: StorageRoot) -> Self {
         Self {
+            venue_files: Arc::new(VenueFiles::new(pool.clone(), state_pool.clone(), &storage)),
             pool,
             state_pool,
             remote: Arc::new(Storage::from_config()),
@@ -86,6 +89,11 @@ impl Media {
         let mut stats = FileSyncStats::default();
         let remote = self.remote.as_ref();
         legacy_audio::convert(&self.pool, &self.storage, &uid, &mut stats.errors).await?;
+        // First, because the people in a venue build it together, and a first
+        // import of songs can take hours.
+        self.venue_files
+            .upload_pending(&uid, &token, &mut stats, &self.progress)
+            .await?;
         files::upload_pending_audio(&self.pool, remote, &uid, &token, &mut stats, &self.progress)
             .await?;
         files::upload_pending_stems(&self.pool, remote, &uid, &token, &mut stats, &self.progress)
@@ -127,6 +135,9 @@ impl Media {
             &self.progress,
         )
         .await?;
+        if let Err(error) = self.venue_files.sweep().await {
+            stats.errors.push(format!("sweep venue files: {error}"));
+        }
         Ok(stats)
     }
 }
