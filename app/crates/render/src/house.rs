@@ -394,7 +394,8 @@ fn footprint(room: Aabb) -> (Vec3, Vec3) {
 /// fits [`MAX_LAMPS`]. Coarsened *together* so the grid stays square-ish: a
 /// house that thinned only along its long axis would read as stripes.
 fn counts(size: Vec3) -> (usize, usize) {
-    let along = |extent: f32| ((extent / SPACING_M).round() as usize).max(1);
+    // Clamped first, so the loop is short however far a model reaches.
+    let along = |extent: f32| ((extent / SPACING_M).round() as usize).clamp(1, MAX_LAMPS);
     let (mut nx, mut ny) = (along(size.x), along(size.y));
     while nx * ny > MAX_LAMPS {
         if nx >= ny {
@@ -504,6 +505,13 @@ mod tests {
             Vec3::new(90.0, 60.0, 10.0),
         ));
         assert!((stadium / hall - 1.0).abs() < 0.25, "{hall} vs {stadium}");
+    }
+
+    #[test]
+    fn a_room_of_any_size_has_a_bounded_grid() {
+        let stadium = counts(Vec3::new(1000.0, 1000.0, 0.0));
+        assert_eq!(counts(Vec3::splat(f32::MAX)), stadium);
+        assert_eq!(counts(Vec3::new(f32::MAX, 0.0, 0.0)), (MAX_LAMPS, 1));
     }
 
     /// A house lamp at its real output scatters a faint glow in haze, not a
