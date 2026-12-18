@@ -2,12 +2,13 @@
 //! it (`luma_lib::completeness`): a ring on the row, and under the pointer a
 //! card that says what the ring means and that it is an estimate.
 
+use std::f32::consts::FRAC_PI_2;
 use std::time::Duration;
 
 use luma_core::Luma;
 use luma_ui::node::{AgentNode as _, Role};
-use luma_ui::{float, fonts, glass, progress};
-use rune::{Color, El, Tx, col, el, row, text};
+use luma_ui::{float, fonts, glass, motion, progress};
+use rune::{Color, Effect, El, SpringPair, Transition, Tx, Vec2, col, el, row, text};
 
 use super::{Tracks, page_mut};
 
@@ -134,22 +135,48 @@ pub(crate) fn card(s: &Luma, state: &Tracks) -> Option<El> {
 const BAR_WIDTH: f32 = 196.;
 const BAR_HEIGHT: f32 = 8.;
 
-/// The ramp's colours up to the value light fog that pours in from the left
-/// as the card opens and keeps drifting while it is up (`luma_stage`'s fog
-/// sim, which also rounds both its ends at every length). It is in the tree
-/// only while the card is, so an idle window draws nothing.
+/// The whole ramp is laid across the whole bar and the value uncovers it
+/// from the left, so a half-finished score shows the warm half and never a
+/// squeezed copy of all of it. It pours in as the card opens.
 fn bar(completeness: f32) -> El {
-    let c = completeness.clamp(0.0, 1.0);
+    const STOPS: usize = 8;
+    let ramp: Vec<(f32, Color)> = (0..=STOPS)
+        .map(|stop| stop as f32 / STOPS as f32)
+        .map(|at| (at, tint(at)))
+        .collect();
     let corner = BAR_HEIGHT / 2.;
+    let filled = el()
+        .key("library/completeness-fill")
+        .w(BAR_WIDTH * completeness.clamp(0.0, 1.0))
+        .h_full()
+        .clip_rounded(corner)
+        .child(
+            el().absolute(0., 0.)
+                .size(BAR_WIDTH, BAR_HEIGHT)
+                .linear_gradient(FRAC_PI_2, ramp),
+        )
+        .transition(pour())
+        // The card lands its contents at once; the pour is the one motion in it.
+        .animated_changes();
+    // The track clips the fill as it comes in, so both its ends are round
+    // all the way.
     el().w(BAR_WIDTH)
         .h(BAR_HEIGHT)
         .radius(corner)
         .clip_rounded(corner)
         .fill(glass::ink(0.10))
-        .child(
-            luma_core::stage_links::fog::element([tint(0.0), tint(c / 2.0), tint(c)])
-                .key("library/completeness-fill")
-                .w(BAR_WIDTH * c)
-                .h_full(),
-        )
+        .child(filled)
+}
+
+/// The fill slides in from the empty end to the value as the card opens.
+fn pour() -> Transition {
+    Transition {
+        insertion: Effect {
+            offset_fraction: Vec2::new(-1.0, 0.0),
+            ..Effect::IDENTITY
+        },
+        removal: Effect::IDENTITY,
+        springs: SpringPair::new(motion::SWEEP, motion::QUICK),
+        ..Transition::identity()
+    }
 }

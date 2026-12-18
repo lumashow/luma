@@ -3604,7 +3604,6 @@ dependencies = [
  "luma-render",
  "luma-scene",
  "luma-ui",
- "pollster 0.4.0",
  "profiling",
  "rune",
  "serde",
