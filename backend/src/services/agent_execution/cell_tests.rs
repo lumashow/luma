@@ -6,7 +6,6 @@ use serde_json::json;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
 use sqlx::SqlitePool;
 
-use crate::agent_execution::sandbox;
 use crate::agent_execution::workspace::{PythonWorkspaceService, WorkerEnv};
 use crate::models::agent_execution::{PythonCellResult, PythonScopeInput};
 use crate::models::agent_threads::{
@@ -106,11 +105,7 @@ impl Fixture {
         let dir = tempfile::tempdir().expect("tempdir");
         let pool = test_pool(dir.path()).await;
         let storage = StorageRoot::from_path(dir.path().join("config"));
-        let env = WorkerEnv::new(
-            python_bin,
-            worker_script(),
-            Arc::new(sandbox::default_launcher),
-        );
+        let env = WorkerEnv::new(python_bin, worker_script());
         let service = PythonWorkspaceService::with_env(storage.agent_workspaces_dir(), env);
 
         let controls = Arc::new(crate::controls::ControlBanks::default());

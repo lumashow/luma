@@ -2,13 +2,12 @@
 //!
 //! ```text
 //! agent-workspaces/<thread-id>/
-//!   inputs/    read-only inside the sandbox — host-placed data for the worker
-//!   scratch/   writable inside the sandbox — the worker's cwd
+//!   inputs/    host-placed data for the worker
+//!   scratch/   the worker's cwd
 //!   outputs/   host-registered generated artifacts (figures, exports)
 //! ```
 //!
-//! Everything the worker can see is workspace-relative; original music-library
-//! paths never cross the boundary. Imports resolve symlinks first and land as
+//! Artifact references are workspace-relative. Imports resolve symlinks first and land as
 //! hard links when the filesystem allows it, falling back to a copy.
 
 use std::collections::{BTreeMap, BTreeSet};

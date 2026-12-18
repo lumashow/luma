@@ -21,7 +21,7 @@ pub fn async_command(program: impl AsRef<OsStr>) -> tokio::process::Command {
 
 /// Put the child in its own process group so the host can signal the child and
 /// everything it spawns with one `killpg`. Windows job objects are the
-/// equivalent primitive; until the Windows sandbox exists this is a no-op.
+/// equivalent primitive. This function is a no-op on Windows.
 pub fn new_process_group(cmd: &mut Command) -> &mut Command {
     #[cfg(unix)]
     {
