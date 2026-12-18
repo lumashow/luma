@@ -389,6 +389,7 @@ fn scene_models(
     type Source = (usize, bool);
     let mut decoded: HashMap<Source, Option<(String, Glb)>> = HashMap::new();
     let mut copies: BTreeMap<usize, Vec<(Source, Mat4)>> = BTreeMap::new();
+    let mut skipped = 0;
     for instance in scene.instances.iter().filter(|i| wanted(i.node).is_some()) {
         let at = DMat4::from(instance.transform).as_mat4();
         // Scaled to nothing along some axis, it has no side to light.
@@ -417,10 +418,18 @@ fn scene_models(
         let Some((_, glb)) = &decoded[&key] else {
             continue;
         };
-        match budget.draw(glb) {
+        match budget.draw(glb, at) {
             Ok(()) => copies.entry(instance.node).or_default().push((key, at)),
-            Err(error) => log::warn!("[stage] {name}: {error}"),
+            Err(error) => {
+                if skipped == 0 {
+                    log::warn!("[stage] {name}: {error}");
+                }
+                skipped += 1;
+            }
         }
+    }
+    if skipped > 0 {
+        log::warn!("[stage] scene {archive} skipped {skipped} model instances");
     }
 
     let mut models = Vec::new();

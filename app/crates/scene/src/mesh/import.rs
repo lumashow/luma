@@ -162,7 +162,9 @@ impl Budget {
     }
 
     /// Pay for drawing a decoded model once more.
-    pub fn draw(&mut self, model: &Glb) -> Result<()> {
+    pub fn draw(&mut self, model: &Glb, at: Mat4) -> Result<()> {
+        let (lo, hi) = model.bounds();
+        check_reach(at, lo.abs().max(hi.abs()))?;
         spend(&mut self.nodes, model.nodes.len(), "nodes")?;
         for &p in model.nodes.iter().flat_map(|node| &node.primitives) {
             let primitive = &model.primitives[p];
@@ -172,6 +174,19 @@ impl Budget {
         }
         Ok(())
     }
+}
+
+// The same limit applies inside a file and when the rig places a copy.
+fn check_reach(world: Mat4, far: Vec3) -> Result<()> {
+    let [x, y, z, origin] = world
+        .to_cols_array_2d()
+        .map(|c| Vec3::new(c[0], c[1], c[2]));
+    let reach = (x * far.x).abs() + (y * far.y).abs() + (z * far.z).abs() + origin.abs();
+    ensure!(
+        reach.max_element() <= MAX_REACH,
+        "a node is placed out of reach"
+    );
+    Ok(())
 }
 
 fn spend(left: &mut usize, amount: usize, what: &str) -> Result<()> {
@@ -524,14 +539,7 @@ impl<'a> Importer<'a> {
                 .vertices
                 .iter()
                 .fold(Vec3::ZERO, |far, v| far.max(Vec3::from(v.position).abs()));
-            let [x, y, z, origin] = world
-                .to_cols_array_2d()
-                .map(|c| Vec3::new(c[0], c[1], c[2]));
-            let reach = (x * far.x).abs() + (y * far.y).abs() + (z * far.z).abs() + origin.abs();
-            ensure!(
-                reach.max_element() <= MAX_REACH,
-                "a node is placed out of reach"
-            );
+            check_reach(world, far)?;
         }
         // The shader tells a face's front by its winding, and a mirrored node
         // turns that around, so it draws a copy wound the other way. The two
@@ -993,14 +1001,16 @@ mod tests {
     #[test]
     fn copies_of_a_model_are_paid_for_until_the_budget_runs_out() {
         let glb = Model::triangle().import().glb;
+        let huge = Mat4::from_scale(Vec3::splat(1e30));
+        assert!(Budget::default().draw(&glb, huge).is_err());
         // Three vertices and three indices to a copy.
         let mut budget = Budget {
             drawn: 12,
             ..Budget::default()
         };
-        assert!(budget.draw(&glb).is_ok());
-        assert!(budget.draw(&glb).is_ok());
-        assert!(budget.draw(&glb).is_err());
+        assert!(budget.draw(&glb, Mat4::IDENTITY).is_ok());
+        assert!(budget.draw(&glb, Mat4::IDENTITY).is_ok());
+        assert!(budget.draw(&glb, Mat4::IDENTITY).is_err());
     }
 
     #[test]
