@@ -67,6 +67,7 @@ pub fn catalogue(root: &Path) -> Result<FixtureIndex, String> {
 }
 
 pub fn search_fixtures(
+    imported: &[FixtureEntry],
     query: String,
     offset: usize,
     limit: usize,
@@ -78,7 +79,7 @@ pub fn search_fixtures(
         .as_ref()
         .ok_or("Fixtures not initialized. Call initialize_fixtures first.")?;
 
-    Ok(best_first(&index.entries, &query)
+    Ok(best_first(imported.iter().chain(&index.entries), &query)
         .into_iter()
         .skip(offset)
         .take(limit)
@@ -111,9 +112,12 @@ fn matches(entry: &FixtureEntry, query: &str) -> bool {
 ///
 /// A stable sort, so entries that score alike keep the index's own order.
 #[must_use]
-pub fn best_first<'a>(entries: &'a [FixtureEntry], query: &str) -> Vec<&'a FixtureEntry> {
+pub fn best_first<'a>(
+    entries: impl IntoIterator<Item = &'a FixtureEntry>,
+    query: &str,
+) -> Vec<&'a FixtureEntry> {
     let mut found: Vec<&FixtureEntry> = entries
-        .iter()
+        .into_iter()
         .filter(|entry| matches(entry, query))
         .collect();
     if query.split_whitespace().next().is_some() {
@@ -208,9 +212,14 @@ pub struct LibraryFixture {
 /// A definition that will not parse is dropped rather than failing the call:
 /// the answer to "what can I use" must not be an error because of a file
 /// nobody asked about.
-pub fn library(root: &Path, query: &str, limit: usize) -> Result<Vec<LibraryFixture>, String> {
+pub fn library(
+    root: &Path,
+    imported: &[FixtureEntry],
+    query: &str,
+    limit: usize,
+) -> Result<Vec<LibraryFixture>, String> {
     let index = catalogue(root)?;
-    Ok(best_first(&index.entries, query)
+    Ok(best_first(imported.iter().chain(&index.entries), query)
         .into_iter()
         .filter_map(|entry| resolve_entry(root, entry))
         .take(limit)

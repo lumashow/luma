@@ -16,7 +16,8 @@ pub enum Event {
     /// Phase-one and background-analysis progress of one import. Consumers
     /// branch on its typed fields, never on status prose.
     TrackImportState(TrackImportProgress),
-    /// Downloaded writes landed in these synced tables.
+    /// Downloaded writes landed in these synced tables, or a file their rows
+    /// name did.
     ReplicaChanged { tables: Vec<String> },
     /// The server refused the stored session for good. Nothing retried can
     /// change that; only a new sign-in replaces it.

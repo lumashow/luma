@@ -2,6 +2,7 @@ use uuid::Uuid;
 
 use crate::database::local::deletes;
 use crate::database::local::venue_access::{AuthorizedVenue, VenueAccess, Write};
+use crate::fixtures::imported;
 use crate::models::fixtures::PatchedFixture;
 
 pub async fn insert_fixture(
@@ -19,6 +20,7 @@ pub async fn insert_fixture(
     let id = Uuid::new_v4().to_string();
     let venue_id = access.venue_id().to_owned();
     let uid = access.principal().to_owned();
+    imported::admit(access, fixture_path).await?;
 
     sqlx::query(
         "INSERT INTO fixtures (id, uid, venue_id, universe, address, num_channels, manufacturer, model, mode_name, fixture_path, label, address_pinned)
@@ -217,9 +219,13 @@ pub async fn get_patched_fixtures(
     .fetch_all(&mut *access.connection())
     .await
     .map(|mut fixtures: Vec<PatchedFixture>| {
-        fixtures
-            .iter_mut()
-            .for_each(crate::fixtures::built_in::settle);
+        for fixture in &mut fixtures {
+            crate::fixtures::built_in::settle(fixture);
+            // Another member's device wrote it, maybe: see `imported`.
+            if !imported::belongs_to(&fixture.fixture_path, &fixture.venue_id) {
+                fixture.fixture_path.clear();
+            }
+        }
         fixtures
     })
     .map_err(|e| format!("Failed to get patched fixtures: {}", e))

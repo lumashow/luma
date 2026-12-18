@@ -459,11 +459,17 @@ impl VenueHost {
     /// The fixtures a `distribute` can name, matched by the same rule the patch
     /// page's search field uses.
     ///
-    /// A read of the library, not of the venue: the vocabulary half of
-    /// `catalog()`, which answers for structure and cannot answer for lights.
-    fn fixture_library(&self, request: FixturesRequest) -> Result<Value, HostCallError> {
+    /// What can be patched: the library and the venue's imports. The
+    /// vocabulary half of `catalog()`, which answers for structure and cannot
+    /// answer for lights.
+    async fn fixture_library(&self, request: FixturesRequest) -> Result<Value, HostCallError> {
+        let mut access = self.read_access().await?;
+        let imported = crate::fixtures::imported::entries(&mut access)
+            .await
+            .map_err(|error| HostCallError::new("internal", error))?;
         let found = crate::services::fixtures::library(
             &self.resources_root,
+            &imported,
             request.query.as_deref().unwrap_or_default(),
             request.limit.min(FIXTURE_PAGE_MAX),
         )
@@ -1359,7 +1365,7 @@ impl HostCallHandler for VenueHost {
                     "venue.environment" => self.environment(decode(payload)?).await,
                     "venue.haze" => self.haze(decode(payload)?).await,
                     "venue.catalog" => self.catalog(),
-                    "venue.fixture_library" => self.fixture_library(decode(payload)?),
+                    "venue.fixture_library" => self.fixture_library(decode(payload)?).await,
                     "venue.describe" => self.describe(decode(payload)?).await,
                     "venue.open" => self.open().await,
                     "venue.groups" => self.groups().await,
