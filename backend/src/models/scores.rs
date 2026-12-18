@@ -50,6 +50,11 @@ pub struct ScoreSummary {
     pub editable: bool,
     #[sqlx(rename = "annotation_count")]
     pub annotation_count: i64,
+    /// How finished its lighting is, 0 to 1: its [`crate::completeness`],
+    /// estimated on each read. `None` from `list_scores_for_track`, whose
+    /// callers do not show it and so do not pay for it.
+    #[sqlx(skip)]
+    pub completeness: Option<f32>,
     /// When that edit landed. The score row's own `updated_at` moves for
     /// reasons that are not authorship, so this is what a surface showing
     /// "last worked on" should read.

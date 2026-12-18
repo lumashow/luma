@@ -236,11 +236,12 @@ pub struct TrackBrowserRow {
     /// Convenience form of `venue_score_count > 0` for hosts that should not
     /// need to reproduce the membership rule.
     pub is_in_venue: bool,
-    /// Total seconds of the track covered by venue annotations (intervals
-    /// merged so overlaps don't double-count). 0 if no venue. Filled in Rust
-    /// by `list_tracks_enriched`, not selected from SQL.
+    /// How finished the track's lighting is in the active venue, 0 to 1: the
+    /// [`crate::completeness`] of the most finished of its scores there. 0
+    /// with no venue. Estimated by `list_tracks_enriched` on each read, not
+    /// selected from SQL.
     #[sqlx(skip)]
-    pub venue_annotation_coverage_seconds: f64,
+    pub venue_completeness: f32,
     pub has_storage: bool,
 }
 

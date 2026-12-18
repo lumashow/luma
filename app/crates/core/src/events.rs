@@ -11,6 +11,10 @@ pub enum Event {
     VenueFocused(Option<String>),
     SignedIn,
     DocumentsChanged,
+    /// An edit made in Arrange has been written to its score. The editor
+    /// already shows it, so unlike `DocumentsChanged` nothing reloads a
+    /// document for it; it is for what summarises scores.
+    ScoreSaved,
     SuggestToAgent(String),
     Comment {
         target: Target,

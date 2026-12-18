@@ -2,6 +2,7 @@ use sqlx::{FromRow, SqliteConnection, SqlitePool};
 use std::collections::HashMap;
 use uuid::Uuid;
 
+use crate::database::local::completeness::{self, Scores};
 use crate::database::local::deletes;
 use crate::database::local::scores::rows;
 use crate::database::local::track_access::{Operate, VisibleTrackAccess};
@@ -87,90 +88,18 @@ pub async fn list_tracks_enriched_for_connection(
     .await
     .map_err(|e| format!("Failed to list enriched tracks: {}", e))?;
 
-    // Coverage: union of annotation intervals per track, scoped to the
-    // active venue. Done in Rust because SQLite gaps-and-islands SQL is
-    // noisy and this set is small.
+    // A track is as finished as the most finished of its scores here.
     if !vid.is_empty() {
-        let mut intervals: Vec<(String, f64, f64)> = Vec::new();
-        let clips: Vec<(String, String, f64, f64)> = sqlx::query_as(
-            "SELECT s.id, s.track_id, clip.start, clip.duration
-             FROM scores s
-             JOIN clips clip ON clip.score_id = s.id
-             JOIN auth_venue_access access ON access.venue_id = s.venue_id
-             WHERE s.venue_id = ?
-             ORDER BY s.track_id, s.id, clip.start",
-        )
-        .bind(vid)
-        .fetch_all(&mut *connection)
-        .await
-        .map_err(|error| format!("Failed to load annotation intervals: {error}"))?;
-        let mut clocks = HashMap::new();
-        // Clips are in beats of the grid their score was written against.
-        for (score_id, track_id, start, duration) in clips {
-            if !clocks.contains_key(&score_id) {
-                let grid = get_track_beats_for_connection(
-                    connection,
-                    Grid::of_score(&track_id, &score_id),
-                )
-                .await?;
-                clocks.insert(
-                    score_id.clone(),
-                    grid.map(|grid| grid.timeline())
-                        .transpose()
-                        .map_err(|error| error.to_string())?,
-                );
-            }
-            // A score may arrive before its beat metadata. Its clip count is
-            // already known; time coverage waits for that grid.
-            let Some(clock) = clocks[&score_id].as_ref() else {
-                continue;
-            };
-            intervals.push((
-                track_id.clone(),
-                clock.seconds_at(start).map_err(|error| error.to_string())?,
-                clock
-                    .seconds_at(start + duration)
-                    .map_err(|error| error.to_string())?,
-            ));
+        let mut best: HashMap<String, f32> = HashMap::new();
+        for (_, track_id, completeness) in
+            completeness::estimate(connection, Scores::InVenue(vid)).await?
+        {
+            let best = best.entry(track_id).or_default();
+            *best = best.max(completeness);
         }
-
-        intervals.sort_by(|left, right| left.0.cmp(&right.0).then(left.1.total_cmp(&right.1)));
-        let mut coverage: std::collections::HashMap<String, f64> = std::collections::HashMap::new();
-        let mut cur_track: Option<String> = None;
-        let mut cur_start = 0.0_f64;
-        let mut cur_end = 0.0_f64;
-        let mut acc = 0.0_f64;
-        for (track_id, start, end) in intervals {
-            if start >= end {
-                continue;
-            }
-            if cur_track.as_deref() != Some(track_id.as_str()) {
-                if let Some(prev) = cur_track.take() {
-                    acc += cur_end - cur_start;
-                    *coverage.entry(prev).or_insert(0.0) += acc;
-                }
-                cur_track = Some(track_id);
-                cur_start = start;
-                cur_end = end;
-                acc = 0.0;
-            } else if start <= cur_end {
-                if end > cur_end {
-                    cur_end = end;
-                }
-            } else {
-                acc += cur_end - cur_start;
-                cur_start = start;
-                cur_end = end;
-            }
-        }
-        if let Some(prev) = cur_track.take() {
-            acc += cur_end - cur_start;
-            *coverage.entry(prev).or_insert(0.0) += acc;
-        }
-
         for row in rows.iter_mut() {
-            if let Some(c) = coverage.get(&row.id) {
-                row.venue_annotation_coverage_seconds = *c;
+            if let Some(completeness) = best.get(&row.id) {
+                row.venue_completeness = *completeness;
             }
         }
     }
@@ -1546,26 +1475,6 @@ mod tests {
         .await
         .unwrap();
         assert!(written.grid_id.is_some());
-        // Four beats of it, which the song list measures in seconds.
-        sqlx::query(
-            "INSERT INTO clips
-             (id, uid, score_id, graph_json, graph, start, duration, seed, selection_json,
-              blend_mode)
-             VALUES (?2, 'alice', ?1, '{\"version\":1,\"nodes\":{}}', '', 0, 4, '0',
-                     '{\"all\":true}', 'replace')",
-        )
-        .bind(&written.id)
-        .bind(Uuid::new_v4().to_string())
-        .execute(&pool)
-        .await
-        .unwrap();
-        let coverage = || async {
-            list_tracks_enriched(&pool, Some("room")).await.unwrap()[0]
-                .venue_annotation_coverage_seconds
-        };
-        let before = coverage().await;
-        assert!(before > 0.);
-
         // The song is analysed again and found at half the tempo.
         record_track_beats(
             &mut *pool.acquire().await.unwrap(),
@@ -1576,7 +1485,6 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(beats(&written.id).await, Some(grid_at(120.)));
-        assert_eq!(coverage().await, before);
         assert_eq!(beats(&early.id).await, Some(grid_at(120.)));
 
         // A copy holds the same clips, so it names the same grid; a new
@@ -1969,7 +1877,7 @@ mod tests {
         assert_eq!(rows.len(), 1, "Alice's own track remains visible");
         assert_eq!(rows[0].venue_score_count, 0);
         assert_eq!(rows[0].venue_annotation_count, 0);
-        assert_eq!(rows[0].venue_annotation_coverage_seconds, 0.0);
+        assert_eq!(rows[0].venue_completeness, 0.0);
         assert!(!rows[0].is_in_venue);
     }
 

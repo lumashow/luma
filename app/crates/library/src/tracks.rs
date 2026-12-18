@@ -28,6 +28,7 @@ use rune::{
 
 use crate::{songs, songs_mut};
 
+mod completeness;
 pub(crate) mod folders;
 pub(crate) mod scores;
 
@@ -103,6 +104,8 @@ pub(crate) struct Tracks {
     landing: Option<String>,
     /// Bumped whenever [`Self::shown`] changes, so the virtual list rekeys.
     version: u64,
+    /// The completeness gauge the pointer is on, whose card is up.
+    gauge: Option<completeness::Gauge>,
 }
 
 impl Tracks {
@@ -129,6 +132,7 @@ impl Tracks {
             arrival: None,
             landing: None,
             version: 0,
+            gauge: None,
         }
     }
 
@@ -472,7 +476,9 @@ pub(crate) fn reveal_song(s: &mut Luma, track_id: &str, tx: &mut Tx) {
     s.workspace.show_songs();
     s.workspace.set_mode(Mode::Arrange);
     show_song(s, track_id, tx);
-    scores::reload_venue_tracks(s);
+    // Selecting a song lists its scores only when it was not selected
+    // already, and the song coming back from Arrange usually was.
+    scores::refresh_score_listing(s);
 }
 
 fn show_song(s: &mut Luma, track_id: &str, tx: &mut Tx) {
@@ -658,6 +664,9 @@ pub fn view(s: &Luma, cx: &mut Cx<Luma>) -> El {
     }
     if let Some(menu) = scores::menu(state) {
         float::mount(menu);
+    }
+    if let Some(card) = completeness::card(s, state) {
+        float::mount(card);
     }
     col()
         .key(context::SONGS)
@@ -953,7 +962,11 @@ fn song_row(s: &Luma, state: &Tracks, index: usize) -> El {
                 )
                 .child(score_count(track)),
         )
-        .child(el().size(DOT, DOT).children(coverage_dot(track)))
+        .child(completeness::gauge(
+            completeness::Gauge::Song(track.id.clone()),
+            track.venue_completeness,
+            &name,
+        ))
         .agent_node(Role::Row, name)
 }
 
@@ -1034,21 +1047,6 @@ fn score_count(track: &TrackBrowserRow) -> El {
                 count.max(0)
             ),
         )
-}
-
-/// A track with no duration has nothing to be a fraction of, so it gets no
-/// dot at all.
-fn coverage_dot(track: &TrackBrowserRow) -> Option<El> {
-    let duration = track.duration_seconds.filter(|seconds| *seconds > 0.)?;
-    let covered = (track.venue_annotation_coverage_seconds / duration).clamp(0., 1.);
-    let color = if covered == 0. {
-        ladder::status_bad()
-    } else if covered >= 0.7 {
-        ladder::status_ok()
-    } else {
-        ladder::status_warn()
-    };
-    Some(el().size(DOT, DOT).radius(DOT / 2.).fill(color))
 }
 
 pub(crate) fn folder_statuses(s: &Luma, state: &Tracks) -> Vec<Option<ChatStatus>> {

@@ -170,16 +170,12 @@ pub async fn rows(pool: &SqlitePool, dir: &Path) {
         &art("night-bloom"),
     )
     .await;
-    let beats: Vec<f64> = (0..(SONG_SECONDS * BEATS_PER_SECOND) as u32)
-        .map(|beat| f64::from(beat) / BEATS_PER_SECOND)
-        .collect();
-    let downbeats: Vec<f64> = beats.iter().copied().step_by(4).collect();
-    db.beats(SONG, &beats, &downbeats, 120.).await;
+    db.beats(SONG, 60. * BEATS_PER_SECOND, SONG_SECONDS).await;
     for (id, title, artist, cover, bpm, seconds) in SONGS {
         let file = format!("/sample-library/{id}.mp3");
         db.track(id, (title, artist, title), seconds, &file, &art(cover))
             .await;
-        db.beats(id, &[], &[], bpm).await;
+        db.beats(id, bpm, seconds).await;
     }
 
     for (id, name, tracks) in [
@@ -320,65 +316,105 @@ async fn rig(db: &Db<'_>) {
     }
 }
 
-/// Night Bloom's score with its clips, and an empty score on five more songs.
-/// Answers the id of Night Bloom's score.
+/// A clip to place: its preset, where it starts and ends in beats, its lane
+/// and the groups it selects.
+type Placed = (&'static str, f64, f64, i64, &'static [&'static str]);
+
+const BACK: &[&str] = &["group-back_beams"];
+const FRONT: &[&str] = &["group-front_beams"];
+const LASERS: &[&str] = &["group-lasers"];
+const BEAMS: &[&str] = &["group-back_beams", "group-front_beams"];
+
+/// Night Bloom's finished score, three more written part of the way through
+/// their songs and three empty ones, so the song list shows every stage of a
+/// score. Answers the id of Night Bloom's.
 pub async fn scores(services: &AppServices) -> Value {
     let score =
         |track: &str, name: &str| json!({ "trackId": track, "venueId": VENUE, "name": name });
     let main = call(services, "create_score", score(SONG, "Headline set")).await;
-    for (track, name) in [
-        ("t-glass", "Opener"),
-        ("t-orbit", "Peak"),
-        ("t-orbit", "Peak, lasers only"),
-        ("t-static", "Long blend"),
-        ("t-afterglow", "Sunrise"),
-        ("t-pilgrim", "Encore"),
-    ] {
-        call(services, "create_score", score(track, name)).await;
-    }
 
     // Seconds: intro 0–16, build 16–32, drop 32–64, break 64–80, outro 80–96.
-    let back = &["group-back_beams"][..];
-    let front = &["group-front_beams"][..];
-    let lasers = &["group-lasers"][..];
-    let beams = &["group-back_beams", "group-front_beams"][..];
-    let clips = [
-        ("Breathe", 0., 16., 0, back),
-        ("Gradient", 16., 32., 0, beams),
-        ("Colored pills", 32., 64., 0, beams),
-        ("Clouds", 64., 80., 0, back),
-        ("Color fade", 80., 96., 0, beams),
-        ("Fan", 0., 32., 1, back),
-        ("Circle", 32., 64., 1, back),
-        ("Sweep", 64., 96., 1, back),
-        ("Nod wave", 16., 48., 2, front),
-        ("Scissor", 48., 80., 2, front),
-        ("Chase", 16., 32., 3, front),
-        ("Sparkle", 48., 64., 3, front),
-        ("Beam fan", 32., 48., 4, lasers),
-        ("Liquid sky", 48., 64., 4, lasers),
-        ("Soft sheet", 64., 80., 4, lasers),
-        ("Strobe steps up", 28., 32., 5, beams),
-        ("Strobe", 62., 64., 5, beams),
-    ];
+    let headline = [
+        ("Breathe", 0., 16., 0, BACK),
+        ("Gradient", 16., 32., 0, BEAMS),
+        ("Colored pills", 32., 64., 0, BEAMS),
+        ("Clouds", 64., 80., 0, BACK),
+        ("Color fade", 80., 96., 0, BEAMS),
+        ("Fan", 0., 32., 1, BACK),
+        ("Circle", 32., 64., 1, BACK),
+        ("Sweep", 64., 96., 1, BACK),
+        ("Nod wave", 16., 48., 2, FRONT),
+        ("Scissor", 48., 80., 2, FRONT),
+        ("Chase", 16., 32., 3, FRONT),
+        ("Sparkle", 48., 64., 3, FRONT),
+        ("Beam fan", 32., 48., 4, LASERS),
+        ("Liquid sky", 48., 64., 4, LASERS),
+        ("Soft sheet", 64., 80., 4, LASERS),
+        ("Strobe steps up", 28., 32., 5, BEAMS),
+        ("Strobe", 62., 64., 5, BEAMS),
+    ]
+    .map(|(preset, start, end, lane, groups)| {
+        let beats = |seconds: f64| seconds * BEATS_PER_SECOND;
+        (preset, beats(start), beats(end), lane, groups)
+    });
+    place(services, &main, &headline).await;
+
+    // Beats written, of the 480, 642 and 718 their songs run to.
+    for (track, name, written) in [
+        ("t-glass", "Opener", 256.),
+        ("t-orbit", "Peak", 128.),
+        ("t-orbit", "Peak, lasers only", 0.),
+        ("t-static", "Long blend", 608.),
+        ("t-afterglow", "Sunrise", 0.),
+        ("t-pilgrim", "Encore", 0.),
+    ] {
+        let created = call(services, "create_score", score(track, name)).await;
+        place(services, &created, &draft(written)).await;
+    }
+    main["id"].clone()
+}
+
+/// A score written `until` beats into its song and no further: phrases of
+/// thirty-two beats, each a colour under a movement on the back beams, the
+/// front beams joining every second one.
+fn draft(until: f64) -> Vec<Placed> {
+    const PHRASE: f64 = 32.;
+    const COLOURS: [&str; 4] = ["Breathe", "Gradient", "Colored pills", "Clouds"];
+    const MOVES: [&str; 3] = ["Fan", "Circle", "Sweep"];
+    let mut clips = Vec::new();
+    for phrase in 0..(until / PHRASE) as usize {
+        let (start, end) = (phrase as f64 * PHRASE, (phrase + 1) as f64 * PHRASE);
+        clips.push((COLOURS[phrase % COLOURS.len()], start, end, 0, BEAMS));
+        clips.push((MOVES[phrase % MOVES.len()], start, end, 1, BACK));
+        if phrase % 2 == 1 {
+            clips.push(("Chase", start, end, 2, FRONT));
+        }
+    }
+    clips
+}
+
+async fn place(services: &AppServices, score: &Value, clips: &[Placed]) {
+    if clips.is_empty() {
+        return;
+    }
+    let id = score["id"].as_str().unwrap_or_default();
     let mut document = serde_json::Map::new();
-    for (index, (preset, start, end, lane, groups)) in clips.into_iter().enumerate() {
+    for (index, (preset, start, end, lane, groups)) in clips.iter().enumerate() {
         let preset = luma_patterns::presets()
             .clip(preset)
             .unwrap_or_else(|| fail("find a clip preset", preset));
-        let mut clip = preset.clip(start * BEATS_PER_SECOND, (end - start) * BEATS_PER_SECOND);
+        let mut clip = preset.clip(*start, end - start);
         clip.selection = Selection::groups(groups.iter().copied());
-        clip.z_index = lane;
+        clip.z_index = *lane;
         let clip = serde_json::to_value(clip).unwrap_or_else(|error| fail("write a clip", error));
-        document.insert(format!("clip-{index:02}"), clip);
+        document.insert(format!("{id}-clip-{index:02}"), clip);
     }
     call(
         services,
         "edit_score_document",
-        json!({ "scoreId": main["id"], "edit": { "clips": document } }),
+        json!({ "scoreId": score["id"], "edit": { "clips": document } }),
     )
     .await;
-    main["id"].clone()
 }
 
 /// A finished conversation about the drop in Night Bloom's score (`score`, its
@@ -505,7 +541,13 @@ impl Db<'_> {
         .await;
     }
 
-    async fn beats(&self, track: &str, beats: &[f64], downbeats: &[f64], bpm: f64) {
+    /// A steady grid at `bpm` over the track's `seconds`, a bar every four
+    /// beats.
+    async fn beats(&self, track: &str, bpm: f64, seconds: f64) {
+        let beats: Vec<f64> = (0..(seconds * bpm / 60.) as u32)
+            .map(|beat| f64::from(beat) * 60. / bpm)
+            .collect();
+        let downbeats: Vec<f64> = beats.iter().copied().step_by(4).collect();
         self.run(
             sqlx::query(
                 "INSERT INTO track_beats (id, track_id, uid, beats_json, downbeats_json, bpm,
