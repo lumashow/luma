@@ -458,6 +458,66 @@ fn cells_that_disagree_on_strobe_each_strobe_or_hold() {
     }
 }
 
+/// A shutter whose ranges name no strobe is held open and its light flashes by
+/// its dimmer or colours, on the wire as on the stage.
+#[test]
+fn a_shutter_that_cannot_strobe_leaves_it_to_the_light() {
+    let mut failures = Vec::new();
+    let mut checked = 0;
+    for (id, def, mode, slots) in every_mode() {
+        let shutters: Vec<&(usize, Lowered)> = slots
+            .iter()
+            .filter(|(_, l)| l.param.attr == Attr::Shutter)
+            .collect();
+        let light: Vec<usize> = slots
+            .iter()
+            .filter(|(_, l)| {
+                l.param.attr == Attr::Dimmer
+                    || luma_fixture::EmitterColour::of(l.param.attr).is_some()
+            })
+            .map(|(s, _)| *s)
+            .collect();
+        let cannot =
+            |l: &Lowered| !l.param.ranges.is_empty() && l.param.state(State::Strobe).is_none();
+        if shutters.is_empty() || light.is_empty() || !shutters.iter().all(|(_, l)| cannot(l)) {
+            continue;
+        }
+        checked += 1;
+        let asked = PrimitiveState {
+            strobe: 0.5,
+            ..lit(1.0, [1.0; 3])
+        };
+        let frames: Vec<[u8; 512]> = (0..44)
+            .map(|n| {
+                let t = f64::from(n) / 44.0;
+                dmx_at(&id, &mode, &uniform(&def, asked.clone()), t)
+            })
+            .collect();
+        let dark = |f: &[u8; 512]| light.iter().all(|&s| f[s] == 0);
+        if frames.iter().all(dark) || !frames.iter().any(dark) {
+            failures.push(format!("{id} {mode} does not flash"));
+        }
+        if shutters
+            .iter()
+            .any(|(s, l)| frames.iter().any(|f| f[*s] != l.open()))
+        {
+            failures.push(format!("{id} {mode} moves its shutter"));
+        }
+        // What the stage flashes by itself is only what a shutter would.
+        let still = luma_scene::strobe::Slice {
+            open: 0.0,
+            length: 0.0,
+        };
+        let lights = &def.library.as_ref().unwrap().light[&mode];
+        let own = lights.realize(&[asked], 1.0, still).own_strobe;
+        if own.iter().any(|&s| s > 0.0) {
+            failures.push(format!("{id} {mode} flashes by its shutter on the stage"));
+        }
+    }
+    assert!(checked > 0, "no shipped mode has such a shutter");
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
 /// Atomic 3000 LED 14ch: slots 0–8 drive the strobe tube (cell 0), 9–13 the
 /// Aura RGB backlight (cell 1).
 #[test]

@@ -1,0 +1,572 @@
+//! A mode's channels ("DMX Mode Collect") as Luma's [`Control`].
+//!
+//! A channel is driven when its file says exactly what its values do: pan and
+//! tilt in degrees, a level from 0 to 1 across the whole channel, and a
+//! shutter's open, closed and strobe ranges. Any other channel is held at its
+//! default and noted. A mode whose pan or tilt cannot be driven is refused: a
+//! head aimed wrong is worse than one that is not there.
+
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet};
+
+use luma_fixture::control::{
+    Attr, CellRef, Channel as Slot, Control, Entry, Mode, Range, Ranges, State,
+};
+use roxmltree::Node;
+
+use crate::geometry::{Axis, Rig, Tree};
+use crate::value::{dmx, float};
+use crate::{child, children, name, refuse, text, Note, Refused};
+
+const UNIVERSE: usize = 512;
+/// `Control` drives a value of at most three bytes.
+const DRIVEN_BYTES: usize = 3;
+
+pub struct Channel<'a, 'i> {
+    node: Node<'a, 'i>,
+    pub geometry: &'a str,
+    /// Offsets from the fixture's address, most significant first. Empty for a
+    /// virtual channel.
+    slots: Vec<usize>,
+    functions: Vec<Function<'a, 'i>>,
+}
+
+struct Function<'a, 'i> {
+    node: Node<'a, 'i>,
+    /// `Channel.Logical.Function`, as a link names it.
+    link: String,
+    attribute: &'a str,
+    /// The values it covers, at the channel's width, both ends in.
+    dmx: [u32; 2],
+    phys: [f64; 2],
+}
+
+impl Function<'_, '_> {
+    /// Whether the file gives its physical ends in the attribute's unit. 0 to 1
+    /// is the default, and editors write it out for a function nobody measured.
+    fn measured(&self) -> bool {
+        self.phys != [0.0, 1.0]
+    }
+
+    /// Whether what it does rests on more than its own value: another channel,
+    /// or a curve.
+    fn conditional(&self) -> bool {
+        ["ModeMaster", "DMXProfile"]
+            .iter()
+            .any(|a| !text(self.node, a).is_empty())
+    }
+}
+
+pub struct Patch {
+    pub control: Control,
+    /// Pan's and tilt's travel, Luma's degrees.
+    pub travel: [[f32; 2]; 2],
+}
+
+pub fn channels<'a, 'i>(mode: Node<'a, 'i>) -> Result<Vec<Channel<'a, 'i>>, Refused> {
+    let Some(all) = child(mode, "DMXChannels") else {
+        return refuse("no DMXChannels");
+    };
+    children(all, "DMXChannel").map(channel).collect()
+}
+
+fn channel<'a, 'i>(node: Node<'a, 'i>) -> Result<Channel<'a, 'i>, Refused> {
+    let geometry = name(node, "Geometry")?;
+    let slots = slots(text(node, "Offset"))?;
+    if !slots.is_empty() {
+        match node.attribute("DMXBreak").unwrap_or("1") {
+            "1" => {}
+            other => {
+                return refuse(format!(
+                    "a channel of {geometry:?} is patched at DMX break {other}: only a \
+                     fixture with one address is supported"
+                ))
+            }
+        }
+    }
+    // A virtual channel has no width of its own. Its values are never sent.
+    let width = if slots.is_empty() { 4 } else { slots.len() };
+    let mut functions = Vec::new();
+    let mut first = None;
+    for logical in children(node, "LogicalChannel") {
+        let feature = name(logical, "Attribute")?;
+        let channel = first.get_or_insert_with(|| format!("{geometry}_{feature}"));
+        for (i, f) in children(logical, "ChannelFunction").enumerate() {
+            let attribute = text(f, "Attribute");
+            let own = match f.attribute("Name") {
+                Some(name) => name.to_string(),
+                None => format!("{attribute} {}", i + 1),
+            };
+            functions.push(Function {
+                node: f,
+                link: format!("{channel}.{feature}.{own}"),
+                attribute,
+                dmx: [dmx(f.attribute("DMXFrom").unwrap_or("0/1"), width)?, 0],
+                phys: [float(f, "PhysicalFrom", 0.0)?, float(f, "PhysicalTo", 1.0)?],
+            });
+        }
+    }
+    until_next(functions.iter_mut().map(|f| &mut f.dmx), max(width));
+    Ok(Channel {
+        node,
+        geometry,
+        slots,
+        functions,
+    })
+}
+
+/// "None" or nothing is a virtual channel.
+fn slots(offset: &str) -> Result<Vec<usize>, Refused> {
+    if matches!(offset.trim(), "" | "None") {
+        return Ok(Vec::new());
+    }
+    let slots: Option<Vec<usize>> = offset
+        .split(',')
+        .map(|o| {
+            let o: usize = o.trim().parse().ok()?;
+            (1..=UNIVERSE).contains(&o).then(|| o - 1)
+        })
+        .collect();
+    match slots {
+        Some(slots) if slots.len() <= 4 => Ok(slots),
+        _ => refuse(format!("Offset {offset:?} is not up to four DMX slots")),
+    }
+}
+
+fn max(width: usize) -> u32 {
+    u32::MAX >> (8 * (4 - width))
+}
+
+/// Ends each `[from, to]` one before the next one starts, and the last at
+/// `last`.
+fn until_next<'a>(spans: impl Iterator<Item = &'a mut [u32; 2]>, last: u32) {
+    let mut spans: Vec<_> = spans.collect();
+    spans.sort_unstable_by_key(|s| Reverse(s[0]));
+    let mut to = last;
+    let mut above = None;
+    for span in spans {
+        if let Some(start) = above.filter(|&start| start > span[0]) {
+            to = start - 1;
+        }
+        above = Some(span[0]);
+        span[1] = to;
+    }
+}
+
+/// The geometry of the one patched channel that has an `attribute` function.
+pub fn driver<'a>(channels: &[Channel<'a, '_>], attribute: &str) -> Result<&'a str, Refused> {
+    let mut found = channels.iter().filter(|c| c.drives(attribute));
+    match (found.next(), found.next()) {
+        (Some(c), None) => Ok(c.geometry),
+        (None, _) => refuse(format!("no {attribute} channel")),
+        (Some(_), Some(_)) => refuse(format!("more than one {attribute} channel")),
+    }
+}
+
+impl Channel<'_, '_> {
+    pub fn drives(&self, attribute: &str) -> bool {
+        !self.slots.is_empty() && self.functions.iter().any(|f| f.attribute == attribute)
+    }
+
+    /// Whether two functions start on one value, so that neither says which
+    /// of them a value means.
+    fn overlaps(&self) -> bool {
+        let starts: BTreeSet<u32> = self.functions.iter().map(|f| f.dmx[0]).collect();
+        starts.len() < self.functions.len()
+    }
+
+    fn last(&self) -> u32 {
+        max(self.slots.len())
+    }
+
+    /// `[from, to]` in coarse units, when both ends fall on a coarse step.
+    #[allow(clippy::cast_possible_truncation)]
+    fn coarse(&self, [from, to]: [u32; 2]) -> Option<[u8; 2]> {
+        let shift = 8 * (self.slots.len() - 1);
+        let fine = (1 << shift) - 1;
+        (from & fine == 0 && to & fine == fine)
+            .then(|| [(from >> shift) as u8, (to >> shift) as u8])
+    }
+
+    fn default(&self) -> Result<u32, Refused> {
+        let what = || format!("the {} channel of {:?}", self.attribute(), self.geometry);
+        let initial = match (self.node.attribute("InitialFunction"), &self.functions[..]) {
+            (_, []) => None,
+            (None | Some(""), [first, ..]) | (Some(_), [first]) => Some(first),
+            (Some(link), all) => Some(all.iter().find(|f| f.link == link).ok_or_else(|| {
+                Refused(format!("{} starts at {link:?}, which it has not", what()))
+            })?),
+        };
+        // `Default` was the channel's own before GDTF 1.1.
+        initial
+            .and_then(|f| f.node.attribute("Default"))
+            .or_else(|| self.node.attribute("Default"))
+            .ok_or_else(|| Refused(format!("{} has no default", what())))
+            .and_then(|value| dmx(value, self.slots.len()))
+    }
+
+    fn attribute(&self) -> &str {
+        self.functions.first().map_or("", |f| f.attribute)
+    }
+
+    /// The degrees of each `attribute` function, in Luma's sense.
+    fn position(&self, attribute: &str, axis: Axis) -> Result<Vec<Range>, Refused> {
+        let mut ranges = Vec::new();
+        let default = self.default()?;
+        let mut at_rest = None;
+        for f in &self.functions {
+            if f.conditional() {
+                return refuse(format!(
+                    "{} depends on another channel or a DMX profile",
+                    f.link
+                ));
+            }
+            if f.attribute != attribute {
+                continue;
+            }
+            if !f.measured() {
+                return refuse(format!("{} states no degrees", f.link));
+            }
+            let Some(dmx) = self.coarse(f.dmx) else {
+                return refuse(format!("{} does not start on a coarse step", f.link));
+            };
+            let phys = f.phys.map(|deg| deg * axis.sense);
+            let [a, b] = phys;
+            if a == b || f.dmx[0] == f.dmx[1] || a.abs().max(b.abs()) > 3600.0 {
+                return refuse(format!("{} turns from {a} to {b} degrees", f.link));
+            }
+            if (f.dmx[0]..=f.dmx[1]).contains(&default) {
+                let along = f64::from(default - f.dmx[0]) / f64::from(f.dmx[1] - f.dmx[0]);
+                at_rest = Some((a + (b - a) * along, (b - a).abs() / 255.0));
+            }
+            ranges.push(Range {
+                unit: Some("deg".into()),
+                phys: Some(phys),
+                ..range(dmx)
+            });
+        }
+        if self.overlaps() {
+            return refuse(format!("two {attribute} functions cover the same values"));
+        }
+        // The geometry is drawn at the channel's default, so an angle is only
+        // the geometry's own when the default is 0. Files write the middle of
+        // the channel, which is 0 to within a coarse step.
+        match at_rest {
+            Some((degrees, step)) if degrees.abs() <= step => {}
+            Some((degrees, _)) => {
+                return refuse(format!("{attribute} rests at {degrees:.1} degrees, not 0"))
+            }
+            None => return refuse(format!("{attribute} does not rest in its own range")),
+        }
+        Ok(ranges)
+    }
+
+    /// The level this channel is, when it is nothing else: one function from
+    /// none to full across every value.
+    fn level(&self) -> Option<Attr> {
+        let [f] = &self.functions[..] else {
+            return None;
+        };
+        (f.dmx == [0, self.last()]
+            && f.phys == [0.0, 1.0]
+            && !f.conditional()
+            && self.slots.len() <= DRIVEN_BYTES)
+            .then(|| level(f.attribute))?
+    }
+
+    /// A shutter's ranges, when some of them are stated to be open. A range
+    /// between open and closed, or an effect, is left out: nothing selects it.
+    /// A channel that also dims is none: holding it open would hold it at full.
+    fn shutter(&self) -> Option<Vec<Range>> {
+        if self.slots.len() > DRIVEN_BYTES
+            || self.drives("Dimmer")
+            || self.overlaps()
+            || self.functions.iter().any(Function::conditional)
+        {
+            return None;
+        }
+        let mut ranges = Vec::new();
+        for f in &self.functions {
+            match f.attribute {
+                "Shutter1" => {
+                    for (dmx, phys) in self.sets(f)? {
+                        let state = if phys == [1.0; 2] {
+                            State::Open
+                        } else if phys == [0.0; 2] {
+                            State::Closed
+                        } else {
+                            continue;
+                        };
+                        ranges.extend(self.coarse(dmx).map(|dmx| Range {
+                            state: Some(state),
+                            ..range(dmx)
+                        }));
+                    }
+                }
+                "Shutter1Strobe" if f.measured() => {
+                    ranges.extend(self.coarse(f.dmx).map(|dmx| Range {
+                        state: Some(State::Strobe),
+                        unit: Some("Hz".into()),
+                        phys: Some(f.phys),
+                        ..range(dmx)
+                    }));
+                }
+                _ => {}
+            }
+        }
+        ranges
+            .iter()
+            .any(|r| r.state == Some(State::Open))
+            .then_some(ranges)
+    }
+
+    /// The channel sets of `f`, each with its values and physical ends, or `f`
+    /// whole when it has none.
+    fn sets(&self, f: &Function) -> Option<Vec<([u32; 2], [f64; 2])>> {
+        let mut sets = Vec::new();
+        for set in children(f.node, "ChannelSet") {
+            let from = dmx(set.attribute("DMXFrom").unwrap_or("0/1"), self.slots.len()).ok()?;
+            let phys = [
+                float(set, "PhysicalFrom", f.phys[0]).ok()?,
+                float(set, "PhysicalTo", f.phys[1]).ok()?,
+            ];
+            sets.push(([from, 0], phys));
+        }
+        if sets.is_empty() {
+            return Some(vec![(f.dmx, f.phys)]);
+        }
+        until_next(sets.iter_mut().map(|(dmx, _)| dmx), f.dmx[1]);
+        sets.iter()
+            .all(|([from, _], _)| (f.dmx[0]..=f.dmx[1]).contains(from))
+            .then_some(sets)
+    }
+}
+
+fn range(dmx: [u8; 2]) -> Range {
+    Range {
+        dmx,
+        state: None,
+        phys: None,
+        unit: None,
+        slot: None,
+        rgb: None,
+        n: None,
+    }
+}
+
+/// The attributes ("Annex A") whose physical value is a level, 0 none to 1 full.
+fn level(attribute: &str) -> Option<Attr> {
+    Some(match attribute {
+        "Dimmer" => Attr::Dimmer,
+        "ColorAdd_R" => Attr::Red,
+        "ColorAdd_G" => Attr::Green,
+        "ColorAdd_B" => Attr::Blue,
+        "ColorAdd_W" => Attr::White,
+        "ColorAdd_WW" => Attr::WarmWhite,
+        "ColorAdd_CW" => Attr::CoolWhite,
+        "ColorAdd_RY" => Attr::Amber,
+        "ColorAdd_GY" => Attr::Lime,
+        "ColorAdd_UV" => Attr::Uv,
+        "ColorSub_C" => Attr::CmyCyan,
+        "ColorSub_M" => Attr::CmyMagenta,
+        "ColorSub_Y" => Attr::CmyYellow,
+        _ => return None,
+    })
+}
+
+/// What Luma drives `c` as, with its ranges, or `None` for a channel to hold.
+fn drive(c: &Channel, rig: &Rig) -> Result<Option<(Attr, Vec<Range>)>, Refused> {
+    Ok(match (c.drives("Pan"), c.drives("Tilt")) {
+        (true, true) => return refuse("one channel is both Pan and Tilt"),
+        (true, false) => Some((Attr::Pan, c.position("Pan", rig.axis(0)?)?)),
+        (false, true) => Some((Attr::Tilt, c.position("Tilt", rig.axis(1)?)?)),
+        (false, false) => c
+            .level()
+            .map(|attr| (attr, Vec::new()))
+            .or_else(|| Some((Attr::Shutter, c.shutter()?))),
+    })
+}
+
+/// From the least to the most of the physical ends of `ranges`.
+#[allow(clippy::cast_possible_truncation)]
+fn whole(ranges: &[Range]) -> [f32; 2] {
+    let ends = ranges.iter().filter_map(|r| r.phys).flatten();
+    ends.fold([f32::INFINITY, f32::NEG_INFINITY], |[lo, hi], end| {
+        [lo.min(end as f32), hi.max(end as f32)]
+    })
+}
+
+pub fn control(
+    mode: Node,
+    channels: &[Channel],
+    tree: &Tree,
+    rig: &Rig,
+    notes: &mut Vec<Note>,
+) -> Result<Patch, Refused> {
+    let footprint = channels
+        .iter()
+        .flat_map(|c| &c.slots)
+        .max()
+        .map_or(0, |last| last + 1);
+    let mut slots: Vec<Option<Slot>> = vec![None; footprint];
+    let mut travel = [[0.0; 2]; 2];
+    let mut seen: BTreeMap<(Option<u32>, Attr), u32> = BTreeMap::new();
+    let mut driven: Vec<(&Channel, Attr)> = Vec::new();
+    for c in channels {
+        if c.slots.is_empty() {
+            notes.push(Note::Virtual {
+                attribute: c.attribute().into(),
+                geometry: c.geometry.into(),
+            });
+            continue;
+        }
+        let part = tree.find(c.geometry)?;
+        if c.functions.is_empty() {
+            // A reserved channel: its slots are claimed, and nothing is said
+            // about what they do.
+            for &slot in &c.slots {
+                claim(&mut slots, slot, plain(Attr::None))?;
+                notes.push(Note::Unassigned { slot });
+            }
+            continue;
+        }
+        let Some((attr, ranges)) = drive(c, rig)? else {
+            hold(c, &mut slots, notes)?;
+            continue;
+        };
+        match attr {
+            Attr::Pan => travel[0] = whole(&ranges),
+            Attr::Tilt => travel[1] = whole(&ranges),
+            _ => {}
+        }
+        if c.slots.len() > DRIVEN_BYTES {
+            return refuse(format!("{} is {} bytes wide", c.attribute(), c.slots.len()));
+        }
+        notes.extend(c.functions.iter().filter_map(|f| {
+            let used = match attr {
+                Attr::Pan => f.attribute == "Pan",
+                Attr::Tilt => f.attribute == "Tilt",
+                Attr::Shutter => {
+                    f.attribute == "Shutter1" || f.attribute == "Shutter1Strobe" && f.measured()
+                }
+                _ => true,
+            };
+            (!used).then(|| Note::Unused {
+                function: f.link.clone(),
+            })
+        }));
+        let cell = rig.cell(part)?;
+        let count = seen.entry((cell, attr)).or_default();
+        *count += 1;
+        for (rank, &slot) in (0..).zip(&c.slots) {
+            let channel = Slot {
+                rank,
+                cell: cell.map(CellRef::One),
+                n: (*count > 1).then_some(*count),
+                ranges: (rank == 0 && !ranges.is_empty()).then(|| Ranges::Inline(ranges.clone())),
+                ..plain(attr)
+            };
+            claim(&mut slots, slot, channel)?;
+        }
+        driven.push((c, attr));
+    }
+    let name = text(mode, "Name");
+    let control = Control {
+        native_cct_k: None,
+        wheels: BTreeMap::new(),
+        tables: BTreeMap::new(),
+        modes: vec![Mode {
+            name: name.into(),
+            options: BTreeMap::new(),
+            footprint,
+            channels: slots
+                .into_iter()
+                .enumerate()
+                .map(|(slot, channel)| {
+                    Entry::Channel(channel.unwrap_or_else(|| {
+                        notes.push(Note::Unassigned { slot });
+                        plain(Attr::None)
+                    }))
+                })
+                .collect(),
+        }],
+    };
+    // `Control` pairs a value's bytes by their order in the mode. Ask it, so
+    // that a layout it would pair differently is refused and not sent.
+    let resolved = control.resolve(name).map_err(|e| Refused(e.0))?;
+    for (c, attr) in &driven {
+        if !resolved
+            .params
+            .iter()
+            .any(|p| p.attr == *attr && p.bytes == c.slots)
+        {
+            return refuse(format!("the bytes of {} are out of order", c.attribute()));
+        }
+    }
+    relations(mode, &driven, notes);
+    Ok(Patch { control, travel })
+}
+
+/// Every byte of `c` as a slot of its own at its default, which holds any
+/// width and any order exactly.
+fn hold(c: &Channel, slots: &mut [Option<Slot>], notes: &mut Vec<Note>) -> Result<(), Refused> {
+    let value = c.default()?;
+    let bytes = &value.to_be_bytes()[4 - c.slots.len()..];
+    for (&slot, &byte) in c.slots.iter().zip(bytes) {
+        let channel = Slot {
+            home: Some(f64::from(byte)),
+            ..plain(Attr::Other)
+        };
+        claim(slots, slot, channel)?;
+    }
+    notes.push(Note::Held {
+        attribute: c.attribute().into(),
+        geometry: c.geometry.into(),
+        slots: c.slots.clone(),
+        value,
+    });
+    Ok(())
+}
+
+fn claim(slots: &mut [Option<Slot>], at: usize, channel: Slot) -> Result<(), Refused> {
+    match slots[at].replace(channel) {
+        None => Ok(()),
+        Some(_) => refuse(format!("two channels share DMX slot {}", at + 1)),
+    }
+}
+
+fn plain(attr: Attr) -> Slot {
+    Slot {
+        attr,
+        rank: 0,
+        cell: None,
+        wheel: None,
+        n: None,
+        ranges: None,
+        home: None,
+        fade: None,
+        emulated: false,
+    }
+}
+
+/// Notes every relation that reaches a driven channel.
+fn relations(mode: Node, driven: &[(&Channel, Attr)], notes: &mut Vec<Note>) {
+    let Some(all) = child(mode, "Relations") else {
+        return;
+    };
+    let reached: BTreeSet<&str> = driven
+        .iter()
+        .flat_map(|(c, _)| &c.functions)
+        .map(|f| f.link.as_str())
+        .collect();
+    for relation in children(all, "Relation") {
+        let follower = text(relation, "Follower");
+        if reached.contains(follower) {
+            notes.push(Note::Relation {
+                kind: text(relation, "Type").into(),
+                master: text(relation, "Master").into(),
+                follower: follower.into(),
+            });
+        }
+    }
+}

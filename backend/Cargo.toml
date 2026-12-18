@@ -5,6 +5,7 @@ members = [
     "crates/prodjlink",
     "crates/fixture-kinematics",
     "crates/luma-fixture",
+    "crates/gdtf",
     "crates/mvr",
     "crates/patterns",
     "crates/sync",
@@ -105,6 +106,8 @@ luma-render = { path = "../app/crates/render" }
 fixture-kinematics = { path = "crates/fixture-kinematics" }
 # The fixture library's specs: what a `lib:` fixture is built and driven from.
 luma-fixture = { path = "crates/luma-fixture" }
+# Reads a GDTF file into the same build and control.
+luma-gdtf = { path = "crates/gdtf" }
 # The vector type those two speak. Pinned to their version by definition: a
 # second glam here would be a second, incompatible `Vec3`.
 glam = "0.30"
@@ -123,6 +126,8 @@ midir = "0.9"
 sqlx = { version = "0.9.0", features = ["runtime-tokio", "sqlite", "postgres"] }
 # Paused time, for tests of what a timer does without waiting it out.
 tokio = { version = "1", features = ["test-util"] }
+# Packs the GDTF files the tests write. The version and features are luma-gdtf's.
+zip = { version = "8.6", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # The MIDI thread runs its run loop: CoreMIDI reports ports plugged in there

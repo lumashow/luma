@@ -2477,6 +2477,7 @@ dependencies = [
  "lofty",
  "log",
  "luma-fixture",
+ "luma-gdtf",
  "luma-patterns",
  "luma-render",
  "luma-scene",
@@ -2507,6 +2508,7 @@ dependencies = [
  "webrtc-dtls",
  "webrtc-util",
  "windows-registry",
+ "zip",
 ]
 
 [[package]]
@@ -2517,6 +2519,18 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+]
+
+[[package]]
+name = "luma-gdtf"
+version = "0.1.0"
+dependencies = [
+ "fixture-kinematics",
+ "glam",
+ "luma-fixture",
+ "luma-scene",
+ "roxmltree",
+ "zip",
 ]
 
 [[package]]

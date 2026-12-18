@@ -23,6 +23,7 @@ use luma_fixture::{Built, Fixture, JointKind};
 use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
 
+use crate::fixtures::gdtf::Import;
 use crate::fixtures::light::{ModeLight, Slot};
 use crate::models::fixtures::{
     Bulb, Capability, Channel, ChannelColour, ChannelType, Dimensions, FixtureDefinition, Head,
@@ -45,12 +46,15 @@ pub fn fixture_path(id: &str) -> String {
 /// What a lowered definition knows beyond its channels and modes.
 #[derive(Debug)]
 pub struct Source {
+    /// A library fixture's id, or an imported mode's ([`crate::fixtures::gdtf::definition`]).
     pub id: String,
     /// The spec's build, in housing space; the stage draws this.
     pub built: Arc<Built>,
     /// Pan and tilt travel, `[lo, hi]` degrees from home.
     pub travel: [[f32; 2]; 2],
     pub light: HashMap<String, Arc<ModeLight>>,
+    /// Set on a mode imported from a GDTF file.
+    pub import: Option<Import>,
 }
 
 /// One DMX slot of a lowered mode: byte `rank` of `param`.
@@ -324,6 +328,22 @@ pub fn load(path: &Path) -> Result<FixtureDefinition, String> {
     lower(&fixture, built)
 }
 
+/// What a lowering reads of a fixture besides its build, whichever format it
+/// was written in.
+pub(super) struct Profile {
+    pub id: String,
+    pub manufacturer: String,
+    pub model: String,
+    /// The library's category, which the definition's type comes from.
+    pub category: Option<String>,
+    pub control: Control,
+    /// Out of the front of the fixture; `None` when nobody measured it.
+    pub lumens: Option<f32>,
+    /// The narrowest and widest beam, degrees.
+    pub beam: Option<[f32; 2]>,
+    pub import: Option<Import>,
+}
+
 /// A spec as a [`FixtureDefinition`].
 pub fn lower(fixture: &Fixture, built: Built) -> Result<FixtureDefinition, String> {
     let control = match &fixture.control {
@@ -335,15 +355,33 @@ pub fn lower(fixture: &Fixture, built: Built) -> Result<FixtureDefinition, Strin
             modes: Vec::new(),
         },
     };
+    let meta = &fixture.meta;
+    let profile = Profile {
+        id: meta.id.clone(),
+        manufacturer: meta.manufacturer.clone().unwrap_or_default(),
+        model: meta.model.clone().unwrap_or_else(|| meta.id.clone()),
+        category: meta.category.clone(),
+        control,
+        lumens: output_lumens(fixture),
+        beam: beam_degrees(fixture),
+        import: None,
+    };
+    lower_profile(profile, built)
+}
+
+/// The one lowering: every fixture that has a build and a control, native or
+/// imported, becomes a [`FixtureDefinition`] here.
+pub(super) fn lower_profile(profile: Profile, built: Built) -> Result<FixtureDefinition, String> {
+    let control = &profile.control;
     let cell_count = built.cells.len();
-    let travel = travel(&built, &control);
+    let travel = travel(&built, control);
     let mut channels = Vec::new();
     let mut modes = Vec::new();
     let mut light = HashMap::new();
     for mode in &control.modes {
         let resolved = control.resolve(&mode.name).map_err(|e| e.to_string())?;
         let (lowered, mode_light) = lower_mode(
-            &control,
+            control,
             &built,
             &resolved,
             cell_count,
@@ -353,30 +391,34 @@ pub fn lower(fixture: &Fixture, built: Built) -> Result<FixtureDefinition, Strin
         light.insert(resolved.name.clone(), Arc::new(mode_light));
         modes.push(lowered);
     }
-    let (lo, hi) = built.bounds().unwrap_or_default();
-    let size = (hi - lo) * 1000.0;
-    let meta = &fixture.meta;
+    // An import draws its lens and not its housing, so its bounds are not its
+    // size.
+    let dimensions = profile.import.is_none().then(|| {
+        let (lo, hi) = built.bounds().unwrap_or_default();
+        let size = (hi - lo) * 1000.0;
+        Dimensions {
+            weight: 0.0,
+            width: size.x,
+            height: size.y,
+            depth: size.z,
+        }
+    });
     Ok(FixtureDefinition {
-        manufacturer: meta.manufacturer.clone().unwrap_or_default(),
-        model: meta.model.clone().unwrap_or_else(|| meta.id.clone()),
-        type_: definition_type(meta.category.as_deref(), cell_count).to_string(),
+        manufacturer: profile.manufacturer,
+        model: profile.model,
+        type_: definition_type(profile.category.as_deref(), cell_count).to_string(),
         channels,
         modes,
         physical: Some(Physical {
-            dimensions: Some(Dimensions {
-                weight: 0.0,
-                width: size.x,
-                height: size.y,
-                depth: size.z,
-            }),
+            dimensions,
             layout: None,
-            bulb: output_lumens(fixture).map(|lumens| Bulb {
+            bulb: profile.lumens.map(|lumens| Bulb {
                 type_: None,
                 lumens: None,
                 colour_temperature: None,
                 output_lumens: Some(lumens),
             }),
-            lens: beam_degrees(fixture).map(|[lo, hi]| Lens {
+            lens: profile.beam.map(|[lo, hi]| Lens {
                 name: None,
                 degrees_min: Some(lo),
                 degrees_max: Some(hi),
@@ -385,10 +427,11 @@ pub fn lower(fixture: &Fixture, built: Built) -> Result<FixtureDefinition, Strin
             technical: None,
         }),
         library: Some(Arc::new(Source {
-            id: meta.id.clone(),
+            id: profile.id,
             built: Arc::new(built),
             travel,
             light,
+            import: profile.import,
         })),
     })
 }

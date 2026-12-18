@@ -360,21 +360,37 @@ fn slot_key(s: MaterialSlot) -> String {
         .unwrap_or_default()
 }
 
-fn materials(f: &Fixture) -> Vec<(MaterialSlot, Material)> {
+/// What every slot looks like before a spec overrides it.
+#[must_use]
+pub fn default_materials() -> Vec<(MaterialSlot, Material)> {
     let f32x3 = |v: [f64; 3]| v.map(|x| x as f32);
     DEFAULTS
         .iter()
         .map(|&(slot, rgb, emit, metal, rough)| {
-            let o = f.materials.as_ref().and_then(|m| m.get(&slot_key(slot)));
             let m = Material {
-                rgb: f32x3(o.and_then(|o| o.rgb).unwrap_or(rgb)),
-                emit: f32x3(o.and_then(|o| o.emit).unwrap_or(emit)),
-                metal: o.and_then(|o| o.metal).unwrap_or(metal) as f32,
-                rough: o.and_then(|o| o.rough).unwrap_or(rough) as f32,
+                rgb: f32x3(rgb),
+                emit: f32x3(emit),
+                metal: metal as f32,
+                rough: rough as f32,
             };
             (slot, m)
         })
         .collect()
+}
+
+fn materials(f: &Fixture) -> Vec<(MaterialSlot, Material)> {
+    let f32x3 = |v: [f64; 3]| v.map(|x| x as f32);
+    let mut all = default_materials();
+    for (slot, m) in &mut all {
+        let Some(o) = f.materials.as_ref().and_then(|m| m.get(&slot_key(*slot))) else {
+            continue;
+        };
+        m.rgb = o.rgb.map_or(m.rgb, f32x3);
+        m.emit = o.emit.map_or(m.emit, f32x3);
+        m.metal = o.metal.map_or(m.metal, |v| v as f32);
+        m.rough = o.rough.map_or(m.rough, |v| v as f32);
+    }
+    all
 }
 
 const CREASE_COS: f64 = 0.766;

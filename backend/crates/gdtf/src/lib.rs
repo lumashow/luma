@@ -1,0 +1,292 @@
+//! Reads a GDTF file (DIN SPEC 15800) into what Luma draws and drives a native
+//! fixture with: a [`Built`] and a [`Control`]. Section names below are the
+//! specification's (<https://github.com/mvrdevelopment/spec>).
+//!
+//! It reads a single moving head, or matching fixed beams directly on a base,
+//! patched at one address. Every mode is read by itself, and one
+//! this crate cannot drive faithfully is [`Refused`] with the reason. What a
+//! readable mode has that Luma does not act on is in [`MovingHead::notes`], so
+//! a caller can show it; no channel is given a meaning its file does not state.
+//!
+//! Nothing here keeps the file. GDTF has far more in it than this reads, so a
+//! caller that will export the fixture again stores the original bytes.
+//!
+//! # Space
+//!
+//! GDTF is right-handed and Z-up, drawn hanging: the origin is the middle of
+//! the base plate, the front is `-Y` and a beam leaves along its own `-Z`.
+//! Luma's housing space (see `luma_fixture`) is Y-up with the front at `+Z` and
+//! the origin at the tilt pivot (the base plate for fixed beams), so
+//!
+//! ```text
+//! housing_from_gdtf = T(-pivot) · (x, y, z) -> (x, z, -y)
+//! ```
+//!
+//! and [`Built::housing_from_spec`] is that transform. A node keeps its
+//! geometry's GDTF name and frame; only the root of the tree is converted.
+//!
+//! # The sense of an angle
+//!
+//! A GDTF angle is a right-handed turn about the geometry's own axis, `Z` for
+//! pan and `X` for tilt. Luma's pan and tilt are one convention for every
+//! fixture, and its DMX side reads a range's degrees in it. So the joints and
+//! the degree ranges that come out of here are both in Luma's sense: for a
+//! head whose axes are not turned over, pan keeps GDTF's sign and tilt flips.
+
+#![warn(clippy::pedantic)]
+#![allow(
+    clippy::missing_errors_doc,
+    // A file writes 0, 1 and an unmoving range exactly.
+    clippy::float_cmp
+)]
+
+mod dmx;
+mod geometry;
+mod value;
+
+use std::io::{Cursor, Read};
+
+use glam::Vec3;
+use luma_fixture::control::Control;
+use luma_fixture::Built;
+use roxmltree::{Document, Node, ParsingOptions};
+
+/// The largest `description.xml` read. The biggest published files, pixel
+/// washes with dozens of modes, are a few megabytes.
+const MAX_DESCRIPTION: u64 = 32 << 20;
+const MAX_XML_NODES: u32 = 1_000_000;
+/// Every element that declares a namespace copies the ones it inherits, so the
+/// parser's memory takes the square of these. A GDTF needs none.
+const MAX_NAMESPACES: usize = 10_000;
+const MAX_MODES: usize = 256;
+/// Bytes of a name that is copied into everything under it or built again for
+/// every mode. Published ones are well under a hundred.
+const MAX_NAME: usize = 256;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct FixtureType {
+    pub manufacturer: String,
+    pub name: String,
+    /// `FixtureTypeID`, as written.
+    pub id: String,
+    pub modes: Vec<Mode>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Mode {
+    pub name: String,
+    pub head: Result<MovingHead, Refused>,
+}
+
+/// Why Luma cannot drive a mode as its file describes it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Refused(pub String);
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Refused {}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct MovingHead {
+    /// One node per geometry of the mode under the housing root. Only the lens
+    /// is drawn: the models are [`Note::Undrawn`].
+    pub built: Built,
+    /// This mode alone, under its GDTF name.
+    pub control: Control,
+    pub beam: Beam,
+    /// The middle of the base plate in housing space: where the fixture is
+    /// mounted, and what an MVR matrix places. The build's bounds do not reach
+    /// it, because the base is not drawn.
+    pub base_plate: Vec3,
+    pub notes: Vec<Note>,
+}
+
+/// The `Beam` geometry's optics, with the specification's defaults for what
+/// the file leaves out.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Beam {
+    /// Degrees across.
+    pub beam_angle: f64,
+    /// Degrees across.
+    pub field_angle: f64,
+    pub lumens: f64,
+    pub kelvin: f64,
+    /// Metres, at the lens.
+    pub radius: f64,
+}
+
+/// Something in a readable mode that Luma does not act on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Note {
+    /// A channel nothing drives: it is sent `value`, its default in the file.
+    /// `slots` are offsets from the fixture's address, most significant first.
+    Held {
+        attribute: String,
+        geometry: String,
+        slots: Vec<usize>,
+        value: u32,
+    },
+    /// A slot inside the footprint that no channel claims, or whose channel has
+    /// no function. It is sent 0.
+    Unassigned { slot: usize },
+    /// A function of a driven channel that Luma never selects, such as an
+    /// endless pan or a shutter effect.
+    Unused { function: String },
+    /// A channel with no DMX address: a level the maker's visualizer computes.
+    Virtual { attribute: String, geometry: String },
+    /// A relation onto a channel Luma drives.
+    Relation {
+        kind: String,
+        master: String,
+        follower: String,
+    },
+    /// A geometry whose model (`Model`'s name) is not read.
+    Undrawn { geometry: String, model: String },
+}
+
+#[derive(Debug)]
+pub enum Error {
+    Archive(zip::result::ZipError),
+    /// `description.xml` is larger than this crate will read.
+    TooLarge,
+    Text(std::io::Error),
+    Xml(roxmltree::Error),
+    Malformed(String),
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Archive(e) => write!(f, "not a GDTF archive: {e}"),
+            Self::TooLarge => write!(f, "description.xml is too large"),
+            Self::Text(e) => write!(f, "description.xml: {e}"),
+            Self::Xml(e) => write!(f, "description.xml: {e}"),
+            Self::Malformed(why) => write!(f, "description.xml: {why}"),
+        }
+    }
+}
+
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Archive(e) => Some(e),
+            Self::Text(e) => Some(e),
+            Self::Xml(e) => Some(e),
+            Self::TooLarge | Self::Malformed(_) => None,
+        }
+    }
+}
+
+/// Reads the fixture type in a `.gdtf` file's bytes. The file is untrusted:
+/// only `description.xml` is unpacked, and its size, its nodes and what is
+/// built from it are bounded.
+pub fn read(gdtf: &[u8]) -> Result<FixtureType, Error> {
+    let mut archive = zip::ZipArchive::new(Cursor::new(gdtf)).map_err(Error::Archive)?;
+    let description = archive.by_name("description.xml").map_err(Error::Archive)?;
+    let mut text = String::new();
+    description
+        .take(MAX_DESCRIPTION + 1)
+        .read_to_string(&mut text)
+        .map_err(Error::Text)?;
+    if text.len() as u64 > MAX_DESCRIPTION {
+        return Err(Error::TooLarge);
+    }
+    if text.matches("xmlns").nth(MAX_NAMESPACES).is_some() {
+        return Err(Error::Malformed("too many namespaces".into()));
+    }
+    let options = ParsingOptions {
+        nodes_limit: MAX_XML_NODES,
+        ..ParsingOptions::default()
+    };
+    let document = Document::parse_with_options(&text, options).map_err(Error::Xml)?;
+    fixture_type(document.root_element())
+}
+
+fn fixture_type(gdtf: Node) -> Result<FixtureType, Error> {
+    let malformed = |why: &str| Error::Malformed(why.into());
+    if !gdtf.has_tag_name("GDTF") {
+        return Err(malformed("the root is not GDTF"));
+    }
+    let version = gdtf.attribute("DataVersion").unwrap_or_default();
+    if version.split('.').next() != Some("1") {
+        return Err(Error::Malformed(format!(
+            "DataVersion {version:?} is not 1.x"
+        )));
+    }
+    let fixture = child(gdtf, "FixtureType").ok_or_else(|| malformed("no FixtureType"))?;
+    let modes = child(fixture, "DMXModes").ok_or_else(|| malformed("no DMXModes"))?;
+    let modes: Vec<Node> = children(modes, "DMXMode").collect();
+    if modes.len() > MAX_MODES {
+        return Err(malformed("too many modes"));
+    }
+    Ok(FixtureType {
+        manufacturer: text(fixture, "Manufacturer").into(),
+        name: text(fixture, "Name").into(),
+        id: text(fixture, "FixtureTypeID").into(),
+        modes: modes
+            .into_iter()
+            .map(|mode| Mode {
+                name: text(mode, "Name").into(),
+                head: moving_head(fixture, mode),
+            })
+            .collect(),
+    })
+}
+
+fn moving_head(fixture: Node, mode: Node) -> Result<MovingHead, Refused> {
+    let mut notes = Vec::new();
+    let tree = geometry::Tree::read(fixture, text(mode, "Geometry"))?;
+    let channels = dmx::channels(mode)?;
+    // A fixed light can have a yoke or a virtual tilt for a hand-adjusted bracket.
+    let rig = if channels.iter().any(|c| c.drives("Pan") || c.drives("Tilt")) {
+        geometry::Rig::find(
+            &tree,
+            dmx::driver(&channels, "Pan")?,
+            dmx::driver(&channels, "Tilt")?,
+        )?
+    } else {
+        geometry::Rig::fixed(&tree)?
+    };
+    let patch = dmx::control(mode, &channels, &tree, &rig, &mut notes)?;
+    let (built, base_plate) = rig.build(&tree, patch.travel);
+    tree.note_models(&mut notes);
+    Ok(MovingHead {
+        built,
+        control: Control {
+            native_cct_k: Some(rig.beam.kelvin),
+            ..patch.control
+        },
+        beam: rig.beam,
+        base_plate,
+        notes,
+    })
+}
+
+fn refuse<T>(why: impl Into<String>) -> Result<T, Refused> {
+    Err(Refused(why.into()))
+}
+
+fn children<'a, 'i: 'a>(node: Node<'a, 'i>, tag: &'a str) -> impl Iterator<Item = Node<'a, 'i>> {
+    node.children().filter(move |n| n.has_tag_name(tag))
+}
+
+fn child<'a, 'i: 'a>(node: Node<'a, 'i>, tag: &'a str) -> Option<Node<'a, 'i>> {
+    children(node, tag).next()
+}
+
+fn text<'a>(node: Node<'a, '_>, attribute: &str) -> &'a str {
+    node.attribute(attribute).unwrap_or_default()
+}
+
+/// [`text`] no longer than [`MAX_NAME`].
+fn name<'a>(node: Node<'a, '_>, attribute: &str) -> Result<&'a str, Refused> {
+    let name = text(node, attribute);
+    if name.len() > MAX_NAME {
+        return refuse(format!("a {attribute} is longer than {MAX_NAME} bytes"));
+    }
+    Ok(name)
+}
