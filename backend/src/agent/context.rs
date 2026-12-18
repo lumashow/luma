@@ -990,6 +990,13 @@ fn lanes(first: usize, last: usize) -> String {
     }
 }
 
+/// The thread as its current turn sees it: routed to what the latest prompt's
+/// context names — nothing, for a prompt sent from no subject — so a
+/// conversation's turns may move between scores, rooms and Perform sets. A
+/// thread none of whose prompts carry a context (an MCP session's, a
+/// subagent's first) keeps the route it was created with. Python's scope,
+/// a subagent's draft and the document a turn watches are all read here, from
+/// durable rows, never from what a model or a caller asserts.
 pub async fn execution_thread(
     pool: &SqlitePool,
     thread_id: &str,

@@ -15,6 +15,10 @@
 //! with the reason on it ([`TurnEvent::MessageFailed`]), so the thread says
 //! why it stopped after a restart and still reads as unfinished.
 //!
+//! A turn is about what its prompt's [`super::TurnContext`] names, not about
+//! the thread: one conversation follows the person across the app, and a
+//! steer sent from another page moves the turn there.
+//!
 //! The editor is told its document moved by comparing a stamp across the
 //! turn: the score's `updated_at`, or the Perform set's rows' (see
 //! [`Document::stamp`]), which is exactly what a save touches and nothing else
@@ -40,7 +44,6 @@ use super::{
     UserPrompt,
 };
 use crate::database::local::agent_threads as db;
-use crate::models::agent_execution::PythonScopeInput;
 use crate::models::agent_threads::{
     AgentThread, AgentThreadAppendOutcome, AgentThreadUsage, AppendAgentThreadMessagesInput,
     NewAgentThreadMessage, ThreadRoute,
@@ -133,7 +136,7 @@ struct Turn {
     document: Option<(Document, String)>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 enum Document {
     Score { score_id: String, venue_id: String },
     PerformSet(String),
@@ -240,7 +243,6 @@ struct TurnSetup<'a> {
     resume: Option<engine::state::NativeSession>,
     system: String,
     registry: &'a ToolRegistry,
-    scope: &'a PythonScopeInput,
     /// The draft this thread writes into, for a subagent thread. Resolved
     /// once, from the thread, and handed to every tool call: a child's Python
     /// namespace and its score writes then address the same draft, and no tool
@@ -291,20 +293,22 @@ impl Turn {
     async fn drive(&mut self, prompt: Option<UserPrompt>) -> Result<(), AgentError> {
         let usage = self.service.services().usage().clone();
         let pool = &self.service.services().db().0;
-        let thread = db::get_thread(pool, &self.thread_id, &self.principal)
+        // A prompt is about what its context names; one without a context,
+        // or a resume, is about what the thread's last one named.
+        let thread = context::execution_thread(pool, &self.thread_id, &self.principal)
             .await
-            .ok()
-            .map(|detail| detail.thread);
+            .ok();
         let engine = thread
             .as_ref()
             .and_then(|thread| Engine::parse(&thread.engine).ok())
             .map_or("unknown", Engine::key);
-        let about = match thread.as_ref().map(|thread| thread.route()) {
-            Some(Ok(ThreadRoute::Track { .. })) => "score",
-            Some(Ok(ThreadRoute::Venue { .. })) => "venue",
-            Some(Ok(ThreadRoute::Perform { .. })) => "perform",
-            Some(Ok(ThreadRoute::Unbound)) => "unbound",
-            Some(Err(_)) | None => "unknown",
+        let about = match prompt.as_ref().and_then(|prompt| prompt.context.as_ref()) {
+            Some(context) => about(context.scope.as_ref().map(|scope| scope.agent_kind)),
+            None => match thread.as_ref().map(super::ThreadScope::try_from) {
+                Some(Ok(scope)) => about(Some(scope.agent_kind)),
+                Some(Err(_)) => about(None),
+                None => "unknown",
+            },
         };
         let subagent = thread.is_some_and(|thread| thread.parent_thread_id.is_some());
         if prompt.is_some() {
@@ -404,7 +408,6 @@ impl Turn {
             detail.thread.route().map_err(AgentError::Invalid)?,
             ThreadRoute::Track { .. }
         );
-        let scope = python_scope(&detail.thread);
         // The same for every turn, so the provider's prompt cache holds. What
         // the editor shows travels with each user message instead.
         let system = super::system_prompt().to_string();
@@ -427,13 +430,7 @@ impl Turn {
             }
             _ => None,
         };
-        self.document = match Document::of(&detail.thread)? {
-            Some(document) => {
-                let stamp = document.stamp(&pool).await?;
-                Some((document, stamp))
-            }
-            None => None,
-        };
+        self.follow(&detail.thread).await?;
         let execution = self.resolve_execution(&detail.thread).await?;
         let resume = match &execution {
             Execution::External { engine, model, .. } => {
@@ -496,7 +493,6 @@ impl Turn {
             resume,
             system,
             registry: &registry,
-            scope: &scope,
             draft_id: draft_id.as_deref(),
             cache_retention: CacheRetention::from_env(),
         };
@@ -1045,7 +1041,31 @@ impl Turn {
             }
         }
         self.attach_context(id, prompt);
-        self.append(&context::user_message(id, prompt)).await
+        self.append(&context::user_message(id, prompt)).await?;
+        let pool = self.service.services().db().0.clone();
+        let thread = context::execution_thread(&pool, &self.thread_id, &self.principal)
+            .await
+            .map_err(AgentError::Invalid)?;
+        self.follow(&thread).await
+    }
+
+    /// Watch the document `thread`'s latest prompt is about, as its tools
+    /// will read it. A steer sent from another page moves the turn there; the
+    /// score it leaves is remembered as the agent left it.
+    async fn follow(&mut self, thread: &AgentThread) -> Result<(), AgentError> {
+        let document = Document::of(thread)?;
+        if self.document.as_ref().map(|(document, _)| document) == document.as_ref() {
+            return Ok(());
+        }
+        self.remember_score().await;
+        self.document = match document {
+            Some(document) => {
+                let stamp = document.stamp(&self.service.services().db().0).await?;
+                Some((document, stamp))
+            }
+            None => None,
+        };
+        Ok(())
     }
 
     /// Give the folded user row `id` the parts its stored row has beside its
@@ -1729,7 +1749,6 @@ async fn execute_tool(
         // authorizes both against this thread.
         execution_id: setup.draft_id,
         draft_id: setup.draft_id,
-        scope: setup.scope,
         progress: &progress,
     };
     match tool.call(&context, call.input()).await {
@@ -1755,19 +1774,13 @@ impl PendingCall {
     }
 }
 
-/// What the agent is looking at, read from the thread rather than asserted by
-/// the model.
-fn python_scope(thread: &AgentThread) -> PythonScopeInput {
-    let subject = |kind: &str| {
-        (thread.subject_kind.as_deref() == Some(kind))
-            .then(|| thread.subject_id.clone())
-            .flatten()
-    };
-    PythonScopeInput {
-        track_id: subject("track"),
-        venue_id: thread.venue_id.clone(),
-        score_id: thread.score_id.clone(),
-        window: None,
+/// How usage data names what a turn was about.
+fn about(kind: Option<super::AgentKind>) -> &'static str {
+    match kind {
+        Some(super::AgentKind::TrackCopilot) => "score",
+        Some(super::AgentKind::VenueRig) => "venue",
+        Some(super::AgentKind::PerformSet) => "perform",
+        None => "unbound",
     }
 }
 

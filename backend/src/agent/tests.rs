@@ -77,14 +77,28 @@ async fn fixture_with(adjust: impl FnOnce(&mut crate::dispatch::AppServices)) ->
     .await
     .expect("engine");
 
-    let agent = AgentService::new(services.clone());
-    let scope = ThreadScope::track("track-1", "venue-1", "score-1");
-    let thread = agent.resolve_thread(&scope).await.expect("thread");
+    // Pinned to the score, as an MCP session's thread is, so a prompt that
+    // names nothing is still about it.
+    let thread = crate::database::local::agent_threads::create_thread(
+        &services.db().0,
+        crate::models::agent_threads::CreateAgentThreadInput {
+            request_id: uuid::Uuid::new_v4().to_string(),
+            agent_kind: "track_copilot".into(),
+            subject_kind: Some("track".into()),
+            subject_id: Some("track-1".into()),
+            venue_id: Some("venue-1".into()),
+            score_id: Some("score-1".into()),
+            ..Default::default()
+        },
+        TEST_OWNER,
+    )
+    .await
+    .expect("thread");
 
     Fixture {
         _dir: dir,
         services,
-        thread_id: thread.thread.id,
+        thread_id: thread.id,
     }
 }
 
@@ -385,23 +399,18 @@ async fn the_last_used_chat_is_never_a_subagent_thread() {
     )
     .await;
 
-    let scope = ThreadScope::track("track-1", "venue-1", "score-1");
     let agent = AgentService::new(fixture.services.clone());
     assert_eq!(
-        agent
-            .resolve_thread(&scope)
-            .await
-            .expect("resolve")
-            .thread
-            .id,
+        agent.resolve_thread().await.expect("resolve").thread.id,
         parent.id
     );
     assert!(agent
-        .list_threads(&scope)
+        .history()
         .await
-        .expect("list")
+        .expect("history")
+        .entries()
         .iter()
-        .all(|thread| thread.id != child.id));
+        .all(|entry| entry.thread.id != child.id));
 }
 
 #[tokio::test]
@@ -1367,7 +1376,9 @@ async fn a_threads_model_is_independent_of_later_default_changes() {
     assert_eq!(scripted.requests()[0].reasoning, model::ReasoningLevel::Low);
 }
 
-struct ContextProbe(Arc<std::sync::Mutex<Vec<crate::models::agent_execution::PythonScopeInput>>>);
+/// Records what the turn is about as its tools read it: the durable thread
+/// routed by its latest prompt, which is what scopes a Python cell.
+struct ContextProbe(Arc<std::sync::Mutex<Vec<Option<ThreadScope>>>>);
 
 #[async_trait]
 impl Tool for ContextProbe {
@@ -1381,26 +1392,38 @@ impl Tool for ContextProbe {
         json!({"type": "object"})
     }
     async fn call(&self, ctx: &ToolContext<'_>, _: Value) -> Result<Value, String> {
-        self.0.lock().unwrap().push(ctx.scope.clone());
-        Ok(json!({"track": ctx.scope.track_id, "venue": ctx.scope.venue_id}))
+        let thread =
+            super::context::execution_thread(&ctx.services().db().0, ctx.thread_id, TEST_OWNER)
+                .await?;
+        self.0
+            .lock()
+            .unwrap()
+            .push(ThreadScope::try_from(&thread).ok());
+        Ok(json!({"kind": thread.agent_kind}))
     }
 }
 
+fn about(scope: Option<ThreadScope>) -> Option<TurnContext> {
+    Some(TurnContext {
+        scope,
+        editor: None,
+        perform: None,
+        comments: Vec::new(),
+    })
+}
+
 #[tokio::test]
-async fn one_conversation_follows_turn_context_without_changing_identity() {
+async fn one_conversation_follows_each_turn_between_a_score_and_a_venue() {
     let fixture = fixture().await;
     let service = AgentService::new(fixture.services.clone());
-    let thread = service
-        .new_thread(&ThreadScope::venue("venue-1"))
-        .await
-        .unwrap()
-        .thread;
+    let thread = service.new_thread().await.unwrap().thread;
     sqlx::query("INSERT INTO tracks (id, uid, track_hash, title, file_path) VALUES ('track-2', NULL, 'hash-2', 'Second', '/tmp/second.wav'); INSERT INTO scores (id, uid, track_id, venue_id, name) VALUES ('score-2', NULL, 'track-2', 'venue-1', 'Second');")
         .execute(fixture.pool()).await.unwrap();
     let contexts = [
         Some(ThreadScope::track("track-1", "venue-1", "score-1")),
         Some(ThreadScope::venue("venue-1")),
         None,
+        Some(ThreadScope::perform("venue-1")),
         Some(ThreadScope::track("track-2", "venue-1", "score-2")),
     ];
     let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -1419,17 +1442,12 @@ async fn one_conversation_follows_turn_context_without_changing_identity() {
         .with_tools(ToolRegistry::new(vec![Arc::new(ContextProbe(
             seen.clone(),
         ))]));
-    for scope in contexts {
+    for scope in contexts.clone() {
         let events = drain(&mut service.turn(
             &thread.id,
             UserPrompt {
                 text: "Inspect the current context".into(),
-                context: Some(TurnContext {
-                    scope,
-                    editor: None,
-                    perform: None,
-                    comments: Vec::new(),
-                }),
+                context: about(scope),
                 attachments: Vec::new(),
             },
         ))
@@ -1439,59 +1457,90 @@ async fn one_conversation_follows_turn_context_without_changing_identity() {
             Some(&TurnEvent::TurnEnded {
                 outcome: TurnOutcome::Completed
             }),
-            "{events:#?}"
+            "a turn about nothing still answers: {events:#?}"
         );
     }
-    let seen = seen.lock().unwrap();
-    assert_eq!(
-        seen.iter()
-            .map(|scope| scope.track_id.as_deref())
-            .collect::<Vec<_>>(),
-        [Some("track-1"), None, None, Some("track-2")]
-    );
-    assert_eq!(
-        seen.iter()
-            .map(|scope| scope.venue_id.as_deref())
-            .collect::<Vec<_>>(),
-        [Some("venue-1"), Some("venue-1"), None, Some("venue-1")]
-    );
+    assert_eq!(*seen.lock().unwrap(), contexts);
     let reopened = service.open_thread(&thread.id).await.unwrap();
-    assert_eq!(reopened.messages.len(), 8);
-    assert_eq!(reopened.thread.id, thread.id);
+    assert_eq!(reopened.messages.len(), 10);
     assert_eq!(
-        reopened.thread.agent_kind, "venue_rig",
-        "creation metadata must remain immutable"
+        reopened.thread.agent_kind, "unbound",
+        "the conversation itself is about nothing"
+    );
+    // `updated_at` counts seconds: the fixture's thread was made in this one.
+    crate::database::local::agent_threads::stamp_updated_at(
+        fixture.pool(),
+        &fixture.thread_id,
+        "2000-01-01T00:00:00Z",
+    )
+    .await;
+    assert_eq!(
+        service.resolve_thread().await.unwrap().thread.id,
+        thread.id,
+        "the app opens on the conversation last used"
     );
 }
 
 #[tokio::test]
-async fn perform_chats_are_apart_from_the_venues() {
+async fn a_steer_from_another_page_moves_the_turn_there() {
+    let fixture = fixture().await;
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let service = AgentService::new(fixture.services.clone())
+        .with_model(Arc::new(ScriptedModel::new(vec![
+            call_step("before", "context_probe", "{}"),
+            call_step("after", "context_probe", "{}"),
+            reply_step("Done"),
+        ])))
+        .with_tools(ToolRegistry::new(vec![Arc::new(ContextProbe(
+            seen.clone(),
+        ))]));
+    let thread = service.new_thread().await.unwrap().thread;
+    let score = ThreadScope::track("track-1", "venue-1", "score-1");
+    let room = ThreadScope::venue("venue-1");
+    let mut stream = service.turn(
+        &thread.id,
+        UserPrompt {
+            text: "Brighten the chorus".into(),
+            context: about(Some(score.clone())),
+            attachments: Vec::new(),
+        },
+    );
+    stream.steer(UserPrompt {
+        text: "and aim the movers at the stage".into(),
+        context: about(Some(room.clone())),
+        attachments: Vec::new(),
+    });
+    let events = drain(&mut stream).await;
+    assert_eq!(
+        events.last(),
+        Some(&TurnEvent::TurnEnded {
+            outcome: TurnOutcome::Completed
+        }),
+        "{events:#?}"
+    );
+    assert_eq!(*seen.lock().unwrap(), [Some(score), Some(room)]);
+}
+
+#[tokio::test]
+async fn new_chat_starts_another_conversation_and_history_lists_them_all() {
     let fixture = fixture().await;
     let service = AgentService::new(fixture.services.clone());
-    let venue = ThreadScope::venue("venue-1");
-    let perform = ThreadScope::perform("venue-1");
-    let room = service.new_thread(&venue).await.unwrap().thread;
-    let set = service.new_thread(&perform).await.unwrap().thread;
-    let ids = |threads: Vec<crate::models::agent_threads::AgentThread>| {
-        threads
-            .into_iter()
-            .map(|thread| thread.id)
-            .collect::<Vec<_>>()
-    };
-    assert_eq!(
-        ids(service.list_threads(&venue).await.unwrap()),
-        [room.id.clone()]
-    );
-    assert_eq!(
-        ids(service.list_threads(&perform).await.unwrap()),
-        [set.id.clone()]
-    );
-    assert_eq!(
-        service.resolve_thread(&perform).await.unwrap().thread.id,
-        set.id
-    );
-    assert_eq!(ThreadScope::try_from(&set).unwrap(), perform);
-    assert!(!venue.matches(&set) && !perform.matches(&room));
+    let pinned = fixture.thread_id.clone();
+    let first = service.new_thread().await.unwrap().thread;
+    let second = service.new_thread().await.unwrap().thread;
+    assert_ne!(first.id, second.id);
+    let mut listed: Vec<String> = service
+        .history()
+        .await
+        .unwrap()
+        .entries()
+        .iter()
+        .map(|entry| entry.thread.id.clone())
+        .collect();
+    listed.sort();
+    let mut expected = vec![pinned, first.id, second.id];
+    expected.sort();
+    assert_eq!(listed, expected, "a page's old thread stays in history");
 }
 
 struct StorePattern;
@@ -1535,7 +1584,7 @@ async fn a_perform_turn_that_changes_the_set_says_so() {
     let fixture = fixture().await;
     let perform = ThreadScope::perform("venue-1");
     let service = AgentService::new(fixture.services.clone());
-    let thread = service.new_thread(&perform).await.unwrap().thread;
+    let thread = service.new_thread().await.unwrap().thread;
     let service = service
         .with_model(Arc::new(ScriptedModel::new(vec![
             reply_step("Nothing to change."),
@@ -1594,7 +1643,7 @@ async fn a_venue_turn_that_changes_the_room_says_so() {
             .expect("venue");
     let venue = ThreadScope::venue(&created.id);
     let service = AgentService::new(fixture.services.clone());
-    let thread = service.new_thread(&venue).await.unwrap().thread;
+    let thread = service.new_thread().await.unwrap().thread;
     let service = service
         .with_model(Arc::new(ScriptedModel::new(vec![
             reply_step("Nothing to change."),

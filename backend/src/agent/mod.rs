@@ -3,7 +3,9 @@
 //! Everything a host knows about the agent is on this page:
 //!
 //! 1. Build an [`AgentService`] from the shared [`AppServices`].
-//! 2. [`AgentService::resolve_thread`] for the conversation a screen implies.
+//! 2. [`AgentService::resolve_thread`] for the conversation the app opens on.
+//!    It follows the person across the app: each turn's [`TurnContext`] says
+//!    what that turn is about.
 //! 3. [`AgentService::turn`] for a [`TurnStream`] — an ordered, typed stream of
 //!    [`TurnEvent`]s. **Dropping the stream cancels the turn**, including any
 //!    Python cell in flight; there is no `cancel` a caller could forget.
@@ -297,6 +299,10 @@ fn excerpt(entry: usize, line: &[char], matched: std::ops::Range<usize>) -> Hist
     }
 }
 
+/// What a turn is about: the page it was sent from, carried by its
+/// [`TurnContext`]. A conversation has no scope of its own — only a thread
+/// pinned to one subject (an MCP session's, a subagent's) has a route, and
+/// its turns fall back to that.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ThreadScope {
@@ -341,9 +347,8 @@ impl ThreadScope {
         }
     }
 
-    /// `venue_id` repeats the subject rather than being derived from it: the
-    /// durable row is filtered on `venue_id` by every listing, and a venue
-    /// thread that left the column null would be invisible to them.
+    /// `venue_id` repeats the subject, so every scope names its venue in the
+    /// same field.
     #[must_use]
     pub fn venue(venue_id: impl Into<String>) -> Self {
         let venue_id = venue_id.into();
@@ -356,39 +361,13 @@ impl ThreadScope {
         }
     }
 
-    /// Its own workspace,
-    /// apart from the venue's chats, though its subject is the same venue.
+    /// The venue's Perform set: the same subject as the room, a different
+    /// document.
     #[must_use]
     pub fn perform(venue_id: impl Into<String>) -> Self {
         Self {
             agent_kind: AgentKind::PerformSet,
             ..Self::venue(venue_id)
-        }
-    }
-
-    /// Public because the native shell lists a subject's threads through
-    /// `agent_thread_list`, which filters on three of the five fields — the
-    /// other two are narrowed here rather than by a second copy of this rule.
-    #[must_use]
-    pub fn matches(&self, thread: &AgentThread) -> bool {
-        thread.agent_kind == self.agent_kind.as_str()
-            && thread.subject_kind.as_deref() == Some(self.subject_kind.as_str())
-            && thread.subject_id.as_deref() == Some(self.subject_id.as_str())
-            && thread.venue_id == self.venue_id
-            && thread.score_id == self.score_id
-    }
-
-    fn create_input(&self, request_id: String) -> CreateAgentThreadInput {
-        CreateAgentThreadInput {
-            request_id,
-            agent_kind: self.agent_kind.as_str().to_string(),
-            subject_kind: Some(self.subject_kind.as_str().to_string()),
-            subject_id: Some(self.subject_id.clone()),
-            venue_id: self.venue_id.clone(),
-            score_id: self.score_id.clone(),
-            title: None,
-            parent_thread_id: None,
-            parent_call_id: None,
         }
     }
 }
@@ -986,12 +965,13 @@ impl AgentService {
         serde_json::from_value(value).map_err(|error| AgentError::Storage(error.to_string()))
     }
 
-    /// A chat belongs to one score, so this is all the picker
-    /// lists.
-    pub async fn history(&self, scope: &ThreadScope) -> Result<History, AgentError> {
+    /// Every conversation the person has had, newest first. There is one
+    /// conversation at a time across the whole app, so the picker lists them
+    /// all, whatever page each was begun on.
+    pub async fn history(&self) -> Result<History, AgentError> {
         let pool = &self.services.db().0;
         let principal = self.principal().await?;
-        let threads = self.list_threads(scope).await?;
+        let threads = self.list_threads(&principal).await?;
         let messages =
             crate::database::local::agent_threads::list_history_messages(pool, &principal)
                 .await
@@ -1000,10 +980,10 @@ impl AgentService {
     }
 
     /// The history picker's open path, and the reason it exists: [`Self::resolve_thread`]
-    /// answers "the newest thread for this subject", so routing a picked row
-    /// through it would land the reader in whichever conversation about that
-    /// track happens to be newest — not the one they clicked. An id is the only
-    /// unambiguous name a conversation has.
+    /// answers "the newest conversation", so routing a picked row through it
+    /// would land the reader in whichever conversation happens to be newest —
+    /// not the one they clicked. An id is the only unambiguous name a
+    /// conversation has.
     pub async fn open_thread(&self, thread_id: &str) -> Result<AgentThreadDetail, AgentError> {
         let principal = self.principal().await?;
         crate::database::local::agent_threads::get_thread(
@@ -1015,15 +995,20 @@ impl AgentService {
         .map_err(AgentError::Storage)
     }
 
-    /// Distinct from [`Self::resolve_thread`] for the same reason [`Self::open_thread`]
-    /// is: "start a new chat" is a statement, not a lookup, and a resolve would
-    /// hand back the existing one whenever there was one — which is precisely
-    /// the button not working.
-    pub async fn new_thread(&self, scope: &ThreadScope) -> Result<AgentThreadDetail, AgentError> {
+    /// A conversation about nothing in particular: each turn says what it is
+    /// about in its [`TurnContext`]. Distinct from [`Self::resolve_thread`]
+    /// for the same reason [`Self::open_thread`] is: "start a new chat" is a
+    /// statement, not a lookup, and a resolve would hand back the existing
+    /// one whenever there was one — which is precisely the button not working.
+    pub async fn new_thread(&self) -> Result<AgentThreadDetail, AgentError> {
         let principal = self.principal().await?;
         let created = crate::database::local::agent_threads::create_thread(
             &self.services.db().0,
-            scope.create_input(uuid::Uuid::new_v4().to_string()),
+            CreateAgentThreadInput {
+                request_id: uuid::Uuid::new_v4().to_string(),
+                agent_kind: "unbound".into(),
+                ..Default::default()
+            },
             &principal,
         )
         .await
@@ -1034,57 +1019,27 @@ impl AgentService {
         })
     }
 
-    /// For a track scope that is the score's last used chat.
-    pub async fn resolve_thread(
-        &self,
-        scope: &ThreadScope,
-    ) -> Result<AgentThreadDetail, AgentError> {
-        let pool = &self.services.db().0;
+    /// The conversation the app opens on: the last one used, or a new one.
+    pub async fn resolve_thread(&self) -> Result<AgentThreadDetail, AgentError> {
         let principal = self.principal().await?;
-        let threads = crate::database::local::agent_threads::list_threads(
-            pool,
-            Some(scope.agent_kind.as_str()),
-            Some(scope.subject_kind.as_str()),
-            Some(&scope.subject_id),
-            &principal,
-        )
-        .await
-        .map_err(AgentError::Storage)?;
-
-        if let Some(thread) = threads.iter().find(|thread| scope.matches(thread)) {
-            return crate::database::local::agent_threads::get_thread(pool, &thread.id, &principal)
-                .await
-                .map_err(AgentError::Storage);
+        match self.list_threads(&principal).await?.first() {
+            Some(thread) => self.open_thread(&thread.id).await,
+            None => self.new_thread().await,
         }
-
-        let created = crate::database::local::agent_threads::create_thread(
-            pool,
-            scope.create_input(uuid::Uuid::new_v4().to_string()),
-            &principal,
-        )
-        .await
-        .map_err(AgentError::Storage)?;
-        Ok(AgentThreadDetail {
-            thread: created,
-            messages: Vec::new(),
-        })
     }
 
-    pub async fn list_threads(&self, scope: &ThreadScope) -> Result<Vec<AgentThread>, AgentError> {
-        let principal = self.principal().await?;
-        let threads = crate::database::local::agent_threads::list_threads(
+    /// Top-level conversations only: a subagent's thread is reached from its
+    /// parent's transcript.
+    async fn list_threads(&self, principal: &str) -> Result<Vec<AgentThread>, AgentError> {
+        crate::database::local::agent_threads::list_threads(
             &self.services.db().0,
-            Some(scope.agent_kind.as_str()),
-            Some(scope.subject_kind.as_str()),
-            Some(&scope.subject_id),
-            &principal,
+            None,
+            None,
+            None,
+            principal,
         )
         .await
-        .map_err(AgentError::Storage)?;
-        Ok(threads
-            .into_iter()
-            .filter(|thread| scope.matches(thread))
-            .collect())
+        .map_err(AgentError::Storage)
     }
 
     /// Run one turn. The returned stream *is* the turn: nothing happens until
