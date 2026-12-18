@@ -5,7 +5,7 @@ use rune::{Align, Effect, El, Side, SpringPair, Transition, Tx, Vec2, el};
 use rune_kit::headless::Dismiss as Light;
 
 use super::frosted_card;
-use luma_ui_base::{glass, motion, radius, rpx};
+use luma_ui_base::{motion, rpx};
 
 /// Dismissal is a property of *being* a float, so it is stated once, here,
 /// and every `anchored_*` call site has to say which of the two it is.
@@ -139,7 +139,7 @@ pub fn hover_card(id: impl Into<String>, trigger: &str, content: El) -> El {
         trigger,
         (Side::Left, Align::Center, rpx(MENU_GAP)),
         Dismiss::Never,
-        super::frosted_plate(radius::CARD, glass::dialog(), content),
+        frosted_card(content),
     )
 }
 

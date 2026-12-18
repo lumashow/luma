@@ -127,7 +127,6 @@ pub(crate) fn popup(s: &Luma, editor: &Editor) -> Option<El> {
     }
     let pill = float::frosted_plate(
         BUTTON / 2. + 6.,
-        luma_ui::glass::overlay(),
         row()
             .w(WIDTH)
             .items_end()

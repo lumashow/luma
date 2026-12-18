@@ -770,23 +770,20 @@ pub fn popover_card() -> El {
 /// A viewport overlay with no trigger to hang from (a toolbar, a notice, a drag
 /// ghost) calls it directly.
 pub fn frosted_card(content: El) -> El {
-    frosted_plate(radius::CARD, glass::overlay(), content)
+    frosted_plate(radius::CARD, content)
 }
 
 pub fn frosted_pill(content: El) -> El {
-    frosted_plate(radius::PILL, glass::overlay(), content)
+    frosted_plate(radius::PILL, content)
 }
 
-/// `coverage` is how much of what is behind it the plate hides:
-/// [`glass::overlay`] under controls to aim at, [`glass::dialog`] under
-/// words to read.
-pub fn frosted_plate(corner: f32, coverage: Color, content: El) -> El {
+pub fn frosted_plate(corner: f32, content: El) -> El {
     let corner = rpx(corner);
     crate::dialog::frosted(
         crate::dialog::CARD_BLUR,
         col()
             .radius(corner)
-            .fill(coverage)
+            .fill(glass::overlay())
             .clip_rounded(corner)
             .child(content)
             .child(rim(corner)),

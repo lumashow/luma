@@ -10,7 +10,8 @@ use luma_core::Luma;
 use luma_ui::node::{AgentNode as _, Role};
 use luma_ui::{float, fonts, glass, motion, progress};
 use rune::{
-    Color, Edge, El, ElementShader, ShaderSpec, SpringPair, Transition, Tx, col, el, row, text,
+    Color, Effect, El, ElementShader, ShaderSpec, SpringPair, Transition, Tx, Vec2, col, el, row,
+    text,
 };
 
 use super::{Tracks, page_mut};
@@ -162,19 +163,26 @@ fn bar(completeness: f32) -> El {
         .transition(pour())
         // The card lands its contents at once; the pour is the one motion in it.
         .animated_changes();
+    // The track clips the fill as it comes in, so both its ends are round
+    // all the way.
     el().w(BAR_WIDTH)
         .h(BAR_HEIGHT)
         .radius(corner)
+        .clip_rounded(corner)
         .fill(glass::ink(0.10))
         .child(filled)
 }
 
-/// From the empty end to the value, a beat behind the card.
+/// The fill slides in from the empty end to the value as the card opens.
 fn pour() -> Transition {
-    let reveal = Transition::reveal(Edge::Leading);
     Transition {
+        insertion: Effect {
+            offset_fraction: Vec2::new(-1.0, 0.0),
+            ..Effect::IDENTITY
+        },
+        removal: Effect::IDENTITY,
         springs: SpringPair::new(motion::SWEEP, motion::QUICK),
-        ..reveal
+        ..Transition::identity()
     }
 }
 
