@@ -3,9 +3,11 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::Arc;
 
 use luma_scene::definition::Definition;
 use luma_scene::environment::{HazeAppearance, SkyParams, VenueEnvironment, VenueHaze};
+use luma_scene::mesh::Glb;
 use luma_scene::truss::Procedural;
 use serde::{de::Error as _, Deserialize, Deserializer, Serialize};
 
@@ -1056,6 +1058,33 @@ pub enum Geometry {
     /// copying them into every scene description would be a second copy to
     /// keep true.
     Assembly(String),
+    Model(Model),
+}
+
+/// A venue's own GLB, named by the hash of its bytes. The decoded mesh travels
+/// with the scene description rather than through the [`crate::assets::Library`]:
+/// only whoever may read the venue can get it, and it is dropped with the scene.
+#[derive(Clone, Deserialize, Serialize)]
+pub struct Model {
+    pub hash: String,
+    /// `None` until it is loaded, and when it cannot be: the piece then draws
+    /// nothing.
+    #[serde(skip)]
+    pub glb: Option<Arc<Glb>>,
+}
+
+/// Equal when they draw the same: the hash says which bytes, and a loaded
+/// model differs from one that draws nothing.
+impl PartialEq for Model {
+    fn eq(&self, other: &Self) -> bool {
+        self.hash == other.hash && self.glb.is_some() == other.glb.is_some()
+    }
+}
+
+impl std::fmt::Debug for Model {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Model({})", self.hash)
+    }
 }
 
 impl Geometry {
@@ -1072,7 +1101,13 @@ impl Geometry {
     /// asset fails the whole frame rather than the one piece.
     #[must_use]
     pub fn of(catalog_ref: &str, params: &luma_scene::venue::Params) -> Option<Self> {
-        use luma_scene::catalog::{node_params, piece, Geometry as Catalogued};
+        use luma_scene::catalog::{model_hash, node_params, piece, Geometry as Catalogued};
+        if let Some(hash) = model_hash(catalog_ref) {
+            return Some(Self::Model(Model {
+                hash: hash.to_string(),
+                glb: None,
+            }));
+        }
         Some(match piece(catalog_ref)?.geometry {
             Catalogued::Mesh { path } => Self::mesh(path),
             Catalogued::Procedural(family) => Self::Procedural(node_params(family, params)),
@@ -1126,7 +1161,7 @@ impl Piece {
     #[must_use]
     pub fn framing_half_extent(&self) -> f32 {
         match &self.geometry {
-            Geometry::MeshPath(_) => self.scale.abs().max(0.25),
+            Geometry::MeshPath(_) | Geometry::Model(_) => self.scale.abs().max(0.25),
             Geometry::Procedural(p) => self.scale.abs() * p.half_extent_m(),
             // An assembly's parts are catalog-fixed, so unlike a lone mesh its
             // real size is knowable without loading anything: the widest part
@@ -1191,8 +1226,8 @@ impl Scene {
     /// construction inspection must also show decks, speakers and guardrails.
     /// The renderer's unbounded ground plane is not an authored piece.
     ///
-    /// Generated pieces use their actual local bounds transformed by the
-    /// same pose as the renderer. Meshes retain an approximate standing box:
+    /// Generated pieces and loaded models use their actual local bounds
+    /// transformed by the same pose as the renderer. Catalog meshes retain an approximate standing box:
     /// their assets load asynchronously and are not in a scene description.
     #[must_use]
     pub fn framing(&self, definitions: &BTreeMap<String, Definition>) -> luma_scene::Framing {
@@ -1256,13 +1291,20 @@ impl Scene {
 /// Mesh-only scenes keep a standing-box estimate until their assets load.
 /// Shared by camera framing and house-lighting bounds.
 fn piece_box(piece: &Piece) -> luma_scene::Aabb {
-    if let Geometry::Procedural(params) = piece.geometry {
-        let local = luma_scene::catalog::procedural_bounds(params);
+    let local = match &piece.geometry {
+        Geometry::Procedural(params) => {
+            let bounds = luma_scene::catalog::procedural_bounds(*params);
+            Some((bounds.min.as_vec3(), bounds.max.as_vec3()))
+        }
+        Geometry::Model(model) => model.glb.as_ref().map(|glb| glb.bounds()),
+        Geometry::MeshPath(_) | Geometry::Assembly(_) => None,
+    };
+    if let Some((min, max)) = local {
         let transform = glam::Mat4::from_mat3(luma_scene::coords::three_to_world_basis())
             * luma_scene::coords::three_pose_from_data(piece.pos, piece.rot)
             * glam::Mat4::from_scale(glam::Vec3::splat(piece.scale));
         return luma_scene::Aabb::from_points(
-            luma_scene::Aabb::new(local.min.as_vec3(), local.max.as_vec3())
+            luma_scene::Aabb::new(min, max)
                 .corners()
                 .map(|point| transform.transform_point3(point)),
         );
