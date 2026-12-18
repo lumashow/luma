@@ -323,10 +323,10 @@ pub(crate) fn reload(s: &mut Luma, target: Target, _tx: &mut Tx) {
                 }
                 match result {
                     Ok(resolved) => {
-                        // An unchanged document must not discard this song's
+                        // An unchanged document must not discard this track's
                         // local edits, selection, previews, or undo history.
                         // The grid is part of what is read: the same clips on
-                        // another grid are somewhere else in the song.
+                        // another grid are somewhere else in the track.
                         let regridded =
                             adjusted || editor.beats.as_deref() != resolved.contents.beats.as_ref();
                         if !regridded

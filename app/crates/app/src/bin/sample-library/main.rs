@@ -8,7 +8,7 @@
 //!
 //! `scripts/inspect/open` does both. The library looks like a working one:
 //! a venue, "Halcyon Hall", with two rows of moving heads and four laser
-//! projectors over a stage of decks; eight songs with cover art, and one of
+//! projectors over a stage of decks; eight tracks with cover art, and one of
 //! them, "Night Bloom", with audio, a busy score and a finished conversation
 //! with the agent about it; three more with scores written part of the way
 //! through; two more venues. Every name is made up, so its screens can be

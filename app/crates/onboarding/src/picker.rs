@@ -646,8 +646,8 @@ pub(crate) fn open_listed(s: &mut Luma, id: &str, tx: &mut Tx) {
 
 /// The page on screen comes along: a switch changes the venue, not where the
 /// person is in it. Rig and Live always have something to show, so a venue
-/// seen for the first time opens their body; Arrange lands on the song list,
-/// which the library area carries the selected song to.
+/// seen for the first time opens their body; Arrange lands on the track list,
+/// which the library area carries the selected track to.
 fn land_on(s: &mut Luma, venue: String, tx: &mut Tx) {
     let target = match s.workspace.mode() {
         Mode::Rig => Target::Venue { venue },

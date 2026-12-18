@@ -875,12 +875,12 @@ impl Fixture {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_turn_on_the_rig_finds_a_song_and_takes_the_request_to_it() {
-    let Some(f) = Fixture::new("song hand-off").await else {
+async fn a_turn_on_the_rig_finds_a_track_and_takes_the_request_to_it() {
+    let Some(f) = Fixture::new("track hand-off").await else {
         return;
     };
     let (venue_id, thread) = f.empty_venue().await;
-    // The library lists the reader's own songs.
+    // The library lists the reader's own tracks.
     sqlx::query("UPDATE tracks SET uid = 'owner' WHERE id = ?")
         .bind(TRACK_ID)
         .execute(&f.pool)
@@ -891,13 +891,13 @@ async fn a_turn_on_the_rig_finds_a_song_and_takes_the_request_to_it() {
             &thread,
             &venue_id,
             r#"
-songs = luma.songs("hex")
-print(songs)
-luma.go(songs[0], brief="Make a light show for this song.")
+tracks = luma.tracks("hex")
+print(tracks)
+luma.go(tracks[0], brief="Make a light show for this track.")
 "#,
         )
         .await;
-    expect_ok(&out, "take a show to the song");
+    expect_ok(&out, "take a show to the track");
     assert!(out.stdout.contains("Hex — Surgeon"), "{}", out.stdout);
     assert!(out.stdout.contains("no score here yet"), "{}", out.stdout);
     assert_eq!(out.repr.as_deref(), Some("True"), "{}", out.stdout);
@@ -909,10 +909,10 @@ luma.go(songs[0], brief="Make a light show for this song.")
     assert_eq!(handoff.venue_id, venue_id);
     assert_eq!(
         handoff.brief.as_deref(),
-        Some("Make a light show for this song.")
+        Some("Make a light show for this track.")
     );
     let crate::agent::Page::Score { track_id, score_id } = &handoff.page else {
-        panic!("a song's score, got {:?}", handoff.page);
+        panic!("a track's score, got {:?}", handoff.page);
     };
     assert_eq!(track_id, TRACK_ID);
     let (track, venue): (String, String) =

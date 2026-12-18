@@ -5,7 +5,7 @@ use crate::workspace::Target;
 #[derive(Clone, Debug)]
 pub enum Event {
     ReplicaChanged(Vec<String>),
-    /// Analysis went a step further on these songs, by track id, or ended.
+    /// Analysis went a step further on these tracks, by track id, or ended.
     AnalysisMoved(Vec<String>),
     Closed(Target),
     VenueFocused(Option<String>),
@@ -32,7 +32,7 @@ pub enum Event {
     },
     FollowSource(Option<luma_lib::models::perform::PerformSource>),
     EditLiveLayout,
-    ChooseSongToPlay,
+    ChooseTrackToPlay,
     ConnectDecks(DeckKind),
     Quitting,
     /// Every area hears it, so each drops or keeps what it holds for the venue
@@ -50,11 +50,11 @@ pub enum Event {
         score: String,
         name: String,
     },
-    /// New songs are in the library, their analysis queued.
-    SongsImported,
+    /// New tracks are in the library, their analysis queued.
+    TracksImported,
     ShowTrackImport,
     ShowSources,
-    RevealSong(String),
+    RevealTrack(String),
     /// A source preview took the player (true) or gave it back (false).
     PreviewPlayer(bool),
     PlayVirtual(String),

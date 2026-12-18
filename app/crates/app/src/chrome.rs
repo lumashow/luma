@@ -4,8 +4,8 @@ use luma_core::keymap::{Action, Shortcut};
 use luma_core::workspace::Mode;
 use luma_ui::glass;
 use luma_ui::icons::IconName;
-use luma_ui::node::{AgentNode as _, NodeFlags, Role};
 use luma_ui::ladder;
+use luma_ui::node::{AgentNode as _, NodeFlags, Role};
 use rune::{Cursor, Cx, El, Titlebar, Tx, el, row};
 
 use crate::pages;
@@ -73,7 +73,7 @@ pub fn band(s: &Luma, cx: &mut Cx<Luma>, bare: bool) -> El {
     } else if !bare {
         // Tabs on the left; the venue beside the modes, the other setting
         // that holds in every mode.
-        let tabs = pages::song_tabs(s, cx).unwrap_or_else(|| el().grow(1.0));
+        let tabs = pages::track_tabs(s, cx).unwrap_or_else(|| el().grow(1.0));
         trail = trail.child(tabs).child(pages::venue_crumb(s, cx));
     } else if pages::welcoming(s) && !s.shell.settings_open {
         trail = trail

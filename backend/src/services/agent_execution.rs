@@ -326,7 +326,7 @@ pub async fn run_python_cell_inner(
     }
     if cancel.is_cancelled() {
         // A stopped cell has no use for bindings, and assembling them can
-        // decode a song's audio while a sign-out waits for this cell. The
+        // decode a track's audio while a sign-out waits for this cell. The
         // workspace reports a cancelled cell interrupted without touching
         // Python.
         let outcome = workspace.run_cell(&code, DEFAULT_CELL_TIMEOUT, &cancel);

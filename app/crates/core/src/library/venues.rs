@@ -137,7 +137,7 @@ impl Library {
         })
     }
 
-    /// The venue's folders, by name, each with the songs it holds.
+    /// The venue's folders, by name, each with the tracks it holds.
     pub fn folders(
         &self,
         venue_id: &str,

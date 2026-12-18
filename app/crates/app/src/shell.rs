@@ -33,7 +33,7 @@ pub const AREA: Area = Area::new("shell")
             s.venues.name(&venue.id, &venue.name);
             s.library.usage(luma_lib::usage::Event::venue_opened());
         }
-        Event::SongsImported => status::look_at_background(s),
+        Event::TracksImported => status::look_at_background(s),
         _ => {}
     })
     .on_frame(|s, clock, tx| {
@@ -172,7 +172,7 @@ fn live_running(s: &Luma) -> bool {
 }
 
 /// Rig and Live always have something to show, so the first visit asks their
-/// area to open the body; Arrange with no score open shows the song list.
+/// area to open the body; Arrange with no score open shows the track list.
 pub fn show_mode(s: &mut Luma, mode: Mode, tx: &mut Tx) {
     let Some(venue) = s.venues.current().map(str::to_owned) else {
         return;
@@ -195,7 +195,7 @@ pub fn show_mode(s: &mut Luma, mode: Mode, tx: &mut Tx) {
     }
 }
 
-pub fn song_list_shown(s: &Luma) -> bool {
+pub fn track_list_shown(s: &Luma) -> bool {
     s.venues.current().is_some()
         && s.workspace.mode() == Mode::Arrange
         && s.workspace.active().is_none()
@@ -338,12 +338,12 @@ fn working_row(s: &Luma, cx: &mut Cx<Luma>) -> El {
 }
 
 fn content(s: &Luma, cx: &mut Cx<Luma>) -> El {
-    if song_list_shown(s) {
+    if track_list_shown(s) {
         return col()
-            .key(context::SONGS)
+            .key(context::TRACKS)
             .grow(1.0)
             .min_h(0.0)
-            .child(pages::song_list(s, cx));
+            .child(pages::track_list(s, cx));
     }
     let body = match s.workspace.mode() {
         // The Rig body carries the Stage, Visualizer and Patch contexts on

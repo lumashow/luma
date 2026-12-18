@@ -377,9 +377,10 @@ impl ThreadScope {
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum Page {
-    /// Arrange's song list.
+    /// Arrange's track list. Stored in turn contexts as `{"kind": "songs"}`,
+    /// so the name stays.
     Songs,
-    /// One song's score, in its tab on Arrange.
+    /// One track's score, in its tab on Arrange.
     #[serde(rename_all = "camelCase")]
     Score {
         track_id: String,
@@ -394,7 +395,7 @@ impl Page {
     #[must_use]
     pub fn describe(&self) -> String {
         match self {
-            Self::Songs => "Arrange, the song list".into(),
+            Self::Songs => "Arrange, the track list".into(),
             Self::Score { score_id, .. } => format!("Arrange, score {score_id}"),
             Self::Rig => "Rig".into(),
             Self::Live => "Live".into(),

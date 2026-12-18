@@ -14,7 +14,7 @@ pub enum Slot {
     Overlay,
     Fullscreen,
     Settings,
-    Songs,
+    Tracks,
     Body(Target),
     #[default]
     Shell,
@@ -42,8 +42,8 @@ fn slot(s: &Luma) -> Slot {
         Slot::Overlay
     } else if s.shell.settings_open {
         Slot::Settings
-    } else if crate::shell::song_list_shown(s) {
-        Slot::Songs
+    } else if crate::shell::track_list_shown(s) {
+        Slot::Tracks
     } else if let Some(target) = s.workspace.active() {
         Slot::Body(target.clone())
     } else {
@@ -58,7 +58,7 @@ fn target(slot: &Slot, mode: Mode) -> Option<&'static str> {
         Slot::Overlay | Slot::Shell => None,
         Slot::Fullscreen => Some(context::VISUALIZER_FULLSCREEN),
         Slot::Settings => Some(context::SETTINGS),
-        Slot::Songs => Some(context::SONGS),
+        Slot::Tracks => Some(context::TRACKS),
         Slot::Body(_) => Some(body_context(mode)),
     }
 }

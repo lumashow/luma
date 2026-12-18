@@ -789,7 +789,7 @@ fn search_field(state: &Page) -> El {
                     .build(),
             ),
         )
-        // The label is the field's value once it has one, as the song list's
+        // The label is the field's value once it has one, as the track list's
         // search does: a driver asks what it says.
         .agent_node(Role::Input, label.to_string())
 }
@@ -1390,7 +1390,7 @@ fn account(s: &Luma, state: &Page, values: &AppSettings) -> Vec<Section> {
         setting("Signed in as", None, readonly_value(&identity, "")),
         setting(
             "Sign out",
-            Some("Your venues and songs stay on this computer for the next time you sign in."),
+            Some("Your venues and tracks stay on this computer for the next time you sign in."),
             luma_ui::button(label, Enabled::from(!signing_out))
                 .key("settings/sign-out")
                 .on_press_tx(|s: &mut Luma, tx| s.emit(Event::SignOut, tx))

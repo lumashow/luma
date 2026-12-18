@@ -73,7 +73,7 @@ scripts/inspect/luma snap /tmp/arrange.png   # the frame the window presented
 
 `scripts/inspect/luma --help` lists the rest (type, key, wait, and any method of Rune's inspect socket). Read the snapshot: the change itself, the states around it (empty, loading, failed, long text, a narrow window) and that nothing near it moved. Drive the interaction with real input, not by calling its handler. Say what you looked at when you report; if you could not look (no display, no GPU), say that instead of claiming it works.
 
-The sample library (`sample-library` in luma-app) has a venue with a rig, eight songs, one of them with audio and a finished score and three more with scores written part of the way, and two more venues. For anything it lacks, open a copy of a real library with `open --library` (`scripts/perf/copy_library.py` makes one). A frame-rate question is answered by `luma-perf` (`app/crates/app/src/bin/luma-perf/main.rs`), not by a snapshot.
+The sample library (`sample-library` in luma-app) has a venue with a rig, eight tracks, one of them with audio and a finished score and three more with scores written part of the way, and two more venues. For anything it lacks, open a copy of a real library with `open --library` (`scripts/perf/copy_library.py` makes one). A frame-rate question is answered by `luma-perf` (`app/crates/app/src/bin/luma-perf/main.rs`), not by a snapshot.
 
 ### What gets a test
 

@@ -9,7 +9,7 @@ Modules:
     clip      Clip graph builders (bare names in every cell) and the shipped presets.
     score     Staged, host-checked editing of the track's score of clips.
     perform   A venue's Perform set: patterns, pages of cells, bindings, what plays.
-    library   The song library, and going to another page of the app.
+    library   The track library, and going to another page of the app.
     track     Errors, snapshots and window output shared by `score`.
 
 The worker and binding data plane remain domain-neutral. `score` is a small

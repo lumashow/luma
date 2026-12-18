@@ -1,13 +1,13 @@
-//! `luma.songs()`, `luma.import_song()` and `luma.go()`: the library, and
+//! `luma.tracks()`, `luma.import_track()` and `luma.go()`: the library, and
 //! how the agent takes the person to another page.
 //!
 //! A turn works on the page its message was sent from: the rig, the Perform
-//! set or one song's score. Asked for work on another page, the agent neither
+//! set or one track's score. Asked for work on another page, the agent neither
 //! does it here nor sends the person away to ask again. It finds or imports
-//! the song, and goes there with an [`Event::AgentHandoff`]: the host shows
+//! the track, and goes there with an [`Event::AgentHandoff`]: the host shows
 //! that page and sends the request from there once this turn has ended.
 //!
-//! The only writes here are a song added to the library and a score made for
+//! The only writes here are a track added to the library and a score made for
 //! it.
 
 use std::collections::HashMap;
@@ -36,13 +36,13 @@ use crate::storage::StorageRoot;
 use crate::sync::triggers::TurnAttribution;
 use crate::usage::Usage;
 
-/// The longest one `library.song` call waits for analysis. Short of
+/// The longest one `library.track` call waits for analysis. Short of
 /// [`crate::agent_execution::cell_host::MAX_HOST_CALL_DURATION`], so a wait
 /// ends by answering and never by timing out; Python asks again.
 const LONGEST_WAIT: Duration = Duration::from_secs(20);
 const ANALYSIS_POLL: Duration = Duration::from_millis(500);
 
-/// What importing a song needs beyond the database: the same handles the
+/// What importing a track needs beyond the database: the same handles the
 /// library's own import command uses.
 #[derive(Clone)]
 pub struct ImportHandles {
@@ -94,15 +94,15 @@ impl Here {
     }
 }
 
-/// How far a song's analysis is. Bars, stems and features are what a song's
-/// chat listens with, so a show is not started on a song before `Ready`. A
-/// song analysed before and running again is `Ready`: it keeps what it had.
+/// How far a track's analysis is. Bars, stems and features are what a track's
+/// chat listens with, so a show is not started on a track before `Ready`. A
+/// track analysed before and running again is `Ready`: it keeps what it had.
 #[derive(Serialize, Clone, Debug, PartialEq, Eq)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub(crate) enum Analysis {
     Ready,
     /// Queued or running; `doing` says what runs now, and is empty while the
-    /// song waits its turn.
+    /// track waits its turn.
     Analysing {
         doing: Vec<String>,
     },
@@ -115,7 +115,7 @@ pub(crate) enum Analysis {
 }
 
 impl Analysis {
-    /// `running` is the steps in flight on a song not heard yet
+    /// `running` is the steps in flight on a track not heard yet
     /// ([`listening::unheard`]), `None` when no batch holds it or it has been;
     /// `failed` is its steps held back after a failure.
     pub(crate) fn of(running: Option<&[&str]>, has_grid: bool, failed: &[String]) -> Self {
@@ -131,7 +131,7 @@ impl Analysis {
         }
     }
 
-    /// Whether waiting longer can change it. A song that is missing its
+    /// Whether waiting longer can change it. A track that is missing its
     /// analysis with none queued gets none by being waited for.
     fn settled(&self) -> bool {
         !matches!(self, Self::Analysing { .. })
@@ -139,7 +139,7 @@ impl Analysis {
 }
 
 #[derive(Serialize)]
-struct Song {
+struct Track {
     id: String,
     title: String,
     artist: Option<String>,
@@ -147,19 +147,19 @@ struct Song {
     bpm: Option<f64>,
     /// The score `go` would open: the newest one on this venue the
     /// reader may edit. `None` when it would make one.
-    score: Option<SongScore>,
+    score: Option<TrackScore>,
     analysis: Analysis,
 }
 
 #[derive(Serialize)]
-struct SongScore {
+struct TrackScore {
     id: String,
     name: Option<String>,
     clips: i64,
 }
 
 #[derive(Deserialize)]
-struct SongRequest {
+struct TrackRequest {
     id: String,
     /// Seconds to wait for analysis to settle before answering.
     #[serde(default)]
@@ -167,7 +167,7 @@ struct SongRequest {
 }
 
 #[derive(Deserialize)]
-struct ImportSong {
+struct ImportTrack {
     path: String,
 }
 
@@ -178,13 +178,13 @@ struct Go {
     brief: Option<String>,
 }
 
-/// A page as Python names it: a song by its id, since its score may not exist
+/// A page as Python names it: a track by its id, since its score may not exist
 /// yet.
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum Destination {
-    Songs,
-    Song { id: String },
+    Tracks,
+    Track { id: String },
     Rig,
     Live,
 }
@@ -227,8 +227,8 @@ impl LibraryHost {
 
     pub(crate) async fn call(&self, method: &str, payload: Value) -> Result<Value, HostCallError> {
         match method {
-            "library.songs" => Ok(json!({ "songs": self.songs().await? })),
-            "library.song" => self.song(decode(payload)?).await,
+            "library.tracks" => Ok(json!({ "tracks": self.tracks().await? })),
+            "library.track" => self.track(decode(payload)?).await,
             "library.import" => self.import(decode(payload)?).await,
             "library.go" => self.go(decode(payload)?).await,
             _ => Err(HostCallError::new(
@@ -238,8 +238,8 @@ impl LibraryHost {
         }
     }
 
-    /// The library, newest first, each song with its score on this venue.
-    async fn songs(&self) -> Result<Vec<Song>, HostCallError> {
+    /// The library, newest first, each track with its score on this venue.
+    async fn tracks(&self) -> Result<Vec<Track>, HostCallError> {
         let mut access =
             VenueAccess::<Read>::read(&self.pool, VenueResource::Venue(&self.venue_id))
                 .await
@@ -260,7 +260,7 @@ impl LibraryHost {
             if let Some(score) = editable {
                 scores.insert(
                     row.id.clone(),
-                    SongScore {
+                    TrackScore {
                         id: score.id,
                         name: score.name,
                         clips: score.annotation_count,
@@ -302,7 +302,7 @@ impl LibraryHost {
                     row.bpm.is_some(),
                     failed.get(&row.id).map_or(&[], Vec::as_slice),
                 );
-                Song {
+                Track {
                     score: scores.remove(&row.id),
                     title: title(&row),
                     id: row.id,
@@ -315,15 +315,15 @@ impl LibraryHost {
             .collect())
     }
 
-    async fn described(&self, track_id: &str) -> Result<Song, HostCallError> {
-        self.songs()
+    async fn described(&self, track_id: &str) -> Result<Track, HostCallError> {
+        self.tracks()
             .await?
             .into_iter()
-            .find(|song| song.id == track_id)
+            .find(|track| track.id == track_id)
             .ok_or_else(|| {
                 HostCallError::new(
                     "not_found",
-                    format!("no song {track_id:?} in the library; luma.songs() lists them"),
+                    format!("no track {track_id:?} in the library; luma.tracks() lists them"),
                 )
             })
     }
@@ -352,14 +352,14 @@ impl LibraryHost {
                 .bind(track_id)
                 .fetch_one(&self.pool)
                 .await
-                .map_err(|error| internal(format!("read the song's analysis: {error}")))?;
+                .map_err(|error| internal(format!("read the track's analysis: {error}")))?;
         Ok(Analysis::of(None, has_grid, &failed))
     }
 
-    /// One song as it stands, after waiting up to `wait_s` for its analysis
+    /// One track as it stands, after waiting up to `wait_s` for its analysis
     /// to settle. `waited_s` is how long this call waited, so the caller can
     /// keep its own budget without a clock.
-    async fn song(&self, request: SongRequest) -> Result<Value, HostCallError> {
+    async fn track(&self, request: TrackRequest) -> Result<Value, HostCallError> {
         let wait = Duration::try_from_secs_f64(request.wait_s)
             .unwrap_or_default()
             .min(LONGEST_WAIT);
@@ -369,15 +369,15 @@ impl LibraryHost {
             waited += ANALYSIS_POLL;
         }
         Ok(json!({
-            "song": self.described(&request.id).await?,
+            "track": self.described(&request.id).await?,
             "waited_s": waited.as_secs_f64(),
         }))
     }
 
-    /// Add one audio file to the library, as dropping it on the song list
-    /// does. It answers once the song is in the library; analysis runs on
+    /// Add one audio file to the library, as dropping it on the track list
+    /// does. It answers once the track is in the library; analysis runs on
     /// behind it.
-    async fn import(&self, request: ImportSong) -> Result<Value, HostCallError> {
+    async fn import(&self, request: ImportTrack) -> Result<Value, HostCallError> {
         let path = local_path(&request.path);
         let importer = Importer {
             pool: &self.pool,
@@ -405,10 +405,10 @@ impl LibraryHost {
             .tracks
             .first()
             .ok_or_else(|| internal(format!("{path} was imported but is not in the library")))?;
-        Ok(json!({ "song": self.described(&track.id).await? }))
+        Ok(json!({ "track": self.described(&track.id).await? }))
     }
 
-    /// Take the person to a page, making a song's score on this venue when
+    /// Take the person to a page, making a track's score on this venue when
     /// it has none the reader may edit, and send `brief` from there.
     async fn go(&self, request: Go) -> Result<Value, HostCallError> {
         if self.here == Here::Delegated {
@@ -416,18 +416,18 @@ impl LibraryHost {
                 "a subagent cannot take the person somewhere else: report what you found, and the turn that delegated to you decides",
             ));
         }
-        let (page, song, created) = match request.to {
-            Destination::Songs => (Page::Songs, None, false),
+        let (page, track, created) = match request.to {
+            Destination::Tracks => (Page::Songs, None, false),
             Destination::Rig => (Page::Rig, None, false),
             Destination::Live => (Page::Live, None, false),
-            Destination::Song { id } => {
-                let song = self.described(&id).await?;
-                let (score_id, created) = match &song.score {
+            Destination::Track { id } => {
+                let track = self.described(&id).await?;
+                let (score_id, created) = match &track.score {
                     Some(score) => (score.id.clone(), false),
                     None => {
                         let score = catalog::create_score(
                             &self.pool,
-                            &song.id,
+                            &track.id,
                             &self.venue_id,
                             None,
                             self.attribution.get(),
@@ -438,10 +438,10 @@ impl LibraryHost {
                     }
                 };
                 let page = Page::Score {
-                    track_id: song.id.clone(),
+                    track_id: track.id.clone(),
                     score_id,
                 };
-                (page, Some(song), created)
+                (page, Some(track), created)
             }
         };
         let brief = request
@@ -456,7 +456,7 @@ impl LibraryHost {
         }
         let answer = json!({
             "page": page,
-            "song": song,
+            "track": track,
             "created": created,
             "handed": brief.is_some(),
         });

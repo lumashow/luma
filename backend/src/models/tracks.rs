@@ -38,7 +38,7 @@ pub struct TrackImportResult {
 #[serde(rename_all = "camelCase")]
 pub struct TrackImportFailure {
     pub source_id: String,
-    /// What the song is called, when the import got far enough to know.
+    /// What the track is called, when the import got far enough to know.
     pub name: Option<String>,
     pub reason: ImportRejection,
     /// The cause, for the log. People read [`ImportRejection::sentence`].
@@ -48,7 +48,7 @@ pub struct TrackImportFailure {
 /// Maximum track duration allowed for import (10 minutes).
 pub const MAX_TRACK_DURATION_SECS: f64 = 600.0;
 
-/// Why a song was turned away from the library.
+/// Why a track was turned away from the library.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ImportRejection {

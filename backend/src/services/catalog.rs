@@ -66,7 +66,7 @@ async fn insert_score(
         return Err("track does not exist".into());
     }
     // Written against the track's current grid, and read on it from then
-    // on: a later analysis of the song does not move this score's clips.
+    // on: a later analysis of the track does not move this score's clips.
     let grid_id = current_grid_id(access.connection(), track_id).await?;
     let score_id = Uuid::new_v4().to_string();
     sqlx::query(

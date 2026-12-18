@@ -1,5 +1,5 @@
 //! A message on its way out that cannot go yet: the conversation is still
-//! opening, the song it is about has never been analysed, so the agent could
+//! opening, the track it is about has never been analysed, so the agent could
 //! not hear it, or it was handed over during a turn that has not ended. It is
 //! held by the panel, shown over the composer, and goes by itself.
 
@@ -83,14 +83,14 @@ impl Outbox {
     }
 }
 
-/// Whether the song `message` is about is being analysed for the first time.
+/// Whether the track `message` is about is being analysed for the first time.
 fn unheard(s: &Luma, message: &Message) -> bool {
     let scope = match &message.context {
         Some(context) => context.scope.clone(),
         None => s.workspace.active().map(crate::scope),
     };
     scope.is_some_and(|scope| {
-        scope.agent_kind == AgentKind::TrackCopilot && s.songs.unheard(&scope.subject_id)
+        scope.agent_kind == AgentKind::TrackCopilot && s.tracks.unheard(&scope.subject_id)
     })
 }
 
@@ -183,7 +183,7 @@ mod tests {
     }
 
     #[test]
-    fn a_first_message_waits_for_the_song_and_a_redirect_does_not() {
+    fn a_first_message_waits_for_the_track_and_a_redirect_does_not() {
         assert_eq!(Wait::of(false, false, true, false), Some(Wait::Analysis));
         assert_eq!(Wait::of(false, false, true, true), None);
         assert_eq!(Wait::of(false, false, false, false), None);

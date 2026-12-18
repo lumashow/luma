@@ -68,12 +68,12 @@ pub enum WaveKey {
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum GridKey {
-    /// The player's own grid for its song, and which version of it.
+    /// The player's own grid for its track, and which version of it.
     Media(String, u64),
     Track(String),
 }
 
-/// While its own song is on the way a deck waits for it rather than building
+/// While its own track is on the way a deck waits for it rather than building
 /// a library track's waveform for two seconds.
 pub fn wave_key(deck: &PerformDeck) -> Option<WaveKey> {
     match &deck.audio {
@@ -108,7 +108,7 @@ pub enum WaveState {
     Failed,
 }
 
-/// A song's peaks, per band, as the GPU waveform normalises and compresses
+/// A track's peaks, per band, as the GPU waveform normalises and compresses
 /// them (`luma_render`'s `waveform.wgsl`), binned for drawing on the CPU
 /// until the GPU waveform is built.
 #[derive(Clone)]
@@ -116,13 +116,13 @@ pub struct Wave {
     peaks: Arc<[[f32; 3]]>,
     ceilings: [f32; 3],
     pub duration: f64,
-    /// The song on the GPU, which the stage's compositor draws from the
+    /// The track on the GPU, which the stage's compositor draws from the
     /// whole signal, smooth at any zoom.
     pub gpu: Option<GpuWaveform>,
 }
 
 impl Wave {
-    /// Build on a worker: a song is millions of samples.
+    /// Build on a worker: a track is millions of samples.
     pub fn build(signal: &WaveformSignal, rate: f64) -> Self {
         let samples = signal.bands[0].len();
         let duration = samples as f64 / rate;
@@ -224,11 +224,11 @@ pub fn status(deck: &PerformDeck) -> String {
 }
 
 /// What an unscored deck says where no light model is installed.
-const NO_SCORE: &str = "No score for this song";
+const NO_SCORE: &str = "No score for this track";
 
 fn unlit_reason(deck: &PerformDeck) -> &'static str {
     match deck.audio {
-        DeckAudio::Fetching { .. } => "Getting the song's audio…",
+        DeckAudio::Fetching { .. } => "Getting the track's audio…",
         _ => "Waiting for light…",
     }
 }
@@ -393,7 +393,7 @@ pub fn strip(
     };
     let lane_strip = clips.map(|clips| {
         // Rune draws no text inside a canvas, so the clips' names are
-        // elements laid out at the song's position when the view was built
+        // elements laid out at the track's position when the view was built
         // and slid with the deck by a live offset the canvas sets as it
         // paints.
         let built_at = look.clock.borrow().deck_now(id);
@@ -855,7 +855,7 @@ fn gpu_detail(
         }
         let per_point = span / f64::from(width);
         let left_time = clock.borrow().deck_now(id) - span * PLAYHEAD;
-        // Before the song starts, the picture starts right of the edge.
+        // Before the track starts, the picture starts right of the edge.
         let lead = (-left_time / per_point).max(0.) as f32;
         Some((
             WaveformView {
@@ -876,7 +876,7 @@ fn gpu_detail(
     strip(gpu, layout).absolute(0., 0.).w_full().h_full()
 }
 
-/// `cpu` draws the song's columns; with the GPU strip under it, only the
+/// `cpu` draws the track's columns; with the GPU strip under it, only the
 /// marks over the waveform.
 fn paint_detail(
     mut shape: Shape,
@@ -1191,20 +1191,20 @@ mod tests {
     }
 
     #[test]
-    fn the_players_song_and_grid_win_over_the_library_track() {
+    fn the_players_track_and_grid_win_over_the_library_track() {
         let ready = deck(
             DeckAudio::Ready {
-                hash: "song".into(),
+                hash: "track".into(),
                 grid: Some(7),
             },
             matched(),
         );
-        assert_eq!(wave_key(&ready), Some(WaveKey::Media("song".into())));
-        assert_eq!(grid_key(&ready), Some(GridKey::Media("song".into(), 7)));
+        assert_eq!(wave_key(&ready), Some(WaveKey::Media("track".into())));
+        assert_eq!(grid_key(&ready), Some(GridKey::Media("track".into(), 7)));
     }
 
     #[test]
-    fn a_deck_with_no_song_of_its_own_falls_back_to_its_library_track() {
+    fn a_deck_with_no_track_of_its_own_falls_back_to_its_library_track() {
         let failed = deck(
             DeckAudio::Failed {
                 message: "gone".into(),
@@ -1217,12 +1217,12 @@ mod tests {
         assert_eq!(
             wave_key(&fetching),
             None,
-            "it waits for the deck's own song"
+            "it waits for the deck's own track"
         );
     }
 
     #[test]
-    fn a_song_with_no_score_is_lit_from_its_audio_and_a_score_wins() {
+    fn a_track_with_no_score_is_lit_from_its_audio_and_a_score_wins() {
         let with = |track: DeckMatch, light: LightStatus| {
             status(&PerformDeck {
                 light,
@@ -1240,12 +1240,12 @@ mod tests {
             "light drives"
         );
         let failed = LightStatus::Failed {
-            message: "This song has no beat grid to make light on".into(),
+            message: "This track has no beat grid to make light on".into(),
         };
         assert_eq!(
             with(DeckMatch::Unmatched, failed),
-            "This song has no beat grid to make light on",
-            "a song that cannot be lit says why"
+            "This track has no beat grid to make light on",
+            "a track that cannot be lit says why"
         );
         assert_eq!(
             with(matched(), making),

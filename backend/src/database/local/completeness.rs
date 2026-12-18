@@ -53,7 +53,7 @@ macro_rules! chosen {
 /// Each chosen score's id, track and completeness.
 ///
 /// A score's clips are in beats of the grid it was written against, so that
-/// grid's beat count is the song's length here, as it was where the model
+/// grid's beat count is the track's length here, as it was where the model
 /// learned. A score whose grid has not arrived reads 0 until it does.
 pub(crate) async fn estimate(
     connection: &mut SqliteConnection,
@@ -176,7 +176,7 @@ mod tests {
     use crate::services::catalog::create_score;
     use crate::sync::triggers::Attribution;
 
-    async fn song_in_a_room(pool: &SqlitePool) {
+    async fn track_in_a_room(pool: &SqlitePool) {
         sqlx::query(
             "INSERT INTO venues (id, uid, name) VALUES ('room', 'alice', 'Room');
              INSERT INTO tracks (id, uid, track_hash, file_path)
@@ -190,7 +190,7 @@ mod tests {
             .unwrap();
     }
 
-    /// The song is analysed and found `beats` long.
+    /// The track is analysed and found `beats` long.
     async fn analysed(pool: &SqlitePool, beats: f64) {
         let grid = BeatGrid {
             beats: (0..beats as usize).map(|beat| beat as f32 * 0.5).collect(),
@@ -204,7 +204,7 @@ mod tests {
             .unwrap();
     }
 
-    /// A new score on the song holding a show from `from` to `to` beats.
+    /// A new score on the track holding a show from `from` to `to` beats.
     async fn written(pool: &SqlitePool, from: f64, to: f64) -> String {
         let score = create_score(pool, "song", "room", None, Attribution::PERSON)
             .await
@@ -233,7 +233,7 @@ mod tests {
         score.id
     }
 
-    async fn of_song(pool: &SqlitePool) -> f32 {
+    async fn of_track(pool: &SqlitePool) -> f32 {
         list_tracks_enriched(pool, Some("room")).await.unwrap()[0].venue_completeness
     }
 
@@ -250,7 +250,7 @@ mod tests {
     #[tokio::test]
     async fn a_song_is_as_finished_as_its_best_score_and_an_edit_shows_at_once() {
         let (_directory, pool) = test_pool().await;
-        song_in_a_room(&pool).await;
+        track_in_a_room(&pool).await;
         analysed(&pool, BEATS).await;
         let whole = written(&pool, 0.0, BEATS).await;
         let half = written(&pool, 0.0, BEATS / 2.0).await;
@@ -259,7 +259,7 @@ mod tests {
         assert!(of_score(&pool, &whole).await > 0.95);
         assert!(of_score(&pool, &half).await < 0.6);
         assert_eq!(of_score(&pool, &empty).await, 0.0);
-        assert_eq!(of_song(&pool).await, of_score(&pool, &whole).await);
+        assert_eq!(of_track(&pool).await, of_score(&pool, &whole).await);
         // No venue is open, so there is no score to speak of.
         let unplaced = list_tracks_enriched(&pool, None).await.unwrap();
         assert_eq!(unplaced[0].venue_completeness, 0.0);
@@ -272,13 +272,13 @@ mod tests {
             .await
             .unwrap();
         assert!(of_score(&pool, &whole).await < 0.6);
-        assert!(of_song(&pool).await < 0.6);
+        assert!(of_track(&pool).await < 0.6);
     }
 
     #[tokio::test]
     async fn a_score_is_measured_against_the_grid_it_was_written_on() {
         let (_directory, pool) = test_pool().await;
-        song_in_a_room(&pool).await;
+        track_in_a_room(&pool).await;
         // Clips with no grid to count them in are not yet a fraction of
         // anything.
         let early = written(&pool, 0.0, BEATS).await;
@@ -290,7 +290,7 @@ mod tests {
         assert!(before > 0.95);
         assert_eq!(of_score(&pool, &early).await, before);
 
-        // The song is analysed again and found at twice the tempo. The
+        // The track is analysed again and found at twice the tempo. The
         // score's clips still end where its own grid does; the same clips
         // written now reach half way.
         analysed(&pool, 2.0 * BEATS).await;
@@ -302,10 +302,10 @@ mod tests {
     #[tokio::test]
     async fn a_dark_intro_is_forgiven_once_the_waveform_shows_it_quiet() {
         let (_directory, pool) = test_pool().await;
-        song_in_a_room(&pool).await;
+        track_in_a_room(&pool).await;
         analysed(&pool, BEATS).await;
         written(&pool, BEATS / 4.0, BEATS).await;
-        let unheard = of_song(&pool).await;
+        let unheard = of_track(&pool).await;
         assert!(unheard < 0.9);
 
         let quiet_intro = TrackWaveform {
@@ -325,6 +325,6 @@ mod tests {
         upsert_track_waveform(&pool, &quiet_intro, gains)
             .await
             .unwrap();
-        assert!(of_song(&pool).await > 0.95);
+        assert!(of_track(&pool).await > 0.95);
     }
 }

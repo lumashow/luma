@@ -106,7 +106,7 @@ impl NodeFlags {
 
 /// What a control is called. Text written in the code is `Fixed`: it is the
 /// same on every machine, so a click may be counted under it. Text built at
-/// run time may be somebody's venue, song or message, and is only ever shown.
+/// run time may be somebody's venue, track or message, and is only ever shown.
 /// A borrowed `&str` that is not `'static` does not convert: say which it is.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Label {

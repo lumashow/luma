@@ -1,8 +1,8 @@
-//! A venue's folders and the songs they hold (`folders`, `folder_tracks`).
+//! A venue's folders and the tracks they hold (`folders`, `folder_tracks`).
 //!
-//! A link names a track that is a song of the folder's venue: one with a score
-//! there. That is checked here, at the write. A link whose song later loses its
-//! last score in the venue stays, and shows again if the song comes back.
+//! A link names a track that is a track of the folder's venue: one with a score
+//! there. That is checked here, at the write. A link whose track later loses its
+//! last score in the venue stays, and shows again if the track comes back.
 
 use std::collections::HashMap;
 
@@ -27,7 +27,7 @@ pub async fn list_folders(access: &mut impl AuthorizedVenue) -> Result<Vec<Folde
             .bind(&venue_id)
             .fetch_all(&mut *access.connection())
             .await
-            .map_err(|error| format!("Failed to list folder songs: {error}"))?;
+            .map_err(|error| format!("Failed to list folder tracks: {error}"))?;
     let mut songs: HashMap<String, Vec<String>> = HashMap::new();
     for (folder_id, track_id) in links {
         songs.entry(folder_id).or_default().push(track_id);
@@ -81,7 +81,7 @@ pub async fn rename_folder(
         .map_err(|error| format!("Failed to rename folder: {error}"))
 }
 
-/// Delete a folder and its links. Its songs and their scores stay.
+/// Delete a folder and its links. Its tracks and their scores stay.
 pub async fn delete_folder(access: &mut VenueAccess<'_, Write>, id: &str) -> Result<u64, String> {
     let venue_id = access.venue_id().to_owned();
     deletes::delete_where(
@@ -111,16 +111,16 @@ pub async fn set_folder_track(
         .await?;
         return Ok(());
     }
-    let is_song: bool = sqlx::query_scalar(
+    let is_track: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM scores WHERE track_id = ? AND venue_id = ?)",
     )
     .bind(track_id)
     .bind(&venue_id)
     .fetch_one(&mut *access.connection())
     .await
-    .map_err(|error| format!("Failed to read the venue's songs: {error}"))?;
-    if !is_song {
-        return Err("The track is not a song of this venue".into());
+    .map_err(|error| format!("Failed to read the venue's tracks: {error}"))?;
+    if !is_track {
+        return Err("The track is not in this venue".into());
     }
     let uid = access.principal().to_owned();
     sqlx::query(
@@ -135,6 +135,6 @@ pub async fn set_folder_track(
     .bind(venue_id)
     .execute(&mut *access.connection())
     .await
-    .map_err(|error| format!("Failed to put the song in the folder: {error}"))?;
+    .map_err(|error| format!("Failed to put the track in the folder: {error}"))?;
     Ok(())
 }

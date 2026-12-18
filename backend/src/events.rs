@@ -34,7 +34,7 @@ pub enum Event {
 /// works on the page its message was sent from, so work on another page
 /// starts with a message from that page, without the person asking twice.
 ///
-/// What the page needs is already saved when this is sent (a song's score
+/// What the page needs is already saved when this is sent (a track's score
 /// exists), so a host with no window loses nothing by ignoring it.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]

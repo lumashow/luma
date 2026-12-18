@@ -271,7 +271,7 @@ fn artifact_current(p: &(impl Preprocessor + ?Sized)) -> String {
 /// Holds for a track `t` whose synced analysis this device may write: the
 /// signed-in principal owns it, or admission is not armed. A synced artifact
 /// row is the track owner's. The server accepts it from nobody else, so the
-/// device of a venue member who opens someone else's song reads the owner's
+/// device of a venue member who opens someone else's track reads the owner's
 /// rows as they sync, and computes only the caches no one else sees.
 pub(crate) const AUTHORS_SYNCED_ANALYSIS: &str = "NOT EXISTS (
     SELECT 1 FROM auth_write_admission admission

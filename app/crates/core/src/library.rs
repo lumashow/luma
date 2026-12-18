@@ -27,7 +27,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use luma_lib::boot::{Boot, Booted, Identity};
-use luma_lib::dispatch::{handlers, SharedServices};
+use luma_lib::dispatch::{SharedServices, handlers};
 use luma_lib::error::CommandError;
 use luma_lib::events::{Event, EventSink, Events, Handoff};
 use luma_lib::models::tracks::TrackImportProgress;
@@ -220,9 +220,9 @@ impl Library {
         let resources_root = luma_lib::resources::resources_root()?;
 
         // An import's follower reads nothing until phase one hands back the
-        // songs, and every song reports each analysis stage twice; a lagged
+        // tracks, and every track reports each analysis stage twice; a lagged
         // receiver drops the oldest events, and a row whose stage events were
-        // dropped can never settle. Sized for a few hundred songs in flight.
+        // dropped can never settle. Sized for a few hundred tracks in flight.
         let (progress_tx, _) = tokio::sync::broadcast::channel(8192);
         let (session_revoked, _) = tokio::sync::broadcast::channel(4);
         let (replica_changed, _) = tokio::sync::broadcast::channel(64);

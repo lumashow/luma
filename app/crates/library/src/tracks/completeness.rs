@@ -1,4 +1,4 @@
-//! How finished a song's or a score's lighting is, as the backend estimates
+//! How finished a track's or a score's lighting is, as the backend estimates
 //! it (`luma_lib::completeness`): a ring on the row, and under the pointer a
 //! card that says what the ring means and that it is an estimate.
 
@@ -19,14 +19,14 @@ use super::{Tracks, page_mut};
 /// Which row's gauge the pointer is on.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub(crate) enum Gauge {
-    Song(String),
+    Track(String),
     Score(String),
 }
 
 impl Gauge {
     fn key(&self) -> String {
         match self {
-            Gauge::Song(track) => format!("library/completeness/song/{track}"),
+            Gauge::Track(track) => format!("library/completeness/track/{track}"),
             Gauge::Score(score) => format!("library/completeness/score/{score}"),
         }
     }
@@ -95,7 +95,7 @@ fn percent(completeness: f32) -> String {
 pub(crate) fn card(s: &Luma, state: &Tracks) -> Option<El> {
     let gauge = state.hover.as_ref()?;
     let completeness = match gauge {
-        Gauge::Song(track) => s.songs.get(track)?.venue_completeness,
+        Gauge::Track(track) => s.tracks.get(track)?.venue_completeness,
         Gauge::Score(score) => state.scores.as_ref()?.completeness(score)?,
     };
     let value = percent(completeness);

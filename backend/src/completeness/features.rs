@@ -1,6 +1,6 @@
-//! What the model reads of a score: the song cut into 64 equal bins, with
+//! What the model reads of a score: the track cut into 64 equal bins, with
 //! what the clips and the audio do in each, and a handful of figures for the
-//! song as a whole.
+//! track as a whole.
 //!
 //! This is the arithmetic the weights were trained on, so none of it is
 //! tunable here: a changed threshold, bin count or scale describes a score to
@@ -17,7 +17,7 @@ pub(super) const BINS: usize = 64;
 pub(super) const CHANNELS: usize = 19;
 pub(super) const GLOBALS: usize = 28;
 
-/// One channel's value in every bin of the song.
+/// One channel's value in every bin of the track.
 type Lane = [f32; BINS];
 
 pub(super) struct Features {
@@ -121,7 +121,7 @@ impl Envelope {
         if peaks.len() < 2 {
             return None;
         }
-        // Loudness against the song's own 95th percentile, so one transient
+        // Loudness against the track's own 95th percentile, so one transient
         // does not flatten the rest.
         let mut loudness = binned(&peaks, 1.0);
         let mut sorted = loudness;
@@ -173,7 +173,7 @@ fn finite(value: f32) -> f32 {
     }
 }
 
-/// `values` averaged into the song's bins, each over `ceiling`.
+/// `values` averaged into the track's bins, each over `ceiling`.
 fn binned(values: &[f32], ceiling: f32) -> Lane {
     std::array::from_fn(|bin| {
         let from = bin * values.len() / BINS;
@@ -214,7 +214,7 @@ fn merged(spans: &[Span]) -> Vec<Span> {
     merged
 }
 
-/// The song's bins, `bin_size` beats each.
+/// The track's bins, `bin_size` beats each.
 #[derive(Clone, Copy)]
 struct Bins {
     bin_size: f64,
@@ -247,9 +247,9 @@ impl Bins {
     }
 }
 
-/// Of the union of `spans` over a song `total` long: the fraction covered,
+/// Of the union of `spans` over a track `total` long: the fraction covered,
 /// where it starts and ends, and its widest gap and two widest gaps together,
-/// all as fractions of the song.
+/// all as fractions of the track.
 fn extent(spans: &[Span], total: f64) -> [f64; 5] {
     let merged = merged(spans);
     let (Some(first), Some(last)) = (merged.first(), merged.last()) else {
@@ -274,12 +274,12 @@ fn extent(spans: &[Span], total: f64) -> [f64; 5] {
     ]
 }
 
-/// The fraction of the song's bins that `holds` is true of.
+/// The fraction of the track's bins that `holds` is true of.
 fn bins_where(holds: impl Fn(usize) -> bool) -> f32 {
     (0..BINS).filter(|bin| holds(*bin)).count() as f32 / BINS as f32
 }
 
-/// `None` when no clip lies inside the song, which is nothing to estimate.
+/// `None` when no clip lies inside the track, which is nothing to estimate.
 pub(super) fn extract(
     clips: &[Clip],
     total_beats: f64,
@@ -452,7 +452,7 @@ pub(super) fn extract(
     Some(Features { lanes, globals })
 }
 
-/// The audio's whole-song figures: that there is audio, the share of its
+/// The audio's whole-track figures: that there is audio, the share of its
 /// demand that is lit, the share before the first lit bin and after the last,
 /// and the widest unlit stretch between them, alone and with the next widest.
 fn unmet(demand: &Lane, lit: &[bool; BINS]) -> [f32; 6] {
@@ -548,7 +548,7 @@ mod tests {
         };
         let quiet = Envelope::of(&waveform(0.25), None).unwrap();
         let loud = Envelope::of(&waveform(1.0), None).unwrap();
-        // The same song turned down is the same song.
+        // The same track turned down is the same track.
         assert_eq!(quiet, loud);
         let levels = loud.levels();
         assert!(levels[0][0] < levels[0][BINS - 1]);

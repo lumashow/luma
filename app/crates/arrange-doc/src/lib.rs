@@ -23,7 +23,7 @@ pub type ClipId = Arc<str>;
 #[derive(Clone, Debug)]
 pub struct Score {
     pub id: String,
-    /// Its display ordinal within `(track, venue)`: the `#2` the song list and
+    /// Its display ordinal within `(track, venue)`: the `#2` the track list and
     /// the toolbar name it by. A position, not identity.
     pub ordinal: i64,
     pub name: Option<String>,
@@ -43,7 +43,7 @@ pub struct Clip {
     pub label: Arc<str>,
     pub summary: Arc<str>,
     pub color: Color,
-    /// Song seconds.
+    /// Track seconds.
     pub start: f64,
     pub end: f64,
     /// Counting down from the first layer at row 0. One row is one lighting
@@ -98,7 +98,7 @@ impl Clip {
 pub struct ClipSpan {
     pub label: Arc<str>,
     pub color: Color,
-    /// Song seconds.
+    /// Track seconds.
     pub start: f64,
     pub end: f64,
     pub row: usize,

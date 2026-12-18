@@ -26,7 +26,7 @@ use rune::{
     Cursor, Cx, Drag, El, GrowthSpec, Key, KeyEvent, Phase, ScrollSpec, Tx, col, el, row, text,
 };
 
-use crate::{songs, songs_mut};
+use crate::{library, library_mut};
 
 mod completeness;
 pub(crate) mod folders;
@@ -67,11 +67,11 @@ pub(crate) enum Place {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Column {
     Places,
-    Songs,
+    Tracks,
     Scores,
 }
 
-/// The page over the library's songs (`s.songs`). [`Self::shown`] is indices
+/// The page over the library's tracks (`s.tracks`). [`Self::shown`] is indices
 /// into them rather than a second copy, recomputed on every state change
 /// instead of on every draw: a draw happens per frame and per hover, and
 /// re-filtering a full library there is the difference between a scroll that
@@ -91,7 +91,7 @@ pub(crate) struct Tracks {
     /// One slot: two menus open at once is the bug it rules out.
     menu: Option<folders::Menu>,
     rename: Option<folders::Rename>,
-    /// Written as the songs land, with [`Self::load_failed`], so "still
+    /// Written as the tracks land, with [`Self::load_failed`], so "still
     /// loading" and "nothing to show" can never be confused for one another.
     loaded: bool,
     load_failed: bool,
@@ -106,8 +106,8 @@ pub(crate) struct Tracks {
     version: u64,
     /// The completeness gauge whose card is up: the pointer has rested on it.
     hover: Option<completeness::Gauge>,
-    /// Each song's scores as last read, so choosing a song lists them at once
-    /// while they are read again. Holds at most the venue's songs.
+    /// Each track's scores as last read, so choosing a track lists them at once
+    /// while they are read again. Holds at most the venue's tracks.
     pub(crate) listings: HashMap<String, Rc<[scores::ScoreRow]>>,
     /// A read of [`Self::listings`] ahead of need is under way.
     reading_ahead: bool,
@@ -218,16 +218,16 @@ impl Tracks {
             }
         };
         self.version = self.version.wrapping_add(1);
-        if self.track.is_some() && self.selected_song(rows).is_none() {
+        if self.track.is_some() && self.selected_track(rows).is_none() {
             self.track = None;
             self.scores = None;
             if self.column == Column::Scores {
-                self.column = Column::Songs;
+                self.column = Column::Tracks;
             }
         }
     }
 
-    fn selected_song(&self, rows: &[TrackBrowserRow]) -> Option<usize> {
+    fn selected_track(&self, rows: &[TrackBrowserRow]) -> Option<usize> {
         let track = self.track.as_deref()?;
         self.shown.iter().position(|row| rows[*row].id == track)
     }
@@ -267,11 +267,11 @@ pub(crate) fn matches(track: &TrackBrowserRow, query: &str) -> bool {
 }
 
 pub(crate) fn page(s: &Luma) -> Option<&Tracks> {
-    songs(s).tracks.as_ref()
+    library(s).tracks.as_ref()
 }
 
 pub(crate) fn page_mut(s: &mut Luma) -> Option<&mut Tracks> {
-    songs_mut(s).tracks.as_mut()
+    library_mut(s).tracks.as_mut()
 }
 
 pub(crate) fn open_venue(s: &mut Luma, venue: Venue, tx: &mut Tx) {
@@ -302,7 +302,7 @@ pub(crate) fn open_venue(s: &mut Luma, venue: Venue, tx: &mut Tx) {
         _ => None,
     };
     crate::add_tracks::close(s, tx);
-    let me = songs_mut(s);
+    let me = library_mut(s);
     me.venue_generation = me.venue_generation.wrapping_add(1);
     let generation = me.venue_generation;
     me.search.set_text("");
@@ -312,20 +312,20 @@ pub(crate) fn open_venue(s: &mut Luma, venue: Venue, tx: &mut Tx) {
     let venue_id = venue.id.clone();
     if landing.is_some() {
         // The list comes to the front, the venue's tabs open behind it.
-        s.workspace.show_songs();
+        s.workspace.show_tracks();
         s.workspace.set_mode(Mode::Arrange);
     }
     let pending = s.library.tracks(&venue_id);
     s.spawn(pending, move |s, result, tx| {
-        songs_landed(s, &venue_id, generation, result, tx);
+        tracks_landed(s, &venue_id, generation, result, tx);
         let Some(state) = page_mut(s)
-            .filter(|songs| songs.venue_id == venue_id && songs.load_generation == generation)
+            .filter(|tracks| tracks.venue_id == venue_id && tracks.load_generation == generation)
         else {
             return;
         };
         let arrival = state.arrival.take();
         let landing = state.landing.take();
-        let tracks: Vec<String> = venue_songs(s).map(|row| row.id.clone()).collect();
+        let tracks: Vec<String> = venue_tracks(s).map(|row| row.id.clone()).collect();
         s.emit(
             Event::CatalogueLoaded {
                 venue: venue_id.clone(),
@@ -337,26 +337,26 @@ pub(crate) fn open_venue(s: &mut Luma, venue: Venue, tx: &mut Tx) {
         if let Some((track, score)) = arrival {
             scores::open_score(s, &venue_id, &track, &score, tx);
         }
-        let here = landing.filter(|track| s.songs.get(track).is_some_and(|row| row.is_in_venue));
+        let here = landing.filter(|track| s.tracks.get(track).is_some_and(|row| row.is_in_venue));
         if let Some(track) = here {
-            show_song(s, &track, tx);
+            show_track(s, &track, tx);
         }
     });
 }
 
-/// The open venue's songs: the library's, less those it does not have. None
-/// until its own read has landed, as until then the songs say which the last
+/// The open venue's tracks: the library's, less those it does not have. None
+/// until its own read has landed, as until then the tracks say which the last
 /// venue had.
-pub(crate) fn venue_songs(s: &Luma) -> impl Iterator<Item = &TrackBrowserRow> {
+pub(crate) fn venue_tracks(s: &Luma) -> impl Iterator<Item = &TrackBrowserRow> {
     let loaded = page(s).is_some_and(|state| state.loaded);
-    s.songs
+    s.tracks
         .rows()
         .iter()
         .filter(move |row| loaded && row.is_in_venue)
 }
 
 fn show_ownership(s: &mut Luma, ownership: Ownership) {
-    let rows = s.songs.rows().clone();
+    let rows = s.tracks.rows().clone();
     if let Some(state) = page_mut(s) {
         state.ownership = ownership;
         state.refilter(&rows);
@@ -366,8 +366,8 @@ fn show_ownership(s: &mut Luma, ownership: Ownership) {
 /// Filtering is immediate, with no debounce: the work is one pass over a
 /// `Vec` and a virtualized list that redraws a screenful either way.
 fn track_search_changed(s: &mut Luma) {
-    let query = songs(s).search.text().to_string();
-    let rows = s.songs.rows().clone();
+    let query = library(s).search.text().to_string();
+    let rows = s.tracks.rows().clone();
     if let Some(state) = page_mut(s) {
         state.query = query;
         state.refilter(&rows);
@@ -377,18 +377,18 @@ fn track_search_changed(s: &mut Luma) {
 /// Escape inside the search field clears a query rather than reaching the
 /// shell: a query is the nearest thing to dismiss when one is up.
 fn track_search_escape(s: &mut Luma) -> bool {
-    if songs(s).search.is_empty() {
+    if library(s).search.is_empty() {
         return false;
     }
-    songs_mut(s).search.set_text("");
+    library_mut(s).search.set_text("");
     track_search_changed(s);
     true
 }
 
-/// A read of the library's songs landing for this page, unless the page has
+/// A read of the library's tracks landing for this page, unless the page has
 /// moved to another venue since it was asked for: the only writer of
-/// `s.songs`, so the page re-filters as they change.
-pub(crate) fn songs_landed(
+/// `s.tracks`, so the page re-filters as they change.
+pub(crate) fn tracks_landed(
     s: &mut Luma,
     venue_id: &str,
     generation: u64,
@@ -403,7 +403,7 @@ pub(crate) fn songs_landed(
     let rows: Rc<[TrackBrowserRow]> = match result {
         Ok(rows) => rows.into(),
         Err(error) => {
-            log::warn!("Could not load the songs: {error}");
+            log::warn!("Could not load the tracks: {error}");
             state.load_failed = true;
             return;
         }
@@ -411,9 +411,9 @@ pub(crate) fn songs_landed(
     state.loaded = true;
     state.load_failed = false;
     state.refilter(&rows);
-    s.songs.replace(rows.clone());
+    s.tracks.replace(rows.clone());
     scores::read_ahead(s);
-    // Which songs a folder holds is a question about the same rows, so the
+    // Which tracks a folder holds is a question about the same rows, so the
     // folders are re-read with them.
     folders::reload_folders(s);
     // A loaded catalogue is the only statement this shell ever gets about
@@ -440,10 +440,10 @@ pub(crate) fn front_track(s: &Luma) -> Option<&str> {
 
 /// Another place opens with nothing
 /// selected in it, as a folder does in Finder. A search lists every place's
-/// songs, so choosing a place ends it.
+/// tracks, so choosing a place ends it.
 pub(crate) fn select_place(s: &mut Luma, place: Place) {
-    let rows = s.songs.rows().clone();
-    let me = songs_mut(s);
+    let rows = s.tracks.rows().clone();
+    let me = library_mut(s);
     let Some(state) = me.tracks.as_mut() else {
         return;
     };
@@ -463,12 +463,12 @@ pub(crate) fn select_place(s: &mut Luma, place: Place) {
     }
 }
 
-pub(crate) fn open_song_list(s: &mut Luma, tx: &mut Tx) -> bool {
+pub(crate) fn open_track_list(s: &mut Luma, tx: &mut Tx) -> bool {
     if page(s).is_none() {
         return false;
     }
     match front_track(s).map(str::to_string) {
-        Some(track) => reveal_song(s, &track, tx),
+        Some(track) => reveal_track(s, &track, tx),
         None => {
             s.workspace.set_mode(Mode::Arrange);
             scores::reload_venue_tracks(s);
@@ -477,31 +477,31 @@ pub(crate) fn open_song_list(s: &mut Luma, tx: &mut Tx) -> bool {
     true
 }
 
-/// A browser's new tab: the song list, in its own tab.
+/// A browser's new tab: the track list, in its own tab.
 pub(crate) fn new_tab(s: &mut Luma) -> bool {
     if page(s).is_none() {
         return false;
     }
-    s.workspace.show_songs();
+    s.workspace.show_tracks();
     s.workspace.set_mode(Mode::Arrange);
     scores::reload_venue_tracks(s);
     true
 }
 
-pub(crate) fn reveal_song(s: &mut Luma, track_id: &str, tx: &mut Tx) {
+pub(crate) fn reveal_track(s: &mut Luma, track_id: &str, tx: &mut Tx) {
     if page(s).is_none() {
         return;
     }
-    s.workspace.show_songs();
+    s.workspace.show_tracks();
     s.workspace.set_mode(Mode::Arrange);
-    show_song(s, track_id, tx);
-    // Selecting a song lists its scores only when it was not selected
-    // already, and the song coming back from Arrange usually was.
+    show_track(s, track_id, tx);
+    // Selecting a track lists its scores only when it was not selected
+    // already, and the track coming back from Arrange usually was.
     scores::refresh_score_listing(s);
 }
 
-fn show_song(s: &mut Luma, track_id: &str, tx: &mut Tx) {
-    let rows = s.songs.rows().clone();
+fn show_track(s: &mut Luma, track_id: &str, tx: &mut Tx) {
+    let rows = s.tracks.rows().clone();
     if page(s).is_some_and(|state| !state.listed(&rows, track_id)) {
         select_place(s, Place::All);
     }
@@ -512,23 +512,23 @@ fn show_song(s: &mut Luma, track_id: &str, tx: &mut Tx) {
     select_track(s, track_id, tx);
 }
 
-/// Selects a song the keyboard or a reveal moved to, scrolling the list just
+/// Selects a track the keyboard or a reveal moved to, scrolling the list just
 /// far enough to show it.
 pub(crate) fn select_track(s: &mut Luma, track_id: &str, tx: &mut Tx) {
-    if page(s).is_some_and(|state| state.listed(s.songs.rows(), track_id)) {
-        tx.scroll_into_view(song_key(track_id));
+    if page(s).is_some_and(|state| state.listed(s.tracks.rows(), track_id)) {
+        tx.scroll_into_view(track_key(track_id));
     }
     pick_track(s, track_id);
 }
 
-/// Selects a song where it is: a pressed row is already in view.
+/// Selects a track where it is: a pressed row is already in view.
 fn pick_track(s: &mut Luma, track_id: &str) {
-    let rows = s.songs.rows().clone();
+    let rows = s.tracks.rows().clone();
     let Some(state) = page_mut(s) else {
         return;
     };
     state.menu = None;
-    state.column = Column::Songs;
+    state.column = Column::Tracks;
     if state.track.as_deref() == Some(track_id) && state.scores.is_some() {
         if let Some(scores) = &mut state.scores {
             scores.cursor = None;
@@ -546,7 +546,7 @@ fn pick_track(s: &mut Luma, track_id: &str) {
     scores::load_track_scores(s, track_id);
 }
 
-fn song_list_key(s: &mut Luma, key: &Key, tx: &mut Tx) -> bool {
+fn track_list_key(s: &mut Luma, key: &Key, tx: &mut Tx) -> bool {
     let Some(state) = page(s) else {
         return false;
     };
@@ -570,30 +570,30 @@ fn song_list_key(s: &mut Luma, key: &Key, tx: &mut Tx) -> bool {
             let first = state
                 .shown
                 .first()
-                .map(|row| s.songs.rows()[*row].id.clone());
+                .map(|row| s.tracks.rows()[*row].id.clone());
             if let Some(track) = state.track.clone().or(first) {
                 select_track(s, &track, tx);
             }
         }
-        (Column::Songs, _) if vertical => {
+        (Column::Tracks, _) if vertical => {
             if state.shown.is_empty() {
                 return true;
             }
-            let next = match state.selected_song(s.songs.rows()) {
+            let next = match state.selected_track(s.tracks.rows()) {
                 None => 0,
                 Some(at) => (at as isize + step).clamp(0, state.shown.len() as isize - 1) as usize,
             };
-            let track = s.songs.rows()[state.shown[next]].id.clone();
+            let track = s.tracks.rows()[state.shown[next]].id.clone();
             select_track(s, &track, tx);
         }
-        (Column::Songs, Key::Left) => {
+        (Column::Tracks, Key::Left) => {
             if let Some(state) = page_mut(s) {
                 state.track = None;
                 state.scores = None;
                 state.column = Column::Places;
             }
         }
-        (Column::Songs, Key::Right | Key::Enter) => {
+        (Column::Tracks, Key::Right | Key::Enter) => {
             if let Some(state) = page_mut(s) {
                 let venue = state.venue_id.clone();
                 if let Some(scores) = state.scores.as_mut().filter(|scores| scores.loaded)
@@ -619,7 +619,7 @@ fn song_list_key(s: &mut Luma, key: &Key, tx: &mut Tx) -> bool {
                 if let Some(scores) = &mut state.scores {
                     scores.cursor = None;
                 }
-                state.column = Column::Songs;
+                state.column = Column::Tracks;
             }
         }
         (Column::Scores, Key::Enter) => {
@@ -641,15 +641,15 @@ fn song_list_key(s: &mut Luma, key: &Key, tx: &mut Tx) -> bool {
 /// Give the keyboard to the columns: a press on a row there is a press in a
 /// keyboard-driven view, and the arrows should answer it next.
 pub(crate) fn focus_columns(tx: &mut Tx) {
-    tx.focus(context::SONGS, false);
+    tx.focus(context::TRACKS, false);
 }
 
-fn search_to_songs(s: &mut Luma, tx: &mut Tx) {
+fn search_to_tracks(s: &mut Luma, tx: &mut Tx) {
     let Some(first) = page(s).and_then(|state| {
         state
             .shown
             .first()
-            .map(|row| s.songs.rows()[*row].id.clone())
+            .map(|row| s.tracks.rows()[*row].id.clone())
     }) else {
         return;
     };
@@ -660,7 +660,7 @@ fn search_to_songs(s: &mut Luma, tx: &mut Tx) {
 const PAD_X: f32 = 16.;
 const GAP: f32 = 12.;
 const HEAD_HEIGHT: f32 = 52.;
-/// Every row in every column, places, songs and scores alike: one height, so
+/// Every row in every column, places, tracks and scores alike: one height, so
 /// a row in one column lines up with its neighbours in the next.
 pub(crate) const ROW: f32 = 36.;
 pub(crate) const ROW_INSET: f32 = 12.;
@@ -677,10 +677,10 @@ const COLUMNS_KEY: &str = "library/columns";
 
 pub fn view(s: &Luma, cx: &mut Cx<Luma>) -> El {
     let Some(state) = page(s) else {
-        return col().key(context::SONGS).grow(1.0);
+        return col().key(context::TRACKS).grow(1.0);
     };
     let body = if state.load_failed {
-        luma_ui::plate("Could not load the songs", ladder::muted_foreground())
+        luma_ui::plate("Could not load the tracks", ladder::muted_foreground())
     } else if !state.loaded {
         luma_ui::plate("Loading tracks…", ladder::muted_foreground())
     } else {
@@ -696,13 +696,13 @@ pub fn view(s: &Luma, cx: &mut Cx<Luma>) -> El {
         float::mount(card);
     }
     col()
-        .key(context::SONGS)
+        .key(context::TRACKS)
         .focusable(true)
         .w_full()
         .h_full()
         .min_h(0.0)
         .on_key(|s: &mut Luma, event: &KeyEvent, tx| {
-            if tx.focused() != Some(context::SONGS)
+            if tx.focused() != Some(context::TRACKS)
                 || event.mods.cmd
                 || event.mods.alt
                 || event.mods.ctrl
@@ -710,11 +710,11 @@ pub fn view(s: &Luma, cx: &mut Cx<Luma>) -> El {
             {
                 return false;
             }
-            song_list_key(s, &event.key, tx)
+            track_list_key(s, &event.key, tx)
         })
         .child(header(s, state))
         .child(body)
-        .agent_node(Role::Card, "Song list")
+        .agent_node(Role::Card, "Track list")
 }
 
 fn words(content: impl Into<String>, size: f32, color: rune::Color) -> El {
@@ -724,7 +724,7 @@ fn words(content: impl Into<String>, size: f32, color: rune::Color) -> El {
 }
 
 fn header(s: &Luma, state: &Tracks) -> El {
-    let count = venue_songs(s).count();
+    let count = venue_tracks(s).count();
     row()
         .h(HEAD_HEIGHT)
         .w_full()
@@ -733,7 +733,7 @@ fn header(s: &Luma, state: &Tracks) -> El {
         .px(PAD_X)
         .border_sides([0.0, 0.0, 1.0, 0.0], glass::panel_seam())
         .child(
-            text("Songs")
+            text("Tracks")
                 .font(fonts::sans(15., fonts::SEMIBOLD))
                 .color(glass::ink(0.95)),
         )
@@ -746,7 +746,7 @@ fn header(s: &Luma, state: &Tracks) -> El {
         .child(search(s))
         .child(ownership_filter(state))
         .child(
-            luma_ui::button("Add songs", luma_ui::Enabled::Yes)
+            luma_ui::button("Add tracks", luma_ui::Enabled::Yes)
                 .key("library/add-track")
                 .on_press_tx(|s: &mut Luma, tx| crate::add_tracks::show_add_tracks(s, tx))
                 .agent_node(Role::Button, "Add track")
@@ -755,7 +755,7 @@ fn header(s: &Luma, state: &Tracks) -> El {
 }
 
 fn search(s: &Luma) -> El {
-    let field = &songs(s).search;
+    let field = &library(s).search;
     let value = if field.is_empty() {
         PLACEHOLDER
     } else {
@@ -775,12 +775,12 @@ fn search(s: &Luma) -> El {
         .child(
             el().grow(1.0).min_w(0.0).child(
                 field
-                    .view(|s: &mut Luma| &mut songs_mut(s).search)
+                    .view(|s: &mut Luma| &mut library_mut(s).search)
                     .key("library/search")
                     .on_key(|s: &mut Luma, event: &KeyEvent, tx| match event.key {
                         Key::Escape => track_search_escape(s),
                         Key::Down => {
-                            search_to_songs(s, tx);
+                            search_to_tracks(s, tx);
                             true
                         }
                         _ => false,
@@ -813,7 +813,7 @@ fn ownership_filter(state: &Tracks) -> El {
 }
 
 fn columns(s: &Luma, state: &Tracks, cx: &mut Cx<Luma>) -> El {
-    let [places, songs_width] = songs(s).widths;
+    let [places, tracks_width] = library(s).widths;
     let room = cx.layout_size(COLUMNS_KEY).map_or(0.0, |[w, _]| w);
     let column = |width: f32| col().w(width).h_full().min_h(0.0);
     let rule = || el().w(HAIRLINE).h_full().fill(glass::panel_seam());
@@ -824,7 +824,7 @@ fn columns(s: &Luma, state: &Tracks, cx: &mut Cx<Luma>) -> El {
         .w_full()
         .child(column(places).child(folders::column(s, state)))
         .child(rule())
-        .child(column(songs_width).child(songs_column(s, state)))
+        .child(column(tracks_width).child(tracks_column(s, state)))
         .child(rule())
         .child(
             col()
@@ -837,8 +837,8 @@ fn columns(s: &Luma, state: &Tracks, cx: &mut Cx<Luma>) -> El {
             seam(0, places + HAIRLINE / 2., room).agent_node(Role::Slider, "Folders column width"),
         )
         .child(
-            seam(1, places + HAIRLINE + songs_width + HAIRLINE / 2., room)
-                .agent_node(Role::Slider, "Songs column width"),
+            seam(1, places + HAIRLINE + tracks_width + HAIRLINE / 2., room)
+                .agent_node(Role::Slider, "Tracks column width"),
         )
 }
 
@@ -852,9 +852,9 @@ fn seam(column: usize, at: f32, room: f32) -> El {
         .h_full()
         .cursor(Cursor::ResizeColumn)
         .hover_fill(glass::glass_hover())
-        .on_double_press(move |s: &mut Luma| songs_mut(s).widths[column] = DEFAULT_WIDTHS[column])
+        .on_double_press(move |s: &mut Luma| library_mut(s).widths[column] = DEFAULT_WIDTHS[column])
         .on_drag(move |s: &mut Luma, drag: &mut Drag, _tx| {
-            let widths = &mut songs_mut(s).widths;
+            let widths = &mut library_mut(s).widths;
             if drag.phase == Phase::Down {
                 drag.data = widths[column];
                 return;
@@ -865,34 +865,34 @@ fn seam(column: usize, at: f32, room: f32) -> El {
         })
 }
 
-pub(crate) fn song_key(track_id: &str) -> String {
-    format!("library/song/{track_id}")
+pub(crate) fn track_key(track_id: &str) -> String {
+    format!("library/track/{track_id}")
 }
 
-/// The second column: the songs in the selected place, virtualised so a
+/// The second column: the tracks in the selected place, virtualised so a
 /// library of thousands costs one screenful.
-fn songs_column(s: &Luma, state: &Tracks) -> El {
+fn tracks_column(s: &Luma, state: &Tracks) -> El {
     if state.shown.is_empty() {
-        let empty = if s.songs.rows().is_empty() {
+        let empty = if s.tracks.rows().is_empty() {
             "No tracks imported"
         } else if state.searching() {
             "No matching tracks"
         } else if matches!(state.place, Place::Folder(_)) {
-            "No songs in this folder"
+            "No tracks in this folder"
         } else {
             "No matching tracks"
         };
         return float::empty_row(empty).agent_node(Role::Text, empty);
     }
     col()
-        .key("library/songs-scroll")
+        .key("library/tracks-scroll")
         .w_full()
         .h_full()
         .min_h(0.0)
         .scroll(ScrollSpec::default())
         .child(
             col()
-                .key("library/songs")
+                .key("library/tracks")
                 .w_full()
                 .growth(GrowthSpec::default())
                 .virtual_rows(
@@ -900,11 +900,11 @@ fn songs_column(s: &Luma, state: &Tracks) -> El {
                     ROW,
                     |s: &Luma, index| {
                         Cow::Owned(page(s).map_or_else(String::new, |state| {
-                            song_key(&s.songs.rows()[state.shown[index]].id)
+                            track_key(&s.tracks.rows()[state.shown[index]].id)
                         }))
                     },
                     |s: &Luma, index| match page(s) {
-                        Some(state) if index < state.shown.len() => song_row(s, state, index),
+                        Some(state) if index < state.shown.len() => track_row(s, state, index),
                         _ => el(),
                     },
                 )
@@ -912,7 +912,7 @@ fn songs_column(s: &Luma, state: &Tracks) -> El {
         )
 }
 
-fn song_status(s: &Luma, venue: &str, track_id: &str) -> Option<ChatStatus> {
+fn track_status(s: &Luma, venue: &str, track_id: &str) -> Option<ChatStatus> {
     s.agent
         .statuses
         .iter()
@@ -925,17 +925,17 @@ fn song_status(s: &Luma, venue: &str, track_id: &str) -> Option<ChatStatus> {
         .reduce(ChatStatus::max)
 }
 
-fn song_row(s: &Luma, state: &Tracks, index: usize) -> El {
-    let track = &s.songs.rows()[state.shown[index]];
+fn track_row(s: &Luma, state: &Tracks, index: usize) -> El {
+    let track = &s.tracks.rows()[state.shown[index]];
     let chosen = state.track.as_deref() == Some(track.id.as_str());
     let lit = if chosen {
-        state.path_state(Column::Songs, true)
+        state.path_state(Column::Tracks, true)
     } else {
         Lit::Rest
     };
     let open = front_track(s) == Some(track.id.as_str());
-    let status = song_status(s, &state.venue_id, &track.id);
-    let name = luma_core::songs::name(track);
+    let status = track_status(s, &state.venue_id, &track.id);
+    let name = luma_core::tracks::name(track);
     let artist = track
         .artist
         .clone()
@@ -943,22 +943,22 @@ fn song_row(s: &Luma, state: &Tracks, index: usize) -> El {
     let subtitle = sub_line(&artist, track.bpm);
     let length_text = track.duration_seconds.map_or_else(String::new, length);
     let (pressed, menu_track) = (track.id.clone(), track.id.clone());
-    column_row(lit, index, song_key(&track.id))
+    column_row(lit, index, track_key(&track.id))
         .pr(ROW_INSET)
         .on_press_tx(move |s: &mut Luma, tx| {
             focus_columns(tx);
             pick_track(s, &pressed);
         })
         .on_secondary_press(move |s: &mut Luma, at, _tx| {
-            folders::open_song_menu(
+            folders::open_track_menu(
                 s,
-                folders::Menu::Song {
+                folders::Menu::Track {
                     at: (at.x, at.y),
                     track_id: menu_track.clone(),
                 },
             );
         })
-        .child(s.songs.cover(track.album_art_path.as_deref(), ROW, false))
+        .child(s.tracks.cover(track.album_art_path.as_deref(), ROW, false))
         .child(
             col()
                 .grow(1.0)
@@ -990,7 +990,7 @@ fn song_row(s: &Luma, state: &Tracks, index: usize) -> El {
                 .child(score_count(track)),
         )
         .child(completeness::gauge(
-            completeness::Gauge::Song(track.id.clone()),
+            completeness::Gauge::Track(track.id.clone()),
             track.venue_completeness,
             &name,
         ))
@@ -1070,7 +1070,7 @@ fn score_count(track: &TrackBrowserRow) -> El {
             Role::Text,
             format!(
                 "{} venue scores: {}",
-                luma_core::songs::name(track),
+                luma_core::tracks::name(track),
                 count.max(0)
             ),
         )

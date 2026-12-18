@@ -3,7 +3,7 @@
 //! `&str`, which lets every rule be a plain unit test.
 //!
 //! Switching mode or venue tears down nothing: a loop region stays armed, a
-//! turn keeps running. Only the song stops, when its Arrange page is left.
+//! turn keeps running. Only the track stops, when its Arrange page is left.
 
 use std::collections::HashMap;
 
@@ -79,33 +79,33 @@ pub struct Slot<B> {
     pub body: B,
 }
 
-/// An Arrange tab: an open song, or the song list, a song picked from which
+/// An Arrange tab: an open track, or the track list, a track picked from which
 /// takes the tab that listed it, as a browser's new tab becomes the page.
 #[derive(Debug)]
 enum Tab<B> {
-    Songs,
-    Song(Slot<B>),
+    Tracks,
+    Track(Slot<B>),
 }
 
 impl<B> Tab<B> {
     fn slot(&self) -> Option<&Slot<B>> {
         match self {
-            Tab::Song(slot) => Some(slot),
-            Tab::Songs => None,
+            Tab::Track(slot) => Some(slot),
+            Tab::Tracks => None,
         }
     }
 
     fn slot_mut(&mut self) -> Option<&mut Slot<B>> {
         match self {
-            Tab::Song(slot) => Some(slot),
-            Tab::Songs => None,
+            Tab::Track(slot) => Some(slot),
+            Tab::Tracks => None,
         }
     }
 
     fn into_slot(self) -> Option<Slot<B>> {
         match self {
-            Tab::Song(slot) => Some(slot),
-            Tab::Songs => None,
+            Tab::Track(slot) => Some(slot),
+            Tab::Tracks => None,
         }
     }
 
@@ -118,8 +118,8 @@ impl<B> Tab<B> {
 pub struct Modes<B> {
     mode: Mode,
     rig: Option<Slot<B>>,
-    /// Arrange's tabs in the order they are shown: never none, a song in at
-    /// most one, the song list in at most one.
+    /// Arrange's tabs in the order they are shown: never none, a track in at
+    /// most one, the track list in at most one.
     tabs: Vec<Tab<B>>,
     /// The tab on screen, an index into `tabs`.
     front: usize,
@@ -131,15 +131,15 @@ impl<B> Default for Modes<B> {
         Self {
             mode: Mode::default(),
             rig: None,
-            tabs: vec![Tab::Songs],
+            tabs: vec![Tab::Tracks],
             front: 0,
             live: None,
         }
     }
 }
 
-/// A song has one tab: its scores take turns in it.
-fn same_song(a: &Target, b: &Target) -> bool {
+/// A track has one tab: its scores take turns in it.
+fn same_track(a: &Target, b: &Target) -> bool {
     match (a, b) {
         (
             Target::Score { venue, track, .. },
@@ -185,7 +185,7 @@ impl<B> Modes<B> {
         let slot = match self.mode {
             Mode::Rig => &mut self.rig,
             Mode::Live => &mut self.live,
-            Mode::Arrange => return self.open_song(target, build),
+            Mode::Arrange => return self.open_track(target, build),
         };
         if slot.as_ref().is_some_and(|open| open.target == target) {
             return None;
@@ -194,18 +194,18 @@ impl<B> Modes<B> {
         slot.replace(Slot { target, body })
     }
 
-    /// A score comes to the front in its song's tab, handing back another
-    /// score of the song that was there. A song not open takes the song list's
+    /// A score comes to the front in its track's tab, handing back another
+    /// score of the track that was there. A track not open takes the track list's
     /// tab when that is on screen, else a new tab after the others; one open
-    /// already is gone to, and the song list it was picked from closes.
-    fn open_song(&mut self, target: Target, build: impl FnOnce() -> B) -> Option<Slot<B>> {
-        let picked = matches!(self.tabs[self.front], Tab::Songs);
+    /// already is gone to, and the track list it was picked from closes.
+    fn open_track(&mut self, target: Target, build: impl FnOnce() -> B) -> Option<Slot<B>> {
+        let picked = matches!(self.tabs[self.front], Tab::Tracks);
         let open = self
             .tabs
             .iter()
-            .position(|tab| tab.target().is_some_and(|open| same_song(open, &target)));
+            .position(|tab| tab.target().is_some_and(|open| same_track(open, &target)));
         let Some(mut at) = open else {
-            let tab = Tab::Song(Slot {
+            let tab = Tab::Track(Slot {
                 target,
                 body: build(),
             });
@@ -228,10 +228,10 @@ impl<B> Modes<B> {
             return None;
         }
         let body = build();
-        std::mem::replace(&mut self.tabs[at], Tab::Song(Slot { target, body })).into_slot()
+        std::mem::replace(&mut self.tabs[at], Tab::Track(Slot { target, body })).into_slot()
     }
 
-    /// Arrange's tabs in the order they are shown; `None` is the song list's.
+    /// Arrange's tabs in the order they are shown; `None` is the track list's.
     pub fn tabs(&self) -> impl Iterator<Item = Option<&Target>> {
         self.tabs.iter().map(Tab::target)
     }
@@ -241,28 +241,28 @@ impl<B> Modes<B> {
         self.front
     }
 
-    /// Arrange shows the song list, in its tab if one is open, else in a new
-    /// tab after the others. The songs' tabs stay open.
-    pub fn show_songs(&mut self) {
-        self.front = match self.tabs.iter().position(|tab| matches!(tab, Tab::Songs)) {
+    /// Arrange shows the track list, in its tab if one is open, else in a new
+    /// tab after the others. The tracks' tabs stay open.
+    pub fn show_tracks(&mut self) {
+        self.front = match self.tabs.iter().position(|tab| matches!(tab, Tab::Tracks)) {
             Some(at) => at,
             None => {
-                self.tabs.push(Tab::Songs);
+                self.tabs.push(Tab::Tracks);
                 self.tabs.len() - 1
             }
         };
     }
 
-    /// Closes the tab at `at`, handing back its song. The front tab's place
+    /// Closes the tab at `at`, handing back its track. The front tab's place
     /// goes to the tab after it, else the one before; closing the last tab
-    /// leaves the song list.
+    /// leaves the track list.
     pub fn close(&mut self, at: usize) -> Option<Slot<B>> {
         if at >= self.tabs.len() {
             return None;
         }
         let closed = self.tabs.remove(at);
         if self.tabs.is_empty() {
-            self.tabs.push(Tab::Songs);
+            self.tabs.push(Tab::Tracks);
         }
         if self.front > at {
             self.front -= 1;
@@ -290,8 +290,8 @@ impl<B> Modes<B> {
         };
     }
 
-    /// A front tab dropped leaves Arrange on the song list, in its place
-    /// unless the song list has a tab already.
+    /// A front tab dropped leaves Arrange on the track list, in its place
+    /// unless the track list has a tab already.
     pub fn retain(&mut self, keep: impl Fn(&Target) -> bool) -> Vec<Slot<B>> {
         let mut dropped = Vec::new();
         for slot in [&mut self.rig, &mut self.live] {
@@ -304,7 +304,7 @@ impl<B> Modes<B> {
         for (at, tab) in std::mem::take(&mut self.tabs).into_iter().enumerate() {
             let on_screen = at == self.front;
             match tab {
-                Tab::Song(slot) if !keep(&slot.target) => {
+                Tab::Track(slot) if !keep(&slot.target) => {
                     if on_screen {
                         gone_front = Some(self.tabs.len());
                     }
@@ -320,11 +320,11 @@ impl<B> Modes<B> {
         }
         self.front = match front {
             Some(at) => at,
-            None => match self.tabs.iter().position(|tab| matches!(tab, Tab::Songs)) {
+            None => match self.tabs.iter().position(|tab| matches!(tab, Tab::Tracks)) {
                 Some(at) => at,
                 None => {
                     let at = gone_front.unwrap_or(0).min(self.tabs.len());
-                    self.tabs.insert(at, Tab::Songs);
+                    self.tabs.insert(at, Tab::Tracks);
                     at
                 }
             },
@@ -530,7 +530,7 @@ mod tests {
         assert!(replaced.is_none());
     }
 
-    fn song_score(venue: &str, track: &str, id: &str) -> Target {
+    fn track_score(venue: &str, track: &str, id: &str) -> Target {
         Target::Score {
             venue: venue.to_string(),
             track: track.to_string(),
@@ -538,18 +538,18 @@ mod tests {
         }
     }
 
-    /// The open songs' tabs.
+    /// The open tracks' tabs.
     fn tabs(modes: &Modes<&str>) -> Vec<Target> {
         modes.tabs().flatten().cloned().collect()
     }
 
-    /// Every tab, the song list's as `None`.
+    /// Every tab, the track list's as `None`.
     fn strip(modes: &Modes<&str>) -> Vec<Option<Target>> {
         modes.tabs().map(Option::<&Target>::cloned).collect()
     }
 
     #[test]
-    fn another_song_opens_in_a_tab_of_its_own_and_keeps_the_first_open() {
+    fn another_track_opens_in_a_tab_of_its_own_and_keeps_the_first_open() {
         let mut modes: Modes<&str> = Modes::default();
         modes.open(score("club", "a"), || "a");
         let replaced = modes.open(score("club", "b"), || "b");
@@ -560,17 +560,17 @@ mod tests {
     }
 
     #[test]
-    fn another_score_of_a_song_replaces_it_in_its_tab_and_hands_it_back() {
+    fn another_score_of_a_track_replaces_it_in_its_tab_and_hands_it_back() {
         let mut modes: Modes<&str> = Modes::default();
-        modes.open(song_score("club", "song", "main"), || "main");
+        modes.open(track_score("club", "track", "main"), || "main");
         modes.open(score("club", "other"), || "other");
-        let replaced = modes.open(song_score("club", "song", "alt"), || "alt");
+        let replaced = modes.open(track_score("club", "track", "alt"), || "alt");
         assert_eq!(replaced.map(|slot| slot.body), Some("main"));
         assert_eq!(
             tabs(&modes),
-            vec![song_score("club", "song", "alt"), score("club", "other")]
+            vec![track_score("club", "track", "alt"), score("club", "other")]
         );
-        assert_eq!(modes.active(), Some(&song_score("club", "song", "alt")));
+        assert_eq!(modes.active(), Some(&track_score("club", "track", "alt")));
     }
 
     #[test]
@@ -584,10 +584,10 @@ mod tests {
     }
 
     #[test]
-    fn the_song_list_keeps_the_tabs_open() {
+    fn the_track_list_keeps_the_tabs_open() {
         let mut modes: Modes<&str> = Modes::default();
         modes.open(score("club", "a"), || "a");
-        modes.show_songs();
+        modes.show_tracks();
         assert_eq!(modes.active(), None);
         assert_eq!(tabs(&modes), vec![score("club", "a")]);
     }
@@ -621,18 +621,18 @@ mod tests {
     }
 
     #[test]
-    fn a_new_workspace_shows_the_song_list_in_a_tab() {
+    fn a_new_workspace_shows_the_track_list_in_a_tab() {
         let modes: Modes<&str> = Modes::default();
         assert_eq!(strip(&modes), vec![None]);
         assert_eq!(modes.active(), None);
     }
 
     #[test]
-    fn a_song_picked_from_the_song_list_takes_its_tab() {
+    fn a_track_picked_from_the_track_list_takes_its_tab() {
         let mut modes: Modes<&str> = Modes::default();
         modes.open(score("club", "a"), || "a");
         modes.open(score("club", "b"), || "b");
-        modes.show_songs();
+        modes.show_tracks();
         modes.move_tab(2, 0);
         assert_eq!(modes.front(), 0);
         modes.open(score("club", "c"), || "c");
@@ -648,11 +648,11 @@ mod tests {
     }
 
     #[test]
-    fn a_song_open_already_is_gone_to_and_the_song_list_closes() {
+    fn a_track_open_already_is_gone_to_and_the_track_list_closes() {
         let mut modes: Modes<&str> = Modes::default();
         modes.open(score("club", "a"), || "a");
         modes.open(score("club", "b"), || "b");
-        modes.show_songs();
+        modes.show_tracks();
         modes.move_tab(2, 0);
         let replaced = modes.open(score("club", "b"), || panic!("an open tab was rebuilt"));
         assert!(replaced.is_none());
@@ -662,10 +662,10 @@ mod tests {
     }
 
     #[test]
-    fn a_song_opened_from_another_song_gets_a_new_tab() {
+    fn a_track_opened_from_another_track_gets_a_new_tab() {
         let mut modes: Modes<&str> = Modes::default();
         modes.open(score("club", "a"), || "a");
-        modes.show_songs();
+        modes.show_tracks();
         modes.open(score("club", "a"), || "a");
         modes.open(score("club", "b"), || "b");
         assert_eq!(
@@ -675,19 +675,19 @@ mod tests {
     }
 
     #[test]
-    fn the_song_list_has_one_tab() {
+    fn the_track_list_has_one_tab() {
         let mut modes: Modes<&str> = Modes::default();
         modes.open(score("club", "a"), || "a");
-        modes.show_songs();
+        modes.show_tracks();
         modes.open(score("club", "a"), || "a");
-        modes.show_songs();
-        modes.show_songs();
+        modes.show_tracks();
+        modes.show_tracks();
         assert_eq!(strip(&modes), vec![Some(score("club", "a")), None]);
         assert_eq!(modes.front(), 1);
     }
 
     #[test]
-    fn closing_the_last_tab_leaves_the_song_list() {
+    fn closing_the_last_tab_leaves_the_track_list() {
         let mut modes: Modes<&str> = Modes::default();
         modes.open(score("club", "a"), || "a");
         assert_eq!(modes.close(0).map(|slot| slot.body), Some("a"));
@@ -697,10 +697,10 @@ mod tests {
     }
 
     #[test]
-    fn closing_the_song_list_beside_a_song_brings_the_song_up() {
+    fn closing_the_track_list_beside_a_track_brings_the_track_up() {
         let mut modes: Modes<&str> = Modes::default();
         modes.open(score("club", "a"), || "a");
-        modes.show_songs();
+        modes.show_tracks();
         assert!(modes.close(1).is_none());
         assert_eq!(strip(&modes), vec![Some(score("club", "a"))]);
         assert_eq!(modes.active(), Some(&score("club", "a")));
@@ -724,7 +724,7 @@ mod tests {
     }
 
     #[test]
-    fn retain_drops_gone_tabs_and_a_gone_front_shows_the_song_list() {
+    fn retain_drops_gone_tabs_and_a_gone_front_shows_the_track_list() {
         let mut modes: Modes<&str> = Modes::default();
         for id in ["a", "gone", "c"] {
             modes.open(score("club", id), || "");

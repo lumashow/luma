@@ -13,7 +13,7 @@ pub(crate) fn show_track_to_play(s: &mut Luma, tx: &mut Tx) {
 }
 
 pub(crate) fn show_track_import(s: &mut Luma, tx: &mut Tx) {
-    if let Some(activity) = &mut crate::songs_mut(s).import {
+    if let Some(activity) = &mut crate::library_mut(s).import {
         activity.seen = true;
     }
     open(s, Route::Progress, Purpose::AddToVenue, tx);

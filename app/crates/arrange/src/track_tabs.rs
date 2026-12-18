@@ -1,6 +1,6 @@
-//! The workspace's Arrange tabs across the title bar, one per open song, with
+//! The workspace's Arrange tabs across the title bar, one per open track, with
 //! the agent's working and needs-review lights in the slot a hover turns into
-//! a close button. The song list is a tab like a browser's new tab: a song
+//! a close button. The track list is a tab like a browser's new tab: a track
 //! picked in it takes its place, and the plus after the tabs opens it again.
 
 use std::cell::LazyCell;
@@ -16,9 +16,9 @@ use rune::{Cx, El, Transition, Tx, el};
 use rune_kit::Kit;
 use rune_kit::shell::{TabItem, TabItemStatus, TabOrientation, TabOverflow, TabReorder, TabStrip};
 
-const KEY: &str = "song-tabs";
-/// The song list's tab's id; a song's is its track id.
-const SONGS: &str = "songs";
+const KEY: &str = "track-tabs";
+/// The track list's tab's id; a track's is its track id.
+const TRACKS: &str = "tracks";
 const HEIGHT: f32 = 28.0;
 const COVER: f32 = 16.0;
 
@@ -56,7 +56,7 @@ fn tab(s: &Luma, id: &str) -> Option<Target> {
 }
 
 fn select(s: &mut Luma, id: &str, tx: &mut Tx) {
-    if id == SONGS {
+    if id == TRACKS {
         return home(s, tx);
     }
     if let Some(target) = tab(s, id) {
@@ -84,12 +84,12 @@ fn close(s: &mut Luma, id: &str, tx: &mut Tx) {
 fn ids(s: &Luma) -> Vec<String> {
     s.workspace
         .tabs()
-        .map(|target| target.map_or(SONGS, track).to_owned())
+        .map(|target| target.map_or(TRACKS, track).to_owned())
         .collect()
 }
 
 /// A browser's tab keys, live while the strip is up. Closing the window
-/// closes the front tab instead, unless it is the song list alone.
+/// closes the front tab instead, unless it is the track list alone.
 pub(crate) fn on_action(s: &mut Luma, action: Action, tx: &mut Tx) -> bool {
     if s.workspace.mode() != Mode::Arrange || s.venues.current().is_none() {
         return false;
@@ -97,7 +97,7 @@ pub(crate) fn on_action(s: &mut Luma, action: Action, tx: &mut Tx) -> bool {
     let ids = ids(s);
     let front = s.workspace.front();
     if action == Action::CloseWindow {
-        if ids.len() == 1 && ids[0] == SONGS {
+        if ids.len() == 1 && ids[0] == TRACKS {
             return false;
         }
         close(s, &ids[front], tx);
@@ -142,7 +142,7 @@ fn new_tab(s: &Luma) -> El {
         None => "New tab".to_owned(),
     };
     luma_ui::icon_button(IconName::Plus, luma_ui::Enabled::Yes)
-        .key("song-tabs/new")
+        .key("track-tabs/new")
         .on_press_tx(|s: &mut Luma, tx: &mut Tx| {
             s.act(Action::NewTab, tx);
         })
@@ -151,7 +151,7 @@ fn new_tab(s: &Luma) -> El {
         .agent_node(Role::Button, "New tab")
 }
 
-/// A song tab's right-click menu, by the tab it was opened on.
+/// A track tab's right-click menu, by the tab it was opened on.
 pub(crate) struct Menu {
     at: (f32, f32),
     id: String,
@@ -173,7 +173,7 @@ fn menu_float(s: &Luma, menu: &Menu) -> Option<El> {
     let (left, right) = (ids[..at].to_vec(), ids[at + 1..].to_vec());
     let others: Vec<String> = left.iter().chain(&right).cloned().collect();
     let (id, track) = (menu.id.clone(), menu.id.clone());
-    let mut items = ContextMenu::<Luma>::new("song-tab-menu", menu.at)
+    let mut items = ContextMenu::<Luma>::new("track-tab-menu", menu.at)
         .item("Close tab", move |s, tx| close(s, &id, tx));
     if !others.is_empty() {
         items = items.item("Close other tabs", move |s, tx| close_all(s, &others, tx));
@@ -188,8 +188,8 @@ fn menu_float(s: &Luma, menu: &Menu) -> Option<El> {
             close_all(s, &right, tx)
         });
     }
-    let items = items.separator().item("Show in song list", move |s, tx| {
-        s.emit(Event::RevealSong(track.clone()), tx)
+    let items = items.separator().item("Show in track list", move |s, tx| {
+        s.emit(Event::RevealTrack(track.clone()), tx)
     });
     Some(items.render(|s, _| crate::arrange(s).tab_menu = None))
 }
@@ -198,11 +198,11 @@ fn reorder(s: &mut Luma, moved: TabReorder, _: &mut Tx) {
     s.workspace.move_tab(moved.from, moved.to);
 }
 
-/// To the song list's tab, the front song picked out in it.
+/// To the track list's tab, the front track picked out in it.
 fn home(s: &mut Luma, tx: &mut Tx) {
     if let Some(slot) = s.workspace.of_mode(Mode::Arrange) {
         let track = track(&slot.target).to_owned();
-        s.emit(Event::RevealSong(track), tx);
+        s.emit(Event::RevealTrack(track), tx);
     }
 }
 
@@ -224,12 +224,12 @@ pub fn strip(s: &Luma, cx: &mut Cx<Luma>) -> Option<El> {
     }
     let active = match s.workspace.of_mode(Mode::Arrange) {
         Some(slot) => track(&slot.target),
-        None => SONGS,
+        None => TRACKS,
     };
     let alone = s.workspace.tabs().count() == 1;
     let tabs = s.workspace.tabs().map(|target| {
         let Some(target) = target else {
-            return TabItem::new(SONGS, "Library")
+            return TabItem::new(TRACKS, "Library")
                 .icon(IconName::List.svg())
                 .closable(!alone)
                 .help("Library");
@@ -244,13 +244,13 @@ pub fn strip(s: &Luma, cx: &mut Cx<Luma>) -> Option<El> {
                     })
                 })
         };
-        match s.songs.get(track(target)) {
-            Some(song) => item(luma_core::songs::name(song)).avatar(s.songs.cover(
-                song.album_art_path.as_deref(),
+        match s.tracks.get(track(target)) {
+            Some(row) => item(luma_core::tracks::name(row)).avatar(s.tracks.cover(
+                row.album_art_path.as_deref(),
                 COVER,
                 true,
             )),
-            None => item("Song".to_owned()).icon(IconName::Music.svg()),
+            None => item("Track".to_owned()).icon(IconName::Music.svg()),
         }
     });
     let drag = &crate::arrange_ref(s).tab_drag;
@@ -278,7 +278,7 @@ pub fn strip(s: &Luma, cx: &mut Cx<Luma>) -> Option<El> {
             .on_select(select)
             .on_close(close)
             .on_reorder(reorder)
-            .label("Open songs")
+            .label("Open tracks")
             .build(k)
     });
     // Mounted here, as the strip is built once a frame.
@@ -310,7 +310,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn next_and_previous_wrap_round_through_the_song_list() {
+    fn next_and_previous_wrap_round_through_the_track_list() {
         assert_eq!(destination(Action::NextTab, 3, 4), Some(0));
         assert_eq!(destination(Action::NextTab, 0, 4), Some(1));
         assert_eq!(destination(Action::PreviousTab, 0, 4), Some(3));

@@ -130,16 +130,16 @@ fn target(scope: &ThreadScope) -> Option<Target> {
 }
 
 /// What `target` shows, for a turn sent from it; `None` sends from the
-/// song list, which has its venue in scope and no subject of its own.
+/// track list, which has its venue in scope and no subject of its own.
 pub(crate) fn turn_context(s: &Luma, target: Option<&Target>) -> TurnContext {
     let Some(target) = target else {
-        let songs = s
+        let tracks = s
             .venues
             .current()
             .filter(|_| s.workspace.mode() == Mode::Arrange);
         return TurnContext {
-            scope: songs.map(ThreadScope::venue),
-            page: songs.map(|_| Page::Songs),
+            scope: tracks.map(ThreadScope::venue),
+            page: tracks.map(|_| Page::Songs),
             moved_from: None,
             editor: None,
             perform: None,
@@ -222,7 +222,7 @@ pub fn go(s: &mut Luma, handoff: luma_lib::events::Handoff, tx: &mut Tx) {
             tx,
         ),
         None => {
-            s.act(Action::ShowSongList, tx);
+            s.act(Action::ShowTrackList, tx);
         }
     }
     let Some(brief) = handoff.brief else {

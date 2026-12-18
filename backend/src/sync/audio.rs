@@ -114,9 +114,9 @@ impl TrackAudio {
                     if !error.is_missing_object() {
                         error
                     } else if source.uid.as_deref() == Some(auth.principal.user_id.as_str()) {
-                        SyncError::Media("This song's audio is missing from cloud storage. Import it again on a device that has the file.".into())
+                        SyncError::Media("This track's audio is missing from cloud storage. Import it again on a device that has the file.".into())
                     } else {
-                        SyncError::Media("This song was added by another member of this venue, and cloud storage isn't sharing its audio with you.".into())
+                        SyncError::Media("This track was added by another member of this venue, and cloud storage isn't sharing its audio with you.".into())
                     }
                 })?;
             if bytes.is_empty() {

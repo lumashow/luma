@@ -1,8 +1,8 @@
-//! The one format Luma keeps a song in: Ogg Opus.
+//! The one format Luma keeps a track in: Ogg Opus.
 //!
 //! Import converts to it, sync uploads the stored bytes, and every reader —
 //! the decode cache, the analysis workers, another member's device — gets the
-//! same audio whatever the song arrived as.
+//! same audio whatever the track arrived as.
 
 use std::path::Path;
 

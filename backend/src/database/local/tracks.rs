@@ -131,7 +131,7 @@ pub async fn get_track_by_id(
 /// same source item or bytes.
 ///
 /// [`insert_track_record`] decides with this inside its transaction. An
-/// import may also ask first, to skip work on a song it already has; that
+/// import may also ask first, to skip work on a track it already has; that
 /// answer is a shortcut, and the insert still has the last word.
 pub async fn existing_track(
     connection: &mut sqlx::SqliteConnection,
@@ -399,7 +399,7 @@ macro_rules! grid_columns {
 /// scores name the one they were written against, so this adds a row rather
 /// than replacing one. The row it adds is the track's current grid
 /// ([`current_grid`]). A detection that finds the grid the track already has
-/// writes nothing: analysing a song again must not grow the table, or the
+/// writes nothing: analysing a track again must not grow the table, or the
 /// server's history, with copies.
 pub async fn record_track_beats(
     connection: &mut SqliteConnection,
@@ -814,7 +814,7 @@ impl<'a> Grid<'a> {
     }
 
     /// The grid `score_id` was written against (`scores.grid_id`), so its
-    /// clips stay where they were put when the song is analysed again. A
+    /// clips stay where they were put when the track is analysed again. A
     /// score that names no grid, or one this device does not hold, reads its
     /// track's current grid.
     pub fn of_score(track_id: &'a str, score_id: &'a str) -> Self {
@@ -1098,7 +1098,7 @@ pub async fn get_match_candidates(
 }
 
 #[derive(FromRow)]
-pub struct SongFile {
+pub struct TrackFile {
     pub id: String,
     pub source_filename: String,
     pub duration_seconds: Option<f64>,
@@ -1106,12 +1106,12 @@ pub struct SongFile {
     pub scored: bool,
 }
 
-pub async fn song_files(
+pub async fn track_files(
     pool: &SqlitePool,
     stem: &str,
     venue_id: &str,
-) -> Result<Vec<SongFile>, String> {
-    sqlx::query_as::<_, SongFile>(
+) -> Result<Vec<TrackFile>, String> {
+    sqlx::query_as::<_, TrackFile>(
         "SELECT t.id, t.source_filename, t.duration_seconds,
                 EXISTS (SELECT 1 FROM scores score
                         JOIN clips clip ON clip.score_id = score.id
@@ -1125,7 +1125,7 @@ pub async fn song_files(
     .bind(venue_id)
     .fetch_all(pool)
     .await
-    .map_err(|e| format!("Failed to fetch a song's files: {e}"))
+    .map_err(|e| format!("Failed to fetch a track's files: {e}"))
 }
 
 pub async fn track_id_by_hash(
@@ -1232,7 +1232,7 @@ mod tests {
             .unwrap()
     }
 
-    async fn song_in_a_room(pool: &SqlitePool) {
+    async fn track_in_a_room(pool: &SqlitePool) {
         sqlx::query(
             "INSERT INTO venues (id, uid, name) VALUES ('room', 'alice', 'Room');
              INSERT INTO tracks (id, uid, track_hash, file_path)
@@ -1249,7 +1249,7 @@ mod tests {
     #[tokio::test]
     async fn analysing_again_adds_a_grid_only_when_it_finds_another() {
         let (_directory, pool) = test_pool().await;
-        song_in_a_room(&pool).await;
+        track_in_a_room(&pool).await;
         let current = || async { get_track_beats(&pool, Grid::current("song")).await.unwrap() };
         assert_eq!(current().await, None);
 
@@ -1311,7 +1311,7 @@ mod tests {
         assert_eq!(grid_count(&pool, "song").await, 3);
         assert_eq!(current().await, Some(grid_at(120.)));
 
-        // The song still lists once, at its current tempo.
+        // The track still lists once, at its current tempo.
         let listed = list_tracks_enriched(&pool, None).await.unwrap();
         assert_eq!(
             listed.iter().map(|row| row.bpm).collect::<Vec<_>>(),
@@ -1325,7 +1325,7 @@ mod tests {
     #[tokio::test]
     async fn a_newer_detector_that_agrees_still_stamps_the_track() {
         let (_directory, pool) = test_pool().await;
-        song_in_a_room(&pool).await;
+        track_in_a_room(&pool).await;
         record_track_beats(
             &mut *pool.acquire().await.unwrap(),
             "song",
@@ -1368,7 +1368,7 @@ mod tests {
     #[tokio::test]
     async fn the_grid_just_written_is_current_whatever_the_clocks_say() {
         let (_directory, pool) = test_pool().await;
-        song_in_a_room(&pool).await;
+        track_in_a_room(&pool).await;
         sqlx::query(
             "INSERT INTO track_beats (id, track_id, uid, beats_json, downbeats_json, created_at)
              VALUES ('ahead', 'song', 'alice', '[0,1,2,3,4]', '[0,4]', '2999-01-01 00:00:00')",
@@ -1394,7 +1394,7 @@ mod tests {
     async fn duplicating_a_score_keeps_graph_fields_on_the_new_clip() {
         use crate::services::catalog;
         let (_directory, pool) = test_pool().await;
-        song_in_a_room(&pool).await;
+        track_in_a_room(&pool).await;
         let source = catalog::create_score(
             &pool,
             "song",
@@ -1432,7 +1432,7 @@ mod tests {
     async fn a_score_reads_the_grid_it_was_written_against() {
         use crate::services::catalog;
         let (_directory, pool) = test_pool().await;
-        song_in_a_room(&pool).await;
+        track_in_a_room(&pool).await;
         let beats = |score: &str| {
             let score = score.to_owned();
             let pool = pool.clone();
@@ -1443,7 +1443,7 @@ mod tests {
             }
         };
 
-        // A score made before the song is analysed names no grid until the
+        // A score made before the track is analysed names no grid until the
         // first one is found, and keeps that one from then on.
         let early = catalog::create_score(
             &pool,
@@ -1475,7 +1475,7 @@ mod tests {
         .await
         .unwrap();
         assert!(written.grid_id.is_some());
-        // The song is analysed again and found at half the tempo.
+        // The track is analysed again and found at half the tempo.
         record_track_beats(
             &mut *pool.acquire().await.unwrap(),
             "song",
@@ -1640,7 +1640,7 @@ mod tests {
         use crate::preprocessing::workers::beat_grid::BeatGridPreprocessor;
         use crate::services::catalog;
         let (_directory, pool) = test_pool().await;
-        song_in_a_room(&pool).await;
+        track_in_a_room(&pool).await;
         // Sixteen bars at 120 from a quarter second in.
         let beats: Vec<f32> = (0..64).map(|beat| 0.25 + 0.5 * beat as f32).collect();
         let detected = BeatGrid {

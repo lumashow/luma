@@ -46,7 +46,7 @@ pub async fn set(
         return Err("Only the track owner can validate its beat grid".into());
     }
     // The grid a person reviews is the one on their screen: their score's,
-    // which stays one of the track's grids after the song is analysed again.
+    // which stays one of the track's grids after the track is analysed again.
     let (grid_id, processor_version) = crate::database::local::tracks::stored_grid_for_connection(
         access.connection(),
         track_id,

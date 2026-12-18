@@ -24,7 +24,7 @@ struct SavedVenue {
     mode: Mode,
     /// Arrange's scores in their tabs' order, among the rest.
     bodies: Vec<SavedBody>,
-    /// The tab Arrange showed; none for the song list.
+    /// The tab Arrange showed; none for the track list.
     #[serde(default)]
     front: Option<Target>,
 }
@@ -156,7 +156,7 @@ pub(crate) fn catalogue_loaded(
             },
             tx,
         ),
-        None => s.workspace.show_songs(),
+        None => s.workspace.show_tracks(),
     }
     s.workspace.set_mode(mode);
 }
@@ -176,7 +176,7 @@ mod tests {
                     SavedBody {
                         target: Target::Score {
                             venue: "club".into(),
-                            track: "song".into(),
+                            track: "track".into(),
                             score: "main".into(),
                         },
                     },
@@ -188,7 +188,7 @@ mod tests {
                 ],
                 front: Some(Target::Score {
                     venue: "club".into(),
-                    track: "song".into(),
+                    track: "track".into(),
                     score: "main".into(),
                 }),
             },

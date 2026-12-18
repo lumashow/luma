@@ -12,7 +12,7 @@ use crate::layout::View;
 use crate::paint::{Pen, Scene, fade, loop_band};
 
 pub(crate) const HEIGHT: f32 = 40.;
-/// The band of clips, in the padding under the song's shape: its height, and
+/// The band of clips, in the padding under the track's shape: its height, and
 /// the row under it that the lens's border takes.
 const BAND: f32 = 3.;
 const BAND_GAP: f32 = 1.;
@@ -117,7 +117,7 @@ fn paint(scene: &Scene, [width, _]: [f32; 2], shape: Shape) -> Shape {
         peaks.paint(
             &mut pen,
             [0., 0., width, HEIGHT],
-            crate::waveform::Span::Song,
+            crate::waveform::Span::Track,
             [ladder::waveform_overview(); 3],
         );
     }

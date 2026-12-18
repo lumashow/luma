@@ -161,7 +161,7 @@ impl CellHost {
                 Some(library) => library.handle(method, payload, context),
                 None => Err(HostCallError::new(
                     "forbidden",
-                    "this thread has no venue in scope, so no songs to open on one",
+                    "this thread has no venue in scope, so no tracks to open on one",
                 )),
             },
             _ => Err(HostCallError::new(

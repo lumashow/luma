@@ -250,7 +250,7 @@ async fn a_member_edits_the_room_its_rig_and_its_set() {
         .to_owned();
     run(&services, "delete_group", json!({ "id": picked })).await;
 
-    // A song of the member's own, and a score of theirs on it.
+    // A track of the member's own, and a score of theirs on it.
     sqlx::query(
         "INSERT INTO tracks (id, uid, track_hash, file_path) VALUES ('song', ?, 'h', '/song.wav')",
     )
@@ -270,7 +270,7 @@ async fn a_member_edits_the_room_its_rig_and_its_set() {
         .unwrap()
         .to_owned();
 
-    // Folders, filed with that song.
+    // Folders, filed with that track.
     let folder = run(
         &services,
         "create_folder",

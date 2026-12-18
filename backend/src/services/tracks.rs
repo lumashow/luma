@@ -23,7 +23,7 @@ use crate::preprocessing::concurrency::{analysis_worker_count, run_bounded_track
 use crate::preprocessing::{scheduler, AnalysisGuard, AnalysisTaskGroup, WorkerEnvironment};
 use crate::storage::StorageRoot;
 
-/// Why one song was not imported: the reason the dialog words, and the cause
+/// Why one track was not imported: the reason the dialog words, and the cause
 /// for the log. An error with no reason of its own is [`ImportRejection::Other`].
 #[derive(Debug)]
 pub struct Rejected {
@@ -128,7 +128,7 @@ pub async fn file_fast_import(
     }
     let mut stored = StoredAudio::from_source(storage, source_path)?;
 
-    // Tags are a courtesy: a song without readable ones is named for its file.
+    // Tags are a courtesy: a track without readable ones is named for its file.
     let tagged_file = read_tagged(source_path).ok();
     let primary_tag = tagged_file.as_ref().and_then(|file| file.primary_tag());
     let title = primary_tag
@@ -175,7 +175,7 @@ pub async fn file_fast_import(
     Ok((id, is_new))
 }
 
-/// The song this import would only repeat, so it can stop before converting
+/// The track this import would only repeat, so it can stop before converting
 /// anything. See [`tracks_db::existing_track`].
 async fn already_imported(
     pool: &SqlitePool,
@@ -330,7 +330,7 @@ pub struct Importer<'a> {
 
 impl Importer<'_> {
     /// [`Self::insert`], counted for [`crate::usage`]: that an import began,
-    /// how many songs it brought in and why it turned others away.
+    /// how many tracks it brought in and why it turned others away.
     pub async fn import(
         &self,
         principal: String,
@@ -456,7 +456,7 @@ impl Importer<'_> {
             let events = self.events.clone();
             let analysed = new_ids.clone();
             let usage = self.usage.clone();
-            // Before this answers, so the song is never seen in the library
+            // Before this answers, so the track is never seen in the library
             // with its analysis not yet queued.
             let batch = self.tasks.activity().batch(&new_ids);
             let spawned = self.tasks.spawn(epoch, move |analysis| async move {
@@ -523,7 +523,7 @@ impl Importer<'_> {
 }
 
 /// Insert a DJ-library row from the library's metadata, with its audio
-/// converted into storage so the song no longer depends on where the library
+/// converted into storage so the track no longer depends on where the library
 /// keeps it.
 async fn library_fast_import(
     pool: &SqlitePool,
