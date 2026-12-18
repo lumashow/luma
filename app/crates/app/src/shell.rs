@@ -5,7 +5,7 @@ use std::rc::Rc;
 use luma_core::shell::{Confirm, Overlay};
 use luma_core::workspace::{Mode, Target};
 use luma_core::{Action, Area, Event, Luma};
-use luma_lib::events::HandoffPlace;
+use luma_lib::agent::Page;
 use luma_ui::dialog::{Host, ScrimDismiss};
 use luma_ui::glass;
 use luma_ui::node::{AgentNode as _, Role};
@@ -84,14 +84,14 @@ pub fn start(s: &mut Luma) {
     });
     let handoffs = s.library.agent_handoffs();
     s.watch(handoffs, |s, handoff, tx| {
-        // A chat of a venue the window has since left moves nobody.
+        // A turn on a venue the window has since left moves nobody.
         if s.venues.current() != Some(handoff.venue_id.as_str()) {
             return;
         }
-        let leaves_live = matches!(handoff.place, HandoffPlace::Song { .. });
+        let leaves_live = handoff.page != Page::Live;
         let follow = move |s: &mut Luma, tx: &mut Tx| {
             s.shell.settings_open = false;
-            luma_chat::hand_over(s, handoff.clone(), tx);
+            luma_chat::go(s, handoff.clone(), tx);
         };
         if leaves_live {
             leaving_live(s, tx, follow);

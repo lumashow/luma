@@ -154,7 +154,7 @@ impl CellHost {
                 Some(perform) => perform.handle(method, payload, context),
                 None => Err(HostCallError::new(
                     "forbidden",
-                    "this thread has no Perform set in scope; luma.open_perform(brief=...) takes the request to the Perform tab's chat",
+                    "this turn has no Perform set in scope; luma.go(\"live\", brief=...) takes the request there",
                 )),
             },
             Some("library") => match &self.library {

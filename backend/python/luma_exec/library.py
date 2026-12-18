@@ -1,27 +1,28 @@
-"""The song library, and the way from one chat to another.
+"""The song library, and the way to another page of the app.
 
     songs = luma.songs()
     song = luma.import_song("/Users/me/Music/My Song.wav")
-    luma.open_song(song, brief="Make a light show for this song.")
-    luma.open_perform(brief="Store four static looks as pads.")
+    luma.go(song, brief="Make a light show for this song.")
+    luma.go("live", brief="Store four static looks as pads.")
+    luma.go("rig")
+    luma.go("songs")
 
-A chat works on one thing: a venue's rig, its Perform set, or one song's
-score. A request for another of them is neither done here nor refused: the
-song is found or imported, then `open_song` opens its score on this venue,
-shows the user its timeline and gives that song's chat the request as its
-next message. `open_perform` does the same for the Perform tab. The work
-starts there without the user asking twice.
+A turn works on the page its message was sent from: the rig, the Perform set
+on Live, or one song's score on Arrange. `go` takes the user to another page:
+"songs" (Arrange's song list), "rig", "live", or a song, whose score on this
+venue it opens in a tab, making one if there is none. With a brief, the brief
+is sent from that page as the user's next message once this reply ends, so the
+work starts there without the user asking twice.
 
 A song is analysed after it is imported (bars, stems, features), which takes
-from under a minute to a few. `open_song` waits for that before it hands a
-request over, because the song's chat cannot hear a song that is not
-analysed.
+from under a minute to a few. `go` waits for that before it sends a brief to
+a song, because a turn cannot hear a song that is not analysed.
 """
 from __future__ import annotations
 
 from typing import Any
 
-#: The longest one host call waits; `open_song` asks again within its budget.
+#: The longest one host call waits; `go` asks again within its budget.
 _WAIT_SLICE_S = 20.0
 
 
@@ -74,7 +75,7 @@ class Song:
 
 
 class Songs(tuple):
-    """What `luma.songs()` returned. Index it, and pass an item to `open_song`."""
+    """What `luma.songs()` returned. Index it, and pass an item to `go`."""
 
     def __repr__(self):
         if not self:
@@ -82,12 +83,16 @@ class Songs(tuple):
                     "or the user drops one on Arrange's song list")
         lines = [f"{len(self)} song{'' if len(self) == 1 else 's'}"]
         lines += [f"  [{index}] {song!r}" for index, song in enumerate(self)]
-        lines.append('open one with luma.open_song(songs[0], brief="what the user asked for")')
+        lines.append('open one with luma.go(songs[0], brief="what the user asked for")')
         return "\n".join(lines)
 
 
+#: The pages `go` names by word; anything else is a song.
+PAGES = {"songs": "the song list", "rig": "Rig", "live": "Live"}
+
+
 class Library:
-    """The verbs behind `luma.songs`, `import_song`, `open_song` and `open_perform`."""
+    """The verbs behind `luma.songs`, `import_song` and `go`."""
 
     def __init__(self, host_call):
         self._host_call = host_call
@@ -115,12 +120,17 @@ class Library:
         if len(named) == 1:
             return named[0]
         if not named:
-            raise LookupError(f"no song {wanted!r} in the library; luma.songs() lists them")
+            raise LookupError(f"no song {wanted!r} in the library; luma.songs() lists them, "
+                              f"and the pages are {', '.join(map(repr, PAGES))}")
         raise LookupError(f"{len(named)} songs match {wanted!r}: "
                           + "; ".join(s.title for s in named) + ". Pass one from luma.songs().")
 
-    def open_song(self, song, brief=None, *, wait=60):
-        song = self._song(song)
+    def go(self, page, brief=None, *, wait=60):
+        if isinstance(page, str) and page.strip().lower() in PAGES:
+            kind = page.strip().lower()
+            answer = self._call("library.go", {"to": {"kind": kind}, "brief": brief})
+            return self._went(PAGES[kind], answer)
+        song = self._song(page)
         budget = float(wait) if brief else 0.0
         while budget > 0 and song.analysing:
             answer = self._call("library.song",
@@ -131,28 +141,24 @@ class Library:
                 break
             budget -= waited
         if brief and wait > 0 and song.analysing:
-            print(f"{song.title!r} is not ready: {song.status()}. Nothing was opened and "
-                  "nothing was handed over. Tell the user you are waiting for its analysis, "
-                  "then call luma.open_song again with the same brief.")
+            print(f"{song.title!r} is not ready: {song.status()}. The user was not moved and "
+                  "nothing was sent. Tell the user you are waiting for its analysis, then "
+                  "call luma.go again with the same brief.")
             return False
-        answer = self._call("library.open_song", {"id": song.id, "brief": brief})
-        made = "made its score on this venue, " if answer.get("created") else ""
-        if answer.get("handed"):
-            print(f"{song.title!r}: {made}opened its timeline for the user and gave its chat "
-                  "the brief. The work happens there, not in this chat: say so in one line "
-                  "and stop.")
-        else:
-            print(f"{song.title!r}: {made}opened its timeline for the user.")
+        answer = self._call("library.go", {"to": {"kind": "song", "id": song.id}, "brief": brief})
+        made = " (made its score on this venue)" if answer.get("created") else ""
+        self._went(f"{song.title!r} on Arrange{made}", answer)
         if song.analysis["state"] == "missing":
-            print("It has no analysis and none is queued, so its chat has no beats to work "
+            print("It has no analysis and none is queued, so there are no beats to work "
                   "with: tell the user.")
         return True
 
-    def open_perform(self, brief=None):
-        answer = self._call("library.open_perform", {"brief": brief})
+    @staticmethod
+    def _went(where, answer):
         if answer.get("handed"):
-            print("Opened the Perform tab for the user and gave its chat the brief. The work "
-                  "happens there, not in this chat: say so in one line and stop.")
+            print(f"The user is on {where} now. The brief is sent from there as their next "
+                  "message when this reply ends, and the work happens in that turn: say so "
+                  "in one line and stop.")
         else:
-            print("Opened the Perform tab for the user.")
+            print(f"The user is on {where} now.")
         return True

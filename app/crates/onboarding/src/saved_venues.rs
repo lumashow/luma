@@ -29,10 +29,11 @@ struct SavedVenue {
     front: Option<Target>,
 }
 
+/// A snapshot from before the conversation followed the person across the
+/// app also names each body's chat; that is read past.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 struct SavedBody {
     target: Target,
-    thread: Option<String>,
 }
 
 pub(crate) struct SavedVenues {
@@ -68,7 +69,6 @@ impl SavedVenues {
 // their score is back.
 fn snapshot(s: &Luma) -> Snapshot {
     let unopened = &me(s).saved.unopened;
-    let thread = s.agent.thread;
     let mut venues = unopened.clone();
     for (venue, modes) in s.venues.sets(&s.workspace) {
         if unopened.contains_key(venue) {
@@ -78,7 +78,6 @@ fn snapshot(s: &Luma) -> Snapshot {
             .iter()
             .map(|slot| SavedBody {
                 target: slot.target.clone(),
-                thread: thread.and_then(|thread| thread(s, &slot.target)),
             })
             .collect();
         venues.insert(
@@ -113,7 +112,7 @@ pub(crate) fn restore_modes(s: &mut Luma, venue_id: &str, tx: &mut Tx) {
             s.emit(
                 Event::Open {
                     target: body.target.clone(),
-                    thread: body.thread.clone(),
+                    thread: None,
                 },
                 tx,
             );
@@ -144,7 +143,7 @@ pub(crate) fn catalogue_loaded(
         s.emit(
             Event::Open {
                 target: body.target,
-                thread: body.thread,
+                thread: None,
             },
             tx,
         );
@@ -180,13 +179,11 @@ mod tests {
                             track: "song".into(),
                             score: "main".into(),
                         },
-                        thread: Some("thread".into()),
                     },
                     SavedBody {
                         target: Target::Perform {
                             venue: "club".into(),
                         },
-                        thread: None,
                     },
                 ],
                 front: Some(Target::Score {
@@ -203,6 +200,20 @@ mod tests {
         assert_eq!(read.unopened, snapshot.venues);
         assert!(read.restoring("club"));
         assert!(!read.restoring("hall"));
+    }
+
+    #[test]
+    fn a_snapshot_that_named_each_pages_chat_still_reads() {
+        let json = r#"{"venues":{"club":{"mode":"arrange","bodies":[{"target":{"kind":"perform","venue":"club"},"thread":"old"}]}}}"#;
+        let read = SavedVenues::read(Some(json));
+        assert_eq!(
+            read.unopened["club"].bodies,
+            [SavedBody {
+                target: Target::Perform {
+                    venue: "club".into()
+                }
+            }]
+        );
     }
 
     #[test]

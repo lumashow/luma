@@ -18,7 +18,7 @@ use sqlx::SqlitePool;
 use super::hand_edits;
 use super::model::ContentBlock;
 use super::transcript::{AgentChatMessage, AgentChatPart};
-use super::{TurnContext, UserPrompt};
+use super::{Page, TurnContext, UserPrompt};
 use crate::storage::StorageRoot;
 
 pub const PART_TYPE: &str = "data-luma-context";
@@ -658,6 +658,24 @@ pub fn words_of(message: &AgentChatMessage) -> String {
         .join("\n")
 }
 
+/// Say in `context` where the person was when they last wrote, `before`,
+/// if that was another page. A context that names no page says nothing.
+pub fn note_move(context: &mut TurnContext, before: Option<&Page>) {
+    context.moved_from = before
+        .filter(|before| context.page.as_ref().is_some_and(|page| page != *before))
+        .cloned();
+}
+
+/// The page the latest message that named one was sent from.
+#[must_use]
+pub fn last_page(messages: &[AgentChatMessage]) -> Option<Page> {
+    messages
+        .iter()
+        .rev()
+        .filter_map(of_message)
+        .find_map(|context| context.page)
+}
+
 #[must_use]
 pub fn part(context: &TurnContext) -> AgentChatPart {
     AgentChatPart::Unknown(serde_json::json!({ "type": PART_TYPE, "data": context }))
@@ -726,6 +744,16 @@ pub fn render(context: &TurnContext) -> String {
         out.push_str("No track or venue is open.\n");
     } else {
         let _ = writeln!(out, "{}", ids.join("  "));
+    }
+    if let Some(page) = &context.page {
+        let _ = writeln!(out, "Page: {}", page.describe());
+    }
+    if let Some(from) = &context.moved_from {
+        let _ = writeln!(
+            out,
+            "The user moved here since their last message, from {}.",
+            from.describe()
+        );
     }
     if let Some(editor) = &context.editor {
         render_editor(&mut out, editor);
@@ -990,6 +1018,13 @@ fn lanes(first: usize, last: usize) -> String {
     }
 }
 
+/// The thread as its current turn sees it: routed to what the latest prompt's
+/// context names — nothing, for a prompt sent from no subject — so a
+/// conversation's turns may move between scores, rooms and Perform sets. A
+/// thread none of whose prompts carry a context (an MCP session's, a
+/// subagent's first) keeps the route it was created with. Python's scope,
+/// a subagent's draft and the document a turn watches are all read here, from
+/// durable rows, never from what a model or a caller asserts.
 pub async fn execution_thread(
     pool: &SqlitePool,
     thread_id: &str,
@@ -1063,6 +1098,8 @@ mod tests {
     fn track_context(editor: EditorState) -> TurnContext {
         TurnContext {
             scope: Some(ThreadScope::track("track-1", "venue-1", "score-1")),
+            page: None,
+            moved_from: None,
             editor: Some(editor),
             perform: None,
             comments: Vec::new(),
@@ -1320,6 +1357,8 @@ mod tests {
         assert_eq!(view.playing.len(), 1, "only the pattern whose pad is on");
         let text = render(&TurnContext {
             scope: Some(ThreadScope::perform("venue-1")),
+            page: None,
+            moved_from: None,
             editor: None,
             perform: Some(view),
             comments: Vec::new(),
@@ -1419,6 +1458,8 @@ mod tests {
     fn an_old_context_row_still_parses() {
         let mut old = serde_json::to_value(TurnContext {
             scope: Some(ThreadScope::track("track-1", "venue-1", "score-1")),
+            page: None,
+            moved_from: None,
             editor: None,
             perform: None,
             comments: Vec::new(),
@@ -1444,6 +1485,8 @@ mod tests {
         );
         let empty = TurnContext {
             scope: None,
+            page: None,
+            moved_from: None,
             editor: None,
             perform: None,
             comments: Vec::new(),

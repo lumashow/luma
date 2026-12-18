@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Focused stdlib tests for `luma.songs`, `import_song`, `open_song` and
-`open_perform`: what each asks the host, and when a request is handed over.
+"""Focused stdlib tests for `luma.songs`, `import_song` and `go`: what each
+asks the host, and when a brief is sent to another page.
 
 Run directly with either the bundled environment or an ordinary Python::
 
@@ -62,18 +62,26 @@ class Host:
             song = row("new", Path(payload["path"]).stem, analysis=QUEUED)
             self.rows["new"] = song
             return {"song": song}
-        if method == "library.open_song":
-            song = self.rows[payload["id"]]
+        if method == "library.go":
+            to = payload["to"]
+            if to["kind"] != "song":
+                return {"page": {"kind": to["kind"]}, "song": None, "created": False,
+                        "handed": bool(payload["brief"])}
+            song = self.rows[to["id"]]
             created = song["score"] is None
             song["score"] = song["score"] or {"id": "made", "name": None, "clips": 0}
-            return {"song": song, "score_id": song["score"]["id"], "created": created,
-                    "handed": bool(payload["brief"])}
-        if method == "library.open_perform":
-            return {"handed": bool(payload["brief"])}
+            return {"page": {"kind": "score", "trackId": song["id"],
+                             "scoreId": song["score"]["id"]},
+                    "song": song, "created": created, "handed": bool(payload["brief"])}
         raise AssertionError(method)
 
     def made(self, method):
         return [payload for name, payload in self.calls if name == method]
+
+    def went(self):
+        """Where each `library.go` went: a page's kind, or a song's id."""
+        return [(payload["to"].get("id", payload["to"]["kind"]), payload["brief"])
+                for payload in self.made("library.go")]
 
 
 def namespace(host, *, kind="venue_rig", venue="room"):
@@ -126,86 +134,85 @@ class SongsTests(unittest.TestCase):
         self.assertEqual(len(second.songs()), 1)
 
 
-class OpenSongTests(unittest.TestCase):
-    def test_an_analysed_song_is_opened_with_the_brief_at_once(self):
+class GoToSongTests(unittest.TestCase):
+    def test_an_analysed_song_is_gone_to_with_the_brief_at_once(self):
         host = Host([row("a", "Night Drive")])
         luma = namespace(host)
 
-        opened, said = quiet(luma.open_song, luma.songs()[0], brief="Make a show for this song.")
+        went, said = quiet(luma.go, luma.songs()[0], brief="Make a show for this song.")
 
-        self.assertTrue(opened)
+        self.assertTrue(went)
         self.assertEqual(host.made("library.song"), [])
-        self.assertEqual(host.made("library.open_song"),
-                         [{"id": "a", "brief": "Make a show for this song."}])
-        self.assertIn("gave its chat the brief", said)
+        self.assertEqual(host.went(), [("a", "Make a show for this song.")])
+        self.assertIn("when this reply ends", said)
 
     def test_a_song_named_by_title_is_found(self):
         host = Host([row("a", "Night Drive"), row("b", "Low Tide")])
         luma = namespace(host)
 
-        quiet(luma.open_song, "low tide", brief="go")
-        self.assertEqual(host.made("library.open_song")[0]["id"], "b")
+        quiet(luma.go, "low tide", brief="go")
+        self.assertEqual(host.went(), [("b", "go")])
 
         with self.assertRaises(LookupError):
-            luma.open_song("no such song", brief="go")
+            luma.go("no such song", brief="go")
         host.rows["c"] = row("c", "Low Tide (live)")
         with self.assertRaises(LookupError) as ambiguous:
-            luma.open_song("tide", brief="go")
+            luma.go("tide", brief="go")
         self.assertIn("Low Tide (live)", str(ambiguous.exception))
 
-    def test_an_imported_song_is_handed_over_only_once_it_is_analysed(self):
+    def test_a_brief_goes_to_an_imported_song_only_once_it_is_analysed(self):
         host = Host([], analysis=[STEMS, STEMS, READY])
         luma = namespace(host)
 
         song = luma.import_song("/music/My Song.wav")
         self.assertEqual((song.title, song.analysing), ("My Song", True))
-        opened, said = quiet(luma.open_song, song, brief="Make a show for my song.")
+        went, said = quiet(luma.go, song, brief="Make a show for my song.")
 
-        self.assertTrue(opened)
+        self.assertTrue(went)
         self.assertEqual(len(host.made("library.song")), 3)
-        self.assertEqual(host.calls[-1], ("library.open_song",
-                                          {"id": "new", "brief": "Make a show for my song."}))
+        self.assertEqual(host.calls[-1][0], "library.go")
+        self.assertEqual(host.went(), [("new", "Make a show for my song.")])
         self.assertIn("made its score on this venue", said)
 
-    def test_a_song_not_analysed_in_time_opens_nothing_and_says_it_is_waiting(self):
+    def test_a_song_not_analysed_in_time_moves_nothing_and_says_it_is_waiting(self):
         host = Host([row("a", "Night Drive", analysis=STEMS)], analysis=[STEMS])
         luma = namespace(host)
 
-        opened, said = quiet(luma.open_song, "Night Drive", brief="Make a show.", wait=50)
+        went, said = quiet(luma.go, "Night Drive", brief="Make a show.", wait=50)
 
-        self.assertFalse(opened)
-        self.assertEqual(host.made("library.open_song"), [])
+        self.assertFalse(went)
+        self.assertEqual(host.went(), [])
         # The budget is the host's waits added up: 20 + 20 + 10.
         self.assertEqual([call["wait_s"] for call in host.made("library.song")], [20, 20, 10])
         self.assertIn("Separating stems", said)
         self.assertIn("waiting", said)
 
-        # Asked again once it is through, the same call hands it over.
+        # Asked again once it is through, the same call goes there.
         host.analysis = [READY]
-        opened, _ = quiet(luma.open_song, "Night Drive", brief="Make a show.")
-        self.assertTrue(opened)
-        self.assertEqual(len(host.made("library.open_song")), 1)
+        went, _ = quiet(luma.go, "Night Drive", brief="Make a show.")
+        self.assertTrue(went)
+        self.assertEqual(len(host.went()), 1)
 
-    def test_a_song_nothing_will_analyse_is_handed_over_without_waiting(self):
+    def test_a_song_nothing_will_analyse_is_gone_to_without_waiting(self):
         host = Host([row("a", "Night Drive", analysis={"state": "missing"})])
         luma = namespace(host)
 
-        opened, said = quiet(luma.open_song, "Night Drive", brief="Make a show.")
+        went, said = quiet(luma.go, "Night Drive", brief="Make a show.")
 
-        self.assertTrue(opened)
+        self.assertTrue(went)
         self.assertEqual(host.made("library.song"), [])
-        self.assertEqual(len(host.made("library.open_song")), 1)
+        self.assertEqual(len(host.went()), 1)
         self.assertIn("no analysis", said)
 
     def test_a_timeline_opened_with_no_request_does_not_wait_for_analysis(self):
         host = Host([row("a", "Night Drive", analysis=STEMS)])
         luma = namespace(host)
 
-        opened, said = quiet(luma.open_song, "Night Drive")
+        went, said = quiet(luma.go, "Night Drive")
 
-        self.assertTrue(opened)
+        self.assertTrue(went)
         self.assertEqual(host.made("library.song"), [])
-        self.assertEqual(host.made("library.open_song"), [{"id": "a", "brief": None}])
+        self.assertEqual(host.went(), [("a", None)])
         self.assertNotIn("brief", said)
 
     def test_a_file_luma_cannot_read_raises_the_hosts_reason(self):
@@ -215,17 +222,25 @@ class OpenSongTests(unittest.TestCase):
         self.assertIn("Not an audio file", str(refused.exception))
 
 
-class OpenPerformTests(unittest.TestCase):
-    def test_a_request_with_no_song_goes_to_the_perform_tab(self):
-        host = Host([])
+class GoToPageTests(unittest.TestCase):
+    def test_a_page_named_by_word_is_gone_to_and_not_looked_up_as_a_song(self):
+        host = Host([row("a", "Live")])
         luma = namespace(host)
 
-        opened, said = quiet(luma.open_perform, brief="Store four static looks as pads.")
+        for page in ("songs", "Rig", " live "):
+            went, _ = quiet(luma.go, page)
+            self.assertTrue(went)
+        _, said = quiet(luma.go, "live", brief="Store four static looks as pads.")
 
-        self.assertTrue(opened)
-        self.assertEqual(host.made("library.open_perform"),
-                         [{"brief": "Store four static looks as pads."}])
-        self.assertIn("Perform tab", said)
+        self.assertEqual(host.went(), [("songs", None), ("rig", None), ("live", None),
+                                       ("live", "Store four static looks as pads.")])
+        self.assertEqual(host.made("library.songs"), [])
+        self.assertIn("Live", said)
+        self.assertIn("when this reply ends", said)
+
+        # A song that shares a page's name is reached as a song.
+        quiet(luma.go, luma.songs()[0])
+        self.assertEqual(host.went()[-1], ("a", None))
 
 
 if __name__ == "__main__":
