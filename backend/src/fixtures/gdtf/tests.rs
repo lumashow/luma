@@ -285,6 +285,37 @@ fn a_channel_that_is_shutter_and_dimmer_keeps_its_default() {
     }
 }
 
+/// A strobe of no stated rate is not asked for, so the dimmer flashes the
+/// light and the shutter stays open.
+#[test]
+fn a_shutter_with_no_strobe_to_ask_for_leaves_it_to_the_dimmer() {
+    let shutter = r#"<DMXChannel Offset="5" Geometry="Beam"><LogicalChannel Attribute="Shutter1">
+<ChannelFunction Attribute="Shutter1" DMXFrom="0/1" Default="0/1" PhysicalFrom="1" PhysicalTo="1"/>
+<ChannelFunction Attribute="Shutter1Strobe" DMXFrom="16/1"/>
+</LogicalChannel></DMXChannel>"#;
+    let def = read(&(CHANNELS.to_string() + shutter));
+    let universe = |t: f64| {
+        let fixture = patched(&def, ADDRESS as i64);
+        let asked = PrimitiveState {
+            strobe: 0.5,
+            ..white(1.0, [0.0; 2])
+        };
+        let state = UniverseState {
+            primitives: HashMap::from([(fixture.id.clone(), asked)]),
+            lasers: Vec::new(),
+        };
+        let definitions = HashMap::from([(fixture.fixture_path.clone(), def.clone())]);
+        generate_dmx(&state, &[fixture], &definitions, None, 1.0, t)[&1]
+    };
+    let frames: Vec<[u8; 512]> = (0..44).map(|n| universe(f64::from(n) / 44.0)).collect();
+    let levels: Vec<u16> = frames.iter().map(|f| word(f, 6, 7)).collect();
+    assert!(
+        levels.contains(&0) && levels.contains(&u16::MAX),
+        "{levels:?}"
+    );
+    assert!(frames.iter().all(|f| f[ADDRESS - 1 + 4] < 16));
+}
+
 #[test]
 fn an_angle_past_the_travel_stops_at_the_nearer_end() {
     let def = read(CHANNELS);

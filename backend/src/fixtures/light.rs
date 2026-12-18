@@ -14,7 +14,7 @@
 
 use std::sync::Arc;
 
-use luma_fixture::control::{Attr, Param, Resolved};
+use luma_fixture::control::{Attr, Param, Resolved, State};
 use luma_fixture::{Built, CellEmitters, EmitterColour, EmitterSet};
 use luma_patterns::color_space::Gamut;
 use luma_scene::strobe::Slice;
@@ -85,6 +85,8 @@ enum Role {
     },
     Shutter {
         cells: Vec<usize>,
+        /// It has a strobe to ask for: one whose ranges name none only opens.
+        strobes: bool,
     },
     /// A colour wheel or preset with colours to pick from.
     Wheel {
@@ -223,7 +225,10 @@ impl ModeLight {
                     Attr::CmyCyan => Role::Filter { primary: 0, cells },
                     Attr::CmyMagenta => Role::Filter { primary: 1, cells },
                     Attr::CmyYellow => Role::Filter { primary: 2, cells },
-                    Attr::Shutter => Role::Shutter { cells },
+                    Attr::Shutter => Role::Shutter {
+                        cells,
+                        strobes: p.ranges.is_empty() || p.state(State::Strobe).is_some(),
+                    },
                     Attr::ColourWheel | Attr::ColourMacro => {
                         let slots = slots(p);
                         if slots.is_empty() {
@@ -420,22 +425,22 @@ impl ModeLight {
         // for the same rate, narrowest shutters first; any other strobing
         // cell is gated on the clock.
         let mut own_strobe = vec![0.0_f32; n];
-        let mut shutters: Vec<(usize, &Vec<usize>)> = self
+        let mut shutters: Vec<(usize, &Vec<usize>, bool)> = self
             .roles
             .iter()
             .enumerate()
             .filter_map(|(i, r)| match r {
-                Role::Shutter { cells } => Some((i, cells)),
+                Role::Shutter { cells, strobes } => Some((i, cells, *strobes)),
                 _ => None,
             })
             .collect();
-        shutters.sort_by_key(|(_, cells)| cells.len());
-        for (i, cells) in shutters {
+        shutters.sort_by_key(|(_, cells, _)| cells.len());
+        for (i, cells, strobes) in shutters {
             let first = cells.first().map_or(0.0, |&c| strobe[c]);
             let agree = cells
                 .iter()
                 .all(|&c| (strobe[c] - first).abs() < STROBE_TOLERANCE && own_strobe[c] == 0.0);
-            values[i] = if agree && first > 0.0 {
+            values[i] = if strobes && agree && first > 0.0 {
                 for &c in cells {
                     own_strobe[c] = first;
                 }
