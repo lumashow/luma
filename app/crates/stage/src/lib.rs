@@ -2,6 +2,7 @@
 
 mod compositor;
 pub mod display;
+mod fog;
 mod fullscreen;
 mod geometry;
 mod saved_cameras;

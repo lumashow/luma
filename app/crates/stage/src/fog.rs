@@ -15,7 +15,7 @@ use luma_ui::motion;
 /// long as it is tall, and its swirls are what moves along it.
 pub(crate) const NX: usize = 96;
 pub(crate) const NY: usize = 8;
-pub(crate) const MOTES: usize = 40;
+pub(crate) const MOTES: usize = 16;
 
 /// The density the fog rests at, and the most a puff piles up.
 const BASE: f32 = 0.55;
@@ -23,7 +23,8 @@ const DENSEST: f32 = 1.6;
 /// Cells a second: the fastest any of it moves.
 const FASTEST: f32 = 40.0;
 const STEP: f32 = 1.0 / 60.0;
-const JACOBI: usize = 24;
+const SWEEPS: usize = 24;
+const RELAX: f32 = 1.9;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Mote {
@@ -35,6 +36,9 @@ struct Mote {
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Sim {
+    /// Cells a second across each cell's left face, and down across its top
+    /// one: the faces of the first column and the first row are the tube's
+    /// walls, and so are the faces past the last ones, which are not stored.
     u: Vec<f32>,
     v: Vec<f32>,
     d: Vec<f32>,
@@ -132,11 +136,10 @@ impl Sim {
     }
 
     fn step(&mut self, dt: f32) {
-        let before = self.front();
+        let from = self.front() * NX as f32;
         self.t += dt;
-        let front = self.front();
-        let edge = front * NX as f32;
-        self.force(dt, edge, (front - before) / dt);
+        let edge = self.front() * NX as f32;
+        self.force(dt, from, edge);
         self.advect_velocity(dt);
         self.project();
         self.advect_density(dt);
@@ -144,10 +147,14 @@ impl Sim {
         self.carry_motes(dt, edge);
     }
 
-    fn force(&mut self, dt: f32, edge: f32, pouring: f32) {
+    /// `from` and `edge`: where the front was a step ago and where it is.
+    fn force(&mut self, dt: f32, from: f32, edge: f32) {
         let t = self.t;
-        // The jet that pours it: as strong as the front is quick.
-        let jet = pouring * NX as f32 * 1.6;
+        // The jet that pours it: as strong as the front is quick, over at
+        // least what the front crossed this step, so a quick front leaves
+        // no gaps behind it.
+        let jet = (edge - from) / dt * 1.6;
+        let band = (edge - from + 1.0).max(5.0);
         for j in 0..NY {
             let y = j as f32 + 0.5;
             let across = (std::f32::consts::PI * y / NY as f32).sin();
@@ -155,9 +162,12 @@ impl Sim {
                 let x = i as f32 + 0.5;
                 let k = at(i, j);
                 let behind = edge - x;
-                if (0.0..5.0).contains(&behind) {
+                if (0.0..band).contains(&behind) {
                     self.u[k] += jet * dt * across;
-                    self.d[k] += 3.0 * pouring.max(0.15) * dt;
+                }
+                // Fog arrives a little denser than it rests.
+                if x > from - 0.5 && x <= edge {
+                    self.d[k] = self.d[k].max(BASE * 1.3);
                 }
                 // A stream function that vanishes at the walls; its curl is
                 // a current that neither gathers nor spreads the fog.
@@ -187,55 +197,78 @@ impl Sim {
                 self.v[k] = sample(v0, x, y).clamp(-FASTEST, FASTEST);
             }
         }
-        // The tube's walls: nothing passes through its ends or its sides.
-        for j in 0..NY {
-            self.u[at(0, j)] = 0.0;
-            self.u[at(NX - 1, j)] = 0.0;
-        }
-        for i in 0..NX {
-            self.v[at(i, 0)] = 0.0;
-            self.v[at(i, NY - 1)] = 0.0;
-        }
+    }
+
+    /// What flows out of a cell less what flows in: fog piles up where it is
+    /// below zero and thins where it is above.
+    fn divergence(&self, i: usize, j: usize) -> f32 {
+        let right = if i + 1 < NX {
+            self.u[at(i + 1, j)]
+        } else {
+            0.0
+        };
+        let below = if j + 1 < NY {
+            self.v[at(i, j + 1)]
+        } else {
+            0.0
+        };
+        right - self.u[at(i, j)] + below - self.v[at(i, j)]
     }
 
     /// Takes out the part of the flow that would pile fog up or thin it, so
-    /// what is left swirls.
+    /// what is left swirls. Divergence and the pressure gradient are taken
+    /// across the same faces, so a solved pressure leaves none.
     fn project(&mut self) {
-        let [p, next, div] = &mut self.scratch;
-        let near = |i: isize, j: isize| -> usize {
-            at(
-                i.clamp(0, NX as isize - 1) as usize,
-                j.clamp(0, NY as isize - 1) as usize,
-            )
-        };
-        for j in 0..NY as isize {
-            for i in 0..NX as isize {
-                div[near(i, j)] = 0.5
-                    * (self.u[near(i + 1, j)] - self.u[near(i - 1, j)] + self.v[near(i, j + 1)]
-                        - self.v[near(i, j - 1)]);
+        // The tube's walls: nothing passes through its ends or its sides.
+        for j in 0..NY {
+            self.u[at(0, j)] = 0.0;
+        }
+        for i in 0..NX {
+            self.v[at(i, 0)] = 0.0;
+        }
+        let mut div = std::mem::take(&mut self.scratch[2]);
+        for j in 0..NY {
+            for i in 0..NX {
+                div[at(i, j)] = self.divergence(i, j);
             }
         }
+        // Over-relaxed Gauss-Seidel: plain sweeps barely move the long waves
+        // of a tube twelve times longer than it is tall.
+        let p = &mut self.scratch[0];
         p.fill(0.0);
-        for _ in 0..JACOBI {
-            for j in 0..NY as isize {
-                for i in 0..NX as isize {
-                    next[near(i, j)] = (p[near(i - 1, j)]
-                        + p[near(i + 1, j)]
-                        + p[near(i, j - 1)]
-                        + p[near(i, j + 1)]
-                        - div[near(i, j)])
-                        / 4.0;
+        for _ in 0..SWEEPS {
+            for j in 0..NY {
+                for i in 0..NX {
+                    let k = at(i, j);
+                    let (mut around, mut faces) = (0.0, 0.0);
+                    for (open, n) in [
+                        (i > 0, k.wrapping_sub(1)),
+                        (i + 1 < NX, k + 1),
+                        (j > 0, k.wrapping_sub(NX)),
+                        (j + 1 < NY, k + NX),
+                    ] {
+                        if open {
+                            around += p[n];
+                            faces += 1.0;
+                        }
+                    }
+                    let solved = (around - div[k]) / faces;
+                    p[k] += RELAX * (solved - p[k]);
                 }
             }
-            std::mem::swap(p, next);
         }
-        for j in 0..NY as isize {
-            for i in 0..NX as isize {
-                let k = near(i, j);
-                self.u[k] -= 0.5 * (p[near(i + 1, j)] - p[near(i - 1, j)]);
-                self.v[k] -= 0.5 * (p[near(i, j + 1)] - p[near(i, j - 1)]);
+        for j in 0..NY {
+            for i in 0..NX {
+                let k = at(i, j);
+                if i > 0 {
+                    self.u[k] -= p[k] - p[at(i - 1, j)];
+                }
+                if j > 0 {
+                    self.v[k] -= p[k] - p[at(i, j - 1)];
+                }
             }
         }
+        self.scratch[2] = div;
     }
 
     fn advect_density(&mut self, dt: f32) {
@@ -262,12 +295,14 @@ impl Sim {
                 self.random() * NY as f32,
             );
             let spin = (self.random() - 0.5) * 30.0;
+            // Most puffs thicken it; some open a thin pocket.
+            let amount = if self.random() < 0.4 { -0.35 } else { 0.5 };
             for j in 0..NY {
                 for i in 0..NX {
                     let (dx, dy) = (i as f32 + 0.5 - cx, j as f32 + 0.5 - cy);
-                    let falloff = (-(dx * dx + dy * dy) / 5.0).exp();
+                    let falloff = (-(dx * dx + dy * dy) / 9.0).exp();
                     let k = at(i, j);
-                    self.d[k] += 0.45 * falloff;
+                    self.d[k] += amount * falloff;
                     self.u[k] += -dy * spin * falloff * 0.2;
                     self.v[k] += dx * spin * falloff * 0.2;
                 }
@@ -305,17 +340,16 @@ impl Sim {
     }
 
     /// A mote born somewhere behind `edge` (nowhere yet if there is no room).
+    /// One born while the front is short lives as briefly as the room is
+    /// small, so the motes spread with the fog instead of crowding its start.
     fn mote(&mut self, edge: f32) -> Mote {
         let room = (edge - 1.0).max(0.0);
+        let share = room / (NX - 1) as f32;
         Mote {
             x: 0.5 + self.random() * room,
             y: 1.0 + self.random() * (NY as f32 - 2.0),
             age: 0.0,
-            life: if room > 0.0 {
-                1.2 + 2.0 * self.random()
-            } else {
-                0.0
-            },
+            life: (1.2 + 2.0 * self.random()) * share,
         }
     }
 
@@ -521,12 +555,9 @@ mod tests {
 
     fn divergence(sim: &Sim) -> f32 {
         let mut worst: f32 = 0.0;
-        for j in 1..NY - 1 {
-            for i in 1..NX - 1 {
-                let div = 0.5
-                    * (sim.u[at(i + 1, j)] - sim.u[at(i - 1, j)] + sim.v[at(i, j + 1)]
-                        - sim.v[at(i, j - 1)]);
-                worst = worst.max(div.abs());
+        for j in 0..NY {
+            for i in 0..NX {
+                worst = worst.max(sim.divergence(i, j).abs());
             }
         }
         worst
@@ -565,7 +596,7 @@ mod tests {
     fn the_flow_it_keeps_neither_gathers_nor_thins_the_fog_much() {
         let mut sim = Sim::new();
         run(&mut sim, 2.0);
-        sim.force(STEP, NX as f32, 0.0);
+        sim.force(STEP, NX as f32, NX as f32);
         let stirred = divergence(&sim);
         sim.project();
         assert!(
