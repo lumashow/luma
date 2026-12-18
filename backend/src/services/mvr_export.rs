@@ -5,9 +5,9 @@
 //! Every object is directly in the layer, placed in the venue's frame: some
 //! readers ignore the matrix of a group or parent when placing a fixture.
 //!
-//! Written: fixtures imported from GDTF, with the file's own bytes, and pieces
-//! that are one GLB, which is a venue file (`glb:<sha256>`) or a catalog mesh.
-//! Anything else in the room is [`Omitted`], and a file without it is made
+//! Written: fixtures imported from GDTF, with the file's own bytes; pieces
+//! that are one GLB, which is a venue file (`glb:<sha256>`) or a catalog mesh;
+//! and generated truss, as a GLB of the mesh the stage draws. Anything else in the room is [`Omitted`], and a file without it is made
 //! only for a caller that asks for one.
 //!
 //! The scene holds placements and patch, so what Luma keeps beside those is
@@ -19,8 +19,10 @@ use std::path::{Path, PathBuf};
 
 use glam::{DAffine3, DMat3, DMat4, DVec3};
 use luma_mvr::{Address, Content, Fixture, Layer, Matrix, Mvr, SceneNode};
-use luma_scene::catalog::{piece, Geometry};
-use luma_scene::venue::{NodePose, Warning};
+use luma_render::materials::ALUMINIUM;
+use luma_scene::catalog::{node_params, piece, Geometry};
+use luma_scene::mesh::export::glb;
+use luma_scene::venue::{NodePose, Params, Warning};
 use sha2::{Digest, Sha256};
 use sqlx::SqlitePool;
 use uuid::Uuid;
@@ -53,8 +55,7 @@ pub struct Omitted {
 pub enum Why {
     /// A library or built-in fixture: there is no GDTF to describe it.
     NoGdtf,
-    /// Its shape is not one GLB: generated truss, an assembly of models, or a
-    /// catalog ref this build does not know.
+    /// It is an assembly of models, or a catalog ref this build does not know.
     NoModel,
     /// The solved venue gives it no place.
     NotInRoom,
@@ -157,7 +158,7 @@ pub async fn export(
         let name = pose.label.clone().unwrap_or_else(|| {
             piece(catalog_ref).map_or_else(|| catalog_ref.to_owned(), |p| p.display_name.to_owned())
         });
-        match assets.model(catalog_ref).await {
+        match assets.model(catalog_ref, &pose.params).await {
             Ok(file) => nodes.push(SceneNode {
                 uuid: uuid(&pose.node),
                 name,
@@ -263,17 +264,28 @@ impl Assets<'_> {
     }
 
     /// The archive's name for the one GLB `catalog_ref` draws.
-    async fn model(&mut self, catalog_ref: &str) -> Result<String, Why> {
+    async fn model(&mut self, catalog_ref: &str, params: &Params) -> Result<String, Why> {
         let (name, path) = if let Some(hash) = luma_scene::catalog::model_hash(catalog_ref) {
             let hash: FileHash = hash.parse().map_err(|_| Why::NoModel)?;
             let path = self.venue_file(&hash).await.map_err(Why::Unreadable)?;
             (format!("{hash}.glb"), path)
         } else {
-            let Some(Geometry::Mesh { path }) = piece(catalog_ref).map(|p| p.geometry) else {
-                return Err(Why::NoModel);
-            };
-            let name = path.rsplit('/').next().unwrap_or(path);
-            (name.to_owned(), self.meshes.join(path))
+            match piece(catalog_ref).map(|p| p.geometry) {
+                Some(Geometry::Mesh { path }) => {
+                    let name = path.rsplit('/').next().unwrap_or(path);
+                    (name.to_owned(), self.meshes.join(path))
+                }
+                Some(Geometry::Procedural(family)) => {
+                    let part = node_params(family, params);
+                    // Pieces built alike share the key, and so the file.
+                    let name = format!("{}.glb", part.mesh_key().replace('/', "_"));
+                    self.archive
+                        .entry(name.clone())
+                        .or_insert_with(|| glb(&part.mesh(), &ALUMINIUM));
+                    return Ok(name);
+                }
+                _ => return Err(Why::NoModel),
+            }
         };
         if !self.archive.contains_key(&name) {
             let bytes = read(path).await.map_err(Why::Unreadable)?;
