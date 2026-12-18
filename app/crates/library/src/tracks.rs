@@ -106,6 +106,9 @@ pub(crate) struct Tracks {
     version: u64,
     /// The completeness gauge whose card is up: the pointer has rested on it.
     hover: Option<completeness::Gauge>,
+    /// Each song's scores as last read, so choosing a song lists them at once
+    /// while they are read again. Holds at most the venue's songs.
+    pub(crate) listings: HashMap<String, Rc<[scores::ScoreRow]>>,
 }
 
 impl Tracks {
@@ -133,6 +136,7 @@ impl Tracks {
             landing: None,
             version: 0,
             hover: None,
+            listings: HashMap::new(),
         }
     }
 
@@ -405,6 +409,7 @@ pub(crate) fn songs_landed(
     state.load_failed = false;
     state.refilter(&rows);
     s.songs.replace(rows.clone());
+    scores::read_ahead(s, &rows);
     // Which songs a folder holds is a question about the same rows, so the
     // folders are re-read with them.
     folders::reload_folders(s);
@@ -504,16 +509,23 @@ fn show_song(s: &mut Luma, track_id: &str, tx: &mut Tx) {
     select_track(s, track_id, tx);
 }
 
+/// Selects a song the keyboard or a reveal moved to, scrolling the list just
+/// far enough to show it.
 pub(crate) fn select_track(s: &mut Luma, track_id: &str, tx: &mut Tx) {
+    if page(s).is_some_and(|state| state.listed(s.songs.rows(), track_id)) {
+        tx.scroll_into_view(song_key(track_id));
+    }
+    pick_track(s, track_id);
+}
+
+/// Selects a song where it is: a pressed row is already in view.
+fn pick_track(s: &mut Luma, track_id: &str) {
     let rows = s.songs.rows().clone();
     let Some(state) = page_mut(s) else {
         return;
     };
     state.menu = None;
     state.column = Column::Songs;
-    if state.listed(&rows, track_id) {
-        tx.scroll_key_to(song_key(track_id), 0.0);
-    }
     if state.track.as_deref() == Some(track_id) && state.scores.is_some() {
         if let Some(scores) = &mut state.scores {
             scores.cursor = None;
@@ -526,7 +538,8 @@ pub(crate) fn select_track(s: &mut Luma, track_id: &str, tx: &mut Tx) {
         return;
     };
     state.track = Some(track_id.to_string());
-    state.scores = Some(scores::Scores::new(track));
+    let listed = state.listings.get(track_id).cloned();
+    state.scores = Some(scores::Scores::new(track, listed));
     scores::load_track_scores(s, track_id);
 }
 
@@ -931,7 +944,7 @@ fn song_row(s: &Luma, state: &Tracks, index: usize) -> El {
         .pr(ROW_INSET)
         .on_press_tx(move |s: &mut Luma, tx| {
             focus_columns(tx);
-            select_track(s, &pressed, tx);
+            pick_track(s, &pressed);
         })
         .on_secondary_press(move |s: &mut Luma, at, _tx| {
             folders::open_song_menu(

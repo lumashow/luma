@@ -183,11 +183,13 @@ impl Scores {
         self.load_failed = true;
     }
 
-    pub(crate) fn new(track: TrackBrowserRow) -> Self {
+    /// `listed`: the song's scores as last read, shown until they are read
+    /// again.
+    pub(crate) fn new(track: TrackBrowserRow, listed: Option<Rc<[ScoreRow]>>) -> Self {
         Self {
             track,
-            rows: Vec::new().into(),
-            loaded: false,
+            loaded: listed.is_some(),
+            rows: listed.unwrap_or_else(|| Vec::new().into()),
             load_failed: false,
             cursor: None,
             menu: None,
@@ -377,17 +379,60 @@ pub(crate) fn load_track_scores(s: &mut Luma, track_id: &str) {
     let pending = s.library.scores_across_venues(track_id);
     let track_id = track_id.to_string();
     s.spawn(pending, move |s, listing, _tx| {
-        with_scores(s, &track_id, |level, user| {
+        let listed = match &listing {
+            Ok(summaries) => remember(s, &track_id, summaries),
+            Err(_) => None,
+        };
+        with_scores(s, &track_id, |level, _| {
             level.loaded = true;
-            match listing {
-                Ok(summaries) => {
-                    level.rows = rows(&summaries, user);
+            match (listing, listed) {
+                (Ok(_), Some(listed)) => {
+                    level.rows = listed;
                     level.load_failed = false;
                 }
-                Err(error) => level.listing_failed(error),
+                (Ok(_), None) => {}
+                (Err(error), _) => level.listing_failed(error),
             }
         });
     });
+}
+
+/// Reads the scores of every song not read yet, one after another off the UI
+/// thread, so choosing any of them lists its scores at once.
+pub(crate) fn read_ahead(s: &mut Luma, songs: &[TrackBrowserRow]) {
+    let Some(page) = page(s) else {
+        return;
+    };
+    let unread: Vec<_> = songs
+        .iter()
+        .filter(|song| !page.listings.contains_key(&song.id))
+        .map(|song| (song.id.clone(), s.library.scores_across_venues(&song.id)))
+        .collect();
+    if unread.is_empty() {
+        return;
+    }
+    let all = async move {
+        let mut read = Vec::with_capacity(unread.len());
+        for (track, listing) in unread {
+            if let Ok(summaries) = listing.await {
+                read.push((track, summaries));
+            }
+        }
+        read
+    };
+    s.spawn(all, |s, read, _tx| {
+        for (track, summaries) in read {
+            remember(s, &track, &summaries);
+        }
+    });
+}
+
+/// Keeps a song's scores for the next time it is chosen.
+fn remember(s: &mut Luma, track_id: &str, summaries: &[ScoreSummary]) -> Option<Rc<[ScoreRow]>> {
+    let page = page_mut(s)?;
+    let listed = rows(summaries, &page.user);
+    page.listings.insert(track_id.to_string(), listed.clone());
+    Some(listed)
 }
 
 pub(crate) fn reload_venue_tracks(s: &mut Luma) {
