@@ -1,4 +1,5 @@
 use super::*;
+use luma_core::keymap::{Action, Shortcut};
 use luma_ui::Borders as _;
 
 pub(crate) enum Chrome {
@@ -78,10 +79,16 @@ pub(crate) fn visualizer(s: &Luma, state: &Visualizer, chrome: Chrome, _cx: &mut
     {
         pane_el = pane_el.child(child);
     }
-    pane_el = pane_el.child(fullscreen_button(presentation));
+    let mut corner = row()
+        .key("stage/corner")
+        .pin(None, Some(CORNER_INSET), Some(CORNER_INSET), None)
+        .gap(CORNER_GAP);
     if matches!(state.status, Status::Live) {
+        // Its key is the timeline's where the stage sits beside a score.
+        corner = corner.child(frame_button(s, state, venue || presentation));
         pane_el = pane_el.child(settings::trigger(state));
     }
+    pane_el = pane_el.child(corner.child(fullscreen_button(presentation)));
     let root = col()
         .key(luma_core::keymap::context::VISUALIZER)
         .w_full()
@@ -117,24 +124,63 @@ fn fullscreen_button(fullscreen: bool) -> El {
     } else {
         luma_ui::icons::IconName::Expand
     };
-    el().key("stage/fullscreen-corner")
-        .pin(None, Some(CORNER_INSET), Some(CORNER_INSET), None)
-        .child(
-            luma_ui::button("", luma_ui::Enabled::Yes)
-                .map(|button| {
-                    button
-                        .key("visualizer-fullscreen")
-                        .size(CORNER_CONTROL, CORNER_CONTROL)
-                        .padding(0.0)
-                        .child(luma_ui::icons::icon(icon, 18.0).color(luma_ui::glass::ink(0.95)))
-                        .help(label)
-                })
-                .on_press_tx(|s: &mut Luma, tx: &mut Tx| {
-                    crate::fullscreen::toggle(s, tx);
-                })
-                .el()
-                .agent_node(Role::Button, label),
-        )
+    corner_button(
+        "visualizer-fullscreen",
+        icon,
+        label,
+        label.to_owned(),
+        |s, tx| {
+            crate::fullscreen::toggle(s, tx);
+        },
+    )
+}
+
+/// Always there, because a view that has lost the rig has nothing else in it
+/// to find the way back by.
+fn frame_button(s: &Luma, state: &Visualizer, key_is_live: bool) -> El {
+    let label = if state.selection_to_frame().is_some() {
+        "Frame the selection"
+    } else {
+        "Frame the whole rig"
+    };
+    let key = Shortcut::of(Action::FocusStageSelection)
+        .filter(|_| key_is_live)
+        .and_then(|row| row.keys(s.shell.shortcuts.value()).into_iter().next())
+        .and_then(luma_ui::shortcut::Keystroke::parse)
+        .map(|stroke| luma_ui::shortcut::binding_text(&[stroke]));
+    let help = key.map_or_else(|| label.to_owned(), |key| format!("{label} · {key}"));
+    corner_button(
+        "visualizer-frame",
+        luma_ui::icons::IconName::Focus,
+        label,
+        help,
+        |s, _| {
+            if let Some(state) = crate::visualizer_mut(s) {
+                state.frame_view();
+            }
+        },
+    )
+}
+
+fn corner_button(
+    key: &'static str,
+    icon: luma_ui::icons::IconName,
+    label: &'static str,
+    help: String,
+    press: fn(&mut Luma, &mut Tx),
+) -> El {
+    luma_ui::button("", luma_ui::Enabled::Yes)
+        .map(|button| {
+            button
+                .key(key)
+                .size(CORNER_CONTROL, CORNER_CONTROL)
+                .padding(0.0)
+                .child(luma_ui::icons::icon(icon, 18.0).color(luma_ui::glass::ink(0.95)))
+                .help(help)
+        })
+        .on_press_tx(press)
+        .el()
+        .agent_node(Role::Button, label)
 }
 
 fn overlay_toolbar(

@@ -4,9 +4,10 @@ use luma_lib::models::venue_graph::ResolvedVenue;
 use luma_scene::catalog::VenueSockets;
 use luma_scene::coords;
 use luma_scene::sockets::ResolvedSocket;
-use luma_scene::venue::{Edge, NodeKind, NodeSockets as _, VenueGraph};
+use luma_scene::venue::{Attachment, Edge, LocalTransform, NodeKind, NodeSockets as _, VenueGraph};
 
 use luma_core::library::Rig;
+use luma_render::frame::EditorObject;
 
 use super::hand::{self, Hand, Holding, Room};
 
@@ -560,7 +561,70 @@ impl Build {
         self.room.socket(&edge.parent, &edge.mate()?.their_socket)
     }
 
+    /// What the transform-held nodes among `moved` carry, so that a drag shows
+    /// it moving with them.
+    pub(crate) fn carried_by(&self, moved: &[EditorObject]) -> Vec<EditorObject> {
+        moved
+            .iter()
+            .map(|object| match object {
+                EditorObject::Fixture(id) | EditorObject::StagePiece(id) => id,
+            })
+            .filter(|id| {
+                self.graph
+                    .edge(id)
+                    .is_some_and(|edge| edge.mate().is_none())
+            })
+            // The subtree leads with the node itself.
+            .flat_map(|id| self.graph.subtree(id).into_iter().skip(1))
+            .filter_map(|id| {
+                Some(match self.graph.node(&id)?.kind {
+                    NodeKind::Fixture => EditorObject::Fixture(id),
+                    _ => EditorObject::StagePiece(id),
+                })
+            })
+            .collect()
+    }
+
+    /// Where a transform-held node hangs from its parent once a drag has left
+    /// it `drawn` there; `None` if it has not moved.
+    ///
+    /// A light is drawn turned to its aim while its transform places its
+    /// mount, so what carries over to the stored transform is the drag, not
+    /// the drawn pose.
+    pub(super) fn moved_transform(&self, node: &str, drawn: glam::DMat4) -> Option<LocalTransform> {
+        let edge = self.graph.edge(node)?;
+        let Attachment::Free(stored) = &edge.attachment else {
+            return None;
+        };
+        let parent = self.room.pose(&edge.parent)?;
+        let was = parent * stored.matrix();
+        let now = drawn * self.room.pose(node)?.inverse() * was;
+        // The drawn pose went through `f32`: a click on a handle is not a move.
+        if now.abs_diff_eq(was, 1e-4) {
+            return None;
+        }
+        LocalTransform::between(parent, now).ok()
+    }
+
     pub(crate) fn gizmo_space(&self, node: &str) -> Option<luma_scene::gizmo::GizmoSpace> {
+        let edge = self.graph.edge(node)?;
+        let parent = self.room.pose(&edge.parent)?;
+        // The widget's axes: `normal` up, `tangent` across, both in the
+        // parent's frame.
+        let basis = |tangent: glam::DVec3, normal: glam::DVec3| {
+            let world = |v| coords::world_from_three(parent.transform_vector3(v).as_vec3());
+            let normal = world(normal).normalize();
+            let tangent = world(tangent);
+            let u = (tangent - normal * tangent.dot(normal)).normalize();
+            glam::Quat::from_mat3(&glam::Mat3::from_cols(u, normal.cross(u), normal))
+        };
+        // Held by a transform, it goes anywhere, along its parent's own axes.
+        if edge.mate().is_none() {
+            return Some(luma_scene::gizmo::GizmoSpace {
+                basis: basis(glam::DVec3::X, glam::DVec3::Y),
+                ..Default::default()
+            });
+        }
         let fixture = self.graph.node(node)?.kind == luma_scene::venue::NodeKind::Fixture;
         let freedom = self.freedom_of(node);
         // A light on a face belongs to its row, which the row's own controls
@@ -570,14 +634,7 @@ impl Build {
         {
             return None;
         }
-        let edge = self.graph.edge(node)?;
         let host = self.host_socket(edge)?;
-        let parent = self.room.pose(&edge.parent)?;
-        let normal =
-            coords::world_from_three(parent.transform_vector3(host.normal).as_vec3()).normalize();
-        let tangent = coords::world_from_three(parent.transform_vector3(host.tangent).as_vec3());
-        let u = (tangent - normal * tangent.dot(normal)).normalize();
-        let basis = glam::Quat::from_mat3(&glam::Mat3::from_cols(u, normal.cross(u), normal));
         let procedural = self
             .graph
             .node(node)
@@ -587,7 +644,7 @@ impl Build {
                 matches!(piece.geometry, luma_scene::catalog::Geometry::Procedural(_))
             });
         Some(luma_scene::gizmo::GizmoSpace {
-            basis,
+            basis: basis(host.tangent, host.normal),
             translation: [true, true, freedom == Freedom::Free && procedural],
             rotation: [
                 false,
@@ -897,6 +954,70 @@ pub(super) mod tests {
             label: None,
             params: params(u),
         }
+    }
+
+    #[test]
+    fn a_node_held_by_a_transform_moves_in_its_parents_frame_and_keeps_its_aim() {
+        use glam::{DMat4, DQuat, DVec3, Vec3};
+        use luma_render::frame::EditorObject;
+        use luma_scene::venue::LocalTransform;
+
+        let parent = DMat4::from_rotation_translation(
+            DQuat::from_euler(glam::EulerRot::XYZ, 0.3, 0.9, -0.2),
+            DVec3::new(2.0, 1.0, -3.0),
+        );
+        let stored = LocalTransform::new(DVec3::new(0.5, 1.0, 0.0), DQuat::from_rotation_z(0.4))
+            .expect("rigid");
+        // A light is drawn turned to its aim, off its mount.
+        let aim = DMat4::from_rotation_x(0.9);
+        let drawn = parent * stored.matrix() * aim;
+        let mut graph = VenueGraph::new(Node {
+            id: "venue".into(),
+            kind: NodeKind::Venue,
+            catalog_ref: None,
+            label: None,
+            params: Params::default(),
+        });
+        graph.insert_placed(
+            piece("truss", 0.0),
+            Edge::free("venue", LocalTransform::IDENTITY),
+        );
+        let mut light = piece("light", 0.0);
+        light.kind = NodeKind::Fixture;
+        graph.insert_placed(light, Edge::free("truss", stored));
+        let mut build = build_of(graph);
+        build.room = Room::new(
+            &build.graph,
+            &build.sockets,
+            HashMap::from([
+                ("venue".into(), DMat4::IDENTITY),
+                ("truss".into(), parent),
+                ("light".into(), drawn),
+            ]),
+        );
+
+        let space = build.gizmo_space("light").expect("movable");
+        assert_eq!(space.translation, [true; 3]);
+        assert_eq!(space.rotation, [true; 3]);
+        for (widget, held) in [(Vec3::X, DVec3::X), (Vec3::Z, DVec3::Y)] {
+            let held =
+                luma_scene::coords::world_from_three(parent.transform_vector3(held).as_vec3());
+            assert!((space.basis * widget).abs_diff_eq(held, 1e-5));
+        }
+        let truss = EditorObject::StagePiece("truss".into());
+        let carried = EditorObject::Fixture("light".into());
+        assert_eq!(build.carried_by(&[truss]), [carried.clone()]);
+        assert!(build.carried_by(&[carried]).is_empty());
+
+        assert_eq!(build.moved_transform("light", drawn), None);
+        let drag = DMat4::from_rotation_translation(
+            DQuat::from_rotation_y(0.7),
+            DVec3::new(1.0, -0.5, 2.0),
+        );
+        let moved = build
+            .moved_transform("light", drag * drawn)
+            .expect("it moved");
+        assert!((parent * moved.matrix()).abs_diff_eq(drag * parent * stored.matrix(), 1e-9));
     }
 
     pub(in crate::stage) fn edge(parent: &str, mine: &str, theirs: &str, roll: f64) -> Edge {

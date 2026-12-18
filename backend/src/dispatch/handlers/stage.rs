@@ -18,6 +18,8 @@
 
 use std::collections::BTreeMap;
 
+use luma_scene::venue::LocalTransform;
+
 use crate::dispatch::AppServices;
 use crate::error::CommandError;
 use crate::models::fixtures::PatchedFixture;
@@ -169,6 +171,15 @@ pub async fn set_params(
     Ok(stage(services, &venue_id)
         .set_params(&node_id, params, label.as_deref(), Frame::Stored)
         .await?)
+}
+
+/// Move nodes that are held by a transform, each in its parent's frame.
+pub async fn move_free(
+    services: &AppServices,
+    venue_id: String,
+    moves: Vec<(String, LocalTransform)>,
+) -> Result<PlacementReport, CommandError> {
+    Ok(stage(services, &venue_id).move_free(&moves).await?)
 }
 
 /// Give the venue's room a size, `[width, depth, height]` in metres, so it

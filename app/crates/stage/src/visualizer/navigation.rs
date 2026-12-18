@@ -82,7 +82,33 @@ impl Visualizer {
         Viewfinder::new(FOV_Y_DEG, w / h).inset(Insets::vertical(0.0, toolbar))
     }
 
-    pub(crate) fn focus_selection(&mut self) -> bool {
+    /// Frame the selection, or the whole rig when [`Self::selection_to_frame`]
+    /// has none. The bearing is kept, so a view that got lost comes back facing
+    /// the way it was.
+    pub(crate) fn frame_view(&mut self) {
+        if self.dragging_pose() {
+            return;
+        }
+        self.camera = self
+            .selection_to_frame()
+            .unwrap_or_else(|| self.view_of(&self.framing));
+    }
+
+    /// The view of the selection, unless there is none or it already fills the
+    /// view: asking twice steps back out.
+    pub(super) fn selection_to_frame(&self) -> Option<Camera> {
+        let near = |a: Vec3, b: Vec3| a.distance(b) <= self.camera.radius * 1e-2;
+        self.selection_view().filter(|view| {
+            !near(view.target, self.camera.target) || !near(view.position(), self.camera.position())
+        })
+    }
+
+    fn view_of(&self, subject: &Framing) -> Camera {
+        self.camera
+            .framed(subject, self.framing.floor_z(), &self.view_finder())
+    }
+
+    fn selection_view(&self) -> Option<Camera> {
         let mut bounds = Aabb::EMPTY;
         {
             let stage = self.stage.borrow();
@@ -98,16 +124,13 @@ impl Visualizer {
                 }
             }
         }
-        if bounds.is_empty() {
-            return false;
-        }
-        let framing = Framing::of([], [bounds]);
-        let direction = self.camera.position() - self.camera.target;
-        self.camera = framing.fit(bounds.center(), direction, &self.view_finder());
-        true
+        (!bounds.is_empty()).then(|| self.view_of(&Framing::of([], [bounds])))
     }
 
     pub(crate) fn zoom(&mut self, factor: f32, at: Option<Vec2>) {
+        if self.dragging_pose() {
+            return;
+        }
         let viewport = self.viewport_size();
         let at = at.map_or(viewport / 2.0, |point| self.viewport_point(point));
         let hit = self.surface_under(at).map(|hit| hit.point);
@@ -177,22 +200,18 @@ impl Visualizer {
     }
 
     pub(super) fn pivot_at(&mut self, at: Vec2) -> Vec3 {
-        let pivot = self.surface_under(at).map_or_else(
-            || self.camera.position() + self.pointer_ray(at).dir * self.camera.radius,
-            |hit| hit.point,
-        );
+        let pivot = self
+            .camera
+            .pivot(self.pointer_ray(at), self.surface_under(at), &self.framing);
         self.pivot_dot = Some((pivot, Instant::now()));
         pivot
     }
 
     fn pan_depth(&mut self, at: Vec2) -> f32 {
-        let Some(hit) = self.surface_under(at) else {
-            return self.camera.radius;
-        };
-        self.pivot_dot = Some((hit.point, Instant::now()));
-        let eye = self.camera.position();
-        let forward = (self.camera.target - eye).normalize();
-        (hit.point - eye).dot(forward).max(self.zoom_limits().near)
+        let grabbed = self.pivot_at(at);
+        (grabbed - self.camera.position())
+            .dot(self.camera.forward())
+            .max(self.zoom_limits().near)
     }
 
     pub(super) fn pivot_dot_at(&self, now: Instant) -> Option<(Vec2, f32)> {
@@ -303,7 +322,7 @@ impl Visualizer {
         if self.fly.is_some() {
             let (lo, hi) = FLY_SPEED_MULTIPLE;
             self.fly_speed = (self.fly_speed / factor).clamp(lo, hi);
-        } else {
+        } else if !self.dragging_pose() {
             self.zoom(factor, Some(at));
             self.toured(tour::Move::Zoom);
         }
@@ -413,11 +432,8 @@ impl Visualizer {
             // cursor. The target's depth was too fast whenever the target lay
             // beyond what the pointer held.
             Drag::Pan { depth } => {
-                let extent = 2.0 * depth * (FOV_Y_DEG.to_radians() / 2.0).tan();
-                let forward = (self.camera.target - self.camera.position()).normalize();
-                let right = forward.cross(Vec3::Z).normalize();
-                let up = right.cross(forward);
-                self.camera.target += (right * -dx + up * dy) * (extent / height);
+                self.camera
+                    .pan(delta / height, depth, self.framing.floor_z());
                 self.toured(tour::Move::Pan);
             }
         }
@@ -453,6 +469,81 @@ fn zoom_scale(distance: f32) -> f32 {
 mod tests {
     use super::*;
     use crate::visualizer::test_support::{empty_pick, visualizer};
+
+    #[test]
+    fn framing_steps_from_the_selection_out_to_the_rig() {
+        let light = EditorObject::Fixture("light".into());
+        let body = Aabb::new(Vec3::new(3., 0., 4.), Vec3::new(3.4, 0.4, 4.5));
+        let lost = Camera::looking_from(
+            Vec3::new(400., 90., 60.),
+            Vec3::new(900., 90., 70.),
+            FOV_Y_DEG,
+        );
+        let mut pick = empty_pick(lost);
+        Arc::get_mut(&mut pick.geometry)
+            .unwrap()
+            .bounds
+            .insert(light.clone(), body);
+        let mut state = visualizer(None, pick);
+        state.framing = Framing::of(
+            [],
+            [
+                body,
+                Aabb::new(Vec3::new(-5., -2., 0.), Vec3::new(5., 2., 1.)),
+            ],
+        );
+        let fits = |state: &Visualizer, subject: &Framing| {
+            let aspect = state.size.x / state.size.y;
+            subject.points().all(|point| {
+                let ndc = state.camera.project(point, aspect);
+                ndc.x.abs() <= 1. && ndc.y.abs() <= 1. && ndc.z > 0.
+            })
+        };
+        let rig = state.framing.clone();
+
+        state.frame_view();
+        assert!(fits(&state, &rig), "nothing selected frames the rig");
+
+        state.select_object(light);
+        assert!(state.selection_to_frame().is_some());
+        state.frame_view();
+        assert!(fits(&state, &Framing::of([], [body])));
+        assert!(!fits(&state, &rig), "the light does not fill the view");
+
+        assert!(state.selection_to_frame().is_none());
+        state.frame_view();
+        assert!(fits(&state, &rig), "asking again did not step out");
+        assert!(state.selection_to_frame().is_some());
+    }
+
+    #[test]
+    fn a_pan_holds_the_floor_with_the_view_zoomed_in_on_a_lamp() {
+        let lamp = Vec3::new(1., -3., 4.8);
+        let near = Camera::looking_from(lamp + Vec3::new(0., -1., 0.3), lamp, FOV_Y_DEG);
+        let mut state = visualizer(None, empty_pick(near));
+        state.camera = near;
+        state.size = Vec2::new(1200., 800.);
+        state.framing = Framing::of(
+            [],
+            [Aabb::new(Vec3::new(-6., -3., 0.), Vec3::new(6., 3., 5.))],
+        );
+        let (from, to) = (Vec2::new(600., 700.), Vec2::new(680., 600.));
+        let floor = navigate::ground_hit(near.pixel_ray(from, state.size), 0.)
+            .unwrap()
+            .point;
+        assert!(floor.distance(near.position()) > 4. * near.radius);
+
+        state.begin_drag(Drag::Pan { depth: 0. }, from);
+        state.dragged(to - from);
+
+        let ndc = state.camera.project(floor, state.size.x / state.size.y);
+        let now = Vec2::new(ndc.x + 1., 1. - ndc.y) / 2. * state.size;
+        // The pick is the nearest floor in an area about the pointer.
+        assert!(
+            now.distance(to) < navigate::PICK_RADIUS_PX,
+            "the floor went to {now}, the pointer to {to}"
+        );
+    }
 
     #[test]
     fn a_fly_takes_look_and_keys_without_invalidating_the_window() {
