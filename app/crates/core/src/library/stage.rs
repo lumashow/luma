@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
+use std::path::Path;
 use std::sync::Arc;
 
 use luma_lib::dispatch::handlers;
@@ -84,12 +85,13 @@ impl Library {
     /// keystroke.
     pub fn search_fixtures(
         &self,
+        venue_id: &str,
         query: &str,
         offset: usize,
         limit: usize,
     ) -> impl Future<Output = Result<Vec<FixtureEntry>, LibraryError>> + use<> {
         let indexed = Arc::clone(&self.fixtures_indexed);
-        let query = query.to_owned();
+        let (venue_id, query) = (venue_id.to_owned(), query.to_owned());
         self.task("search_fixtures", move |services| async move {
             if !indexed.swap(true, std::sync::atomic::Ordering::SeqCst) {
                 let built = handlers::fixtures::initialize_fixtures(&services).await;
@@ -98,9 +100,23 @@ impl Library {
                 }
                 built.map_err(refused("initialize_fixtures"))?;
             }
-            handlers::fixtures::search_fixtures(&services, query, offset, limit, None)
+            handlers::fixtures::search_fixtures(&services, query, offset, limit, Some(venue_id))
                 .await
                 .map_err(refused("search_fixtures"))
+        })
+    }
+
+    /// Keeps the GDTF file at `path` in the venue: the fixtures it adds, one
+    /// per mode Luma can drive.
+    pub fn import_gdtf(
+        &self,
+        venue_id: &str,
+        path: &Path,
+    ) -> impl Future<Output = Result<Vec<FixtureEntry>, LibraryError>> + use<> {
+        let venue_id = venue_id.to_owned();
+        let path = path.to_string_lossy().into_owned();
+        self.call("import_gdtf", |services| async move {
+            handlers::fixtures::import_gdtf(&services, venue_id, path).await
         })
     }
 

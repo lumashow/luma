@@ -1,9 +1,12 @@
 use luma_ui::Borders as _;
 use std::collections::{BTreeMap, HashMap};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use luma_core::Luma;
+use luma_core::{LibraryError, Luma};
+use luma_lib::fixtures::gdtf::Note;
+use luma_lib::fixtures::imported;
+use luma_lib::models::fixtures::{FixtureDefinition, FixtureEntry};
 use luma_scene::catalog::{PaletteGroup, pieces};
 use luma_scene::venue::NodeKind;
 use luma_ui::dialog::{self, ScrimDismiss};
@@ -12,10 +15,11 @@ use luma_ui::icons::IconName;
 use luma_ui::ladder;
 use luma_ui::node::{AgentNode as _, NodeFlags, Role};
 use rune::{
-    Cursor, Cx, El, Key, KeyEvent, Phase, Pixels, ScrollSpec, SurfaceFit, Tx, col, el, row, text,
+    Cursor, Cx, El, FileDialogOptions, Key, KeyEvent, Phase, Pixels, ScrollSpec, SurfaceFit, Tx,
+    col, el, row, text,
 };
 
-use super::fixture_library::{self, FixtureLibrary};
+use super::fixture_library::{self, FixtureLibrary, Import};
 use super::hand::{self, Hand, Held, Holding, Offer};
 use super::page::{Page, build_mut, page_mut};
 use super::preview;
@@ -92,6 +96,9 @@ fn open_chooser(s: &mut Luma, offer: Offer) {
     let page = page_mut(s);
     page.library.set_query(String::new());
     page.library.field.set_text("");
+    if matches!(page.library.import, Import::Failed(_)) {
+        page.library.import = Import::Idle;
+    }
     fetch_fixture_page(s);
     let tokio = s.library.tokio();
     s.spawn(
@@ -166,7 +173,14 @@ pub(super) fn fixture_query(s: &mut Luma, query: String, _tx: &mut Tx) {
     fetch_fixture_page(s);
 }
 
+fn open_venue(s: &Luma) -> Option<String> {
+    super::page::build_state(s).map(|build| build.venue_id.clone())
+}
+
 fn fetch_fixture_page(s: &mut Luma) {
+    let Some(venue) = open_venue(s) else {
+        return;
+    };
     let library = &mut page_mut(s).library;
     let generation = library.generation();
     let Some((query, offset)) = library.next_page() else {
@@ -174,10 +188,80 @@ fn fetch_fixture_page(s: &mut Luma) {
     };
     let pending = s
         .library
-        .search_fixtures(&query, offset, fixture_library::PAGE);
+        .search_fixtures(&venue, &query, offset, fixture_library::PAGE);
     s.spawn(pending, move |s, page, _| {
+        if let Ok(page) = &page {
+            describe(s, page);
+        }
         page_mut(s).library.landed(generation, page);
     });
+}
+
+/// Reads what the preview says of each imported fixture among `entries`.
+fn describe(s: &mut Luma, entries: &[FixtureEntry]) {
+    for entry in entries {
+        if !entry.path.starts_with(imported::PREFIX) {
+            continue;
+        }
+        let path = entry.path.clone();
+        let pending = s.library.fixture_definition(&path);
+        s.spawn(pending, move |s, definition, _| {
+            // Taking the row asks again, so a failure has its say there.
+            if let Ok(definition) = definition {
+                let detail = imported_detail(&definition);
+                page_mut(s).library.imported.insert(path, detail);
+            }
+        });
+    }
+}
+
+fn pick_gdtf(s: &mut Luma, tx: &mut Tx) {
+    let Some(venue) = open_venue(s) else {
+        return;
+    };
+    let options = FileDialogOptions {
+        title: "Import GDTF".into(),
+        filters: vec![("GDTF fixtures".into(), vec!["gdtf".into()])],
+        ..FileDialogOptions::default()
+    };
+    tx.open_file(options, move |s: &mut Luma, chosen, _| match chosen {
+        Ok(Some(path)) => import_gdtf(s, venue, path),
+        Ok(None) => {}
+        Err(error) => s.report_failure("Could not open the file picker", error),
+    });
+}
+
+fn import_gdtf(s: &mut Luma, venue: String, path: PathBuf) {
+    page_mut(s).library.import = Import::Running;
+    let pending = s.library.import_gdtf(&venue, &path);
+    s.spawn(pending, move |s, added, _| match added {
+        Ok(added) => {
+            page_mut(s).library.import = Import::Idle;
+            // The list on screen belongs to whichever venue is open now.
+            if open_venue(s).as_ref() != Some(&venue) {
+                return;
+            }
+            describe(s, &added);
+            page_mut(s).library.show(added);
+            offer(s, Offer::Fixtures);
+        }
+        Err(error) => {
+            log::warn!("{error}");
+            page_mut(s).library.import = Import::Failed(refusal(&path, &error));
+        }
+    });
+}
+
+/// Why a file was refused, naming it without the folders it is in.
+fn refusal(path: &Path, error: &LibraryError) -> String {
+    let why = error
+        .command()
+        .map_or_else(|| error.to_string(), ToString::to_string);
+    let why = why
+        .strip_prefix(&format!("{}: ", path.display()))
+        .unwrap_or(&why);
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    format!("Could not import {name}: {why}")
 }
 
 /// A library fixture arrives without its mode or its measurements — the
@@ -264,7 +348,11 @@ pub(crate) fn chooser_rows(library: &FixtureLibrary, offer: Offer) -> Vec<Choose
                 ChooserRow {
                     label: label.clone(),
                     section: entry.manufacturer.clone(),
-                    detail: entry.library.as_ref().map(library_detail),
+                    detail: entry
+                        .library
+                        .as_ref()
+                        .map(library_detail)
+                        .or_else(|| library.imported.get(&entry.path).cloned()),
                     take: Holding::Fixture {
                         path: entry.path.clone(),
                         label,
@@ -320,6 +408,57 @@ fn library_detail(entry: &luma_lib::fixtures::library::Entry) -> String {
         entry.quality.geometry,
         modes.join(", ")
     )
+}
+
+/// The preview's words under an imported fixture.
+fn imported_detail(definition: &FixtureDefinition) -> String {
+    let channels = definition.modes.first().map_or(0, |m| m.channels.len());
+    let notes = definition
+        .library
+        .as_ref()
+        .and_then(|source| source.import.as_ref())
+        .map_or(&[][..], |import| &import.notes);
+    let mut lines = vec![format!("Imported GDTF · {channels} channels")];
+    lines.extend(limits(notes));
+    lines.join("\n")
+}
+
+/// What of an imported mode Luma does not act on, a line for each kind.
+fn limits(notes: &[Note]) -> Vec<String> {
+    const NAMED: usize = 4;
+    let mut held: Vec<&str> = Vec::new();
+    let (mut unused, mut linked, mut undrawn) = (0, false, false);
+    for note in notes {
+        match note {
+            Note::Held { attribute, .. } if !held.contains(&attribute.as_str()) => {
+                held.push(attribute);
+            }
+            Note::Unused { .. } => unused += 1,
+            Note::Relation { .. } => linked = true,
+            Note::Undrawn { .. } | Note::Omitted { .. } => undrawn = true,
+            // Slots the file itself gives nothing to do.
+            Note::Held { .. } | Note::Unassigned { .. } | Note::Virtual { .. } => {}
+        }
+    }
+    let mut lines = Vec::new();
+    if !held.is_empty() {
+        let more = held.len().saturating_sub(NAMED);
+        let mut line = format!("Not controlled: {}", held[..held.len() - more].join(", "));
+        if more > 0 {
+            line.push_str(&format!(" and {more} more"));
+        }
+        lines.push(line);
+    }
+    if unused > 0 {
+        lines.push(format!("Channel functions not used: {unused}"));
+    }
+    if linked {
+        lines.push("Channel links are ignored".into());
+    }
+    if undrawn {
+        lines.push("Model is not drawn in full".into());
+    }
+    lines
 }
 
 /// The width a fixture is assumed to be until its definition lands. The same
@@ -552,6 +691,32 @@ pub(super) fn chooser(
         .child(float::cap_text("esc"))
         .on_press_tx(|s: &mut Luma, tx: &mut Tx| super::page::escape(s, tx))
         .agent_node(Role::Button, "Close add element");
+    let import = (offer_now == Offer::Fixtures).then(|| {
+        let running = matches!(page.library.import, Import::Running);
+        let label = if running {
+            "Importing…"
+        } else {
+            "Import GDTF…"
+        };
+        let button = float::btn(label, "stage-chooser-import");
+        if running {
+            button.opacity(float::INERT_OPACITY)
+        } else {
+            button.on_press_tx(pick_gdtf)
+        }
+    });
+    let failed = match &page.library.import {
+        Import::Failed(why) if offer_now == Offer::Fixtures => Some(
+            text(why.clone())
+                .wrap()
+                .font(luma_ui::fonts::sans(11.5, luma_ui::fonts::REGULAR))
+                .color(ladder::status_warn())
+                .px(12.0)
+                .py(8.0)
+                .agent_node(Role::Text, why.clone()),
+        ),
+        _ => None,
+    };
     let body = col()
         .w_full()
         .h_full()
@@ -561,6 +726,7 @@ pub(super) fn chooser(
             float::header_band()
                 .child(segments)
                 .child(fixture_library::search_field(&page.library, chooser_key))
+                .children(import)
                 .child(close),
         )
         .child(
@@ -574,6 +740,7 @@ pub(super) fn chooser(
                         .min_w(0.0)
                         .min_h(0.0)
                         .border_l(1.0, luma_ui::glass::hairline(0.06))
+                        .children(failed)
                         .child(
                             float::viewport()
                                 .key("stage-chooser-scroll")
@@ -630,4 +797,24 @@ pub(super) fn chooser(
         CHOOSER_SIZE,
         body,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn limits_name_what_is_not_controlled_once_and_bound_the_list() {
+        let held = |attribute: &str| Note::Held {
+            attribute: attribute.into(),
+            geometry: "Base".into(),
+            slots: vec![1],
+            value: 0,
+        };
+        assert!(limits(&[Note::Unassigned { slot: 4 }]).is_empty());
+        let lines = limits(&[held("Gobo1"), held("Gobo1")]);
+        assert_eq!(lines, ["Not controlled: Gobo1"]);
+        let many: Vec<Note> = ["A", "B", "C", "D", "E", "F"].map(held).into();
+        assert_eq!(limits(&many), ["Not controlled: A, B, C, D and 2 more"]);
+    }
 }
