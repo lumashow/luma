@@ -75,6 +75,7 @@ const DEFAULT_ASPECT: f32 = 16.0 / 9.0;
 /// it buys no camera distance.
 const CORNER_INSET: f32 = 16.0;
 const CORNER_CONTROL: f32 = 32.0;
+const CORNER_GAP: f32 = 8.0;
 /// Read by the overlay that draws the toolbar *and* by the camera fit, so the
 /// two cannot drift: a rig framed to the whole pane is framed partly under
 /// this chrome.
