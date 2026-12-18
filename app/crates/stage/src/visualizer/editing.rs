@@ -111,7 +111,7 @@ impl Visualizer {
                 // leaves free — a bolted piece's pose is a relation, and axes
                 // over a relation is a widget that lies.
                 let build = self.build.as_ref();
-                let originals: Vec<_> = self
+                let movable: Vec<_> = self
                     .selection
                     .selected()
                     .iter()
@@ -123,12 +123,18 @@ impl Visualizer {
                             build.is_some_and(|build| build.gizmo_space(id).is_some())
                         }
                     })
+                    .cloned()
+                    .collect();
+                let carried = build.map_or_else(Vec::new, |build| build.carried_by(&movable));
+                let originals: Vec<_> = movable
+                    .into_iter()
+                    .chain(carried)
                     .filter_map(|object| {
                         let pose = stage
                             .scene
                             .as_ref()
-                            .and_then(|scene| object_pose(scene, object))?;
-                        Some((object.clone(), pose.position, pose.rotation))
+                            .and_then(|scene| object_pose(scene, &object))?;
+                        Some((object, pose.position, pose.rotation))
                     })
                     .collect();
                 if !originals.is_empty() {
