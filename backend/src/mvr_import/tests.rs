@@ -86,7 +86,7 @@ fn glb(side: u32) -> Vec<u8> {
     [head, json, word(bin.len()).into(), b"BIN\0".into(), bin].concat()
 }
 
-fn archive(entries: &[(&str, &[u8])]) -> Vec<u8> {
+pub(crate) fn archive(entries: &[(&str, &[u8])]) -> Vec<u8> {
     let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
     for (name, bytes) in entries {
         zip.start_file(*name, SimpleFileOptions::default()).unwrap();

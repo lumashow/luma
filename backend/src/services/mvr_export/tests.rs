@@ -9,8 +9,10 @@ use super::*;
 use crate::database::local::venue_access::Write;
 use crate::database::local::venue_graph as graph_db;
 use crate::dispatch::{handlers::venues::create_venue, AppServices};
-use crate::mvr_import::{plan, tests::head};
+use crate::mvr_import::{plan, tests::archive, tests::head, Warning as Lost};
 use crate::services::fixture_create::{self, ModelNumbering, Naming, NewFixture};
+use crate::storage::StorageRoot;
+use crate::sync::fake_storage::FakeStorage;
 use crate::test_support::signed_in;
 
 const SPEAKER: &str = "stage_lab/speaker_dbr15.glb";
@@ -58,7 +60,7 @@ async fn patch(
     services: &AppServices,
     venue: &str,
     path: &str,
-    footprint: Footprint,
+    footprint: Option<Footprint>,
     placement: impl FnOnce(String) -> Edge,
 ) -> String {
     let mut access = write(services, venue).await;
@@ -71,7 +73,7 @@ async fn patch(
             model: "Probe",
             mode_name: "Standard",
             fixture_path: path,
-            footprint: Some(footprint),
+            footprint,
             pinned: true,
             name: Naming::Minted(None),
             placement,
@@ -134,13 +136,9 @@ async fn a_rig_reads_back_where_it_stood_with_its_patch_and_files() {
     let gdtf = head();
     let hash = import(&services, &venue, imported::MEDIA_TYPE, &gdtf).await;
     let path = imported::fixture_path(&venue, &hash, "Standard");
-    let hung = patch(
-        &services,
-        &venue,
-        &path,
-        Footprint::new(2, 17, 5).unwrap(),
-        |root| Edge::mated(root, "clamp", RIG_SOCKET, 0.7),
-    )
+    let hung = patch(&services, &venue, &path, Footprint::new(2, 17, 5), |root| {
+        Edge::mated(root, "clamp", RIG_SOCKET, 0.7)
+    })
     .await;
     let boxes = import(&services, &venue, "model/gltf-binary", BOXES).await;
     let model = stand(
@@ -151,13 +149,9 @@ async fn a_rig_reads_back_where_it_stood_with_its_patch_and_files() {
         |root| Edge::free(root, askew([4.0, 0.5, -1.0])),
     )
     .await;
-    let free = patch(
-        &services,
-        &venue,
-        &path,
-        Footprint::new(1, 100, 5).unwrap(),
-        |_| Edge::free(model.clone(), askew([-2.0, 1.5, 3.0])),
-    )
+    let free = patch(&services, &venue, &path, Footprint::new(1, 100, 5), |_| {
+        Edge::free(model.clone(), askew([-2.0, 1.5, 3.0]))
+    })
     .await;
     let speakers = stand(&services, &venue, "array", SPEAKER, |root| {
         Edge::mated(root, "mount", FLOOR_SOCKET, FRAC_PI_2)
@@ -261,7 +255,7 @@ async fn what_cannot_be_written_is_refused_until_the_caller_accepts_it() {
         &services,
         &venue,
         "lib:chauvet/slimpar-64",
-        Footprint::new(1, 1, 4).unwrap(),
+        Footprint::new(1, 1, 4),
         floor,
     )
     .await;
@@ -284,4 +278,86 @@ async fn what_cannot_be_written_is_refused_until_the_caller_accepts_it() {
     let written: Vec<_> = accepted.mvr.objects().iter().map(|o| &o.uuid).collect();
     assert_eq!(written.len(), 2, "the layer and the speaker");
     assert_eq!(written[1], &kept);
+}
+
+/// What the file says of where a fixture hangs is needed to place it, and here
+/// the file is on another device until the export asks for it.
+#[tokio::test]
+async fn a_fixture_hangs_from_its_clamp_though_its_file_was_still_to_come() {
+    let directory = tempfile::tempdir().unwrap();
+    let services = signed_in(directory.path(), resources()).await;
+    let venue = create_venue(&services, "Room".into(), None)
+        .await
+        .unwrap()
+        .id;
+    let gdtf = head();
+    let hash = import(&services, &venue, imported::MEDIA_TYPE, &gdtf).await;
+    let hung = patch(
+        &services,
+        &venue,
+        &imported::fixture_path(&venue, &hash, "Standard"),
+        Footprint::new(1, 1, 5),
+        |root| Edge::mated(root, "clamp", RIG_SOCKET, 0.0),
+    )
+    .await;
+
+    let storage = FakeStorage::start(None).await;
+    let object = format!("venue-files/{venue}/{hash}");
+    storage.put(&object, &gdtf);
+    sqlx::query("UPDATE venue_files SET storage_path = ?")
+        .bind(&object)
+        .execute(&services.db.0)
+        .await
+        .unwrap();
+    let root = StorageRoot::from_path(directory.path().to_owned());
+    std::fs::remove_file(root.venue_files_dir().join(&venue).join(hash.as_str())).unwrap();
+    let files = VenueFiles::new(services.db.0.clone(), services.state_pool().clone(), &root)
+        .with_remote(storage.url.clone());
+    let resources = resources();
+    let export = || export(&services.db.0, &files, &resources, &venue, false);
+
+    // It could be had a moment later, when the fixture is already placed.
+    storage.refuse("GET", 503);
+    let Err(ExportError::Omits(omitted)) = export().await else {
+        panic!("a fixture whose file did not come was written");
+    };
+    assert!(matches!(omitted[0].why, Why::Unreadable(_)));
+
+    let mvr = export().await.unwrap().mvr;
+    let mut access = write(&services, &venue).await;
+    let solved = venue_graph::resolved(&mut access, &resources)
+        .await
+        .unwrap();
+    let plan = plan(&mvr).unwrap();
+    let (read, world) = (
+        plan.nodes[1].local.matrix(),
+        solved.pose(&hung).unwrap().world,
+    );
+    assert!(read.abs_diff_eq(world, 1e-9), "{read} is not {world}");
+}
+
+#[tokio::test]
+async fn a_fixture_with_no_channels_is_written_unpatched() {
+    let directory = tempfile::tempdir().unwrap();
+    let services = signed_in(directory.path(), resources()).await;
+    let venue = create_venue(&services, "Room".into(), None)
+        .await
+        .unwrap()
+        .id;
+    let xml = r#"<GDTF DataVersion="1.2"><FixtureType Name="Lamp" Manufacturer="Synthetic">
+<Geometries><Geometry Name="Base"><Beam Name="Beam"/></Geometry></Geometries>
+<DMXModes><DMXMode Name="Mains" Geometry="Base"><DMXChannels/></DMXMode></DMXModes>
+</FixtureType></GDTF>"#;
+    let gdtf = archive(&[("description.xml", xml.as_bytes())]);
+    let hash = import(&services, &venue, imported::MEDIA_TYPE, &gdtf).await;
+    let path = imported::fixture_path(&venue, &hash, "Mains");
+    patch(&services, &venue, &path, None, |root| {
+        Edge::free(root, askew([1.0, 2.0, 3.0]))
+    })
+    .await;
+
+    let mvr = export_of(&services, &venue, false).await.unwrap().mvr;
+    let plan = plan(&mvr).unwrap();
+    assert_eq!(plan.nodes[1].object.addresses, []);
+    assert_eq!(plan.nodes[1].warnings, [Lost::Unpatched]);
 }

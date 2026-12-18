@@ -90,14 +90,11 @@ pub async fn export(
     venue_id: &str,
     allow_omissions: bool,
 ) -> Result<Export, ExportError> {
-    let mut access = VenueAccess::<Read>::read(pool, VenueResource::Venue(venue_id))
-        .await
-        .map_err(|error| error.to_string())?;
-    let venue = venues_db::get_venue(&mut access).await?;
-    let solved = venue_graph::resolved(&mut access, resources_root).await?;
-    let mut patch = fixtures_db::get_patched_fixtures(&mut access).await?;
-    drop(access);
-
+    let open = || async {
+        VenueAccess::<Read>::read(pool, VenueResource::Venue(venue_id))
+            .await
+            .map_err(|error| error.to_string())
+    };
     let mut assets = Assets {
         files,
         venue_id,
@@ -105,6 +102,27 @@ pub async fn export(
         archive: BTreeMap::new(),
         modes: HashMap::new(),
     };
+
+    // A fixture's GDTF says how far below its clamp it hangs, so the files come
+    // before the solve. One that does not come is not asked for again: it would
+    // arrive after the fixture was placed without it.
+    let patch = fixtures_db::get_patched_fixtures(&mut open().await?).await?;
+    for named in patch
+        .iter()
+        .filter_map(|row| imported::parse(&row.fixture_path))
+    {
+        if !assets.modes.contains_key(&named.hash) {
+            let modes = assets.gdtf(&named.hash).await;
+            assets.modes.insert(named.hash, modes);
+        }
+    }
+
+    let mut access = open().await?;
+    let venue = venues_db::get_venue(&mut access).await?;
+    let solved = venue_graph::resolved(&mut access, resources_root).await?;
+    let mut patch = fixtures_db::get_patched_fixtures(&mut access).await?;
+    drop(access);
+
     let mut nodes = Vec::new();
     let mut omitted = Vec::new();
     let mut omit = |node: &str, name: String, why| {
@@ -120,7 +138,7 @@ pub async fn export(
     for (number, row) in (1..).zip(&patch) {
         let name = row.label.clone().unwrap_or_else(|| row.model.clone());
         let written = match solved.pose(&row.id) {
-            Some(pose) => assets.fixture(row, pose, number).await,
+            Some(pose) => assets.fixture(row, pose, number),
             None => Err(Why::NotInRoom),
         };
         match written {
@@ -189,19 +207,17 @@ struct Assets<'a> {
 }
 
 impl Assets<'_> {
-    async fn fixture(
-        &mut self,
+    fn fixture(
+        &self,
         row: &PatchedFixture,
         pose: &NodePose,
         number: u32,
     ) -> Result<(Matrix, Content), Why> {
         let named = imported::parse(&row.fixture_path).ok_or(Why::NoGdtf)?;
-        let gdtf = format!("{}.gdtf", named.hash);
-        if !self.modes.contains_key(&named.hash) {
-            let read = self.gdtf(&gdtf, &named.hash).await;
-            self.modes.insert(named.hash.clone(), read);
-        }
-        let modes = self.modes[&named.hash]
+        let modes = self
+            .modes
+            .get(&named.hash)
+            .ok_or_else(|| Why::Unreadable("it was patched during the export".into()))?
             .as_ref()
             .map_err(|why| Why::Unreadable(why.clone()))?;
         let definition = modes
@@ -214,29 +230,35 @@ impl Assets<'_> {
             .as_ref()
             .and_then(|library| library.import.as_ref())
             .map_or(DVec3::ZERO, |import| import.drawn.base_plate.as_dvec3());
-        let absolute = u32::try_from((row.universe - 1) * 512 + row.address)
-            .ok()
-            .filter(|absolute| *absolute > 0)
-            .ok_or_else(|| Why::Unreadable("its address is not a DMX address".into()))?;
+        // The address of a row with no channels means nothing.
+        let addresses = if row.num_channels == 0 {
+            vec![]
+        } else {
+            let absolute = u32::try_from((row.universe - 1) * 512 + row.address)
+                .ok()
+                .filter(|absolute| *absolute > 0)
+                .ok_or_else(|| Why::Unreadable("its address is not a DMX address".into()))?;
+            vec![Address {
+                dmx_break: 0,
+                absolute,
+            }]
+        };
         Ok((
             matrix(pose.world, base_plate),
             Content::Fixture(Fixture {
-                gdtf,
+                gdtf: gdtf_name(&named.hash),
                 mode: named.mode.to_owned(),
                 fixture_id: number.to_string(),
-                addresses: vec![Address {
-                    dmx_break: 0,
-                    absolute,
-                }],
+                addresses,
             }),
         ))
     }
 
-    /// Puts the venue's GDTF in the archive as `name`, and reads its modes.
-    async fn gdtf(&mut self, name: &str, hash: &FileHash) -> Result<Modes, String> {
+    /// Puts the venue's GDTF in the archive, and reads its modes.
+    async fn gdtf(&mut self, hash: &FileHash) -> Result<Modes, String> {
         let bytes = read(self.venue_file(hash).await?).await?;
         let modes = imported::lower(&bytes, hash)?;
-        self.archive.insert(name.to_owned(), bytes);
+        self.archive.insert(gdtf_name(hash), bytes);
         Ok(modes)
     }
 
@@ -267,6 +289,10 @@ impl Assets<'_> {
             .await
             .map_err(|error| error.to_string())
     }
+}
+
+fn gdtf_name(hash: &FileHash) -> String {
+    format!("{hash}.gdtf")
 }
 
 async fn read(path: PathBuf) -> Result<Vec<u8>, String> {
