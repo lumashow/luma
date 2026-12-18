@@ -8,16 +8,24 @@
 //! half a turn about the vertical from that, at the point the housing is built
 //! around, which is not the base plate MVR places.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::mem::size_of_val;
+use std::sync::Arc;
 
 use glam::{DAffine3, DMat3, DMat4, DVec3};
 use luma_mvr::{Matrix, Mvr, Object};
-use luma_scene::patch::{Footprint, Occupancy};
+use luma_scene::mesh::Glb;
+use luma_scene::patch::{Footprint, Occupancy, MAX_UNIVERSE};
 use luma_scene::venue::LocalTransform;
 use sha2::{Digest, Sha256};
 
 use crate::fixtures::gdtf;
 use crate::models::fixtures::FixtureDefinition;
+
+/// GDTF files read for one scene. A big show has a few dozen.
+const MAX_GDTFS: usize = 256;
+/// Bytes one scene's definitions may hold together, models included.
+const MAX_HELD: usize = 1 << 30;
 
 pub struct Plan<'a> {
     /// One per [`Mvr::objects`], in that order: a parent comes first.
@@ -105,13 +113,13 @@ impl Plan<'_> {
     }
 }
 
-/// Reads each GDTF the fixtures name, once.
+/// Reads each GDTF the fixtures name, once. One past the limits of a scene is
+/// [`Warning::Unresolved`].
 ///
 /// # Errors
 /// An object lands too far from its parent to be placed.
 pub fn plan(mvr: &Mvr) -> Result<Plan<'_>, String> {
-    let mut types = HashMap::new();
-    let mut definitions = BTreeMap::new();
+    let (definitions, ids) = define(mvr, MAX_HELD);
     let mut nodes: Vec<Node> = Vec::new();
     let mut patched = Occupancy::of([]);
     // Each node's placement in the file's world and on the stage.
@@ -136,13 +144,14 @@ pub fn plan(mvr: &Mvr) -> Result<Plan<'_>, String> {
         );
 
         let fixture = (object.kind == "Fixture").then(|| {
-            let definition = define(mvr, object, &mut types, &mut definitions)
+            let definition = named(object)
+                .and_then(|name| ids[&name].clone())
                 .map_err(|why| warnings.push(Warning::Unresolved(why)))
                 .ok();
             let found = definition.as_ref().map(|id| &definitions[id]);
             let base_plate = found
                 .and_then(|d| d.library.as_ref()?.import.as_ref())
-                .map_or(DVec3::ZERO, |import| import.base_plate.as_dvec3());
+                .map_or(DVec3::ZERO, |import| import.drawn.base_plate.as_dvec3());
             pose = pose
                 * DAffine3::from_mat3(DMat3::from_diagonal(DVec3::new(-1.0, 1.0, -1.0)))
                 * DAffine3::from_translation(-base_plate);
@@ -213,29 +222,84 @@ pub(crate) fn gdtf_file(mvr: &Mvr, spec: &str) -> Result<Vec<u8>, luma_mvr::Erro
         .or_else(|e| mvr.file(&format!("{spec}.gdtf")).map_err(|_| e))
 }
 
-/// The id of the definition of `object`'s mode, made if this is its first use.
-fn define<'a>(
-    mvr: &Mvr,
-    object: &'a Object,
-    types: &mut HashMap<&'a str, Result<(String, gdtf::File), String>>,
-    definitions: &mut BTreeMap<String, FixtureDefinition>,
-) -> Result<String, String> {
+/// The GDTF and the mode in it that a fixture names.
+fn named(object: &Object) -> Result<(&str, &str), String> {
     let spec = object.gdtf_spec.as_deref().ok_or("it names no GDTF")?;
     let mode = object.gdtf_mode.as_deref().ok_or("it names no mode")?;
-    let (hash, file) = types
-        .entry(spec)
-        .or_insert_with(|| {
-            let data = gdtf_file(mvr, spec).map_err(|e| format!("{spec}: {e}"))?;
-            let file = gdtf::File::read(&data).map_err(|e| format!("{spec}: {e}"))?;
-            Ok((format!("{:x}", Sha256::digest(&data)), file))
-        })
-        .as_mut()
-        .map_err(|e| e.clone())?;
-    let id = format!("{hash}/{mode}");
-    if !definitions.contains_key(&id) {
-        definitions.insert(id.clone(), gdtf::definition(file, hash, mode)?);
+    Ok((spec, mode))
+}
+
+/// The id of each named mode's definition, or why it has none.
+type Ids<'a> = HashMap<(&'a str, &'a str), Result<String, String>>;
+
+/// The definitions of the modes the fixtures name, holding about `left` bytes
+/// together. One GDTF is open at a time, since it holds every mode it has.
+fn define(mvr: &Mvr, mut left: usize) -> (BTreeMap<String, FixtureDefinition>, Ids<'_>) {
+    let mut wanted = BTreeMap::<_, BTreeSet<_>>::new();
+    let fixtures = mvr.objects().iter().filter(|o| o.kind == "Fixture");
+    for (spec, mode) in fixtures.filter_map(|o| named(o).ok()) {
+        wanted.entry(spec).or_default().insert(mode);
     }
-    Ok(id)
+    let full = || "the scene's fixture types are too many or too large".to_string();
+    let mut definitions = BTreeMap::new();
+    let mut ids = Ids::new();
+    for (i, (spec, modes)) in wanted.into_iter().enumerate() {
+        let mut file = if i < MAX_GDTFS && left > 0 {
+            open(mvr, spec).map_err(|why| format!("{spec}: {why}"))
+        } else {
+            Err(full())
+        };
+        let mut counted = BTreeSet::new();
+        for mode in modes {
+            let id = file
+                .as_mut()
+                .map_err(|why| why.clone())
+                .and_then(|(hash, file)| {
+                    let definition = gdtf::definition(file, hash, mode)?;
+                    left = left.saturating_sub(held(&definition, &mut counted));
+                    if left == 0 {
+                        return Err(full());
+                    }
+                    let id = format!("{hash}/{mode}");
+                    definitions.insert(id.clone(), definition);
+                    Ok(id)
+                });
+            // Every fixture in the mode repeats it, and it quotes the file.
+            let id = id.map_err(|why| why.chars().take(200).collect());
+            ids.insert((spec, mode), id);
+        }
+    }
+    (definitions, ids)
+}
+
+/// The hash of a GDTF in the archive, and what it holds.
+fn open(mvr: &Mvr, spec: &str) -> Result<(String, gdtf::File), String> {
+    let data = gdtf_file(mvr, spec).map_err(|e| e.to_string())?;
+    let file = gdtf::File::read(&data)?;
+    Ok((format!("{:x}", Sha256::digest(&data)), file))
+}
+
+/// About how many bytes `definition` holds, but for the models in `counted`,
+/// which the modes of a file share. The rest is taken at the length of what it
+/// prints, which is everything else in it.
+fn held(definition: &FixtureDefinition, counted: &mut BTreeSet<*const Glb>) -> usize {
+    let import = definition.library.as_ref().and_then(|l| l.import.as_ref());
+    let models = import.iter().flat_map(|i| &i.drawn.models);
+    let models = models
+        .filter(|m| counted.insert(Arc::as_ptr(&m.glb)))
+        .map(|m| glb_bytes(&m.glb));
+    format!("{definition:?}").len() + models.sum::<usize>()
+}
+
+fn glb_bytes(glb: &Glb) -> usize {
+    let name = |name: &Option<String>| name.as_ref().map_or(0, String::len);
+    let nodes = glb.nodes.iter().map(|n| size_of_val(n) + name(&n.name));
+    let images = glb.images.iter().map(|i| i.rgba.len());
+    let primitives = glb
+        .primitives
+        .iter()
+        .map(|p| size_of_val(&*p.vertices) + size_of_val(&*p.indices) + name(&p.material_name));
+    nodes.chain(images).chain(primitives).sum()
 }
 
 fn patch(
@@ -249,18 +313,21 @@ fn patch(
         return None;
     }
     // Address 0 is how a file says there is none.
-    let mut addresses: Vec<_> = object.addresses.iter().filter(|a| a.absolute > 0).collect();
+    let mut addresses = object.addresses.clone();
     addresses.sort_by_key(|a| a.dmx_break);
-    let Some(first) = addresses.first().map(|a| a.absolute) else {
+    let mut addresses = addresses.iter().map(|a| a.absolute);
+    let first = addresses.next().unwrap_or(0);
+    if addresses.any(|a| a > 0) {
+        warnings.push(Warning::ExtraAddresses);
+    }
+    if first == 0 {
         warnings.push(Warning::Unpatched);
         return None;
-    };
-    if addresses.len() > 1 {
-        warnings.push(Warning::ExtraAddresses);
     }
     let channels = u16::try_from(channels?).ok()?;
     let footprint = u16::try_from((first - 1) / 512 + 1)
         .ok()
+        .filter(|&universe| universe <= MAX_UNIVERSE)
         .and_then(|universe| {
             let address = u16::try_from((first - 1) % 512 + 1).ok()?;
             Footprint::new(universe, address, channels)
