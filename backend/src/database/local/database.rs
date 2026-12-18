@@ -217,6 +217,7 @@ pub async fn open_app_db_at(app_dir: &Path) -> Result<(Db, Connections), String>
     migrate_pool.close().await;
     create_sync_tables(connections.sql()).await?;
     reset_stale_projection(connections.sql()).await?;
+    take_in_parked_rows(connections.sql()).await?;
 
     Ok((Db(connections.sql().clone()), connections))
 }
@@ -242,6 +243,33 @@ async fn create_sync_tables(pool: &SqlitePool) -> Result<(), String> {
         .commit()
         .await
         .map_err(|error| format!("Failed to commit the sync tables: {error}"))
+}
+
+/// Have the next checkpoint write the rows an older build downloaded for a
+/// synced table it did not have.
+///
+/// The sync rules name a table before every client has it. PowerSync parks
+/// such rows in `ps_untyped`, counts them as applied and never sends them
+/// again; it moves them only into tables it manages, which Luma's are not.
+/// The row itself is read from PowerSync's log, so a parked copy that has
+/// gone stale does no harm.
+async fn take_in_parked_rows(pool: &SqlitePool) -> Result<(), String> {
+    let failed = |error| format!("Failed to take in rows an older build parked: {error}");
+    let mut transaction = pool.begin().await.map_err(failed)?;
+    for table in crate::sync::schema::SYNCED_TABLES {
+        for statement in [
+            "INSERT OR IGNORE INTO ps_updated_rows (row_type, row_id)
+             SELECT type, id FROM ps_untyped WHERE type = ?",
+            "DELETE FROM ps_untyped WHERE type = ?",
+        ] {
+            sqlx::query(statement)
+                .bind(table.name)
+                .execute(&mut *transaction)
+                .await
+                .map_err(failed)?;
+        }
+    }
+    transaction.commit().await.map_err(failed)
 }
 
 /// Empty every synced table and PowerSync's download state, so the library

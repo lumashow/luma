@@ -8,9 +8,13 @@ pub mod media;
 pub mod progress;
 pub mod schema;
 pub mod service;
+mod single_flight;
 pub mod supabase;
 pub mod triggers;
+pub mod venue_files;
 
+#[cfg(test)]
+mod fake_storage;
 #[cfg(test)]
 mod powersync_tests;
 #[cfg(test)]
