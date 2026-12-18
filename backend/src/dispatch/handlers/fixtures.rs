@@ -6,7 +6,9 @@ use crate::database::local::venue_graph::rig_changed;
 use crate::dispatch::AppServices;
 use crate::error::CommandError;
 use crate::fixtures::imported;
-use crate::models::fixtures::{FixtureDefinition, FixtureEntry, PatchedFixture};
+use crate::models::fixtures::{
+    FixtureDefinition, FixtureEntry, GdtfImport, PatchedFixture, SkippedMode,
+};
 use crate::models::patch::{AutoPatchReport, UniverseCell};
 use crate::services::fixture_create;
 use crate::services::fixtures as fixture_service;
@@ -30,20 +32,34 @@ pub async fn initialize_fixtures(services: &AppServices) -> Result<usize, Comman
     Ok(fixture_service::initialize_fixtures(&services.resources_root, &services.fixtures).await?)
 }
 
-/// Copy the GDTF file at `path` into the venue and say which fixtures it adds.
+/// Copy the GDTF file at `path` into the venue and say which fixtures it adds,
+/// one per mode, and which modes it has that Luma cannot drive. A file with
+/// none it can is refused, so that nothing unusable is stored.
 pub async fn import_gdtf(
     services: &AppServices,
     venue_id: String,
     path: String,
-) -> Result<Vec<FixtureEntry>, CommandError> {
-    let (entries, _) = fixture_service::import_gdtf(
+) -> Result<GdtfImport, CommandError> {
+    let (added, modes) = fixture_service::import_gdtf(
         services.venue_files(),
         &venue_id,
         PathBuf::from(path),
         Attribution::PERSON,
     )
     .await?;
-    Ok(entries)
+    let skipped = modes
+        .into_iter()
+        .filter_map(|(name, definition)| {
+            let why = definition.err()?;
+            // Most reasons open with the fixture and the mode.
+            let reason = match why.split_once(&format!("{name:?}: ")) {
+                Some((_, reason)) => reason.to_owned(),
+                None => why,
+            };
+            Some(SkippedMode { name, reason })
+        })
+        .collect();
+    Ok(GdtfImport { added, skipped })
 }
 
 /// Search the bundled definitions, building the index if this is the first ask.
@@ -313,8 +329,9 @@ mod tests {
         std::fs::write(&source, &file).unwrap();
 
         let args = json!({ "venueId": room, "path": source });
-        let added = dispatch(&services, "import_gdtf", &args).await.unwrap();
-        assert_eq!(json!(search(&services, &room).await), added);
+        let imported = dispatch(&services, "import_gdtf", &args).await.unwrap();
+        let added = &imported["added"];
+        assert_eq!(&json!(search(&services, &room).await), added);
         let models: Vec<&str> = added
             .as_array()
             .unwrap()
@@ -322,6 +339,14 @@ mod tests {
             .map(|entry| entry["model"].as_str().unwrap())
             .collect();
         assert_eq!(models, ["Probe (Big/2)", "Probe (Small)"]);
+        let skipped = imported["skipped"].as_array().unwrap();
+        assert_eq!(skipped.len(), 1, "{skipped:?}");
+        assert_eq!(skipped[0]["name"], "Empty");
+        let reason = skipped[0]["reason"].as_str().unwrap();
+        assert!(
+            reason.contains("Missing") && !reason.contains("Empty"),
+            "{reason}"
+        );
         assert!(search(&services, &attic).await.is_empty());
 
         let kept = services.venue_files().list(&room).await.unwrap();
