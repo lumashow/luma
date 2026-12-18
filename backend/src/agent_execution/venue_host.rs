@@ -32,8 +32,11 @@ use crate::agent_execution::track_host::TrackHost;
 use crate::agent_execution::worker_process::{HostCallContext, HostCallError, HostCallHandler};
 use crate::agent_execution::workspace::Workspace;
 use crate::database::local::venue_access::{Read, VenueAccess, VenueResource, Write};
+use crate::error::CommandError;
 use crate::eval::{Arena, Scope};
+use crate::fixtures::imported::Modes;
 use crate::models::distribute::DistributeLayout;
+use crate::models::fixtures::FixtureEntry;
 use crate::models::universe::UniverseState;
 use crate::services::groups;
 use crate::services::stage_ops::{AimTarget, Draft, Filter, Stage, StageError};
@@ -484,24 +487,55 @@ impl VenueHost {
             request.limit.min(FIXTURE_PAGE_MAX),
         )
         .map_err(|error| HostCallError::new("internal", error))?;
-        Ok(json!({ "fixtures": found }))
+        let mut packages = crate::services::fixtures::search_packages(
+            &self.resources_root,
+            request.query.as_deref().unwrap_or_default(),
+        )
+        .map_err(|error| HostCallError::new("internal", error))?;
+        packages.truncate(request.limit.min(FIXTURE_PAGE_MAX));
+        Ok(json!({ "fixtures": found, "packages": packages }))
+    }
+
+    fn files(&self) -> Result<&VenueFiles, HostCallError> {
+        self.files
+            .as_deref()
+            .ok_or_else(|| HostCallError::new("forbidden", "this venue takes no imports from here"))
     }
 
     /// [`crate::services::fixtures::import_gdtf`], the patch page's own
-    /// import, as this turn. Answers with the fixtures as `fixture_library`
-    /// lists them, and what Luma does not act on in any mode of the file.
+    /// import, as this turn.
     async fn import_gdtf(&self, request: ImportRequest) -> Result<Value, HostCallError> {
-        let files = self.files.as_deref().ok_or_else(|| {
-            HostCallError::new("forbidden", "this venue takes no imports from here")
-        })?;
-        let (entries, modes) = crate::services::fixtures::import_gdtf(
-            files,
+        let imported = crate::services::fixtures::import_gdtf(
+            self.files()?,
             &self.venue_id,
             request.path,
             self.attribution.get(),
         )
-        .await
-        .map_err(|error| HostCallError::new("invalid_fixture", error.to_string()))?;
+        .await;
+        self.imported(imported)
+    }
+
+    /// [`crate::services::fixtures::acquire_package`], as this turn.
+    async fn acquire_fixture(&self, request: AcquireRequest) -> Result<Value, HostCallError> {
+        let imported = crate::services::fixtures::acquire_package(
+            self.files()?,
+            &self.resources_root,
+            &self.venue_id,
+            &request.id,
+            self.attribution.get(),
+        )
+        .await;
+        self.imported(imported)
+    }
+
+    /// An import's answer: the fixtures as `fixture_library` lists them, and
+    /// what Luma does not act on in any mode of the file.
+    fn imported(
+        &self,
+        imported: Result<(Vec<FixtureEntry>, Modes), CommandError>,
+    ) -> Result<Value, HostCallError> {
+        let (entries, modes) =
+            imported.map_err(|error| HostCallError::new("invalid_fixture", error.to_string()))?;
         let fixtures: Vec<_> = entries
             .iter()
             .filter_map(|entry| {
@@ -1419,6 +1453,7 @@ impl HostCallHandler for VenueHost {
                     "venue.group" => self.group(decode(payload)?).await,
                     "venue.fixtures" => self.fixtures().await,
                     "venue.import_gdtf" => self.import_gdtf(decode(payload)?).await,
+                    "venue.acquire_fixture" => self.acquire_fixture(decode(payload)?).await,
                     "venue.patch" => self.patch(decode(payload)?).await,
                     "venue.remove_group" => self.remove_group(decode(payload)?).await,
                     "venue.generate_groups" => self.generate_groups().await,
@@ -1757,6 +1792,13 @@ const FIXTURE_PAGE_MAX: usize = 100;
 struct ImportRequest {
     /// Absolute: the worker resolves it, and only it knows its directory.
     path: PathBuf,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AcquireRequest {
+    /// A package's id in the library.
+    id: String,
 }
 
 /// A library search. `query` absent is every fixture, first page.
