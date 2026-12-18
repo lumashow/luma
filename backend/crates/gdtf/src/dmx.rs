@@ -390,6 +390,17 @@ fn drive(c: &Channel, rig: &Rig) -> Result<Option<(Attr, Vec<Range>)>, Refused> 
     })
 }
 
+/// Whether a driven red lights the cell of `part`. Files also name the flags of
+/// a CMY lamp `ColorAdd_C`, `_M` and `_Y`, so a cyan is an emitter only beside a
+/// red: driven alone, it would be all the light Luma takes the lamp to have.
+fn mixes_red(channels: &[Channel], tree: &Tree, rig: &Rig, part: usize) -> bool {
+    channels
+        .iter()
+        .filter(|c| c.drives("ColorAdd_R") && c.level().is_some())
+        .filter_map(|c| rig.cell(tree.find(c.geometry).ok()?).ok())
+        .any(|red| red.is_none() || rig.cell(part).is_ok_and(|cell| cell == red))
+}
+
 /// From the least to the most of the physical ends of `ranges`.
 #[allow(clippy::cast_possible_truncation)]
 fn whole(ranges: &[Range]) -> [f32; 2] {
@@ -433,7 +444,9 @@ pub fn control(
             }
             continue;
         }
-        let Some((attr, ranges)) = drive(c, rig)? else {
+        let Some((attr, ranges)) = drive(c, rig)?
+            .filter(|(attr, _)| *attr != Attr::Cyan || mixes_red(channels, tree, rig, part))
+        else {
             hold(c, &mut slots, notes)?;
             continue;
         };

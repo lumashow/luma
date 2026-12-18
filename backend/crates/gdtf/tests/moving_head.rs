@@ -906,6 +906,28 @@ fn a_fixed_array_routes_channels_by_geometry_even_in_reverse_slot_order() {
 }
 
 #[test]
+fn an_additive_cyan_is_driven_only_on_a_cell_that_mixes_red() {
+    let beams = r#"<Beam Name="Left"/><Beam Name="Right"/>"#;
+    let colour = |geometry: &str, offset: &str, attribute: &str| {
+        let level = function(attribute, "0/1", "0/1", [0., 1.], "");
+        channel(geometry, offset, attribute, &level)
+    };
+    let right = colour("Right", "2", "ColorAdd_C")
+        + &colour("Right", "3", "ColorAdd_M")
+        + &colour("Right", "4", "ColorAdd_Y");
+    let cyan = |red: &str| -> Vec<usize> {
+        let left = colour("Left", "1", "ColorAdd_C");
+        let head = fixed(beams, &(left + &right + red)).unwrap();
+        let params = resolved(&head).params;
+        let cyan = params.into_iter().filter(|p| p.attr == Attr::Cyan);
+        cyan.flat_map(|p| p.bytes).collect()
+    };
+    assert!(cyan("").is_empty());
+    assert_eq!(cyan(&colour("Left", "5", "ColorAdd_R")), [0]);
+    assert_eq!(cyan(&colour("Base", "5", "ColorAdd_R")), [0, 1]);
+}
+
+#[test]
 fn a_static_beam_does_not_need_dummy_pan_and_tilt() {
     let head = fixed(r#"<Beam Name="Beam"/>"#, &dimmer("1")).unwrap();
     assert_eq!(head.built.heads.len(), 1);
