@@ -463,6 +463,49 @@ async fn auditions_require_a_capability_even_with_a_saved_python_reference() {
 }
 
 #[tokio::test]
+async fn a_track_cell_opens_a_conversation_image() {
+    let Some(f) = Fixture::new("a_track_cell_opens_a_conversation_image").await else {
+        return;
+    };
+    let thread = f.thread().await;
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::new_rgb8(7, 9)
+        .write_to(&mut png, image::ImageFormat::Png)
+        .unwrap();
+    let sha = crate::agent::attachment::keep(&f.storage, png.get_ref()).unwrap();
+    let attachment = crate::agent::Attachment::Image {
+        name: "plot.png".into(),
+        path: crate::agent::figures::path("owner", &sha),
+        width: 7,
+        height: 9,
+        original: Some(sha),
+    };
+    crate::database::local::agent_threads::append_messages(
+        &f.pool,
+        &thread,
+        AppendAgentThreadMessagesInput {
+            operation_id: "add-image".into(),
+            expected_head_message_id: Some(session_turn(&thread)),
+            messages: vec![NewAgentThreadMessage {
+                id: Some("plot".into()),
+                role: "user".into(),
+                parts: json!([{"type":"data-attachment", "data": attachment}]),
+            }],
+        },
+        "owner",
+    )
+    .await
+    .unwrap();
+    let out = f.run(&thread, "plot, = luma.files.list()\nassert plot.name == 'plot.png'\nluma.files.open(plot.address)").await;
+    expect_ok(&out, "read a photo attached to the conversation");
+    let [image] = out.figures.as_slice() else {
+        panic!("expected one image")
+    };
+    assert_eq!((image.width, image.height), (7, 9));
+    assert!(image.local);
+}
+
+#[tokio::test]
 async fn a_thread_computes_over_its_track_and_keeps_its_namespace() {
     let Some(f) = Fixture::new("a_thread_computes_over_its_track_and_keeps_its_namespace").await
     else {

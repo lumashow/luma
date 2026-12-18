@@ -3,7 +3,6 @@ pub mod engine;
 pub mod layout;
 pub mod library;
 pub mod light;
-pub mod sources;
 
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};

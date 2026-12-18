@@ -186,7 +186,6 @@ impl TrackHost {
             self.runtime.clone(),
             self.pool.clone(),
             self.resources_root.clone(),
-            self.storage.clone(),
             Arc::clone(&self.workspace),
             venue_id,
             TurnAttribution::default(),

@@ -13,10 +13,9 @@
 //! agent reads out of a file it opens, which is part of its request as any
 //! cell's output is.
 //!
-//! Attaching a file is what lets the agent open it. The agent names it by its
-//! [`Attachment::address`], a piece of its hash and never a path, and only in
-//! the conversation it was attached to or one delegated from there
-//! ([`of_conversation`]).
+//! The chat refers to a local copy by an attachment ID. The attachments list
+//! follows the conversation and its delegated tasks across page changes.
+//! Python can also read local files directly.
 
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
@@ -55,8 +54,7 @@ pub enum Attachment {
         height: u32,
         /// The SHA-256 of the file the PNG was made from, which only the
         /// device it was attached on has. `None` when the PNG is all there is
-        /// to open: a pasted screenshot, or a file of a kind a fixture's photo
-        /// cannot be.
+        /// to open, for example a pasted screenshot.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         original: Option<String>,
     },
@@ -109,19 +107,13 @@ impl Attachment {
     }
 
     /// The file itself, when this device has it. The PNG of an image whose
-    /// original is elsewhere is not it: what is opened here is what its hash
-    /// is cited for.
+    /// original is elsewhere must never stand in for that file.
     #[must_use]
     pub fn file(&self, storage: &StorageRoot) -> Option<PathBuf> {
         let sha = self.sha()?;
-        [
-            storage.attachment_path(sha),
-            storage.agent_figure_path(sha),
-            // A fixture saved from it keeps its own copy.
-            storage.fixture_source_path(sha),
-        ]
-        .into_iter()
-        .find(|path| path.is_file())
+        [storage.attachment_path(sha), storage.agent_figure_path(sha)]
+            .into_iter()
+            .find(|path| path.is_file())
     }
 
     #[must_use]
@@ -156,7 +148,7 @@ impl Attachment {
                 };
                 match (self.address(), self.file(storage)) {
                     (Some(address), Some(_)) => {
-                        note += &format!(" luma.venue.photo(\"{address}\") opens it.");
+                        note += &format!(" luma.files.open(\"{address}\") opens it.");
                     }
                     _ if original.is_some() => note += &format!(" {}", self.elsewhere()),
                     _ => {}
@@ -173,7 +165,7 @@ impl Attachment {
                 let note = match (self.address(), self.file(storage)) {
                     (Some(address), Some(_)) => format!(
                         "(The user attached the PDF {name}, {}. Open it in Python with \
-                         luma.venue.manual(\"{address}\").)",
+                         luma.files.open(\"{address}\").)",
                         size(*bytes)
                     ),
                     _ => format!("({})", self.elsewhere()),
@@ -195,7 +187,7 @@ impl Attachment {
                 original: Some(_), ..
             } => format!(
                 "The original file of the picture {name} is not on this device: only the chat's \
-                 copy of it syncs, and a fixture's photo is the original. To open it here, the \
+                 copy of it syncs. To open it here, the \
                  user has to attach it again."
             ),
             Attachment::Image { .. } => format!(
@@ -235,15 +227,39 @@ pub fn keep(storage: &StorageRoot, bytes: &[u8]) -> Result<String, String> {
     Ok(sha)
 }
 
-/// Every file a person attached to the conversation `thread`, or to one it
-/// was delegated from: what the agent in it may open. A delegated task is the
+/// Attachment addresses follow a conversation even when its venue changes.
+/// A missing local copy still has a name, so the agent can ask for it again.
+pub(crate) async fn list_files(
+    pool: &SqlitePool,
+    storage: &StorageRoot,
+    thread: &str,
+) -> Result<serde_json::Value, String> {
+    let files = of_conversation(pool, thread).await?;
+    let entries: Vec<_> = files
+        .into_iter()
+        .filter_map(|file| {
+            let address = file.address()?;
+            Some(serde_json::json!({
+                "address": address,
+                "name": file.name(),
+                "path": file.file(storage),
+            }))
+        })
+        .collect();
+    Ok(serde_json::Value::Array(entries))
+}
+
+/// Files from the conversation and its parents. A delegated task is the
 /// agent's own words and carries no attachment, so nothing but a person's
 /// attaching adds to this.
 ///
 /// # Errors
 ///
 /// When the conversation cannot be read.
-pub async fn of_conversation(pool: &SqlitePool, thread: &str) -> Result<Vec<Attachment>, String> {
+pub(crate) async fn of_conversation(
+    pool: &SqlitePool,
+    thread: &str,
+) -> Result<Vec<Attachment>, String> {
     let rows: Vec<String> = sqlx::query_scalar(
         "WITH RECURSIVE line(id, parent) AS (
              SELECT id, parent_thread_id FROM agent_threads WHERE id = ?
@@ -455,7 +471,7 @@ pub fn file(path: &Path) -> Result<Prepared, String> {
     };
     let mut prepared = image(name, &bytes)?;
     if let Prepared::Image { original, .. } = &mut prepared {
-        // What a fixture's photo can be; of another kind, the PNG is opened.
+        // Keep originals for the image formats supported by the document reader.
         use image::ImageFormat::{Jpeg, Png, WebP};
         *original = matches!(format, Png | Jpeg | WebP).then_some(bytes);
     }

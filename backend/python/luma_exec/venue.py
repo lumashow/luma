@@ -179,7 +179,6 @@ from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping, Sequence
 
 from .host_errors import LumaHostCallError, VenueRefused
-from .manual import Attachment, Manual, Photo
 
 HostCall = Callable[[str, Any], Any]
 
@@ -1737,52 +1736,6 @@ class Venue:
             },
         )
         return Library(LibraryFixture(row) for row in response["fixtures"])
-
-    def attachments(self) -> list[Attachment]:
-        """The PDFs and images the user attached to this conversation, or to
-        the one that handed you this task. `manual()` opens a PDF and `photo()`
-        an image; each also takes the `attachment:` address a message shows.
-
-        These are the only files of the user's you can open. A path on their
-        computer is refused: ask them to attach the file instead.
-
-        Luma does not upload a PDF or a picture's original. What you print or
-        show of one is sent to the model like any cell's output, printed text
-        syncs with the chat, and so does the chat's own copy of a picture.
-        Say that, not that nothing leaves the computer, if the user asks.
-        """
-        rows = self._verb("venue.attachments", {})["attachments"]
-        return [Attachment(**row) for row in rows]
-
-    def manual(self, address: str | Attachment) -> Manual:
-        """Open a fixture's manual: a PDF or a maker's web page by its
-        `https://` address, or a PDF the user attached to the chat.
-
-            m = v.manual("https://maker.example/par-manual.pdf")
-            m = v.manual("attachment:3fa9c1d2b4e6")   # see attachments()
-            m                         # page count, and where the DMX charts are
-            print(m.text(12))         # the words on page 12
-            m.show(12)                # page 12 as a picture
-        """
-        return self._source(Manual, address)
-
-    def photo(self, address: str | Attachment) -> Photo:
-        """Open and show a photo of a fixture (PNG, JPEG or WebP), by its
-        `https://` address or as the user attached it to the chat."""
-        return self._source(Photo, address)
-
-    def _source(self, kind: Any, address: str | Attachment) -> Any:
-        address = getattr(address, "address", address)
-        response = self._verb(
-            "venue.open_source",
-            {"from": str(address), "photo": kind is Photo},
-        )
-        return kind(
-            response,
-            str(address),
-            object.__getattribute__(self, "_workspace"),
-            object.__getattribute__(self, "_figures"),
-        )
 
     def describe(self, *, detail: bool = False) -> str:
         """Compact live spatial summary, ordered upstage to downstage.

@@ -1042,45 +1042,23 @@ async fn an_attached_image_reaches_the_model_and_stays_with_its_row() {
     );
 }
 
-async fn open_manual(fixture: &Fixture, thread: &str, address: &str) -> Result<Value, String> {
-    open_source(fixture, thread, address, false).await
-}
-
-/// What a cell of `thread` gets when it opens `address`.
-async fn open_source(
+async fn attached_path(
     fixture: &Fixture,
     thread: &str,
     address: &str,
-    photo: bool,
-) -> Result<Value, String> {
-    use crate::agent_execution::venue_host::VenueHost;
-    use crate::agent_execution::worker_process::{CancelToken, HostCallContext, HostCallHandler};
-    let services = &fixture.services;
-    let host = VenueHost::new(
-        tokio::runtime::Handle::current(),
-        services.db().0.clone(),
-        services.resources_root.clone(),
-        services.storage().clone(),
-        services.workspaces.workspace_for_test(thread).unwrap(),
-        "venue".into(),
-        crate::sync::triggers::TurnAttribution::turn(None, thread, None),
-        None,
-    );
-    let payload = json!({ "from": address, "photo": photo });
-    tokio::task::spawn_blocking(move || {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-        let context = HostCallContext::new(CancelToken::new(), deadline, None);
-        host.handle("venue.open_source", payload, &context)
-    })
-    .await
-    .unwrap()
-    .map_err(|error| error.message)
+) -> Option<std::path::PathBuf> {
+    let files = attachment::list_files(fixture.pool(), fixture.services.storage(), thread)
+        .await
+        .unwrap();
+    let entry = files
+        .as_array()?
+        .iter()
+        .find(|file| file["address"] == address)?;
+    entry["path"].as_str().map(std::path::PathBuf::from)
 }
 
-/// Attaching a file is what lets the agent open it, in that conversation and
-/// in what it delegates, and nowhere else. Naming a path is not.
 #[tokio::test]
-async fn only_an_attached_file_is_opened_and_by_what_the_work_is_delegated_to() {
+async fn attachments_follow_the_conversation_and_its_delegates() {
     let fixture = fixture().await;
     let service =
         AgentService::new(fixture.services.clone()).with_model(Arc::new(ScriptedModel::new(vec![
@@ -1097,8 +1075,8 @@ async fn only_an_attached_file_is_opened_and_by_what_the_work_is_delegated_to() 
     let typed = path.to_str().unwrap().to_owned();
 
     // Not sent yet: nothing in the conversation names it.
-    let early = open_manual(&fixture, &fixture.thread_id, &address).await;
-    assert!(early.unwrap_err().contains("Nothing is attached yet"));
+    let early = attached_path(&fixture, &fixture.thread_id, &address).await;
+    assert!(early.is_none());
 
     let prompt = UserPrompt {
         text: format!("The manual is also at {typed}"),
@@ -1109,24 +1087,13 @@ async fn only_an_attached_file_is_opened_and_by_what_the_work_is_delegated_to() 
 
     // What the person has moved or deleted since is not what is read.
     std::fs::remove_file(&path).unwrap();
-    let opened = open_manual(&fixture, &fixture.thread_id, &address)
+    let opened = attached_path(&fixture, &fixture.thread_id, &address)
         .await
         .expect("opened");
-    let workspace = fixture
-        .services
-        .workspaces
-        .workspace_for_test(&fixture.thread_id)
-        .unwrap();
-    let staged = workspace
-        .dir()
-        .join(opened["artifactRel"].as_str().unwrap());
-    assert!(staged.starts_with(workspace.dir().join("inputs")));
-    assert!(std::fs::metadata(&staged).unwrap().permissions().readonly());
-    assert_eq!(std::fs::read(&staged).unwrap(), b"%PDF-1.7 the chart");
-
-    std::fs::write(&path, b"%PDF-1.7 the chart").unwrap();
-    let refused = open_manual(&fixture, &fixture.thread_id, &typed).await;
-    assert!(refused.unwrap_err().contains(&address), "it names what is");
+    assert_eq!(std::fs::read(opened).unwrap(), b"%PDF-1.7 the chart");
+    assert!(attached_path(&fixture, &fixture.thread_id, &typed)
+        .await
+        .is_none());
 
     let parent = crate::database::local::agent_threads::get_thread(
         fixture.pool(),
@@ -1155,10 +1122,12 @@ async fn only_an_attached_file_is_opened_and_by_what_the_work_is_delegated_to() 
     };
     let child = open(Some(fixture.thread_id.clone())).await.unwrap();
     let stranger = open(None).await.unwrap();
-    open_manual(&fixture, &child.id, &address)
+    attached_path(&fixture, &child.id, &address)
         .await
         .expect("the delegate opens what its parent was given");
-    assert!(open_manual(&fixture, &stranger.id, &address).await.is_err());
+    assert!(attached_path(&fixture, &stranger.id, &address)
+        .await
+        .is_none());
 
     // The bytes stay here: nothing is queued, and the chat takes them with it.
     let queued: i64 = sqlx::query_scalar("SELECT count(*) FROM agent_figure_uploads")
@@ -1181,9 +1150,9 @@ async fn only_an_attached_file_is_opened_and_by_what_the_work_is_delegated_to() 
 }
 
 /// A picture's PNG syncs with the chat however it was attached. Its file does
-/// not, and is what a fixture cites: the PNG never stands in for it.
+/// not. The preview never stands in for the original.
 #[tokio::test]
-async fn an_image_file_syncs_the_chats_copy_and_is_cited_by_its_original_alone() {
+async fn an_image_file_syncs_the_chats_copy_and_opens_the_original() {
     use base64::Engine as _;
     let fixture = fixture().await;
     let scripted = Arc::new(ScriptedModel::new(vec![tool_then_reply().remove(1)]));
@@ -1225,15 +1194,14 @@ async fn an_image_file_syncs_the_chats_copy_and_is_cited_by_its_original_alone()
     assert_eq!(sent, copy, "the model is sent the copy");
 
     let address = photo.address().unwrap();
-    let opened = open_source(&fixture, &fixture.thread_id, &address, true)
+    let opened = attached_path(&fixture, &fixture.thread_id, &address)
         .await
         .expect("opened");
     let sha = super::figures::sha(&original);
-    assert_eq!(opened["sha"], json!(sha));
+    assert_eq!(std::fs::read(opened).unwrap(), original);
 
     // Another device has the chat and its copy of the picture.
     std::fs::remove_file(storage.attachment_path(&sha)).unwrap();
-    std::fs::remove_file(storage.fixture_source_path(&sha)).unwrap();
     let blocks = photo.blocks(storage);
     let [super::model::ContentBlock::Image { .. }, super::model::ContentBlock::Text(note)] =
         blocks.as_slice()
@@ -1241,12 +1209,9 @@ async fn an_image_file_syncs_the_chats_copy_and_is_cited_by_its_original_alone()
         panic!("still seen: {blocks:?}");
     };
     assert!(note.contains("attach it again") && !note.contains(&address));
-    let refused = open_source(&fixture, &fixture.thread_id, &address, true)
+    assert!(attached_path(&fixture, &fixture.thread_id, &address)
         .await
-        .unwrap_err();
-    assert!(refused.contains("front.png") && refused.contains("attach it again"));
-    let copied = storage.fixture_source_path(&super::figures::sha(&copy));
-    assert!(!copied.exists(), "the copy was kept as the source");
+        .is_none());
 
     // Attached again here, it is the same file under the same address.
     let again = service
@@ -1254,10 +1219,10 @@ async fn an_image_file_syncs_the_chats_copy_and_is_cited_by_its_original_alone()
         .await
         .expect("attached");
     assert_eq!(again, photo);
-    let opened = open_source(&fixture, &fixture.thread_id, &address, true)
+    let opened = attached_path(&fixture, &fixture.thread_id, &address)
         .await
         .expect("opened");
-    assert_eq!(opened["sha"], json!(sha));
+    assert_eq!(std::fs::read(opened).unwrap(), original);
 }
 
 #[tokio::test]

@@ -26,7 +26,6 @@ use serde_json::{json, Value};
 use sqlx::SqlitePool;
 use tokio::runtime::Handle;
 
-use crate::agent::attachment::{self, Attachment};
 use crate::agent_execution::cell_host::{call_limit, decode, supervise};
 use crate::agent_execution::spoken_groups::SpokenGroups;
 use crate::agent_execution::track_host::TrackHost;
@@ -34,7 +33,6 @@ use crate::agent_execution::worker_process::{HostCallContext, HostCallError, Hos
 use crate::agent_execution::workspace::Workspace;
 use crate::database::local::venue_access::{Read, VenueAccess, VenueResource, Write};
 use crate::eval::{Arena, Scope};
-use crate::fixtures::sources::{self, Offered, Origin, Source};
 use crate::models::distribute::DistributeLayout;
 use crate::models::universe::UniverseState;
 use crate::services::groups;
@@ -51,8 +49,6 @@ pub struct VenueHost {
     pool: SqlitePool,
     /// The resources root; the mesh root is derived from it.
     resources_root: PathBuf,
-    /// Where the documents a saved fixture was written from are kept.
-    storage: crate::storage::StorageRoot,
     workspace: Arc<Workspace>,
     venue_id: String,
     attribution: TurnAttribution,
@@ -71,7 +67,6 @@ impl VenueHost {
         runtime: Handle,
         pool: SqlitePool,
         resources_root: PathBuf,
-        storage: crate::storage::StorageRoot,
         workspace: Arc<Workspace>,
         venue_id: String,
         attribution: TurnAttribution,
@@ -81,7 +76,6 @@ impl VenueHost {
             runtime,
             pool,
             resources_root,
-            storage,
             workspace,
             venue_id,
             attribution,
@@ -475,118 +469,6 @@ impl VenueHost {
         )
         .map_err(|error| HostCallError::new("internal", error))?;
         Ok(json!({ "fixtures": found }))
-    }
-
-    /// Open a fixture's manual or a photo of it, and put a copy where the cell
-    /// can read it and not change it: the sandbox reaches neither the web nor
-    /// the user's files.
-    async fn open_source(&self, request: OpenSourceRequest) -> Result<Value, HostCallError> {
-        let offered = if request.photo {
-            Offered::Photo
-        } else {
-            Offered::Manual
-        };
-        // Opened by its address alone: a hash says which copy was read, and is
-        // not a way to a document of another conversation.
-        let named = Named {
-            from: request.from,
-            sha: None,
-        };
-        let source = self.keep_source(&named, offered).await?;
-        let store = self.workspace.store();
-        let artifact_rel = store
-            .lock()
-            .await
-            .stage_document(
-                &self.storage.fixture_source_path(source.sha()),
-                &format!("source-{}", source.sha()),
-            )
-            .map_err(|error| HostCallError::new("internal", error.to_string()))?;
-        Ok(json!({
-            "sha": source.sha(),
-            "kind": source.kind(),
-            "artifactRel": artifact_rel,
-        }))
-    }
-
-    async fn keep_source(&self, named: &Named, offered: Offered) -> Result<Source, HostCallError> {
-        let invalid = |error: String| HostCallError::new("invalid_source", error);
-        let from = named.from.trim();
-        if from.contains("://") {
-            let web = Origin::Web {
-                url: from,
-                sha: named.sha.as_deref(),
-            };
-            return sources::keep(&self.storage, web, offered)
-                .await
-                .map_err(invalid);
-        }
-        let attachment = self.attached(from).await.map_err(invalid)?;
-        let file = attachment
-            .file(&self.storage)
-            .ok_or_else(|| invalid(attachment.elsewhere()))?;
-        let origin = Origin::Attached {
-            name: attachment.name(),
-            file: &file,
-        };
-        sources::keep(&self.storage, origin, offered)
-            .await
-            .map_err(invalid)
-    }
-
-    /// The file the user attached to this conversation that `address` names.
-    /// The cell's sandbox keeps it out of the user's files, so this verb takes
-    /// no path: attaching a file is how the user says it may be read.
-    async fn attached(&self, address: &str) -> Result<Attachment, String> {
-        let mut attached = self.conversation_files().await?;
-        if let Some(found) = attached
-            .iter()
-            .position(|file| file.address().as_deref() == Some(address))
-        {
-            return Ok(attached.swap_remove(found));
-        }
-        let names: Vec<String> = attached
-            .iter()
-            .filter_map(|file| Some(format!("{} is {}", file.name(), file.address()?)))
-            .collect();
-        Err(format!(
-            "{address}: a document is opened by its https:// address, or by the attachment: \
-             address of a file the user attached to this conversation. A path on their computer \
-             is neither: ask them to attach the file with the composer's + button or by dragging \
-             it onto the chat. {}",
-            if names.is_empty() {
-                "Nothing is attached yet.".to_owned()
-            } else {
-                format!("Attached so far: {}.", names.join(", "))
-            }
-        ))
-    }
-
-    async fn conversation_files(&self) -> Result<Vec<Attachment>, String> {
-        match self.attribution.thread.as_deref() {
-            Some(thread) => attachment::of_conversation(&self.pool, thread).await,
-            None => Ok(Vec::new()),
-        }
-    }
-
-    /// The files this conversation's agent may open, its parents' included.
-    async fn attachments(&self) -> Result<Value, HostCallError> {
-        let attached = self
-            .conversation_files()
-            .await
-            .map_err(|error| HostCallError::new("internal", error))?;
-        let files: Vec<Value> = attached
-            .iter()
-            .filter_map(|file| {
-                Some(json!({
-                    "name": file.name(),
-                    "address": file.address()?,
-                    "kind": if file.is_image() { "photo" } else { "manual" },
-                    "here": file.file(&self.storage).is_some(),
-                }))
-            })
-            .collect();
-        Ok(json!({ "attachments": files }))
     }
 
     /// The tree as text — the channel a program reads after every mutation.
@@ -1476,8 +1358,6 @@ impl HostCallHandler for VenueHost {
                     "venue.haze" => self.haze(decode(payload)?).await,
                     "venue.catalog" => self.catalog(),
                     "venue.fixture_library" => self.fixture_library(decode(payload)?),
-                    "venue.attachments" => self.attachments().await,
-                    "venue.open_source" => self.open_source(decode(payload)?).await,
                     "venue.describe" => self.describe(decode(payload)?).await,
                     "venue.open" => self.open().await,
                     "venue.groups" => self.groups().await,
@@ -1815,22 +1695,6 @@ fn patched(value: Option<f64>, current: f32) -> f32 {
 /// A page, not the library: the answer is read by a model, and a thousand
 /// fixtures is a context window rather than an answer.
 const FIXTURE_PAGE_MAX: usize = 100;
-
-/// A document as the cell names it: its `https://` or `attachment:` address,
-/// and once it has been opened, the hash it was kept under.
-#[derive(Deserialize)]
-struct Named {
-    from: String,
-    sha: Option<String>,
-}
-
-/// A manual to open, or with `photo` a picture of the fixture.
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct OpenSourceRequest {
-    from: String,
-    photo: bool,
-}
 
 /// A library search. `query` absent is every fixture, first page.
 #[derive(Deserialize)]

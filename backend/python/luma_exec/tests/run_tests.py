@@ -669,22 +669,14 @@ def test_shutdown():
 
 
 def run_stdlib_suites() -> int:
-    """The focused suites next door, in the same command.
-
-    `test_score.py`, `test_venue.py`, `test_perform.py`, `test_library.py`,
-    `test_worker.py` and `test_music.py`
-    drive the same facades this file drives through a worker, at a smaller
-    radius and with no venv — which is exactly why they are easy to forget. They went unrun for a
-    whole surface; one command is the fix.
-    """
+    """Run the focused suites beside this driver."""
     import unittest
 
+    names = ("test_clip", "test_score", "test_venue", "test_perform", "test_library",
+             "test_worker", "test_music", "test_files")
     loader = unittest.TestLoader()
-    suite = unittest.TestSuite(
-        loader.loadTestsFromName(name)
-        for name in ("test_clip", "test_score", "test_venue", "test_perform", "test_library", "test_worker", "test_music")
-    )
-    print("\n--- stdlib suites (test_clip, test_score, test_venue, test_perform, test_library, test_worker, test_music) ---")
+    suite = unittest.TestSuite(loader.loadTestsFromName(name) for name in names)
+    print(f"\n--- stdlib suites ({', '.join(names)}) ---")
     result = unittest.TextTestRunner(verbosity=1, stream=sys.stdout).run(suite)
     return len(result.failures) + len(result.errors)
 

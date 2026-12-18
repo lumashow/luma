@@ -183,7 +183,7 @@ pub struct HostCallContext {
 }
 
 impl HostCallContext {
-    pub(crate) fn new(
+    fn new(
         cancel: CancelToken,
         deadline: Instant,
         operation_scope: Option<HostOperationScope>,
