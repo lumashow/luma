@@ -261,6 +261,15 @@ after it. A new migration adds its line here.
   refused and listed as not saved. Additive. It makes the private
   `venue-files` bucket, whose limit is 256 MB a file. The project's own
   upload limit (Storage settings) also applies, so raise it to that first
+- `20261218130000_free_placement.sql` — before the client with
+  `SYNC_FORMAT = 8`, which uploads every `venue_nodes` row with the new
+  `transform` column and is refused without it. The sync rules do not change:
+  they select whole rows. No row changes and no format bump. The server
+  refuses a placement by transform while `data_format()` is under 8, because
+  a format 7 build's own table requires the sockets and cannot hold one. To turn
+  it on, once both stable and nightly publish `sync_format` 8, add a migration
+  that raises `data_format()` to 8, and only then ship anything that writes
+  such a placement
 
 `row_model.sql` drops the old sync schema first and builds the row model, so
 the folder starts there and runs on a project that has been reset. On an

@@ -199,8 +199,8 @@ pub(crate) fn set_trim(s: &mut Luma, metres: f64) {
     let minimum = build
         .selected_view()
         .and_then(|view| {
-            let edge = build.graph.edge(&node)?;
-            let height = build.room.socket_world(&node, &edge.my_socket)?.y;
+            let mate = build.graph.edge(&node)?.mate()?;
+            let height = build.room.socket_world(&node, &mate.my_socket)?.y;
             let (_, surface) = build.surface_below(&node)?;
             Some((surface - (height - view.trim)).max(0.0))
         })
@@ -304,11 +304,12 @@ fn gizmo_seat(s: &Luma, node: &str) -> Option<BTreeMap<String, f64>> {
     let build = build_state(s)?;
     let world = crate::area(s).visualizer.as_ref()?.piece_pose_three(node)?;
     let edge = build.graph.edge(node)?;
-    let host = build.room.socket(&edge.parent, &edge.their_socket)?;
+    let mate = edge.mate()?;
+    let host = build.room.socket(&edge.parent, &mate.their_socket)?;
     let parent_world = build.room.pose(&edge.parent)?;
     let data = build.graph.node(node)?;
     let held_sockets = build.sockets.sockets(data);
-    let held = held_sockets.iter().find(|s| s.name == edge.my_socket)?;
+    let held = held_sockets.iter().find(|s| s.name == mate.my_socket)?;
     let seat = luma_scene::venue::invert_placement(world, parent_world, host, held, data.kind);
     Some(BTreeMap::from([
         ("u".to_string(), seat.u),

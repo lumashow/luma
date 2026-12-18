@@ -186,11 +186,15 @@ pub async fn provide(
                 .map(|n| {
                     let mut value = n.json();
                     if let Some(edge) = graph.edge(&n.id) {
-                        value["attachment"] = serde_json::json!({
-                            "host": edge.parent, "my_socket": edge.my_socket,
-                            "their_socket": edge.their_socket,
-                            "roll_degrees": edge.roll.to_degrees(),
-                        });
+                        value["attachment"] = match edge.mate() {
+                            Some(mate) => serde_json::json!({
+                                "host": edge.parent, "my_socket": mate.my_socket,
+                                "their_socket": mate.their_socket,
+                                "roll_degrees": mate.roll.to_degrees(),
+                            }),
+                            // Through no socket: `at` says where it stands.
+                            None => serde_json::json!({ "host": edge.parent }),
+                        };
                     }
                     value
                 })

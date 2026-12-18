@@ -895,6 +895,189 @@ async fn deleting_a_truss_deletes_its_lights_and_undo_restores_them() {
     );
 }
 
+/// A truss of lights taken off the floor and held by a transform, through the
+/// database and back: it stands where it stood, its lights still hang on it,
+/// and it follows its new parent. Undo puts the joint back.
+#[tokio::test]
+async fn a_piece_held_by_a_transform_is_stored_and_follows_its_parent() {
+    use luma_scene::venue::{Edge, LocalTransform, ResolvedVenue};
+
+    let (_directory, pool) = seeded().await;
+    let mut access = write(&pool).await;
+    auto_patch(&mut access, &resources_root())
+        .await
+        .expect("auto");
+    access.commit().await.expect("commit");
+    let resources = resources_root();
+    let stage = crate::services::stage_ops::Stage::new(&pool, &resources, VENUE);
+    // Read afresh each time, so what is asserted is what was stored.
+    let solved = || async {
+        crate::venue_graph::resolved(&mut read(&pool).await, &resources)
+            .await
+            .expect("the venue resolves")
+    };
+    let world = |solved: &ResolvedVenue, id: &str| solved.pose(id).expect("placed").world;
+
+    let before = solved().await;
+    let (snapshot, patch) = (stage.rows().await.unwrap(), patched(&pool).await);
+    let carried = ["run-downstage", MOVERS[0], MOVERS[5]];
+    let transform = LocalTransform::between(
+        world(&before, "run-upstage"),
+        world(&before, "run-downstage"),
+    )
+    .unwrap();
+    stage
+        .rehang("run-downstage", Edge::free("run-upstage", transform))
+        .await
+        .unwrap();
+    let held = solved().await;
+    for id in carried {
+        assert!(
+            world(&held, id).abs_diff_eq(world(&before, id), 1e-9),
+            "{id} moved when its truss changed hands"
+        );
+    }
+    assert_eq!(paperwork(&patched(&pool).await), paperwork(&patch));
+
+    // The surface it left says nothing about it any more, and cannot be used
+    // to move it.
+    for key in ["u", "trim", "yaw"] {
+        stage
+            .set_params(
+                "run-downstage",
+                [(key.to_string(), 1.0)].into(),
+                None,
+                crate::services::stage_ops::Frame::Stored,
+            )
+            .await
+            .expect_err("a transform is the one thing that places it");
+    }
+
+    stage
+        .set_params(
+            "run-upstage",
+            [("u".to_string(), 3.0), ("yaw".to_string(), 0.8)].into(),
+            None,
+            crate::services::stage_ops::Frame::Stored,
+        )
+        .await
+        .unwrap();
+    let moved = solved().await;
+    let motion = world(&moved, "run-upstage") * world(&held, "run-upstage").inverse();
+    for id in carried {
+        assert!(
+            world(&moved, id).abs_diff_eq(motion * world(&held, id), 1e-9),
+            "{id} did not follow"
+        );
+        assert!(!world(&moved, id).abs_diff_eq(world(&held, id), 0.1));
+    }
+
+    // A placement that cannot be leaves the stored one alone.
+    let stored = stage.rows().await.unwrap();
+    for (node, parent) in [
+        ("run-upstage", "run-downstage"),
+        ("run-downstage", MOVERS[0]),
+        ("run-downstage", "another venue's node"),
+    ] {
+        stage
+            .rehang(node, Edge::free(parent, LocalTransform::IDENTITY))
+            .await
+            .expect_err("that parent cannot hold it");
+    }
+    assert_eq!(stage.rows().await.unwrap().nodes, stored.nodes);
+
+    stage.restore(&snapshot, &patch).await.unwrap();
+    assert_eq!(stage.rows().await.unwrap().nodes, snapshot.nodes);
+    let undone = solved().await;
+    for id in carried {
+        assert_eq!(world(&undone, id), world(&before, id));
+    }
+    stage.restore(&stored, &patch).await.unwrap();
+    assert!(world(&solved().await, MOVERS[0]).abs_diff_eq(world(&moved, MOVERS[0]), 1e-12));
+}
+
+/// A light held by a transform keeps its patch, is in no row, and goes back on
+/// a truss by the ordinary move.
+#[tokio::test]
+async fn a_light_held_by_a_transform_can_be_hung_again() {
+    use crate::models::distribute::DistributeLayout;
+    use luma_scene::venue::{Edge, LocalTransform};
+
+    let (_directory, pool) = seeded().await;
+    let resources = resources_root();
+    let stage = crate::services::stage_ops::Stage::new(&pool, &resources, VENUE);
+    let patch = patched(&pool).await;
+    let askew = LocalTransform::new(
+        glam::DVec3::new(1.0, -2.0, 0.5),
+        glam::DQuat::from_euler(glam::EulerRot::XYZ, 0.7, -1.2, 2.3),
+    )
+    .unwrap();
+    stage
+        .rehang(MOVERS[0], Edge::free("run-upstage", askew))
+        .await
+        .unwrap();
+    let along = DistributeLayout::At {
+        metres: 1.0,
+        across: 0.0,
+    };
+    for refusal in [
+        stage
+            .redistribute(MOVERS[0], 2, DistributeLayout::Even)
+            .await
+            .err(),
+        stage.move_light(MOVERS[0], None, along).await.err(),
+    ] {
+        let refusal = refusal.expect("it is on no face").to_string();
+        assert!(refusal.contains("hangs on no face"), "{refusal}");
+    }
+
+    let moved = stage
+        .move_light(MOVERS[0], Some((Some("run-upstage"), "face_-y")), along)
+        .await
+        .unwrap();
+    assert!(moved.rehung);
+    let rows = stage.rows().await.unwrap();
+    let light = rows.nodes.iter().find(|node| node.id == MOVERS[0]).unwrap();
+    assert!(light
+        .placement
+        .as_ref()
+        .unwrap()
+        .is_on("run-upstage", "face_-y"));
+    assert_eq!(paperwork(&patched(&pool).await), paperwork(&patch));
+}
+
+/// The table itself refuses a placement that is neither a joint nor a
+/// transform, whoever writes it, so no reader has to guess.
+#[tokio::test]
+async fn the_schema_holds_one_whole_placement_per_node() {
+    let (_directory, pool) = seeded().await;
+    for (columns, stands) in [
+        (
+            "my_socket = NULL, their_socket = NULL, roll = NULL, transform = '[0,1,2.5,0,0,0,1]'",
+            true,
+        ),
+        ("roll = 0.5", false),
+        ("transform = NULL", false),
+        ("transform = '[0,0,0,0,0,1]'", false),
+        ("transform = '[null,0,0,0,0,0,1]'", false),
+        ("transform = '{}'", false),
+        ("transform = 'nope'", false),
+        ("parent_id = NULL", false),
+        (
+            "my_socket = 'end_a', their_socket = 'floor', roll = 0.0, transform = NULL",
+            true,
+        ),
+        ("transform = '[0,0,0,0,0,0,1]'", false),
+    ] {
+        let written = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE venue_nodes SET {columns} WHERE id = 'run-upstage'"
+        )))
+        .execute(&pool)
+        .await;
+        assert_eq!(written.is_ok(), stands, "{columns}: {written:?}");
+    }
+}
+
 async fn patched(pool: &SqlitePool) -> Vec<crate::models::fixtures::PatchedFixture> {
     let mut access = read(pool).await;
     let mut rows = crate::database::local::fixtures::get_patched_fixtures(&mut access)

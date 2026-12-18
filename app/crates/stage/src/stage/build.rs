@@ -3,7 +3,8 @@ use std::collections::HashMap;
 use luma_lib::models::venue_graph::ResolvedVenue;
 use luma_scene::catalog::VenueSockets;
 use luma_scene::coords;
-use luma_scene::venue::{NodeKind, NodeSockets as _, VenueGraph};
+use luma_scene::sockets::ResolvedSocket;
+use luma_scene::venue::{Edge, NodeKind, NodeSockets as _, VenueGraph};
 
 use luma_core::library::Rig;
 
@@ -395,13 +396,14 @@ impl Build {
     /// had just typed in would be restating a constant.
     pub(crate) fn relation_of(&self, node: &str) -> Option<String> {
         let edge = self.graph.edge(node)?;
-        Some(format!(
-            "Edge: {} {} on {} {}",
-            self.label_of(node),
-            edge.my_socket,
-            self.label_of(&edge.parent),
-            edge.their_socket
-        ))
+        let (label, host) = (self.label_of(node), self.label_of(&edge.parent));
+        Some(match edge.mate() {
+            Some(mate) => format!(
+                "Edge: {label} {} on {host} {}",
+                mate.my_socket, mate.their_socket
+            ),
+            None => format!("Edge: {label} placed from {host}"),
+        })
     }
 
     pub(crate) fn constraint_of(&self, node: &str) -> Option<String> {
@@ -488,7 +490,7 @@ impl Build {
             // A mate's turn about the shared normal is not a node param: it
             // lives on the *edge*, in radians there and degrees on this sheet.
             turn: scrubbed("yaw")
-                .or_else(|| self.graph.edge(node).map(|edge| edge.roll))
+                .or_else(|| Some(self.graph.edge(node)?.mate()?.roll))
                 .map_or(0.0, |roll| roll.to_degrees().rem_euclid(360.0)),
             span: {
                 let stored = scrubbed("span").or_else(|| {
@@ -535,22 +537,27 @@ impl Build {
             roll_step: self
                 .graph
                 .edge(node)
-                .and_then(|edge| self.room.socket(&edge.parent, &edge.their_socket))
+                .and_then(|edge| self.host_socket(edge))
                 .map_or(5.0, |host| match host.roll {
                     luma_scene::sockets::RollFreedom::Steps(degrees) => degrees,
                     _ => 5.0,
                 }),
-            joint: self
-                .graph
-                .edge(node)
-                .and_then(|edge| self.room.socket_world(&edge.parent, &edge.their_socket)),
+            joint: self.graph.edge(node).and_then(|edge| {
+                self.room
+                    .socket_world(&edge.parent, &edge.mate()?.their_socket)
+            }),
         })
     }
 
     pub(super) fn surface_below(&self, node: &str) -> Option<(String, f64)> {
-        let edge = self.graph.edge(node)?;
-        let point = self.room.socket_world(node, &edge.my_socket)?;
+        let mate = self.graph.edge(node)?.mate()?;
+        let point = self.room.socket_world(node, &mate.my_socket)?;
         self.room.surface_below(point, &self.graph.subtree(node))
+    }
+
+    /// The socket `edge` is bolted to, or `None` where there is no joint.
+    pub(super) fn host_socket(&self, edge: &Edge) -> Option<&ResolvedSocket> {
+        self.room.socket(&edge.parent, &edge.mate()?.their_socket)
     }
 
     pub(crate) fn gizmo_space(&self, node: &str) -> Option<luma_scene::gizmo::GizmoSpace> {
@@ -564,7 +571,7 @@ impl Build {
             return None;
         }
         let edge = self.graph.edge(node)?;
-        let host = self.room.socket(&edge.parent, &edge.their_socket)?;
+        let host = self.host_socket(edge)?;
         let parent = self.room.pose(&edge.parent)?;
         let normal =
             coords::world_from_three(parent.transform_vector3(host.normal).as_vec3()).normalize();
@@ -624,11 +631,12 @@ impl Build {
     /// roll freedom, and a surface joint is the only kind whose child is free
     /// to be picked up and put down somewhere else.
     pub(crate) fn freedom_of(&self, node: &str) -> Freedom {
-        // The root, or a joint whose host socket is gone: nothing to move.
+        // The root, a node held by a transform, or a joint whose host socket is
+        // gone: no joint to move it about.
         let Some(edge) = self.graph.edge(node) else {
             return Freedom::Bolted;
         };
-        let Some(host) = self.room.socket(&edge.parent, &edge.their_socket) else {
+        let Some(host) = self.host_socket(edge) else {
             return Freedom::Bolted;
         };
         match (host.socket_type.kind(), host.roll) {
@@ -892,11 +900,6 @@ pub(super) mod tests {
     }
 
     pub(in crate::stage) fn edge(parent: &str, mine: &str, theirs: &str, roll: f64) -> Edge {
-        Edge {
-            parent: parent.into(),
-            my_socket: mine.into(),
-            their_socket: theirs.into(),
-            roll,
-        }
+        Edge::mated(parent, mine, theirs, roll)
     }
 }

@@ -2236,6 +2236,90 @@ async fn synced_graph_fields_follow_the_server_reader_minimum() {
     a.close().await;
 }
 
+/// A node held by a transform has no sockets, which a format-seven build's own
+/// table requires. The server takes one only once every reader it admits can.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the PowerSync test containers; see deploy/test-stack/run.py"]
+async fn a_free_placement_follows_the_server_reader_minimum() {
+    use serde_json::json;
+    let containers = Containers::from_env().expect("test stack environment");
+    let directory = tempfile::tempdir().unwrap();
+    let a = device(&directory.path().join("a"), &containers, USER).await;
+    let venue = unique("venue");
+    seed(&a.sql, USER, &venue, &unique("score"), &[]).await;
+    let root = id();
+    sqlx::query("INSERT INTO venue_nodes (id, uid, venue_id, kind) VALUES (?, ?, ?, 'venue')")
+        .bind(&root)
+        .bind(USER)
+        .bind(&venue)
+        .execute(&a.sql)
+        .await
+        .unwrap();
+    wait_for_upload(&a.sql).await;
+    let server: i32 = sqlx::query_scalar("select public.data_format()")
+        .fetch_one(&admin(&containers).await)
+        .await
+        .unwrap();
+    let mated = json!({"my_socket":"bottom","their_socket":"floor","roll":0.0});
+    let free = json!({"transform":"[0.0,1.0,0.0,0.0,0.0,0.0,1.0]"});
+    let invalid_rotation = json!({"transform":"[0.0,1.0,0.0,0.0,0.0,0.0,0.0]"});
+    for (placement, stands) in [
+        (&mated, true),
+        (&free, server >= 8),
+        (&invalid_rotation, false),
+    ] {
+        let node = id();
+        let mut data = json!({
+            "uid": USER, "venue_id": venue, "kind": "piece", "parent_id": root,
+        });
+        data.as_object_mut()
+            .unwrap()
+            .extend(placement.as_object().unwrap().clone());
+        let (status, body) = try_rest(
+            &containers,
+            USER,
+            reqwest::Method::POST,
+            "/rpc/upload_transaction",
+            Some(&json!({"operations":[
+                {"table":"venue_nodes","op":"PUT","id":node,"data":data}
+            ]})),
+        )
+        .await;
+        assert_eq!(status.is_success(), stands, "{placement}: {status} {body}");
+        assert!(stands || body.contains("23514"), "{placement}: {body}");
+        if stands && placement.get("transform").is_some() {
+            // Once the reader minimum rises, exercise both directions. The
+            // second device replaces a transform with a socket in one edit.
+            let b = device(&directory.path().join("b"), &containers, USER).await;
+            settles(
+                &b.sql,
+                &format!("SELECT max(transform) FROM venue_nodes WHERE id = '{node}'"),
+                free["transform"].as_str().unwrap(),
+                "the other device must get the free placement",
+            )
+            .await;
+            sqlx::query(
+                "UPDATE venue_nodes SET transform = NULL, my_socket = 'bottom',
+                        their_socket = 'floor', roll = 0.0 WHERE id = ?",
+            )
+            .bind(&node)
+            .execute(&b.sql)
+            .await
+            .unwrap();
+            wait_for_upload(&b.sql).await;
+            settles(
+                &a.sql,
+                &format!("SELECT max(their_socket) FROM venue_nodes WHERE id = '{node}' AND transform IS NULL"),
+                "floor",
+                "reattaching must clear the transform on the first device",
+            )
+            .await;
+            b.close().await;
+        }
+    }
+    a.close().await;
+}
+
 /// A build behind the server's data format is turned away at both ends: its
 /// writes are refused with a 426 on every synced table, and it does not open
 /// a sync stream, so nothing it would misread reaches it. The status says an
@@ -2257,9 +2341,8 @@ async fn a_build_behind_the_servers_format_neither_writes_nor_reads() {
         .await
         .expect("the server's format");
     assert_eq!(
-        i64::from(server),
-        FORMAT,
-        "Effect Controls require the active format-seven reader"
+        server, 7,
+        "publishing the format-eight reader must leave format-seven clients online"
     );
     let guarded: Vec<String> = sqlx::query_scalar(
         "select event_object_table::text from information_schema.triggers

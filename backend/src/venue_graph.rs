@@ -140,7 +140,8 @@ mod tests {
 
     const RESOURCES_ROOT: &str = "resources";
 
-    use crate::models::venue_graph::{NodePlacement, VenueConstraint, VenueGraphRows, VenueNode};
+    use crate::models::venue_graph::{VenueConstraint, VenueGraphRows, VenueNode};
+    use luma_scene::venue::Edge;
     use std::collections::BTreeMap;
 
     /// Every `fixture:*` ref in [`rig_rows`] is answered with one stated
@@ -170,12 +171,7 @@ mod tests {
                 kind: kind.into(),
                 catalog_ref: catalog_ref.map(Into::into),
                 label: (kind == "venue").then(|| "Golden room".into()),
-                placement: at.map(|(my, parent, their, roll)| NodePlacement {
-                    parent: parent.into(),
-                    my_socket: my.into(),
-                    their_socket: their.into(),
-                    roll,
-                }),
+                placement: at.map(|(my, parent, their, roll)| Edge::mated(parent, my, their, roll)),
             });
         };
         node("venue", "venue", None, None);
@@ -357,7 +353,7 @@ mod tests {
             };
             admitted.insert(node_of(row));
             admitted
-                .attach(&row.id, placement.edge(), &supply)
+                .attach(&row.id, placement.clone(), &supply)
                 .unwrap_or_else(|e| panic!("{}: {e}", row.id));
         }
         for c in &rows.constraints {
