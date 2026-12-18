@@ -15,9 +15,15 @@ publish = false
 anyhow = "1"
 bytemuck = { version = "1", features = ["derive"] }
 glam = "0.30"
-gltf = { version = "1.4", default-features = false, features = ["import", "utils", "names"] }
+# `extras` lets a model carry attributes of its own (`_NAME`), which the reader
+# otherwise takes for a fault.
+gltf = { version = "1.4", default-features = false, features = ["import", "utils", "names", "extras"] }
+# An imported model's textures are measured before they are decoded, which the
+# decoder inside `gltf` does not do.
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+urlencoding = "2.1"
 # Glam-only, and the owner of the pan/tilt convention. The resolver bakes a
 # fixture's rest aim into its mount frame, and that frame must be the one the
 # beam math would have produced — so the two factors are read from there rather
