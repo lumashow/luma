@@ -296,6 +296,28 @@ fn changed_beyond_the_timestamp(table: &SyncedTable) -> String {
     format!("{} IS NOT {}", strip("NEW"), strip("OLD"))
 }
 
+/// Whether the column joined as `n` and `o` goes in a `PATCH`: its value
+/// changed, or that of a column it travels [`SyncedTable::together`] with.
+fn patched(table: &SyncedTable) -> String {
+    const CHANGED: &str = "n.value IS NOT o.value";
+    if table.together.is_empty() {
+        return CHANGED.to_owned();
+    }
+    let row = |row: &str| {
+        let columns = table
+            .together
+            .iter()
+            .map(|column| format!("{row}.{column}"));
+        columns.collect::<Vec<_>>().join(", ")
+    };
+    format!(
+        "{CHANGED} OR (n.key IN ('{}') AND ({}) IS NOT ({}))",
+        table.together.join("', '"),
+        row("NEW"),
+        row("OLD")
+    )
+}
+
 /// The entry's metadata: the transaction's attribution as one JSON object,
 /// or NULL when it has none. An absent part is a JSON `null`, never a missing
 /// key, so two entries attributed alike carry the same text.
@@ -305,7 +327,8 @@ const ATTRIBUTION: &str = "(SELECT json_object('actor', actor, 'thread', thread,
 /// An INSERT uploads the whole row as a `PUT`. An UPDATE uploads only the
 /// columns whose value actually changed as a `PATCH` — the two row objects are
 /// decomposed with `json_each` and joined on key, so "changed" is decided by
-/// SQLite's own `IS NOT`. A DELETE uploads the id alone.
+/// SQLite's own `IS NOT` — and the columns that travel with them ([`patched`]).
+/// A DELETE uploads the id alone.
 ///
 /// Nothing a held conversation is made of uploads ([`super::chats`]).
 #[must_use]
@@ -316,6 +339,7 @@ pub fn upload_queue(table: &SyncedTable) -> [String; 3] {
     let new = updated_object(table, "NEW");
     let old = table.json_object("OLD");
     let guard = changed_beyond_the_timestamp(table);
+    let patched = patched(table);
     let written = uploads(table, "NEW");
     let deleted = uploads(table, "OLD");
     [
@@ -343,7 +367,7 @@ pub fn upload_queue(table: &SyncedTable) -> [String; 3] {
                         ELSE n.value END), {ATTRIBUTION}
                  FROM json_each({new}) AS n
                  JOIN json_each({old}) AS o ON o.key = n.key
-                WHERE n.value IS NOT o.value
+                WHERE {patched}
                HAVING COUNT(*) > 0;
              END;"
         ),

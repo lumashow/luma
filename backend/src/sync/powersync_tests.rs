@@ -242,6 +242,64 @@ async fn a_transform_uploads_and_downloads_as_one_placement() {
     );
 }
 
+/// An edit to any part of where a node hangs uploads all of it, so laid over
+/// another device's edit it is still this device's placement. Anything else
+/// about the node stays its own change.
+#[tokio::test]
+async fn a_placement_uploads_whole_whichever_part_of_it_changed() {
+    use serde_json::{json, Value};
+    let (_directory, pool) = database("placement.db").await;
+    let mut sender = writer(&pool).await;
+    sqlx::raw_sql(
+        "INSERT INTO venue_nodes (id, uid, venue_id, kind) VALUES ('root', 'user-1', 'v', 'venue');
+         INSERT INTO venue_nodes
+             (id, uid, venue_id, kind, parent_id, my_socket, their_socket, roll)
+         VALUES ('truss', 'user-1', 'v', 'run', 'root', 'bottom', 'top', 0.0),
+                ('deck', 'user-1', 'v', 'stage', 'root', 'bottom', 'top', 0.0);",
+    )
+    .execute(&mut *sender)
+    .await
+    .unwrap();
+    let near = "[10.0,0.0,0.0,0.0,0.0,0.0,1.0]";
+    let far = "[11.0,0.0,0.0,0.0,0.0,0.0,1.0]";
+    let mated = |parent: &str, roll: f64| {
+        json!({"parent_id": parent, "my_socket": "bottom", "their_socket": "top",
+               "roll": roll, "transform": null})
+    };
+    let free = |parent: &str, transform: &str| {
+        json!({"parent_id": parent, "my_socket": null, "their_socket": null,
+               "roll": null, "transform": transform})
+    };
+    for (edit, uploaded) in [
+        ("label = 'Deck'".to_owned(), json!({"label": "Deck"})),
+        ("roll = 0.5".to_owned(), mated("root", 0.5)),
+        ("parent_id = 'truss'".to_owned(), mated("truss", 0.5)),
+        (
+            format!("my_socket = NULL, their_socket = NULL, roll = NULL, transform = '{near}'"),
+            free("truss", near),
+        ),
+        (format!("transform = '{far}'"), free("truss", far)),
+        ("parent_id = 'root'".to_owned(), free("root", far)),
+        ("label = NULL".to_owned(), json!({"label": null})),
+        (
+            "my_socket = 'bottom', their_socket = 'top', roll = 0.0, transform = NULL".to_owned(),
+            mated("root", 0.0),
+        ),
+    ] {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE venue_nodes SET {edit} WHERE id = 'deck'"
+        )))
+        .execute(&mut *sender)
+        .await
+        .unwrap();
+        let (op, id, _, data) = queue(&mut sender, "venue_nodes").await.pop().unwrap();
+        assert_eq!((op.as_str(), id.as_str()), ("PATCH", "deck"), "{edit}");
+        let mut data: Value = serde_json::from_str(&data.unwrap()).unwrap();
+        data.as_object_mut().unwrap().remove("updated_at");
+        assert_eq!(data, uploaded, "{edit}");
+    }
+}
+
 #[test]
 fn put_statements_bind_one_parameter_per_column() {
     for synced in SYNCED_TABLES {

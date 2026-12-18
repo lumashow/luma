@@ -38,6 +38,10 @@ pub struct SyncedTable {
     /// slot another id holds takes the slot over. Empty for a table found by
     /// id alone.
     pub slot: &'static [&'static str],
+    /// The columns that are one value between them, so an update that changes
+    /// any uploads all. The server lays a patch over the row as it stands:
+    /// sent apart, two devices' edits would merge into a value neither made.
+    pub together: &'static [&'static str],
     /// Local-only `NOT NULL` columns a download has to fill, and the SQL that
     /// fills them. A `?` in the expression binds the row's id.
     ///
@@ -106,6 +110,11 @@ impl SyncedTable {
         self
     }
 
+    const fn together(mut self, columns: &'static [&'static str]) -> Self {
+        self.together = columns;
+        self
+    }
+
     const fn chat(mut self, thread: &'static str) -> Self {
         self.chat = Some(thread);
         self
@@ -138,6 +147,7 @@ macro_rules! table {
             uid: $uid,
             columns: &[$($column),*],
             slot: &[],
+            together: &[],
             local_defaults: &[$(($local, $fill)),*],
             chat: None,
         }
@@ -250,7 +260,15 @@ pub const SYNCED_TABLES: &[SyncedTable] = &[
             "created_at",
             "updated_at"
         ]
-    ),
+    )
+    // Where the node hangs: a transform is measured from its parent.
+    .together(&[
+        "parent_id",
+        "my_socket",
+        "their_socket",
+        "roll",
+        "transform",
+    ]),
     table!(
         "venue_node_params",
         Source,
