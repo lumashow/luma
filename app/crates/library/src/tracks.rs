@@ -109,6 +109,8 @@ pub(crate) struct Tracks {
     /// Each song's scores as last read, so choosing a song lists them at once
     /// while they are read again. Holds at most the venue's songs.
     pub(crate) listings: HashMap<String, Rc<[scores::ScoreRow]>>,
+    /// A read of [`Self::listings`] ahead of need is under way.
+    reading_ahead: bool,
 }
 
 impl Tracks {
@@ -137,6 +139,7 @@ impl Tracks {
             version: 0,
             hover: None,
             listings: HashMap::new(),
+            reading_ahead: false,
         }
     }
 
@@ -409,7 +412,7 @@ pub(crate) fn songs_landed(
     state.load_failed = false;
     state.refilter(&rows);
     s.songs.replace(rows.clone());
-    scores::read_ahead(s, &rows);
+    scores::read_ahead(s);
     // Which songs a folder holds is a question about the same rows, so the
     // folders are re-read with them.
     folders::reload_folders(s);

@@ -397,32 +397,38 @@ pub(crate) fn load_track_scores(s: &mut Luma, track_id: &str) {
     });
 }
 
-/// Reads the scores of every song not read yet, one after another off the UI
-/// thread, so choosing any of them lists its scores at once.
-pub(crate) fn read_ahead(s: &mut Luma, songs: &[TrackBrowserRow]) {
-    let Some(page) = page(s) else {
+/// Reads the scores of every song not read yet, one song at a time so a
+/// listing someone asks for never waits behind the rest, and each landing
+/// starts the next: choosing any song then lists its scores at once.
+pub(crate) fn read_ahead(s: &mut Luma) {
+    let Some(page) = page(s).filter(|page| !page.reading_ahead) else {
         return;
     };
-    let unread: Vec<_> = songs
+    let Some(track) = s
+        .songs
+        .rows()
         .iter()
-        .filter(|song| !page.listings.contains_key(&song.id))
-        .map(|song| (song.id.clone(), s.library.scores_across_venues(&song.id)))
-        .collect();
-    if unread.is_empty() {
+        .find(|song| !page.listings.contains_key(&song.id))
+        .map(|song| song.id.clone())
+    else {
         return;
-    }
-    let all = async move {
-        let mut read = Vec::with_capacity(unread.len());
-        for (track, listing) in unread {
-            if let Ok(summaries) = listing.await {
-                read.push((track, summaries));
-            }
-        }
-        read
     };
-    s.spawn(all, |s, read, _tx| {
-        for (track, summaries) in read {
-            remember(s, &track, &summaries);
+    if let Some(page) = page_mut(s) {
+        page.reading_ahead = true;
+    }
+    let pending = s.library.scores_across_venues(&track);
+    s.spawn(pending, move |s, listing, _tx| {
+        if let Some(page) = page_mut(s) {
+            page.reading_ahead = false;
+        }
+        match listing {
+            Ok(summaries) => {
+                remember(s, &track, &summaries);
+                read_ahead(s);
+            }
+            // Stop rather than ask again at once; the next catalogue load
+            // takes it up.
+            Err(error) => log::warn!("Could not read ahead the scores of {track}: {error}"),
         }
     });
 }
