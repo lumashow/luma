@@ -85,7 +85,7 @@ impl Plan<'_> {
     /// [`Mvr::with_matrices`]. Its scale, shear and mirroring are kept, and a
     /// node left where it was gets the file's own numbers back.
     ///
-    /// `None` when its parent is scaled flat, so no matrix does.
+    /// `None` when its parent is scaled flat, since its inverse is undefined.
     #[must_use]
     pub fn matrix(&self, index: usize, local: LocalTransform) -> Option<Matrix> {
         let node = &self.nodes[index];
@@ -220,7 +220,11 @@ fn rotation(linear: DMat3) -> DMat3 {
     let x = if x.length() > 1e-9 * linear.x_axis.length() {
         x.normalize()
     } else {
-        z.any_orthonormal_vector()
+        linear
+            .y_axis
+            .cross(z)
+            .try_normalize()
+            .unwrap_or_else(|| z.any_orthonormal_vector())
     };
     DMat3::from_cols(x, z.cross(x), z)
 }
