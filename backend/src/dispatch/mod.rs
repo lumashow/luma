@@ -129,6 +129,7 @@ use crate::models::waveforms::TrackWaveform;
 
 use crate::settings::AppSettings;
 use luma_scene::environment::{VenueEnvironment, VenueHaze};
+use luma_scene::venue::LocalTransform;
 
 commands! {
     composable_patterns::preview_composable_pattern(request: ComposablePreviewRequest) -> ComposablePreview;
@@ -382,6 +383,10 @@ commands! {
         node_id: String,
         params: BTreeMap<String, f64>,
         label: Option<String>,
+    ) -> PlacementReport;
+    stage::move_free(
+        venue_id: String,
+        moves: Vec<(String, LocalTransform)>,
     ) -> PlacementReport;
     stage::delete_subtrees(venue_id: String, node_ids: Vec<String>) -> ResolvedVenue;
 

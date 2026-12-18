@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use luma_core::{Event, LibraryError, Luma};
 use luma_lib::models::venue_graph::PlacementReport;
@@ -281,19 +281,46 @@ fn send_param_scrub(s: &mut Luma, tx: &mut Tx) {
     });
 }
 
-/// The gizmo previewed by writing the scene; a piece's position *lives* in its
-/// joint, so the release inverts the mate — the same
+/// The gizmo previewed by writing the scene. A node held by a transform is
+/// written as the transform it now has from its parent; a piece on a socket's
+/// position *lives* in its joint, so the release inverts the mate — the same
 /// [`luma_scene::venue::invert_placement`] the drop path uses — and writes
 /// `(u, v, yaw, trim)` through the ordinary verb. The re-solve then hands back
 /// the pose that was previewed, read out of the graph.
 pub(crate) fn commit_pose(s: &mut Luma, pieces: Vec<String>, _tx: &mut Tx) {
-    let Some(venue) = build_state(s).map(|build| build.venue_id.clone()) else {
+    let Some(build) = build_state(s) else {
         return;
     };
-    let jobs: Vec<_> = pieces
+    let venue = build.venue_id.clone();
+    // What hangs on a moved node follows it: written too, it would move twice.
+    let carried: HashSet<String> = pieces
         .iter()
+        .flat_map(|id| build.graph.subtree(id).into_iter().skip(1))
+        .collect();
+    let (free, seated): (Vec<&String>, Vec<&String>) = pieces
+        .iter()
+        .filter(|id| !carried.contains(*id))
+        .partition(|id| {
+            build
+                .graph
+                .edge(id)
+                .is_some_and(|edge| edge.mate().is_none())
+        });
+    let moves: Vec<_> = free
+        .into_iter()
+        .filter_map(|id| {
+            let drawn = crate::area(s).visualizer.as_ref()?.piece_pose_three(id)?;
+            Some((id.clone(), build.moved_transform(id, drawn)?))
+        })
+        .collect();
+    let jobs: Vec<_> = seated
+        .into_iter()
         .filter_map(|id| gizmo_seat(s, id).map(|params| (id.clone(), params)))
         .collect();
+    if !moves.is_empty() {
+        let pending = s.library.move_free(&venue, moves);
+        verb(s, pending);
+    }
     for (node, params) in jobs {
         let pending = s.library.set_params(&venue, &node, params, None);
         verb(s, pending);
