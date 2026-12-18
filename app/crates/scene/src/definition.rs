@@ -1,6 +1,12 @@
 //! The fixture definition as the renderer reads it: its type, modes, dimensions, lens and lamp.
 
+use std::sync::Arc;
+
+use glam::{Mat4, Vec3};
 use serde::{Deserialize, Serialize};
+
+use crate::aabb::Aabb;
+use crate::mesh::Glb;
 
 pub const LASER_PROJECTOR: &str = "Laser Projector";
 
@@ -51,11 +57,42 @@ pub struct Definition {
     /// Never serialized: it is rebuilt from the spec, not stored.
     #[serde(skip)]
     pub built: Option<std::sync::Arc<luma_fixture::Built>>,
+    /// The housing an imported fixture's file brought, drawn over `built`.
+    #[serde(skip)]
+    pub imported: Option<Arc<Imported>>,
     /// Fixture type; selects the mesh and the fallback cone.
     pub kind: String,
     /// Patchable modes; the head count comes from the patched one.
     pub modes: Vec<Mode>,
     pub physical: Option<Physical>,
+}
+
+/// What an imported fixture's build has no field for. Its `built` poses the
+/// parts and draws their lenses.
+pub struct Imported {
+    /// The middle of the base plate in housing space: where it is mounted.
+    pub base_plate: Vec3,
+    pub models: Vec<Model>,
+}
+
+/// A model on one node of a build.
+pub struct Model {
+    /// Its place in [`luma_fixture::Built::nodes`].
+    pub node: usize,
+    /// The model's space to the node's frame.
+    pub local: Mat4,
+    /// Unique among the fixture's different meshes.
+    pub name: Arc<str>,
+    pub glb: Arc<Glb>,
+}
+
+impl std::fmt::Debug for Imported {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Imported")
+            .field("base_plate", &self.base_plate)
+            .field("models", &self.models.len())
+            .finish()
+    }
 }
 
 /// A patchable mode. Only its head count matters here — the visualizer patches
@@ -135,6 +172,22 @@ impl Definition {
             .iter()
             .find(|m| m.name == mode_name)
             .map_or(0, |m| m.heads.len())
+    }
+
+    /// The box of a library build at rest, its imported models included.
+    #[must_use]
+    pub fn built_bounds(&self) -> Option<(Vec3, Vec3)> {
+        let built = self.built.as_ref()?;
+        let worlds = built.world_matrices(&[]);
+        let models = self.imported.iter().flat_map(|i| &i.models);
+        models
+            .map(|m| {
+                let (lo, hi) = m.glb.bounds();
+                let posed = Aabb::new(lo, hi).transformed(worlds[m.node] * m.local);
+                (posed.min, posed.max)
+            })
+            .chain(built.bounds())
+            .reduce(|(lo, hi), (a, b)| (lo.min(a), hi.max(b)))
     }
 
     #[must_use]

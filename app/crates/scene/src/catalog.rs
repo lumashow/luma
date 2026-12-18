@@ -1130,6 +1130,7 @@ impl StatedHousing {
     pub fn stock_head() -> Self {
         Self(Definition {
             built: None,
+            imported: None,
             kind: "Moving Head".into(),
             modes: Vec::new(),
             physical: Some(crate::definition::Physical {
@@ -1228,9 +1229,12 @@ impl Housings {
 /// height. Everything else is drawn as its dimension box turned onto the mount
 /// normal, so its clamp is half its depth: the box is centred on the origin, so
 /// its back face is `depth / 2` above it. A library fixture is its build's top
-/// above its pivot.
+/// above its pivot, and an imported one its base plate.
 #[must_use]
 pub fn clamp_standoff(def: &Definition, mesh: impl Fn(ModelKind) -> Option<DAabb>) -> f64 {
+    if let Some(imported) = &def.imported {
+        return f64::from(imported.base_plate.y.max(0.0));
+    }
     if let Some(built) = &def.built {
         return f64::from(crate::library::clamp_height(built));
     }

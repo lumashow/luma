@@ -512,7 +512,7 @@ pub(crate) fn housing_draws(
     // A library fixture is its own build, emitters dark.
     if let Some(built) = &def.built {
         let worlds = luma_scene::library::worlds(built, &[]);
-        return Ok(crate::library_housing::draws(
+        let mut draws = crate::library_housing::draws(
             built,
             fixture_path,
             base,
@@ -521,7 +521,18 @@ pub(crate) fn housing_draws(
             bank,
             editor_object.as_ref(),
             |_, _| {},
-        ));
+        );
+        if let Some(imported) = &def.imported {
+            draws.extend(crate::library_housing::model_draws(
+                imported,
+                fixture_path,
+                base,
+                &worlds,
+                bank,
+                editor_object.as_ref(),
+            ));
+        }
+        return Ok(draws);
     }
     match def.drive() {
         Drive::Laser => {
@@ -662,7 +673,7 @@ fn lens_centre(glb: &Glb, worlds: &[Mat4], def: &Definition, base: Mat4, directi
     })
 }
 
-fn glb_draw(
+pub(crate) fn glb_draw(
     bank: &mut Bank,
     asset: &str,
     glb: &Glb,
@@ -1141,6 +1152,16 @@ pub fn build_at(
                     material.emissive = Vec3::from(s.color) * exposed(s) * 5.0;
                 },
             ));
+            if let Some(imported) = &def.imported {
+                draws.extend(crate::library_housing::model_draws(
+                    imported,
+                    &fixture.fixture_path,
+                    base,
+                    &worlds,
+                    &mut bank,
+                    Some(&EditorObject::Fixture(fixture.id.clone())),
+                ));
+            }
             // Every cone shares the fixture's own output and beam angle, the
             // library's measurement of the whole fixture: a cell of a strobe
             // is a sixteenth of a strobe, not one pixel of a bar.
@@ -1806,6 +1827,7 @@ mod tests {
     fn definition(kind: &str, mode: &str, heads: usize) -> Definition {
         Definition {
             built: None,
+            imported: None,
             kind: kind.into(),
             modes: vec![Mode {
                 name: mode.into(),

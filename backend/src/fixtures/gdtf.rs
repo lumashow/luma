@@ -5,20 +5,33 @@
 //! imported head is posed, lit and sent by the same code as a native one.
 //!
 //! GDTF gives every mode its own geometry, and a definition has one build, so a
-//! definition here is one mode of one file.
+//! definition here is one mode of one file. The file's GLB models are decoded
+//! here and drawn on the build's nodes.
 
-use glam::Vec3;
+use std::collections::{BTreeSet, HashMap};
+use std::sync::Arc;
+
+use glam::{Mat4, Vec3, Vec3Swizzles, Vec4};
 use luma_gdtf::{Beam, FixtureType, Note};
+use luma_scene::definition::{Imported, Model};
+use luma_scene::mesh::import::{self, Budget, Omission};
+use luma_scene::mesh::Glb;
 
 use crate::fixtures::library::{lower_profile, Profile};
 use crate::models::fixtures::FixtureDefinition;
 
+/// What the models of one mode draw together, however many geometries share
+/// one. What one takes to hold is [`Budget`]'s.
+const MAX_DRAWS: usize = 4096;
+const MAX_DRAWN_INDICES: usize = 16_000_000;
+/// Metres from its geometry a scaled model may reach.
+const MAX_REACH: f32 = 100.0;
+
 /// What an imported mode has that a definition has no field for.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct Import {
-    /// Where the fixture is mounted, in housing space. The build's bounds do
-    /// not reach it ([`luma_gdtf::MovingHead::base_plate`]).
-    pub base_plate: Vec3,
+    /// The base plate and the models the stage draws.
+    pub drawn: Arc<Imported>,
     /// The file's optics whole: a definition's lens is the beam angle alone,
     /// and takes the field to be twice that.
     pub beam: Beam,
@@ -46,6 +59,11 @@ pub fn definition(file: &FixtureType, key: &str, mode: &str) -> Result<FixtureDe
         .head
         .clone()
         .map_err(|why| format!("{} {mode:?}: {why}", file.name))?;
+    let mut notes = head.notes;
+    let drawn = Arc::new(Imported {
+        base_plate: head.base_plate,
+        models: models(&file.models, &mut notes),
+    });
     #[allow(clippy::cast_possible_truncation)]
     let [beam, lumens] = [head.beam.beam_angle, head.beam.lumens].map(|v| v as f32);
     let profile = Profile {
@@ -66,12 +84,88 @@ pub fn definition(file: &FixtureType, key: &str, mode: &str) -> Result<FixtureDe
         lumens: (lumens > 0.0).then_some(lumens * head.built.sources.len() as f32),
         beam: Some([beam; 2]),
         import: Some(Import {
-            base_plate: head.base_plate,
+            drawn,
             beam: head.beam,
-            notes: head.notes,
+            notes,
         }),
     };
     lower_profile(profile, head.built)
+}
+
+/// Puts each [`Note::Undrawn`] geometry's model on its node and drops the
+/// note. A geometry whose model is not embedded, cannot be read or is past the
+/// bounds keeps it, and draws its lens alone.
+fn models(files: &[luma_gdtf::Model], notes: &mut Vec<Note>) -> Vec<Model> {
+    let mut budget = Budget::default();
+    let (mut draws, mut indices) = (MAX_DRAWS, MAX_DRAWN_INDICES);
+    let mut read = HashMap::new();
+    let mut placed = Vec::new();
+    let mut kept = Vec::new();
+    for note in std::mem::take(notes) {
+        let Note::Undrawn { node, model, .. } = &note else {
+            kept.push(note);
+            continue;
+        };
+        let decoded = read.entry(model.clone()).or_insert_with(|| {
+            let file = files.iter().find(|f| f.name == *model)?;
+            let (glb, local, omitted) = decode(file, &mut budget)
+                .map_err(|why| log::warn!("model {model:?} is not drawn: {why}"))
+                .ok()?;
+            kept.extend(omitted.iter().map(|what| Note::Omitted {
+                model: model.clone(),
+                what: what.to_string(),
+            }));
+            Some((Arc::<str>::from(model.as_str()), Arc::new(glb), local))
+        });
+        let fits = decoded.as_ref().filter(|(_, glb, _)| {
+            let parts = glb.nodes.iter().flat_map(|n| &n.primitives);
+            let (count, total) = parts.fold((0, 0), |(count, total), &p| {
+                (count + 1, total + glb.primitives[p].indices.len())
+            });
+            let fits = count <= draws && total <= indices;
+            if fits {
+                (draws, indices) = (draws - count, indices - total);
+            }
+            fits
+        });
+        match fits {
+            Some((name, glb, local)) => placed.push(Model {
+                node: *node,
+                local: *local,
+                name: name.clone(),
+                glb: glb.clone(),
+            }),
+            None => kept.push(note),
+        }
+    }
+    *notes = kept;
+    placed
+}
+
+/// A model's mesh, what takes it into its geometry's frame, and what of the
+/// file it leaves out.
+fn decode(
+    file: &luma_gdtf::Model,
+    budget: &mut Budget,
+) -> Result<(Glb, Mat4, BTreeSet<Omission>), String> {
+    let import::Import { glb, omitted } =
+        import::from_slice_within(&file.glb, budget).map_err(|why| format!("{why:#}"))?;
+    let (lo, hi) = glb.bounds();
+    // glTF is Y-up: GDTF's (x, y, z) is its (x, -z, y).
+    let extent = (hi - lo).xzy();
+    let scale = Vec3::from_array(std::array::from_fn(|i| {
+        if file.size[i] > 0.0 && extent[i] > 1e-6 {
+            file.size[i] / extent[i]
+        } else {
+            1.0
+        }
+    }));
+    let far = lo.abs().max(hi.abs()).xzy() * scale;
+    if far.max_element() > MAX_REACH {
+        return Err("it reaches too far from its geometry".into());
+    }
+    let upright = Mat4::from_cols(Vec4::X, Vec4::Z, Vec4::NEG_Y, Vec4::W);
+    Ok((glb, Mat4::from_scale(scale) * upright, omitted))
 }
 
 #[cfg(test)]

@@ -97,7 +97,7 @@ impl fmt::Display for Omission {
 /// What a model may still take up. A mesh is stored once and drawn by any
 /// number of nodes, so both what is stored and what is drawn are counted: the
 /// first is memory, the second every pass over the model.
-struct Budget {
+pub struct Budget {
     nodes: usize,
     /// Primitives, once per node that draws them.
     draws: usize,
@@ -155,10 +155,16 @@ pub fn from_slice(bytes: &[u8]) -> Result<Import> {
 /// [`from_slice`] for a model whose textures may be among `siblings`. Only its
 /// textures: the model's own data is still all in `bytes`.
 pub fn from_slice_with_siblings(bytes: &[u8], siblings: &Siblings) -> Result<Import> {
-    import_within(bytes, siblings, Budget::default())
+    import_within(bytes, siblings, &mut Budget::default())
 }
 
-fn import_within(bytes: &[u8], siblings: &Siblings, budget: Budget) -> Result<Import> {
+/// [`from_slice`] for one of several models that are held together, such as a
+/// fixture's parts: each takes what it needs from the same `budget`.
+pub fn from_slice_within(bytes: &[u8], budget: &mut Budget) -> Result<Import> {
+    import_within(bytes, &Siblings::new(), budget)
+}
+
+fn import_within(bytes: &[u8], siblings: &Siblings, budget: &mut Budget) -> Result<Import> {
     ensure!(
         bytes.len() as u64 <= MAX_FILE_BYTES,
         "the file is larger than {} MB",
@@ -347,7 +353,7 @@ struct Importer<'a> {
     document: &'a gltf::Document,
     siblings: &'a Siblings<'a>,
     buffers: Vec<Cow<'a, [u8]>>,
-    budget: Budget,
+    budget: &'a mut Budget,
     /// Decoded meshes by glTF index, as they are wound in the file.
     meshes: HashMap<usize, Vec<Primitive>>,
     /// Where a mesh's primitives are in `primitives`, by glTF index and
@@ -1206,10 +1212,10 @@ mod tests {
             "",
         ];
         let siblings: Siblings = names.into_iter().map(|name| (name, &*picture)).collect();
-        let refusal = |model: &Model, siblings: &Siblings, budget| match import_within(
+        let refusal = |model: &Model, siblings: &Siblings, mut budget| match import_within(
             &model.glb(),
             siblings,
-            budget,
+            &mut budget,
         ) {
             Ok(_) => panic!("the model was read: {}", model.json),
             Err(error) => format!("{error:#}"),
@@ -1244,7 +1250,7 @@ mod tests {
             pixels,
             ..Budget::default()
         };
-        assert!(import_within(&model.glb(), &siblings, pixels(64 * 64)).is_ok());
+        assert!(import_within(&model.glb(), &siblings, &mut pixels(64 * 64)).is_ok());
         assert!(refusal(&model, &siblings, pixels(64 * 64 - 1)).contains("pixels"));
         let text = Siblings::from([("a.png", &b"not a picture"[..])]);
         assert!(refusal(&model, &text, Budget::default()).contains("PNG and JPEG"));
@@ -1450,11 +1456,14 @@ mod tests {
 
     #[test]
     fn a_small_file_cannot_ask_for_more_than_the_budget() {
-        let refusal =
-            |model: &Model, budget| match import_within(&model.glb(), &Siblings::new(), budget) {
-                Ok(_) => panic!("over budget and read"),
-                Err(error) => format!("{error:#}"),
-            };
+        let refusal = |model: &Model, mut budget| match import_within(
+            &model.glb(),
+            &Siblings::new(),
+            &mut budget,
+        ) {
+            Ok(_) => panic!("over budget and read"),
+            Err(error) => format!("{error:#}"),
+        };
         // One triangle, stored once and drawn by ten nodes.
         let mut model = Model::triangle();
         model.json["nodes"] = json!(vec![json!({ "mesh": 0 }); 10]);
@@ -1468,7 +1477,7 @@ mod tests {
             encoded: 0,
             pixels: 0,
         };
-        assert!(import_within(&model.glb(), &Siblings::new(), exact()).is_ok());
+        assert!(import_within(&model.glb(), &Siblings::new(), &mut exact()).is_ok());
         for (budget, what) in [
             (
                 Budget {
@@ -1521,7 +1530,7 @@ mod tests {
             pixels,
             ..Budget::default()
         };
-        assert!(import_within(&model.glb(), &Siblings::new(), pixels(64 * 64)).is_ok());
+        assert!(import_within(&model.glb(), &Siblings::new(), &mut pixels(64 * 64)).is_ok());
         assert!(refusal(&model, pixels(64 * 64 - 1)).contains("pixels"));
         // Two distinct images can point at the same encoded bytes.
         model.add("images", model.json["images"][0].clone());

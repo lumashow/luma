@@ -197,7 +197,7 @@ pub(crate) fn build(
         };
         // A library fixture's box is its build's, which hangs from its pivot
         // rather than being centred on it.
-        let (size, centre) = def.built.as_ref().and_then(|b| b.bounds()).map_or_else(
+        let (size, centre) = def.built_bounds().map_or_else(
             || {
                 let d = def.physical.as_ref().and_then(|p| p.dimensions.as_ref());
                 let size = d.map_or(Vec3::ZERO, |d| {

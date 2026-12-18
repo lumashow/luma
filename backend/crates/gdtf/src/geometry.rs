@@ -123,8 +123,14 @@ impl<'a, 'i> Tree<'a, 'i> {
     }
 
     pub fn note_models(&self, notes: &mut Vec<Note>) {
-        let modelled = self.parts.iter().filter(|p| !p.model.is_empty());
-        notes.extend(modelled.map(|p| Note::Undrawn {
+        let modelled = self
+            .parts
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| !p.model.is_empty());
+        notes.extend(modelled.map(|(i, p)| Note::Undrawn {
+            // The parts follow the housing root (Rig::build).
+            node: i + 1,
             geometry: p.name.into(),
             model: p.model.into(),
         }));
