@@ -304,7 +304,7 @@ fn export(s: &mut Luma, tx: &mut Tx) {
         return;
     };
     let source = ShowSource {
-        track_name: s.songs.name(&editor.track_id).unwrap_or_default(),
+        track_name: s.tracks.name(&editor.track_id).unwrap_or_default(),
         duration: editor.transport.duration,
         score_id: editor.score.id.clone(),
         score: editor.graph_candidate().ok(),

@@ -1,6 +1,6 @@
 //! One preview at a time, on the app's one player — the same host session
 //! machinery the track editor plays through (`Library::load_file_audio`), so a
-//! preview and a song cannot sound together: starting one parks the editor's
+//! preview and a track cannot sound together: starting one parks the editor's
 //! audio, and stopping one hands it back.
 //!
 //! # When a preview ends
@@ -18,10 +18,10 @@ use luma_core::{Event, Luma};
 use rune::Tx;
 
 use super::{Route, dialog};
-use crate::{songs, songs_mut};
+use crate::{library, library_mut};
 
 /// Where a preview starts, as a fraction of the track: past the intro, into
-/// the body of the song.
+/// the body of the track.
 const PREVIEW_START: f32 = 0.35;
 pub(super) const SEEK_STEP: f32 = 10.0;
 /// How often a playing preview reads the transport. The scrub bar is a few
@@ -65,11 +65,11 @@ impl SourcePreview {
 }
 
 fn preview_mut(s: &mut Luma) -> Option<&mut SourcePreview> {
-    songs_mut(s).preview.as_mut()
+    library_mut(s).preview.as_mut()
 }
 
 pub(super) fn toggle_source_preview(s: &mut Luma, track_id: &str, tx: &mut Tx) {
-    let current = songs(s)
+    let current = library(s)
         .preview
         .as_ref()
         .filter(|preview| preview.track_id == track_id && !preview.failed)
@@ -142,12 +142,12 @@ fn start_source_preview(s: &mut Luma, track_id: &str, tx: &mut Tx) {
     };
     let Some(path) = track.file_path.clone() else {
         preview.failed = true;
-        songs_mut(s).preview = Some(preview);
+        library_mut(s).preview = Some(preview);
         return;
     };
     let (session, pending) = s.library.load_file_audio(&path);
     preview.session = session;
-    songs_mut(s).preview = Some(preview);
+    library_mut(s).preview = Some(preview);
     s.emit(Event::PreviewPlayer(true), tx);
     s.spawn(pending, move |s, result, _tx| {
         let Some(preview) = preview_mut(s).filter(|preview| preview.session == session) else {
@@ -166,7 +166,7 @@ fn start_source_preview(s: &mut Luma, track_id: &str, tx: &mut Tx) {
             // A newer load took the player first.
             Ok(None) => return,
             Err(error) => {
-                log::warn!("Could not load the song to preview: {error}");
+                log::warn!("Could not load the track to preview: {error}");
                 preview.failed = true;
                 return;
             }
@@ -179,7 +179,7 @@ fn start_source_preview(s: &mut Luma, track_id: &str, tx: &mut Tx) {
             match result {
                 Ok(()) => poll_source_preview(s, session),
                 Err(error) => {
-                    log::warn!("Could not play the song preview: {error}");
+                    log::warn!("Could not play the track preview: {error}");
                     preview.playing = false;
                     preview.failed = true;
                 }
@@ -209,7 +209,7 @@ fn read_transport(s: &Luma, session: u64, poll: u64, after: Duration) {
             return false;
         };
         if snapshot.session != session {
-            songs_mut(s).preview = None;
+            library_mut(s).preview = None;
             s.emit(Event::PreviewPlayer(false), tx);
             return true;
         }
@@ -244,7 +244,7 @@ pub(super) fn seek_source_preview(s: &mut Luma, seconds: f32) {
 /// Shift+←/→: `false` when there is no preview to move, so the key can fall
 /// through to the field.
 pub(super) fn nudge_source_preview(s: &mut Luma, delta: f32) -> bool {
-    let Some(position) = songs(s)
+    let Some(position) = library(s)
         .preview
         .as_ref()
         .filter(|preview| preview.loaded.is_some())
@@ -269,7 +269,7 @@ pub(super) fn set_source_preview_scrubbing(s: &mut Luma, scrubbing: bool) {
 
 /// Releasing stops it: the host unloads the session's audio.
 fn end_source_preview(s: &mut Luma) -> bool {
-    match songs_mut(s).preview.take() {
+    match library_mut(s).preview.take() {
         Some(preview) => {
             sent(s.library.release_audio(preview.session));
             true
@@ -294,7 +294,7 @@ fn sent<T>(command: impl std::future::Future<Output = T>) {
 }
 
 pub(super) fn reap_preview(s: &mut Luma, tx: &mut Tx) -> bool {
-    let Some(preview) = &songs(s).preview else {
+    let Some(preview) = &library(s).preview else {
         return false;
     };
     let alive = dialog(s).is_some_and(|state| {

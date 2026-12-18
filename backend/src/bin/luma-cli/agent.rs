@@ -12,7 +12,7 @@ pub async fn run(mut args: super::Args) -> Result<(), String> {
     let mut effort = None;
     while let Some(flag) = args.next() {
         if flag == "--help" {
-            println!("luma-cli agent (--thread ID | --scope JSON | --track ID --venue ID) --prompt TEXT [--engine api|codex|claude] [--model NAME] [--effort LEVEL|auto] [host options]\n\n--scope creates a conversation from a serialized ThreadScope. --thread continues an existing one.\nHost options: --config-dir, --resources-root, --cache-dir, --fixture-principal.");
+            println!("luma-cli agent (--thread ID | --scope JSON | --track ID --venue ID) --prompt TEXT [--engine api|codex|claude] [--model NAME] [--effort LEVEL|auto] [host options]\n\n--scope starts a conversation whose turn is about a serialized ThreadScope. --thread continues an existing one.\nHost options: --config-dir, --resources-root, --cache-dir, --fixture-principal.");
             return Ok(());
         }
         let value = args
@@ -73,7 +73,7 @@ pub async fn run(mut args: super::Args) -> Result<(), String> {
         Some(id) => id,
         None => {
             agent
-                .new_thread(&scope.expect("validated scope"))
+                .new_thread()
                 .await
                 .map_err(|e| e.to_string())?
                 .thread
@@ -101,7 +101,20 @@ pub async fn run(mut args: super::Args) -> Result<(), String> {
             .map_err(|error| error.to_string())?;
     }
     eprintln!("thread {thread}");
-    let mut turn = agent.turn(&thread, prompt.into());
+    // A thread's turns say what they are about; without --scope a turn is
+    // about what the thread's last one was.
+    let prompt = luma_lib::agent::UserPrompt {
+        context: scope.map(|scope| luma_lib::agent::TurnContext {
+            scope: Some(scope),
+            page: None,
+            editor: None,
+            perform: None,
+            comments: Vec::new(),
+            tabs: Vec::new(),
+        }),
+        ..prompt.into()
+    };
+    let mut turn = agent.turn(&thread, prompt);
     let mut outcome = Err("agent stream ended without an outcome".to_string());
     loop {
         tokio::select! {

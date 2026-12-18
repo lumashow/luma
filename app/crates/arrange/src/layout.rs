@@ -97,7 +97,7 @@ impl Default for View {
 }
 
 impl View {
-    /// Horizontal zoom limits in logical pixels per second. A long song can
+    /// Horizontal zoom limits in logical pixels per second. A long track can
     /// go below `MIN_ZOOM`, to fit it whole.
     pub(crate) const MIN_ZOOM: f32 = 25.;
     pub(crate) const MAX_ZOOM: f32 = 5_000.;

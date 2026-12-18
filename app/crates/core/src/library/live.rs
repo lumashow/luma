@@ -113,7 +113,7 @@ impl Library {
         })
     }
 
-    /// Judge the light from audio, waiting for the whole song, or stream it.
+    /// Judge the light from audio, waiting for the whole track, or stream it.
     pub fn perform_judge_light(
         &self,
         judged: bool,

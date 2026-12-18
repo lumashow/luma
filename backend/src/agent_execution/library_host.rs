@@ -1,17 +1,16 @@
-//! `luma.songs()`, `luma.import_song()`, `luma.open_song()` and
-//! `luma.open_perform()`: how a chat gets a request to the place it belongs.
+//! `luma.tracks()`, `luma.import_track()` and `luma.views`: the library, and
+//! the person's screen.
 //!
-//! A chat works on one thing: a venue's rig, its Perform set, or one song's
-//! score. Asked for another of them, it neither does the work nor sends the
-//! person away to ask again. It finds or imports the song here, and hands
-//! the request over with an [`Event::AgentHandoff`]: the host shows that
-//! place and gives its chat the request as its next message.
+//! `luma.views` shows the person a page ([`Event::AgentShows`]). Opening a
+//! track there is also how the turn picks the score it edits: from its next
+//! cell on, `luma.track` is the score it has put in front of the person
+//! ([`Shown`]), so what the agent changes is what they are looking at.
 //!
-//! So the venue's chat never edits a score, and a thread's scope stays what
-//! its route says. The only writes here are a song added to the library and
-//! a score made for it.
+//! The only writes here are a track added to the library and a score made for
+//! it.
 
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -19,13 +18,14 @@ use serde_json::{json, Value};
 use sqlx::SqlitePool;
 use tokio::runtime::Handle;
 
+use crate::agent::Page;
 use crate::agent_execution::cell_host::{call_limit, decode, supervise};
+use crate::agent_execution::track_host::TrackScope;
 use crate::agent_execution::worker_process::{HostCallContext, HostCallError, HostCallHandler};
 use crate::database::local::scores as scores_db;
 use crate::database::local::tracks as tracks_db;
 use crate::database::local::venue_access::{AuthorizedVenue, Read, VenueAccess, VenueResource};
-use crate::events::{Event, Events, Handoff, HandoffPlace};
-use crate::models::agent_threads::{AgentThread, ThreadRoute};
+use crate::events::{Event, Events, Show};
 use crate::models::background::step_doing;
 use crate::models::tracks::TrackBrowserRow;
 use crate::preprocessing::worker_environment::WorkerEnvironment;
@@ -36,13 +36,13 @@ use crate::storage::StorageRoot;
 use crate::sync::triggers::TurnAttribution;
 use crate::usage::Usage;
 
-/// The longest one `library.song` call waits for analysis. Short of
+/// The longest one `library.track` call waits for analysis. Short of
 /// [`crate::agent_execution::cell_host::MAX_HOST_CALL_DURATION`], so a wait
 /// ends by answering and never by timing out; Python asks again.
 const LONGEST_WAIT: Duration = Duration::from_secs(20);
 const ANALYSIS_POLL: Duration = Duration::from_millis(500);
 
-/// What importing a song needs beyond the database: the same handles the
+/// What importing a track needs beyond the database: the same handles the
 /// library's own import command uses.
 #[derive(Clone)]
 pub struct ImportHandles {
@@ -52,49 +52,47 @@ pub struct ImportHandles {
     pub(crate) usage: Usage,
 }
 
-/// Where the calling chat is. A hand-off goes somewhere else, and only a
-/// chat a person is in may move them.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum Here {
-    Venue,
-    Perform,
-    /// One song's score, by id.
-    Score(String),
-    /// A subagent's thread. It works for the chat that delegated to it, and
-    /// nobody is looking at it.
-    Delegated,
-}
+/// The score each thread's turn has opened for the person, which that turn
+/// edits from its next cell on. Only a thread's latest turn is kept, so this
+/// holds one entry a conversation.
+#[derive(Clone, Default)]
+pub struct Shown(Arc<Mutex<HashMap<String, (String, TrackScope)>>>);
 
-impl Here {
-    /// The venue a thread's chat belongs to and where in it the chat is, or
-    /// `None` for a thread with no venue, which has no library to offer.
-    pub(crate) fn of(thread: &AgentThread) -> Result<Option<(String, Self)>, String> {
-        let (venue_id, here) = match thread.route()? {
-            ThreadRoute::Unbound => return Ok(None),
-            ThreadRoute::Venue { venue_id } => (venue_id, Self::Venue),
-            ThreadRoute::Perform { venue_id } => (venue_id, Self::Perform),
-            ThreadRoute::Track {
-                venue_id, score_id, ..
-            } => (venue_id, Self::Score(score_id.to_owned())),
-        };
-        let here = if thread.parent_thread_id.is_some() {
-            Self::Delegated
-        } else {
-            here
-        };
-        Ok(Some((venue_id.to_owned(), here)))
+impl Shown {
+    fn record(&self, thread: &str, turn: &str, score: TrackScope) {
+        let mut shown = self.0.lock().expect("shown scores");
+        shown.insert(thread.to_owned(), (turn.to_owned(), score));
+    }
+
+    /// The score `turn` of `thread` opened, if it opened one.
+    pub(crate) fn get(&self, thread: &str, turn: &str) -> Option<TrackScope> {
+        let shown = self.0.lock().expect("shown scores");
+        shown
+            .get(thread)
+            .filter(|(opened_by, _)| opened_by == turn)
+            .map(|(_, score)| score.clone())
     }
 }
 
-/// How far a song's analysis is. Bars, stems and features are what a song's
-/// chat listens with, so a show is not started on a song before `Ready`. A
-/// song analysed before and running again is `Ready`: it keeps what it had.
+/// The turn a [`LibraryHost`] serves: where it records the score it shows,
+/// and Arrange's tabs as the person's message found them.
+#[derive(Clone)]
+pub(crate) struct Turn {
+    pub(crate) shown: Shown,
+    pub(crate) thread: String,
+    pub(crate) message: String,
+    pub(crate) tabs: Vec<Page>,
+}
+
+/// How far a track's analysis is. Bars, stems and features are what a track's
+/// chat listens with, so a show is not started on a track before `Ready`. A
+/// track analysed before and running again is `Ready`: it keeps what it had.
 #[derive(Serialize, Clone, Debug, PartialEq, Eq)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub(crate) enum Analysis {
     Ready,
     /// Queued or running; `doing` says what runs now, and is empty while the
-    /// song waits its turn.
+    /// track waits its turn.
     Analysing {
         doing: Vec<String>,
     },
@@ -107,7 +105,7 @@ pub(crate) enum Analysis {
 }
 
 impl Analysis {
-    /// `running` is the steps in flight on a song not heard yet
+    /// `running` is the steps in flight on a track not heard yet
     /// ([`listening::unheard`]), `None` when no batch holds it or it has been;
     /// `failed` is its steps held back after a failure.
     pub(crate) fn of(running: Option<&[&str]>, has_grid: bool, failed: &[String]) -> Self {
@@ -123,7 +121,7 @@ impl Analysis {
         }
     }
 
-    /// Whether waiting longer can change it. A song that is missing its
+    /// Whether waiting longer can change it. A track that is missing its
     /// analysis with none queued gets none by being waited for.
     fn settled(&self) -> bool {
         !matches!(self, Self::Analysing { .. })
@@ -131,27 +129,27 @@ impl Analysis {
 }
 
 #[derive(Serialize)]
-struct Song {
+struct Track {
     id: String,
     title: String,
     artist: Option<String>,
     duration_s: Option<f64>,
     bpm: Option<f64>,
-    /// The score `open_song` would open: the newest one on this venue the
-    /// reader may edit. `None` when it would make one.
-    score: Option<SongScore>,
+    /// The score `luma.views.arrange.open` would open: the newest one on
+    /// this venue the reader may edit. `None` when it would make one.
+    score: Option<TrackScore>,
     analysis: Analysis,
 }
 
 #[derive(Serialize)]
-struct SongScore {
+struct TrackScore {
     id: String,
     name: Option<String>,
     clips: i64,
 }
 
 #[derive(Deserialize)]
-struct SongRequest {
+struct TrackRequest {
     id: String,
     /// Seconds to wait for analysis to settle before answering.
     #[serde(default)]
@@ -159,21 +157,24 @@ struct SongRequest {
 }
 
 #[derive(Deserialize)]
-struct ImportSong {
+struct ImportTrack {
     path: String,
 }
 
 #[derive(Deserialize)]
-struct OpenSong {
-    id: String,
-    #[serde(default)]
-    brief: Option<String>,
+struct ShowRequest {
+    to: Destination,
 }
 
+/// A page as Python names it: a track by its id, since its score may not exist
+/// yet.
 #[derive(Deserialize)]
-struct OpenPerform {
-    #[serde(default)]
-    brief: Option<String>,
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum Destination {
+    Tracks,
+    Track { id: String },
+    Rig,
+    Live,
 }
 
 /// Construct only from host-resolved scope.
@@ -184,7 +185,9 @@ pub struct LibraryHost {
     import: ImportHandles,
     principal: String,
     venue_id: String,
-    here: Here,
+    /// `None` for a subagent's turn, which nobody is looking at, or a cell
+    /// outside a turn: neither may move the person.
+    turn: Option<Turn>,
     attribution: TurnAttribution,
 }
 
@@ -197,7 +200,7 @@ impl LibraryHost {
         import: ImportHandles,
         principal: String,
         venue_id: String,
-        here: Here,
+        turn: Option<Turn>,
         attribution: TurnAttribution,
     ) -> Self {
         Self {
@@ -207,18 +210,18 @@ impl LibraryHost {
             import,
             principal,
             venue_id,
-            here,
+            turn,
             attribution,
         }
     }
 
     pub(crate) async fn call(&self, method: &str, payload: Value) -> Result<Value, HostCallError> {
         match method {
-            "library.songs" => Ok(json!({ "songs": self.songs().await? })),
-            "library.song" => self.song(decode(payload)?).await,
+            "library.tracks" => Ok(json!({ "tracks": self.tracks().await? })),
+            "library.track" => self.track(decode(payload)?).await,
             "library.import" => self.import(decode(payload)?).await,
-            "library.open_song" => self.open_song(decode(payload)?).await,
-            "library.open_perform" => self.open_perform(decode(payload)?),
+            "library.show" => self.show(decode(payload)?).await,
+            "library.tabs" => self.tabs().await,
             _ => Err(HostCallError::new(
                 "unknown_method",
                 format!("unknown library host method {method:?}"),
@@ -226,8 +229,8 @@ impl LibraryHost {
         }
     }
 
-    /// The library, newest first, each song with its score on this venue.
-    async fn songs(&self) -> Result<Vec<Song>, HostCallError> {
+    /// The library, newest first, each track with its score on this venue.
+    async fn tracks(&self) -> Result<Vec<Track>, HostCallError> {
         let mut access =
             VenueAccess::<Read>::read(&self.pool, VenueResource::Venue(&self.venue_id))
                 .await
@@ -248,7 +251,7 @@ impl LibraryHost {
             if let Some(score) = editable {
                 scores.insert(
                     row.id.clone(),
-                    SongScore {
+                    TrackScore {
                         id: score.id,
                         name: score.name,
                         clips: score.annotation_count,
@@ -290,7 +293,7 @@ impl LibraryHost {
                     row.bpm.is_some(),
                     failed.get(&row.id).map_or(&[], Vec::as_slice),
                 );
-                Song {
+                Track {
                     score: scores.remove(&row.id),
                     title: title(&row),
                     id: row.id,
@@ -303,15 +306,15 @@ impl LibraryHost {
             .collect())
     }
 
-    async fn described(&self, track_id: &str) -> Result<Song, HostCallError> {
-        self.songs()
+    async fn described(&self, track_id: &str) -> Result<Track, HostCallError> {
+        self.tracks()
             .await?
             .into_iter()
-            .find(|song| song.id == track_id)
+            .find(|track| track.id == track_id)
             .ok_or_else(|| {
                 HostCallError::new(
                     "not_found",
-                    format!("no song {track_id:?} in the library; luma.songs() lists them"),
+                    format!("no track {track_id:?} in the library; luma.tracks() lists them"),
                 )
             })
     }
@@ -340,14 +343,14 @@ impl LibraryHost {
                 .bind(track_id)
                 .fetch_one(&self.pool)
                 .await
-                .map_err(|error| internal(format!("read the song's analysis: {error}")))?;
+                .map_err(|error| internal(format!("read the track's analysis: {error}")))?;
         Ok(Analysis::of(None, has_grid, &failed))
     }
 
-    /// One song as it stands, after waiting up to `wait_s` for its analysis
+    /// One track as it stands, after waiting up to `wait_s` for its analysis
     /// to settle. `waited_s` is how long this call waited, so the caller can
     /// keep its own budget without a clock.
-    async fn song(&self, request: SongRequest) -> Result<Value, HostCallError> {
+    async fn track(&self, request: TrackRequest) -> Result<Value, HostCallError> {
         let wait = Duration::try_from_secs_f64(request.wait_s)
             .unwrap_or_default()
             .min(LONGEST_WAIT);
@@ -357,15 +360,15 @@ impl LibraryHost {
             waited += ANALYSIS_POLL;
         }
         Ok(json!({
-            "song": self.described(&request.id).await?,
+            "track": self.described(&request.id).await?,
             "waited_s": waited.as_secs_f64(),
         }))
     }
 
-    /// Add one audio file to the library, as dropping it on the song list
-    /// does. It answers once the song is in the library; analysis runs on
+    /// Add one audio file to the library, as dropping it on the track list
+    /// does. It answers once the track is in the library; analysis runs on
     /// behind it.
-    async fn import(&self, request: ImportSong) -> Result<Value, HostCallError> {
+    async fn import(&self, request: ImportTrack) -> Result<Value, HostCallError> {
         let path = local_path(&request.path);
         let importer = Importer {
             pool: &self.pool,
@@ -393,92 +396,110 @@ impl LibraryHost {
             .tracks
             .first()
             .ok_or_else(|| internal(format!("{path} was imported but is not in the library")))?;
-        Ok(json!({ "song": self.described(&track.id).await? }))
+        Ok(json!({ "track": self.described(&track.id).await? }))
     }
 
-    /// Open the song's score on this venue, making one when it has none the
-    /// reader may edit, and hand `brief` to its chat.
-    async fn open_song(&self, request: OpenSong) -> Result<Value, HostCallError> {
-        self.may_hand_off()?;
-        let song = self.described(&request.id).await?;
-        let (score_id, created) = match &song.score {
-            Some(score) => (score.id.clone(), false),
-            None => {
-                let score = catalog::create_score(
-                    &self.pool,
-                    &song.id,
-                    &self.venue_id,
-                    None,
-                    self.attribution.get(),
-                )
-                .await
-                .map_err(internal)?;
-                (score.id, true)
+    /// Arrange's tabs: those open when the person sent their message, then
+    /// the track this turn opened if it is not among them, each with its
+    /// track. The tab on screen is the one this turn showed last, else the
+    /// one the message was sent from; that is not known here.
+    async fn tabs(&self) -> Result<Value, HostCallError> {
+        let Some(turn) = &self.turn else {
+            return Ok(json!({ "tabs": [] }));
+        };
+        let mut pages = turn.tabs.clone();
+        if let Some(shown) = turn.shown.get(&turn.thread, &turn.message) {
+            let page = Page::Score {
+                track_id: shown.track_id,
+                score_id: shown.score_id,
+            };
+            if !pages.contains(&page) {
+                pages.push(page);
+            }
+        }
+        let mut tracks: HashMap<String, Track> = self
+            .tracks()
+            .await?
+            .into_iter()
+            .map(|track| (track.id.clone(), track))
+            .collect();
+        let tabs: Vec<Value> = pages
+            .into_iter()
+            .map(|page| {
+                let track = match &page {
+                    Page::Score { track_id, .. } => tracks.remove(track_id),
+                    _ => None,
+                };
+                json!({ "page": page, "track": track })
+            })
+            .collect();
+        Ok(json!({ "tabs": tabs }))
+    }
+
+    /// Show the person a page, making a track's score on this venue when it
+    /// has none the reader may edit. A track's score becomes the one this
+    /// turn edits.
+    async fn show(&self, request: ShowRequest) -> Result<Value, HostCallError> {
+        let Some(turn) = &self.turn else {
+            return Err(refused(
+                "only the conversation the person is in can change what they see: a subagent reports what it found, and the turn that delegated to it decides",
+            ));
+        };
+        let (page, track, created) = match request.to {
+            Destination::Tracks => (Page::Songs, None, false),
+            Destination::Rig => (Page::Rig, None, false),
+            Destination::Live => (Page::Live, None, false),
+            Destination::Track { id } => {
+                let track = self.described(&id).await?;
+                let (score_id, created) = match &track.score {
+                    Some(score) => (score.id.clone(), false),
+                    None => {
+                        let score = catalog::create_score(
+                            &self.pool,
+                            &track.id,
+                            &self.venue_id,
+                            None,
+                            self.attribution.get(),
+                        )
+                        .await
+                        .map_err(internal)?;
+                        (score.id, true)
+                    }
+                };
+                let page = Page::Score {
+                    track_id: track.id.clone(),
+                    score_id,
+                };
+                (page, Some(track), created)
             }
         };
-        if self.here == Here::Score(score_id.clone()) {
-            return Err(refused(format!(
-                "this chat is already on {:?}: work on it here with luma.track",
-                song.title
-            )));
+        if let Page::Score { track_id, score_id } = &page {
+            turn.shown.record(
+                &turn.thread,
+                &turn.message,
+                TrackScope {
+                    score_id: score_id.clone(),
+                    track_id: track_id.clone(),
+                    venue_id: self.venue_id.clone(),
+                },
+            );
         }
-        let handed = self.hand_off(
-            HandoffPlace::Song {
-                track_id: song.id.clone(),
-                score_id: score_id.clone(),
-            },
-            request.brief,
-        );
-        Ok(json!({
-            "song": song,
-            "score_id": score_id,
+        let answer = json!({
+            "page": page,
+            "track": track,
             "created": created,
-            "handed": handed,
-        }))
-    }
-
-    fn open_perform(&self, request: OpenPerform) -> Result<Value, HostCallError> {
-        self.may_hand_off()?;
-        if self.here == Here::Perform {
-            return Err(refused(
-                "this chat is already the Perform tab's: work on the set here with luma.perform",
-            ));
-        }
-        let handed = self.hand_off(HandoffPlace::Perform, request.brief);
-        Ok(json!({ "handed": handed }))
-    }
-
-    fn may_hand_off(&self) -> Result<(), HostCallError> {
-        if self.here == Here::Delegated {
-            return Err(refused(
-                "a subagent cannot take the person somewhere else: report what you found, and the chat that delegated to you decides",
-            ));
-        }
-        Ok(())
-    }
-
-    /// Whether a brief went with it.
-    fn hand_off(&self, place: HandoffPlace, brief: Option<String>) -> bool {
-        let brief = brief
-            .map(|brief| brief.trim().to_owned())
-            .filter(|brief| !brief.is_empty());
-        let handed = brief.is_some();
-        self.import.events.emit(Event::AgentHandoff(Handoff {
+        });
+        self.import.events.emit(Event::AgentShows(Show {
             venue_id: self.venue_id.clone(),
-            place,
-            brief,
+            page,
         }));
-        handed
+        Ok(answer)
     }
 }
 
 /// The calls that write. Each runs to its answer once begun, so a Stop lands
-/// before an import or a hand-off or after it, never halfway through.
-const WRITES: [&str; 3] = [
-    "library.import",
-    "library.open_song",
-    "library.open_perform",
-];
+/// before an import or a page shown or after it, never halfway through.
+const WRITES: [&str; 2] = ["library.import", "library.show"];
 
 impl HostCallHandler for LibraryHost {
     fn handle(

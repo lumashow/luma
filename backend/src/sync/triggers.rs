@@ -64,11 +64,11 @@ impl<'a> Attribution<'a> {
         group: None,
     };
 
-    /// What analysis computed from a song's audio.
+    /// What analysis computed from a track's audio.
     pub const ANALYSIS: Self = Self::actor("app:analysis");
-    /// A song brought into the library, and what its file says about it.
+    /// A track brought into the library, and what its file says about it.
     pub const IMPORT: Self = Self::actor("app:import");
-    /// Where a song's files went in Storage.
+    /// Where a track's files went in Storage.
     pub const MEDIA_SYNC: Self = Self::actor("app:media-sync");
 
     #[must_use]

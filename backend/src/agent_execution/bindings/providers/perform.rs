@@ -1,21 +1,17 @@
-//! `luma.perform` — a venue's Perform set, for the Perform tab's chats: its
+//! `luma.perform` — the venue's Perform set, from any page: its
 //! patterns, the top of the set first, its layout and the controls they play
 //! under, as of the cell's start. `luma.perform`'s verbs answer it as it
 //! stands after every change.
 
 use super::{inline, unavailable, ProviderCtx};
 use crate::agent_execution::bindings::assembler::BindingBuilder;
-use crate::agent_execution::bindings::manifest::AgentKind;
 use crate::agent_execution::spoken_groups::SpokenGroups;
 use crate::database::local::venue_access::{Read, VenueAccess, VenueResource};
 use crate::services::perform_set;
 
-const NOT_PERFORM: &str = "the Perform set is in scope only in the Perform tab's chats: luma.open_perform(brief=...) takes a request there";
-
 pub async fn provide(b: &mut BindingBuilder, ctx: &ProviderCtx<'_>) -> Result<(), String> {
-    let venue_id = match (ctx.scope.agent_kind()?, ctx.scope.venue_id.as_deref()) {
-        (AgentKind::PerformSet, Some(venue_id)) => venue_id,
-        _ => return unavailable(b, "perform", NOT_PERFORM),
+    let Some(venue_id) = ctx.scope.venue_id.as_deref() else {
+        return unavailable(b, "perform", super::NO_VENUE);
     };
     let read = async {
         let mut access =

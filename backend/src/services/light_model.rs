@@ -7,17 +7,17 @@
 //!
 //! The model writes clips, as a score's are, and streams them: each bar's
 //! as soon as it is made, so a deck is lit from its first bar while the rest
-//! of the song is still being made. Judged, it makes several candidates, has
+//! of the track is still being made. Judged, it makes several candidates, has
 //! its judges pick one, and sends that one's clips at the end.
 //!
-//! Each result is kept on disk, named by the song, its grid, the venue's
-//! heads, the model and whether it was judged, so the same song in the same
+//! Each result is kept on disk, named by the track, its grid, the venue's
+//! heads, the model and whether it was judged, so the same track in the same
 //! venue loads at once the next time.
 //!
 //! The worker speaks JSON lines. A request:
 //!
 //! ```json
-//! {"id": 1, "audio": "/abs/song.mp3",
+//! {"id": 1, "audio": "/abs/track.mp3",
 //!  "grid": {"beats": [0.5, 1.0], "downbeats": [0.5], "beats_per_bar": 4},
 //!  "library": "/abs/luma.db", "venue_id": "…", "resources_root": "/abs",
 //!  "cells": [{"id": "fixture:0", "position": [0.0, 1.0, 2.0]}],
@@ -52,12 +52,12 @@ const CACHE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
 pub(crate) type Clips = BTreeMap<String, luma_patterns::Clip>;
 
-/// What a deck asks light for: its song, the song's grid, and the venue's
+/// What a deck asks light for: its track, the track's grid, and the venue's
 /// heads, `(fixture:head, position)` in the engine's order.
 #[derive(Clone, Debug)]
 pub(crate) struct LightRequest {
     pub audio: PathBuf,
-    /// The song's audio hash.
+    /// The track's audio hash.
     pub hash: String,
     pub grid: BeatGrid,
     pub venue_id: String,
