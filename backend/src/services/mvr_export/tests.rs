@@ -264,7 +264,7 @@ async fn generated_truss_reads_back_as_the_mesh_the_stage_draws() {
         &services,
         &venue,
         &imported::fixture_path(&venue, &hash, "Standard"),
-        Footprint::new(1, 100, 5).unwrap(),
+        Some(Footprint::new(1, 100, 5).unwrap()),
         |_| Edge::free(long.clone(), askew([0.5, -0.4, 0.0])),
     )
     .await;
@@ -311,7 +311,8 @@ async fn generated_truss_reads_back_as_the_mesh_the_stage_draws() {
         (&hinge, Procedural::Hinge { angle: 35.0 }),
     ] {
         let instance = drawn.instances.iter().find(|i| i.node == node(id)).unwrap();
-        let import = drawn.glb(instance.file).unwrap();
+        let import =
+            luma_scene::mesh::import::from_slice(&drawn.files[instance.file].data).unwrap();
         assert!(import.omitted.is_empty(), "{:?}", import.omitted);
         let [read] = &import.glb.primitives[..] else {
             panic!("one primitive");
