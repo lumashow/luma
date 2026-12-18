@@ -379,9 +379,13 @@ fn creased_normals(positions: &[[f32; 3]], uvs: &[[f32; 2]], indices: &[u32]) ->
     for (corner, &vertex) in indices.iter().enumerate() {
         let own = unit_faces[corner / 3];
         let around = &welded[&quantize(positions[vertex as usize])];
+        let around = if around.len() <= MAX_SMOOTHED_CORNERS {
+            &around[..]
+        } else {
+            &[]
+        };
         let normal = around
             .iter()
-            .filter(|_| around.len() <= MAX_SMOOTHED_CORNERS)
             .filter(|&&other| own.dot(unit_faces[other / 3]) >= cos_crease)
             .map(|&other| unit_faces[other / 3] * corner_angle(other))
             .sum::<Vec3>()

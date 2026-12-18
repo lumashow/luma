@@ -108,6 +108,8 @@ struct Budget {
     indices: usize,
     /// Vertices and indices, once per node that draws them.
     drawn: usize,
+    /// Count shared views again each time a distinct image decodes them.
+    encoded: usize,
     /// Texture pixels, four bytes each.
     pixels: usize,
 }
@@ -120,6 +122,7 @@ impl Default for Budget {
             vertices: 4_000_000,
             indices: 12_000_000,
             drawn: 64_000_000,
+            encoded: 512 * 1024 * 1024,
             pixels: 128 * 1024 * 1024,
         }
     }
@@ -242,6 +245,17 @@ fn parse(json: &[u8]) -> Result<gltf::Document> {
             shown(name)
         );
     }
+    // gltf-json clones these bounds for every primitive sharing a position accessor.
+    for accessor in &root.accessors {
+        for bound in accessor.min.iter().chain(&accessor.max) {
+            ensure!(
+                bound.as_array().is_some_and(
+                    |values| values.len() <= 16 && values.iter().all(|v| v.is_number())
+                ),
+                "invalid accessor bounds"
+            );
+        }
+    }
     // The checks below index with these before anything has checked them.
     let positions = gltf::json::validation::Checked::Valid(Semantic::Positions);
     for mesh in &root.meshes {
@@ -363,7 +377,7 @@ impl<'a> Importer<'a> {
         omit(document.scenes().len() > 1, Omission::OtherScenes);
         omit(document.animations().len() > 0, Omission::Animations);
         for name in document.extensions_used() {
-            omit(true, Omission::Extension(name.to_owned()));
+            omit(true, Omission::Extension(shown(name)));
         }
 
         let mut nodes = Vec::new();
@@ -699,6 +713,11 @@ impl<'a> Importer<'a> {
             },
             (None, None) => bail!("it has no data"),
         };
+        spend(
+            &mut self.budget.encoded,
+            encoded.len(),
+            "encoded texture data",
+        )?;
         // The bytes say what they are more reliably than the declared type.
         let format = image::guess_format(&encoded)
             .ok()
@@ -731,7 +750,7 @@ impl<'a> Importer<'a> {
 
 /// A node's transform, which may mirror and stretch but not project.
 fn local_matrix(node: &gltf::Node) -> Result<Mat4> {
-    let local = match node.transform() {
+    let mut local = match node.transform() {
         gltf::scene::Transform::Matrix { matrix } => Mat4::from_cols_array_2d(&matrix),
         gltf::scene::Transform::Decomposed {
             translation,
@@ -748,6 +767,11 @@ fn local_matrix(node: &gltf::Node) -> Result<Mat4> {
         local.row(3).abs_diff_eq(glam::Vec4::W, 1e-4),
         "it is a projection"
     );
+    // Small projection errors can reverse the determinant at large offsets.
+    local.x_axis.w = 0.0;
+    local.y_axis.w = 0.0;
+    local.z_axis.w = 0.0;
+    local.w_axis.w = 1.0;
     Ok(local)
 }
 
@@ -992,6 +1016,17 @@ mod tests {
         assert_eq!(glb.nodes[0].primitives, glb.nodes[3].primitives);
         let [plain, mirrored] = [0, 1].map(|n| &glb.primitives[glb.nodes[n].primitives[0]]);
         assert!(Arc::ptr_eq(&plain.vertices, &mirrored.vertices));
+    }
+
+    #[test]
+    fn rounding_in_a_translation_does_not_mirror_a_mesh() {
+        let mut model = Model::triangle();
+        let mut transform = Mat4::from_translation(Vec3::X * 30_000.0);
+        transform.x_axis.w = 0.00005;
+        model.json["nodes"][0]["matrix"] = json!(transform.to_cols_array());
+        let glb = model.import().glb;
+        let (corners, normal) = faces(&glb)[0];
+        assert!(close(facing(corners), normal));
     }
 
     #[test]
@@ -1302,6 +1337,14 @@ mod tests {
         let attribute = "/meshes/0/primitives/0/attributes";
         for (refusal, reason) in [
             (
+                change("/accessors/0/min", json!(vec![0; 17])),
+                "accessor bounds",
+            ),
+            (
+                change("/accessors/0/max", json!([0, [1], 0])),
+                "accessor bounds",
+            ),
+            (
                 change("/buffers/0/uri", json!("../../secrets.bin")),
                 "another file",
             ),
@@ -1422,6 +1465,7 @@ mod tests {
             vertices: 3,
             indices: 3,
             drawn: 60,
+            encoded: 0,
             pixels: 0,
         };
         assert!(import_within(&model.glb(), &Siblings::new(), exact()).is_ok());
@@ -1466,7 +1510,8 @@ mod tests {
         }
 
         let mut model = Model::triangle();
-        let picture = model.view(&png(image::RgbaImage::new(64, 64)));
+        let bytes = png(image::RgbaImage::new(64, 64));
+        let picture = model.view(&bytes);
         let wide = model.view(&png(image::RgbaImage::new(MAX_TEXTURE_SIDE + 1, 1)));
         model.json["images"] = json!([{ "bufferView": picture, "mimeType": "image/png" }]);
         model.json["textures"] = json!([{ "source": 0 }]);
@@ -1478,6 +1523,15 @@ mod tests {
         };
         assert!(import_within(&model.glb(), &Siblings::new(), pixels(64 * 64)).is_ok());
         assert!(refusal(&model, pixels(64 * 64 - 1)).contains("pixels"));
+        // Two distinct images can point at the same encoded bytes.
+        model.add("images", model.json["images"][0].clone());
+        model.add("textures", json!({ "source": 1 }));
+        model.json["materials"][0]["emissiveTexture"] = json!({ "index": 1 });
+        let budget = Budget {
+            encoded: bytes.len(),
+            ..Budget::default()
+        };
+        assert!(refusal(&model, budget).contains("encoded texture data"));
         model.json["images"][0]["bufferView"] = json!(wide);
         assert!(refusal(&model, Budget::default()).contains("texture image"));
     }
