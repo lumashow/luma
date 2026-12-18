@@ -183,6 +183,13 @@ struct Row {
 
 const COLUMNS: &str = "venue_id, sha256, byte_size, name, media_type, storage_path";
 
+/// A hashed copy of a file that no venue has yet. Dropped unused, it is gone.
+pub(crate) struct Staged {
+    temp: NamedTempFile,
+    pub hash: FileHash,
+    byte_size: u64,
+}
+
 pub struct VenueFiles {
     pool: SqlitePool,
     state_pool: SqlitePool,
@@ -241,8 +248,11 @@ impl VenueFiles {
             )));
         }
 
-        let disk = self.disk.clone();
-        let (temp, hash, byte_size) = blocking(move || disk.stage(source)).await?;
+        let Staged {
+            temp,
+            hash,
+            byte_size,
+        } = self.stage(source).await?;
         let key = row_id(venue_id, &hash);
         let _transfer = self.transfers.enter(&key).await;
         // Importing a file again is also how a damaged one is replaced, so
@@ -262,24 +272,37 @@ impl VenueFiles {
             self.place(venue_id, &hash, temp).await?;
         }
 
-        // The bytes are in place first, so a row this device wrote always has
-        // them. If the write below fails they are an orphan, and swept.
-        sqlx::query(
-            "INSERT INTO venue_files (id, uid, venue_id, sha256, byte_size, name, media_type)
-             VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT (id) DO NOTHING",
-        )
-        .bind(&key)
-        .bind(principal)
-        .bind(venue_id)
-        .bind(hash.as_str())
-        .bind(byte_size as i64)
-        .bind(plain_name(name))
-        .bind(media_type)
-        .execute(venue.connection())
-        .await?;
+        record(&mut venue, &hash, byte_size, name, media_type).await?;
         let row = row(venue.connection(), &key).await?;
         venue.commit().await?;
         self.described(row).await
+    }
+
+    pub(crate) async fn stage(
+        &self,
+        source: impl std::io::Read + Send + 'static,
+    ) -> Result<Staged, VenueFileError> {
+        let disk = self.disk.clone();
+        let (temp, hash, byte_size) = blocking(move || disk.stage(source)).await?;
+        Ok(Staged {
+            temp,
+            hash,
+            byte_size,
+        })
+    }
+
+    /// Give `venue` a staged file in the transaction `venue` holds, which is
+    /// how a venue is created with its files.
+    pub(crate) async fn add(
+        &self,
+        venue: &mut VenueAccess<'_, Write>,
+        staged: Staged,
+        name: &str,
+        media_type: &str,
+    ) -> Result<(), VenueFileError> {
+        self.place(venue.venue_id(), &staged.hash, staged.temp)
+            .await?;
+        record(venue, &staged.hash, staged.byte_size, name, media_type).await
     }
 
     /// What this account's copy of the venue says about a file, and where its
@@ -701,6 +724,34 @@ impl VenueFiles {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
+}
+
+/// The row that says the venue has a file. Its bytes are placed first, so a
+/// row this device wrote always has them; if the transaction is lost they are
+/// an orphan, and swept.
+async fn record(
+    venue: &mut VenueAccess<'_, Write>,
+    hash: &FileHash,
+    byte_size: u64,
+    name: &str,
+    media_type: &str,
+) -> Result<(), VenueFileError> {
+    let venue_id = venue.venue_id().to_owned();
+    let principal = venue.principal().to_owned();
+    sqlx::query(
+        "INSERT INTO venue_files (id, uid, venue_id, sha256, byte_size, name, media_type)
+         VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT (id) DO NOTHING",
+    )
+    .bind(row_id(&venue_id, hash))
+    .bind(principal)
+    .bind(venue_id)
+    .bind(hash.as_str())
+    .bind(byte_size as i64)
+    .bind(plain_name(name))
+    .bind(media_type)
+    .execute(venue.connection())
+    .await?;
+    Ok(())
 }
 
 async fn row(connection: &mut sqlx::SqliteConnection, id: &str) -> Result<Row, VenueFileError> {

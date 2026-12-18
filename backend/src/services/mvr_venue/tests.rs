@@ -1,0 +1,269 @@
+use std::io::Write;
+use std::path::Path;
+
+use glam::{DAffine3, DVec3};
+use zip::write::SimpleFileOptions;
+use zip::ZipWriter;
+
+use super::*;
+use crate::dispatch::AppServices;
+use crate::services::stage_ops::Stage;
+
+fn at(x: f64, y: f64, z: f64) -> String {
+    format!("<Matrix>{{1,0,0}}{{0,1,0}}{{0,0,1}}{{{x},{y},{z}}}</Matrix>")
+}
+
+fn fixture(uuid: &str, x: f64, address: u32, children: &str) -> String {
+    format!(
+        r#"<Fixture uuid="{uuid}" name="{uuid}">{}<GDTFSpec>Probe.gdtf</GDTFSpec><GDTFMode>Standard</GDTFMode>
+<Addresses><Address break="0">{address}</Address></Addresses>{children}</Fixture>"#,
+        at(x, 0.0, 3000.0)
+    )
+}
+
+/// Two patched lights, one of them with an object hung from it, a light on
+/// channels already taken, one with no address, and a group with a set piece.
+fn rig() -> Vec<u8> {
+    let cube = format!(
+        r#"<ChildList><SceneObject uuid="flag" name="flag">{}</SceneObject></ChildList>"#,
+        at(0.0, 0.0, -500.0)
+    );
+    let objects = [
+        fixture("left", -1000.0, 1, ""),
+        fixture("right", 1000.0, 513, &cube),
+        fixture("shared", 0.0, 3, ""),
+        fixture("spare", 2000.0, 0, ""),
+        format!(
+            r#"<GroupObject uuid="set" name="set">{}<ChildList><SceneObject uuid="riser" name="riser">{}</SceneObject></ChildList></GroupObject>"#,
+            at(0.0, 2000.0, 0.0),
+            at(500.0, 0.0, 400.0)
+        ),
+    ]
+    .concat();
+    let xml = format!(
+        r#"<GeneralSceneDescription verMajor="1" verMinor="6"><Scene><Layers>
+<Layer uuid="layer" name="Layer"><ChildList>{objects}</ChildList></Layer></Layers></Scene></GeneralSceneDescription>"#
+    );
+    let gdtf = imported::test_file("Probe", &[("Standard", 4)]);
+    let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+    for (name, data) in [
+        ("GeneralSceneDescription.xml", xml.as_bytes()),
+        ("Probe.gdtf", &gdtf),
+        ("notes.vendor", b"kept as it is"),
+    ] {
+        zip.start_file(name, SimpleFileOptions::default()).unwrap();
+        zip.write_all(data).unwrap();
+    }
+    zip.finish().unwrap().into_inner()
+}
+
+async fn library(directory: &Path) -> AppServices {
+    let resources = crate::resources::source_resources_root().expect("the shipped bundle");
+    crate::test_support::signed_in(directory, resources).await
+}
+
+async fn imported_rig(services: &AppServices) -> Imported {
+    import(&services.db.0, services.venue_files(), "Probe rig", rig())
+        .await
+        .unwrap()
+}
+
+async fn exported(services: &AppServices, venue_id: &str) -> Result<Vec<u8>, CommandError> {
+    export(&services.db.0, services.venue_files(), venue_id).await
+}
+
+async fn held(services: &AppServices, venue_id: &str) -> (VenueGraphRows, Vec<PatchedFixture>) {
+    let resource = VenueResource::Venue(venue_id);
+    let mut access = VenueAccess::<Read>::read(&services.db.0, resource)
+        .await
+        .unwrap();
+    let rows = venue_graph_db::get_graph(&mut access).await.unwrap();
+    let patch = fixtures_db::get_patched_fixtures(&mut access)
+        .await
+        .unwrap();
+    (rows, patch)
+}
+
+fn named<'a>(rows: &'a VenueGraphRows, name: &str) -> &'a VenueNode {
+    let found = rows.nodes.iter().find(|n| n.label.as_deref() == Some(name));
+    found.unwrap()
+}
+
+/// Where each object of an archive stands in the file's world.
+fn world(mvr: &[u8]) -> HashMap<String, DVec3> {
+    let mvr = Mvr::read(mvr.to_vec()).unwrap();
+    let mut placed: Vec<DAffine3> = Vec::new();
+    let mut world = HashMap::new();
+    for object in mvr.objects() {
+        let [u, v, w, o] = object.matrix.0.map(DVec3::from_array);
+        let parent = object.parent.map_or(DAffine3::IDENTITY, |p| placed[p]);
+        placed.push(parent * DAffine3::from_cols(u, v, w, o));
+        world.insert(object.uuid.clone(), placed.last().unwrap().translation);
+    }
+    world
+}
+
+/// Move a node by `by` in its parent's frame.
+async fn nudge(services: &AppServices, venue_id: &str, name: &str, by: DVec3) {
+    let (rows, _) = held(services, venue_id).await;
+    let node = named(&rows, name);
+    let Some(Edge {
+        attachment: Attachment::Free(from),
+        ..
+    }) = &node.placement
+    else {
+        panic!("{node:?}");
+    };
+    let to = DMat4::from_translation(by) * from.matrix();
+    let resources = crate::resources::source_resources_root().unwrap();
+    Stage::new(&services.db.0, &resources, venue_id)
+        .move_free(&[(node.id.clone(), LocalTransform::from_matrix(to).unwrap())])
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn an_import_patches_what_it_can_and_stands_in_for_the_rest() {
+    let directory = tempfile::tempdir().unwrap();
+    let services = library(directory.path()).await;
+    let made = imported_rig(&services).await;
+    let (rows, patch) = held(&services, &made.venue.id).await;
+
+    let mut addresses: Vec<_> = patch
+        .iter()
+        .map(|row| (row.label.clone().unwrap(), row.universe, row.address))
+        .collect();
+    addresses.sort();
+    assert_eq!(addresses, [("left".into(), 1, 1), ("right".into(), 2, 1)]);
+    for row in &patch {
+        let definition = crate::fixtures::definition(directory.path(), &row.fixture_path).unwrap();
+        assert_eq!(definition.model, "Probe");
+    }
+
+    let archive = FileHash::of(&rig());
+    for name in ["shared", "spare", "set", "riser", "flag", "Layer"] {
+        let node = named(&rows, name);
+        assert_eq!(node.kind, "piece", "{name}");
+        let uuid = if name == "Layer" { "layer" } else { name };
+        assert_eq!(node.catalog_ref, Some(format!("mvr:{archive}/{uuid}")));
+    }
+    assert_eq!(
+        named(&rows, "riser").placement.as_ref().unwrap().parent,
+        named(&rows, "set").id
+    );
+    // Nothing hangs from a light.
+    assert_eq!(
+        named(&rows, "flag").placement.as_ref().unwrap().parent,
+        named(&rows, "Layer").id
+    );
+    for (name, warning) in [
+        ("shared", Warning::Overlap(3)),
+        ("spare", Warning::Unpatched),
+    ] {
+        assert!(made
+            .warnings
+            .contains(&(named(&rows, name).id.clone(), warning)));
+    }
+}
+
+#[tokio::test]
+async fn an_untouched_venue_exports_the_archive_it_came_from() {
+    let directory = tempfile::tempdir().unwrap();
+    let services = library(directory.path()).await;
+    let venue = imported_rig(&services).await.venue;
+    drop(services);
+
+    let resources = crate::resources::source_resources_root().unwrap();
+    let services = crate::test_support::signed_out(directory.path(), resources).await;
+    assert!(exported(&services, &venue.id).await.unwrap() == rig());
+}
+
+#[tokio::test]
+async fn a_moved_light_is_exported_where_it_stands_and_nothing_else_moves() {
+    let directory = tempfile::tempdir().unwrap();
+    let services = library(directory.path()).await;
+    let venue = imported_rig(&services).await.venue;
+    let before = held(&services, &venue.id).await.1;
+
+    // A metre up in the room, which is a metre of the file's Z.
+    nudge(&services, &venue.id, "right", DVec3::Y).await;
+    let out = exported(&services, &venue.id).await.unwrap();
+
+    let (was, is) = (world(&rig()), world(&out));
+    for (uuid, position) in &was {
+        let moved = if uuid == "right" {
+            DVec3::Z * 1000.0
+        } else {
+            DVec3::ZERO
+        };
+        assert!(is[uuid].abs_diff_eq(*position + moved, 1e-6), "{uuid}");
+    }
+    let (mvr, original) = (Mvr::read(out).unwrap(), Mvr::read(rig()).unwrap());
+    for name in ["Probe.gdtf", "notes.vendor"] {
+        assert_eq!(mvr.file(name).unwrap(), original.file(name).unwrap());
+    }
+    let patch = |mvr: &Mvr| {
+        let objects = mvr.objects().iter();
+        objects.map(|o| o.addresses.clone()).collect::<Vec<_>>()
+    };
+    assert_eq!(patch(&mvr), patch(&original));
+    assert_eq!(held(&services, &venue.id).await.1.len(), before.len());
+}
+
+#[tokio::test]
+async fn an_edit_the_archive_cannot_hold_is_refused() {
+    let directory = tempfile::tempdir().unwrap();
+    let services = library(directory.path()).await;
+    let refused = |sql: &'static str| {
+        let services = &services;
+        async move {
+            let venue = imported_rig(services).await.venue;
+            let (rows, _) = held(services, &venue.id).await;
+            sqlx::query(sql)
+                .bind(&named(&rows, "left").id)
+                .execute(&services.db.0)
+                .await
+                .unwrap();
+            exported(services, &venue.id).await.unwrap_err().to_string()
+        }
+    };
+    let renamed = refused("UPDATE venue_nodes SET label = 'key' WHERE id = ?").await;
+    assert!(renamed.contains("left was renamed"), "{renamed}");
+    let repatched = refused("UPDATE fixtures SET address = 100 WHERE id = ?").await;
+    assert!(repatched.contains("left was repatched"), "{repatched}");
+    let added = refused(
+        "INSERT INTO venue_nodes (id, uid, venue_id, kind, label, parent_id, transform)
+         SELECT 'new', uid, venue_id, 'piece', 'crate', parent_id, transform
+         FROM venue_nodes WHERE id = ?",
+    )
+    .await;
+    assert!(added.contains("crate was added"), "{added}");
+    let removed = refused("DELETE FROM venue_nodes WHERE id = ?").await;
+    assert!(removed.contains("left was removed"), "{removed}");
+}
+
+#[tokio::test]
+async fn an_import_that_fails_part_way_leaves_no_venue() {
+    let directory = tempfile::tempdir().unwrap();
+    let services = library(directory.path()).await;
+    // The last rows an import writes.
+    sqlx::query(
+        "CREATE TRIGGER refuse BEFORE INSERT ON venue_nodes WHEN NEW.kind = 'piece'
+         BEGIN SELECT RAISE(ABORT, 'refused'); END",
+    )
+    .execute(&services.db.0)
+    .await
+    .unwrap();
+
+    let made = import(&services.db.0, services.venue_files(), "Probe rig", rig()).await;
+
+    assert!(made.is_err());
+    let left: i64 = sqlx::query_scalar(
+        "SELECT (SELECT count(*) FROM venues) + (SELECT count(*) FROM venue_files)
+              + (SELECT count(*) FROM fixtures)",
+    )
+    .fetch_one(&services.db.0)
+    .await
+    .unwrap();
+    assert_eq!(left, 0);
+}
