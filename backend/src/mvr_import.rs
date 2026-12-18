@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use glam::{DAffine3, DMat3, DMat4, DVec3};
 use luma_mvr::{Matrix, Mvr, Object};
-use luma_scene::patch::Footprint;
+use luma_scene::patch::{Footprint, Occupancy};
 use luma_scene::venue::LocalTransform;
 use sha2::{Digest, Sha256};
 
@@ -57,6 +57,9 @@ pub enum Warning {
     Unpatched,
     /// The footprint does not fit at this absolute address.
     BadAddress(u32),
+    /// A fixture earlier in the file has some of the channels from this
+    /// absolute address, and Luma patches no two to one.
+    Overlap(u32),
     /// Only the address of the lowest DMX break is patched.
     ExtraAddresses,
     /// One more body of another fixture, which Luma cannot drive with it.
@@ -110,6 +113,7 @@ pub fn plan(mvr: &Mvr) -> Result<Plan<'_>, String> {
     let mut types = HashMap::new();
     let mut definitions = BTreeMap::new();
     let mut nodes: Vec<Node> = Vec::new();
+    let mut patched = Occupancy::of([]);
     // Each node's placement in the file's world and on the stage.
     let mut placed: Vec<(DAffine3, DAffine3)> = Vec::new();
 
@@ -143,7 +147,7 @@ pub fn plan(mvr: &Mvr) -> Result<Plan<'_>, String> {
                 * DAffine3::from_mat3(DMat3::from_diagonal(DVec3::new(-1.0, 1.0, -1.0)))
                 * DAffine3::from_translation(-base_plate);
             let channels = found.and_then(|d| Some(d.modes.first()?.channels.len()));
-            let patch = patch(object, channels, &mut warnings);
+            let patch = patch(object, channels, &mut patched, &mut warnings);
             Fixture { definition, patch }
         });
 
@@ -203,6 +207,12 @@ fn rotation(linear: DMat3) -> DMat3 {
     DMat3::from_cols(x, z.cross(x), z)
 }
 
+/// The archive entry a fixture's `GDTFSpec` names.
+pub(crate) fn gdtf_file(mvr: &Mvr, spec: &str) -> Result<Vec<u8>, luma_mvr::Error> {
+    mvr.file(spec)
+        .or_else(|e| mvr.file(&format!("{spec}.gdtf")).map_err(|_| e))
+}
+
 /// The id of the definition of `object`'s mode, made if this is its first use.
 fn define<'a>(
     mvr: &Mvr,
@@ -215,10 +225,7 @@ fn define<'a>(
     let (hash, file) = types
         .entry(spec)
         .or_insert_with(|| {
-            let data = mvr
-                .file(spec)
-                .or_else(|e| mvr.file(&format!("{spec}.gdtf")).map_err(|_| e))
-                .map_err(|e| format!("{spec}: {e}"))?;
+            let data = gdtf_file(mvr, spec).map_err(|e| format!("{spec}: {e}"))?;
             let file = gdtf::File::read(&data).map_err(|e| format!("{spec}: {e}"))?;
             Ok((format!("{:x}", Sha256::digest(&data)), file))
         })
@@ -234,6 +241,7 @@ fn define<'a>(
 fn patch(
     object: &Object,
     channels: Option<usize>,
+    patched: &mut Occupancy,
     warnings: &mut Vec<Warning>,
 ) -> Option<Footprint> {
     if object.multipatch.is_some() {
@@ -257,10 +265,16 @@ fn patch(
             let address = u16::try_from((first - 1) % 512 + 1).ok()?;
             Footprint::new(universe, address, channels)
         });
-    if footprint.is_none() {
+    let Some(footprint) = footprint else {
         warnings.push(Warning::BadAddress(first));
+        return None;
+    };
+    if patched.conflict(&footprint).is_some() {
+        warnings.push(Warning::Overlap(first));
+        return None;
     }
-    footprint
+    patched.claim(footprint, &object.uuid);
+    Some(footprint)
 }
 
 #[cfg(test)]
