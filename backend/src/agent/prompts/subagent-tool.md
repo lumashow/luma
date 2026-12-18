@@ -10,7 +10,8 @@ could take in one cell; a subagent costs a whole turn.
 The subagent cannot see this conversation. `task` is everything it will know,
 so write it as a standalone brief: what to do, what "done" looks like, and what
 to report back. It runs to completion and answers once; there is no way to talk
-to it partway.
+to it partway. It can open the files the user attached to this conversation:
+name each in `task` by its `attachment:` address.
 
 When it finishes, its edits are merged into the document you are editing and
 you are given its final message. If the merge conflicts, or the subagent fails,

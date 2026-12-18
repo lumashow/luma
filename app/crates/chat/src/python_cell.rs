@@ -41,6 +41,9 @@ pub struct Cells {
     read: HashMap<String, Rc<Cell>>,
     /// By figure path.
     pictures: HashMap<String, Picture>,
+    /// Whether this device has an attached file, by its address. Absent until
+    /// the first look is answered.
+    files: HashMap<String, Option<bool>>,
 }
 
 enum Picture {
@@ -52,6 +55,14 @@ enum Picture {
 }
 
 impl Cells {
+    /// Look again for what was not on this device: attaching a file here puts
+    /// it back under every message that names it.
+    pub(crate) fn look_again(&mut self) {
+        self.pictures
+            .retain(|_, picture| !matches!(picture, Picture::Failed));
+        self.files.retain(|_, here| *here != Some(false));
+    }
+
     pub fn read(&mut self, tool: &ToolPart) -> Option<Rc<Cell>> {
         let stamp = Stamp::of(tool);
         if let Some(hit) = self
@@ -324,6 +335,32 @@ impl Figure {
     fn picture(&self, ctx: &RowCtx) -> Option<Pixels> {
         picture(ctx.s, ctx.key, ctx.cells, ctx.agent, &self.path)
     }
+}
+
+/// Whether this device has the file behind `attachment`. The first ask starts
+/// the look, and answers yes until it lands.
+pub(crate) fn has_file(
+    s: &Luma,
+    panel: &PanelKey,
+    cells: &std::cell::RefCell<Cells>,
+    agent: &crate::Agent,
+    attachment: &luma_lib::agent::Attachment,
+) -> bool {
+    let Some(address) = attachment.address() else {
+        return true;
+    };
+    if let Some(here) = cells.borrow().files.get(&address) {
+        return here.unwrap_or(true);
+    }
+    cells.borrow_mut().files.insert(address.clone(), None);
+    let panel = panel.clone();
+    s.spawn(agent.has_attached(attachment.clone()), move |s, here, _| {
+        if let Some(p) = crate::panel(s, &panel) {
+            p.cells.borrow_mut().files.insert(address, Some(here));
+            p.bump();
+        }
+    });
+    true
 }
 
 /// The figure at `path` (a Python figure, or an image a person attached) once

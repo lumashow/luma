@@ -2,13 +2,6 @@
 //! every host can carry it whether or not it has this tool (`agent::skills`).
 //! This tool is only the fetch, so its description stays short and static and
 //! the cached prompt prefix does not move when a playbook is edited.
-//!
-//! Why a tool at all, when the listing already names an absolute path: this
-//! loop's only other tool is Python in a seatbelt sandbox that cannot read the
-//! resource directory, and a named call is a harder affordance than "please
-//! read this file" — the reference harness admits its models often skip the
-//! read. If the in-app agent ever gains a file reader, delete this tool and let
-//! `<location>` do the work; the envelope is chosen so nothing else changes.
 
 use std::borrow::Cow;
 

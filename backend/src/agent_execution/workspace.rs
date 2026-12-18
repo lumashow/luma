@@ -19,7 +19,7 @@ use tokio::sync::{Mutex as AsyncMutex, Notify};
 
 use crate::agent_execution::artifacts::ArtifactStore;
 use crate::agent_execution::bindings::manifest::BindingManifest;
-use crate::agent_execution::worker_launcher::{numba_cache_dir, WorkerLauncher};
+use crate::agent_execution::worker_launcher::numba_cache_dir;
 use crate::agent_execution::worker_process::{
     CancelToken, ExecOutcome, ExecStatus, FigureRef, HostCallHandler, HostOperationScope,
     Truncation, WorkerConfig, WorkerHandle,
@@ -33,32 +33,24 @@ const LOSS_NOTICE: &str =
     "The Python kernel was restarted; variables and imports from earlier cells are gone. \
      Re-create anything you still need.";
 
-type LauncherFactory = Arc<dyn Fn() -> Result<Box<dyn WorkerLauncher>, String> + Send + Sync>;
 type EnvResolver = Arc<dyn Fn() -> Result<WorkerEnv, String> + Send + Sync>;
 
 #[derive(Clone)]
 pub struct WorkerEnv {
     pub python_bin: PathBuf,
     pub worker_script: PathBuf,
-    pub launcher_factory: LauncherFactory,
     /// A numba cache holding the kernels the preload compiles, built by a
     /// worker that ran no cell ([`super::headless_env::warm_kernel_cache`]).
     /// Copied into each workspace that has no cache yet: compiling them is
-    /// seconds of CPU idle and minutes on a loaded machine, and a sandboxed
-    /// worker can only cache into its own scratch.
+    /// seconds of CPU idle and minutes on a loaded machine, and workers keep separate caches.
     pub numba_seed: Option<PathBuf>,
 }
 
 impl WorkerEnv {
-    pub fn new(
-        python_bin: PathBuf,
-        worker_script: PathBuf,
-        launcher_factory: LauncherFactory,
-    ) -> Self {
+    pub fn new(python_bin: PathBuf, worker_script: PathBuf) -> Self {
         Self {
             python_bin,
             worker_script,
-            launcher_factory,
             numba_seed: None,
         }
     }
@@ -378,13 +370,11 @@ impl Workspace {
         if let Some(seed) = &env.numba_seed {
             seed_numba_cache(seed, &self.dir);
         }
-        let launcher = (env.launcher_factory)()?;
         WorkerHandle::spawn(
             WorkerConfig {
                 python_bin: env.python_bin,
                 worker_script: env.worker_script,
                 workspace_dir: self.dir.clone(),
-                launcher,
             },
             cancel,
         )
