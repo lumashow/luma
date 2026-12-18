@@ -3143,6 +3143,54 @@ async fn a_venues_file_reaches_its_members_and_nobody_else() {
     b.close().await;
 }
 
+/// The sync rules ship before the client that has the table, so a device on
+/// the older build is sent its rows first and updates later.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the PowerSync test containers; see deploy/test-stack/run.py"]
+async fn rows_sent_to_a_build_without_their_table_are_there_after_it_updates() {
+    let Some(containers) = Containers::from_env() else {
+        eprintln!("skipping: LUMA_TEST_POWERSYNC_URL / _POSTGREST_URL / _JWT_SECRET unset");
+        return;
+    };
+    let directory = tempfile::tempdir().expect("temp dir");
+    let (at_a, at_b) = (directory.path().join("a"), directory.path().join("b"));
+    let a = device(&at_a, &containers, USER).await;
+    let storage = FakeStorage::start(None).await;
+    let files = venue_files(&a, &at_a, USER, &storage).await;
+    let (venue, score) = (unique("venue"), unique("score"));
+    seed(&a.sql, USER, &venue, &score, &[]).await;
+
+    let (_db, connections) = crate::database::local::database::open_app_db_at(&at_b)
+        .await
+        .expect("app database");
+    crate::database::local::auth::arm_write_admission(connections.sql(), Some(USER))
+        .await
+        .expect("write admission");
+    let mut older = schema();
+    older.raw_tables.retain(|table| table.name != "venue_files");
+    let b = connections
+        .start(older, HttpClient::new())
+        .await
+        .expect("powersync");
+    connect(&b, &containers, USER).await;
+    files
+        .import(&venue, "stage.glb", "model/gltf-binary", &b"mesh"[..])
+        .await
+        .expect("import");
+    let parked = "SELECT COUNT(*) || '' FROM ps_untyped WHERE type = 'venue_files'";
+    settles(&b.sql, parked, "1", "the row the older build cannot place").await;
+    b.close().await;
+
+    // Nothing changes on the server from here on.
+    let b = device(&at_b, &containers, USER).await;
+    let rows = count("venue_files", "venue_id", &venue);
+    settles(&b.sql, &rows, "1", "the row, after the update").await;
+    settles(&b.sql, parked, "0", "its parked copy").await;
+
+    a.close().await;
+    b.close().await;
+}
+
 async fn get(containers: &Containers, user: &str, path: &str) -> serde_json::Value {
     rest(containers, user, reqwest::Method::GET, path, None).await
 }
