@@ -1,12 +1,11 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use rune::{Align, Effect, El, Side, SpringPair, Transition, Tx, Vec2, el};
+use rune::{Align, Effect, El, Side, SpringPair, Transition, Tx, Vec2, col, el};
 use rune_kit::headless::Dismiss as Light;
 
-use super::frosted_card;
-use luma_ui_base::motion;
-use luma_ui_base::rpx;
+use super::{frosted_card, rim};
+use luma_ui_base::{glass, motion, radius, rpx};
 
 /// Dismissal is a property of *being* a float, so it is stated once, here,
 /// and every `anchored_*` call site has to say which of the two it is.
@@ -55,6 +54,9 @@ pub fn take_mounted() -> Vec<El> {
 const MENU_GAP: f32 = 6.0;
 
 const DRIFT: f32 = 2.0;
+
+/// In points, as [`crate::dialog::sigma`] takes it.
+const HOVER_BLUR: f32 = 8.0;
 
 /// Which way it opens is not a parameter: Rune flips a float that
 /// does not fit to the other side, so the window edge decides and a menu near
@@ -131,13 +133,28 @@ pub fn anchored_left<S: 'static>(
 /// that says more about what the pointer is on. It leaves a column of
 /// triggers in view, and comes and goes with the pointer, so nothing
 /// dismisses it: mount it only while the pointer is on its trigger.
+///
+/// Thinner glass than a menu's: it holds a few words, not controls to aim
+/// at, so the frost over what it covers is allowed to show. A card this small
+/// covers a few rows of small text, which a dialog's blur melts into a flat
+/// grey; at [`HOVER_BLUR`] they stay soft shapes, and it reads as glass.
 pub fn hover_card(id: impl Into<String>, trigger: &str, content: El) -> El {
+    let corner = rpx(radius::CARD);
+    let plate = crate::dialog::frosted(
+        HOVER_BLUR,
+        col()
+            .radius(corner)
+            .fill(glass::dialog())
+            .clip_rounded(corner)
+            .child(content)
+            .child(rim(corner)),
+    );
     hang::<()>(
         id.into(),
         trigger,
         (Side::Left, Align::Center, rpx(MENU_GAP)),
         Dismiss::Never,
-        frosted_card(content),
+        plate,
     )
 }
 
