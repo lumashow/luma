@@ -112,7 +112,11 @@ impl Bodies {
             };
             bounds.union(&Aabb::new(lo, hi).transformed(draw.model));
         }
-        let Aabb { min, max } = bounds;
+        self.add_box(bounds);
+    }
+
+    /// [`Self::add`] for a piece whose world box is already known.
+    pub(crate) fn add_box(&mut self, Aabb { min, max }: Aabb) {
         if min.x.is_finite() && max.x.is_finite() {
             self.boxes.push(Body { min, max });
         }
