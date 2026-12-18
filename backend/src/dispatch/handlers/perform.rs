@@ -39,7 +39,7 @@ pub async fn perform_state(services: &AppServices) -> Result<PerformState, Comma
     Ok(services.perform.state())
 }
 
-/// The filtered bands of the song with audio `hash` on a deck, for its GPU
+/// The filtered bands of the track with audio `hash` on a deck, for its GPU
 /// waveform. Typed native dispatch, like a library track's.
 pub async fn perform_media_signal(
     services: &AppServices,
@@ -49,7 +49,7 @@ pub async fn perform_media_signal(
     Ok(crate::services::waveforms::file_waveform_signal(media.audio.clone()).await?)
 }
 
-/// The beat grid the player keeps for the song with audio `hash` on a deck.
+/// The beat grid the player keeps for the track with audio `hash` on a deck.
 pub async fn perform_media_beats(
     services: &AppServices,
     hash: String,
@@ -64,7 +64,7 @@ fn deck_media(
     services
         .perform
         .deck_media(hash)
-        .ok_or_else(|| CommandError::Internal("That song is no longer on a deck".into()))
+        .ok_or_else(|| CommandError::Internal("That track is no longer on a deck".into()))
 }
 
 /// Shift every deck's lights `latency_ms` earlier (negative: later), within
@@ -88,7 +88,7 @@ pub async fn perform_light_model(
         .map_err(CommandError::Invalid)
 }
 
-/// Judge Live's light from audio, waiting for the whole song, or stream it.
+/// Judge Live's light from audio, waiting for the whole track, or stream it.
 pub async fn perform_judge_light(services: &AppServices, judged: bool) -> Result<(), CommandError> {
     services.perform.judge_light(judged);
     Ok(())

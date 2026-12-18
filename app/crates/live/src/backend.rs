@@ -1148,7 +1148,7 @@ pub fn choose_light_model(s: &mut Luma, target: &Target, model: &str) {
     after_request(s, "Could not change the light model", choose);
 }
 
-/// Judge the light after the whole song, or stream it as it is made.
+/// Judge the light after the whole track, or stream it as it is made.
 pub fn judge_light(s: &mut Luma, judged: bool) {
     let judge = s.library.perform_judge_light(judged);
     after_request(s, "Could not change how light is made", judge);
@@ -1225,13 +1225,13 @@ pub fn play_virtual(s: &mut Luma, track_id: &str) {
         Ok(()) => {
             after_request(
                 s,
-                "The song did not start playing",
+                "The track did not start playing",
                 s.library.play(session, 0.),
             );
             false
         }
         Err(error) => {
-            s.report_failure("The song did not start playing", error);
+            s.report_failure("The track did not start playing", error);
             true
         }
     });

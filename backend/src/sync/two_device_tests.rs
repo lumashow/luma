@@ -2094,7 +2094,7 @@ async fn an_owner_restores_only_a_membership_they_removed() {
 }
 
 /// A write the server's policies refuse is not lost in silence. A member may
-/// read the owner's song but not retitle it: the update is filtered to no row
+/// read the owner's track but not retitle it: the update is filtered to no row
 /// and PostgREST answers 204. The production connector counts the rows its
 /// update changed, records the refusal once, takes it off the queue, and the
 /// next download puts the owner's title back. The status bar says so.

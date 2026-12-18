@@ -1,5 +1,5 @@
 use luma_lib::agent::{
-    AgentService, ThreadScope, Transcript, TurnEvent, UserPrompt,
+    AgentService, Transcript, TurnEvent, UserPrompt,
     engine::catalog::{ModelChoice, Selection, Service},
     engine::plan_usage::PlanUsage,
 };
@@ -42,22 +42,17 @@ impl Agent {
 
     pub fn resolve_thread(
         &self,
-        scope: ThreadScope,
     ) -> impl std::future::Future<Output = Result<AgentThreadDetail, String>> + use<> {
         let service = self.service.clone();
-        let task = self.runtime.spawn(async move {
-            service
-                .resolve_thread(&scope)
-                .await
-                .map_err(|e| e.to_string())
-        });
+        let task = self
+            .runtime
+            .spawn(async move { service.resolve_thread().await.map_err(|e| e.to_string()) });
         async move { task.await.map_err(|error| error.to_string())? }
     }
 
-    /// Not [`Self::resolve_thread`]: that one answers "the newest thread for
-    /// this subject", so routing a picked row through it would open whichever
-    /// conversation about that track is newest rather than the one the reader
-    /// chose. An id is a conversation's only unambiguous name.
+    /// Not [`Self::resolve_thread`]: that one answers "the newest
+    /// conversation", so routing a picked row through it would open that one
+    /// rather than the one the reader chose. An id is a conversation's only unambiguous name.
     pub fn open_thread(
         &self,
         thread_id: String,
@@ -74,23 +69,21 @@ impl Agent {
 
     pub fn new_thread(
         &self,
-        scope: ThreadScope,
     ) -> impl std::future::Future<Output = Result<AgentThreadDetail, String>> + use<> {
         let service = self.service.clone();
         let task = self
             .runtime
-            .spawn(async move { service.new_thread(&scope).await.map_err(|e| e.to_string()) });
+            .spawn(async move { service.new_thread().await.map_err(|e| e.to_string()) });
         async move { task.await.map_err(|error| error.to_string())? }
     }
 
     pub fn history(
         &self,
-        scope: ThreadScope,
     ) -> impl std::future::Future<Output = Result<luma_lib::agent::History, String>> + use<> {
         let service = self.service.clone();
         let task = self
             .runtime
-            .spawn(async move { service.history(&scope).await.map_err(|e| e.to_string()) });
+            .spawn(async move { service.history().await.map_err(|e| e.to_string()) });
         async move { task.await.map_err(|error| error.to_string())? }
     }
 

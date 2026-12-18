@@ -7,7 +7,7 @@ use luma_arrange_doc::{Clip, ClipId, resolve_document, row_to_z, same_document, 
 use luma_core::history::History;
 use luma_core::library::ScoreContents;
 use luma_core::workspace::Target;
-use luma_core::{LibraryError, Luma};
+use luma_core::{Event, LibraryError, Luma};
 use luma_lib::error::CommandError;
 use luma_lib::models::tracks::BeatValidationVerdict;
 use luma_patterns as p;
@@ -225,6 +225,7 @@ pub(crate) fn commit(s: &mut Luma, target: Target, _tx: &mut Tx) {
     editor.rev += 1;
     let pending = s.library.edit_score_document(&score_id, &edit);
     s.spawn(pending, move |s, result, tx| {
+        let saved = result.is_ok();
         let mut again = false;
         let mut previews = Vec::new();
         let mut failed = None;
@@ -250,6 +251,9 @@ pub(crate) fn commit(s: &mut Luma, target: Target, _tx: &mut Tx) {
         });
         if let Some(error) = failed {
             s.report_failure("Could not save the score", error);
+        }
+        if saved {
+            s.emit(Event::ScoreSaved, tx);
         }
         crate::preview::refresh_for(s, target.clone(), previews);
         if again {
@@ -319,10 +323,10 @@ pub(crate) fn reload(s: &mut Luma, target: Target, _tx: &mut Tx) {
                 }
                 match result {
                     Ok(resolved) => {
-                        // An unchanged document must not discard this song's
+                        // An unchanged document must not discard this track's
                         // local edits, selection, previews, or undo history.
                         // The grid is part of what is read: the same clips on
-                        // another grid are somewhere else in the song.
+                        // another grid are somewhere else in the track.
                         let regridded =
                             adjusted || editor.beats.as_deref() != resolved.contents.beats.as_ref();
                         if !regridded

@@ -2,13 +2,11 @@ use std::future::Future;
 use std::sync::Arc;
 
 use futures_util::stream::{self, BoxStream, StreamExt};
+use luma_lib::agent::AgentService;
 use luma_lib::agent::engine::providers::Provider;
 use luma_lib::agent::model::{ModelClient, ModelError, ModelEvent, ModelRequest};
-use luma_lib::agent::{AgentService, ThreadScope};
-use luma_lib::dispatch::handlers;
-use luma_lib::models::agent_threads::AgentThread;
 
-use super::{Library, LibraryError};
+use super::Library;
 
 impl Library {
     /// A turn outlives the call that starts it, so it cannot borrow this
@@ -26,10 +24,9 @@ impl Library {
         (service, self.runtime().handle().clone())
     }
 
-    /// Each request a chat hands to another place's chat: the window shows
-    /// the place and that chat takes the request.
-    pub fn agent_handoffs(&self) -> tokio::sync::broadcast::Receiver<luma_lib::events::Handoff> {
-        self.handoffs.subscribe()
+    /// Each page the agent shows the person (`luma.views`).
+    pub fn agent_shows(&self) -> tokio::sync::broadcast::Receiver<luma_lib::events::Show> {
+        self.shows.subscribe()
     }
 
     /// Each problem report a chat drafted: the window shows it, and only the
@@ -48,40 +45,6 @@ impl Library {
                 Some(service) => Some(service.providers().await),
                 None => None,
             }
-        }
-    }
-
-    /// Every conversation `scope` names, newest first.
-    ///
-    /// `agent_thread_list` filters on three of a scope's six fields, so the
-    /// other three are narrowed here — through [`ThreadScope::matches`], which
-    /// is the one statement of what "this thread is about that subject" means.
-    /// A caller that filtered its own rows would be a second one.
-    pub fn threads(
-        &self,
-        scope: &ThreadScope,
-    ) -> impl Future<Output = Result<Vec<AgentThread>, LibraryError>> + use<> {
-        let scope = scope.clone();
-        let (agent_kind, subject_kind, subject_id) = (
-            scope.agent_kind.as_str().to_owned(),
-            scope.subject_kind.as_str().to_owned(),
-            Some(scope.subject_id.clone()),
-        );
-        let listed = self.call("agent_thread_list", |services| async move {
-            handlers::agent_threads::agent_thread_list(
-                &services,
-                Some(agent_kind),
-                Some(subject_kind),
-                subject_id,
-            )
-            .await
-        });
-        async move {
-            let threads = listed.await?;
-            Ok(threads
-                .into_iter()
-                .filter(|thread| scope.matches(thread))
-                .collect())
         }
     }
 }

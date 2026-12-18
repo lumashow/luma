@@ -284,9 +284,11 @@ pub(super) async fn delegate(
             .ok()
             .map(|scope| TurnContext {
                 scope: Some(scope),
+                page: None,
                 editor: None,
                 perform: None,
                 comments: Vec::new(),
+                tabs: Vec::new(),
             }),
         attachments: Vec::new(),
     };

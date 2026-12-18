@@ -41,7 +41,7 @@ impl Default for HostAudioState {
 
 impl HostAudioState {
     /// Sessions are issued in navigation order. Reject older requests before
-    /// they can stop the current song, and again when their decode completes.
+    /// they can stop the current track, and again when their decode completes.
     pub fn begin_load(&self, session: u64, track_id: String) -> bool {
         let mut guard = self.inner.lock().expect("host audio state poisoned");
         if session <= guard.session {
@@ -113,7 +113,7 @@ impl HostAudioState {
     }
 
     /// Let go of `session`'s audio, if it is still the loaded one. A preview
-    /// that has stopped should not keep a decoded song resident until the
+    /// that has stopped should not keep a decoded track resident until the
     /// next load happens to replace it.
     pub fn release(&self, session: u64) {
         let mut guard = self.inner.lock().expect("host audio state poisoned");

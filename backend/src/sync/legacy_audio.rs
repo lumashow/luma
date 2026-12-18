@@ -1,14 +1,14 @@
-//! Songs imported by 0.7.0 or earlier are still in the format they arrived
+//! Tracks imported by 0.7.0 or earlier are still in the format they arrived
 //! in: a file import as Luma's own copy of the original, a DJ-library import
 //! as a path into that library. Each media pass converts this account's
 //! remaining ones into the stored format ([`crate::audio::stored`]), so
 //! upload and every reader only ever meet that one.
 //!
 //! DELETE THIS FILE, and its call in `media.rs`, once no install that Luma
-//! still updates can hold such a song: that is, once every install has run a
+//! still updates can hold such a track: that is, once every install has run a
 //! release containing this file for at least one media pass. After that the
 //! only way to have one is to update straight from 0.7.0 or earlier, and what
-//! happens then is that the song is not uploaded until it is imported again.
+//! happens then is that the track is not uploaded until it is imported again.
 
 use std::path::Path;
 

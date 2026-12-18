@@ -1,10 +1,10 @@
 //! A message on its way out that cannot go yet: the conversation is still
-//! opening, or the song has never been analysed, so its chat could not hear it.
-//! It is held by the panel, shown over the composer, and goes by itself.
+//! opening, or the track it is about has never been analysed, so the agent
+//! could not hear it. It is held by the panel, shown over the composer, and
+//! goes by itself.
 
 use luma_core::Luma;
-use luma_core::workspace::Target;
-use luma_lib::agent::{Attachment, Comment, TurnContext};
+use luma_lib::agent::{AgentKind, Attachment, Comment, TurnContext};
 use luma_ui::icons::IconName;
 use luma_ui::node::{AgentNode as _, Role as NodeRole};
 use luma_ui::{Enabled, float};
@@ -33,14 +33,13 @@ impl Wait {
     }
 }
 
-#[derive(Debug, Default, PartialEq)]
+#[derive(Debug, PartialEq)]
 pub struct Message {
     pub text: String,
     pub comments: Vec<Comment>,
     pub attachments: Vec<Attachment>,
-    /// What the writer was looking at as they sent it. `None` for a request
-    /// from another chat, which is about nothing on screen here.
-    pub context: Option<TurnContext>,
+    /// What the writer was looking at as they sent it.
+    pub context: TurnContext,
 }
 
 #[derive(Debug, Default)]
@@ -51,14 +50,26 @@ impl Outbox {
     /// chat together, in the order they were written, with what was on screen
     /// at the last.
     pub fn hold(&mut self, message: Message) {
-        let held = self.0.get_or_insert_default();
+        let Some(held) = self.0.as_mut() else {
+            self.0 = Some(message);
+            return;
+        };
         if !held.text.is_empty() && !message.text.is_empty() {
             held.text.push_str("\n\n");
         }
         held.text.push_str(&message.text);
         held.comments.extend(message.comments);
         held.attachments.extend(message.attachments);
-        held.context = message.context.or(held.context.take());
+        held.context = message.context;
+    }
+
+    pub(crate) fn wait(&self, s: &Luma, opening: bool, streaming: bool) -> Option<Wait> {
+        let message = self.0.as_ref();
+        Wait::of(
+            opening,
+            message.is_some_and(|message| unheard(s, message)),
+            streaming,
+        )
     }
 
     pub fn take(&mut self) -> Option<Message> {
@@ -66,12 +77,11 @@ impl Outbox {
     }
 }
 
-/// Whether the song this chat is about is being analysed for the first time.
-pub(crate) fn unheard(s: &Luma, key: &PanelKey) -> bool {
-    match key {
-        PanelKey::Body(Target::Score { track, .. }) => s.songs.unheard(track),
-        _ => false,
-    }
+/// Whether the track `message` is about is being analysed for the first time.
+fn unheard(s: &Luma, message: &Message) -> bool {
+    message.context.scope.as_ref().is_some_and(|scope| {
+        scope.agent_kind == AgentKind::TrackCopilot && s.tracks.unheard(&scope.subject_id)
+    })
 }
 
 pub(crate) fn card(
@@ -151,21 +161,38 @@ pub(crate) fn card(
 mod tests {
     use super::*;
 
+    fn at(comment: &str) -> TurnContext {
+        TurnContext {
+            scope: None,
+            page: None,
+            editor: None,
+            perform: None,
+            comments: vec![Comment {
+                text: comment.into(),
+                cursor: None,
+                clips: Vec::new(),
+                clips_omitted: 0,
+            }],
+            tabs: Vec::new(),
+        }
+    }
+
     fn said(text: &str) -> Message {
         Message {
             text: text.into(),
             comments: Vec::new(),
             attachments: Vec::new(),
-            context: None,
+            context: at(""),
         }
     }
 
     #[test]
-    fn a_first_message_waits_for_the_song_and_a_redirect_does_not() {
+    fn a_first_message_waits_for_the_track_and_a_redirect_does_not() {
         assert_eq!(Wait::of(false, true, false), Some(Wait::Analysis));
         assert_eq!(Wait::of(false, true, true), None);
         assert_eq!(Wait::of(false, false, false), None);
         assert_eq!(Wait::of(true, true, false), Some(Wait::Opening));
+        assert_eq!(Wait::of(true, false, true), Some(Wait::Opening));
     }
 
     #[test]
@@ -177,25 +204,10 @@ mod tests {
         assert_eq!(outbox.take(), None);
     }
 
-    /// A request from another chat names no place here, so it leaves alone the
-    /// one a held message was written at.
     #[test]
     fn a_held_message_keeps_what_was_on_screen_as_it_was_last_written() {
-        let at = |comment: &str| {
-            Some(TurnContext {
-                scope: None,
-                editor: None,
-                perform: None,
-                comments: vec![Comment {
-                    text: comment.into(),
-                    cursor: None,
-                    clips: Vec::new(),
-                    clips_omitted: 0,
-                }],
-            })
-        };
         let mut outbox = Outbox::default();
-        for context in [at("intro"), at("drop"), None] {
+        for context in [at("intro"), at("drop")] {
             outbox.hold(Message {
                 context,
                 ..said("Make this blue.")

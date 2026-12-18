@@ -1,11 +1,11 @@
-//! The song on a deck, copied from the player: its audio and the beat grid the
+//! The track on a deck, copied from the player: its audio and the beat grid the
 //! player keeps for it.
 //!
-//! This is a cache beside the library, not part of it. A deck's song is never
-//! imported, analysed or synced; the file stays until newer songs push it out.
+//! This is a cache beside the library, not part of it. A deck's track is never
+//! imported, analysed or synced; the file stays until newer tracks push it out.
 //!
 //! Grids live in the player's `m.db`. As other players do, Luma copies that one
-//! file whole, then reads only its header to learn whether it changed. A song
+//! file whole, then reads only its header to learn whether it changed. A track
 //! uses the copy it finds at once; a newer one is fetched behind it.
 
 use std::collections::{hash_map::DefaultHasher, HashSet};
@@ -24,7 +24,7 @@ use crate::models::beat_grid::BeatGrid;
 use crate::models::perform::DeckAudio;
 use crate::storage::StorageRoot;
 
-/// How much deck audio to keep: a few hundred songs.
+/// How much deck audio to keep: a few hundred tracks.
 const CACHE_BYTES: u64 = 5 * 1024 * 1024 * 1024;
 /// How many times to copy a player's library that keeps changing mid-copy.
 const LIBRARY_COPY_ATTEMPTS: usize = 3;
@@ -70,11 +70,11 @@ pub(super) struct Job {
     pub files: DeckFiles,
 }
 
-/// Fetch the song and say how it went on the deck. A failure here costs the
+/// Fetch the track and say how it went on the deck. A failure here costs the
 /// waveform and nothing else: the deck keeps following.
 pub(super) async fn fetch(shared: Arc<Shared>, job: Job) {
     if let Err(message) = load(&shared, &job).await {
-        log::warn!("Deck {} could not get its song: {message}", job.deck);
+        log::warn!("Deck {} could not get its track: {message}", job.deck);
         shared.media_status(&job, DeckAudio::Failed { message });
     }
 }
@@ -85,7 +85,7 @@ async fn load(shared: &Arc<Shared>, job: &Job) -> Result<(), String> {
     let files = job
         .files
         .on(&path)
-        .ok_or("The player holding this song isn't connected")?;
+        .ok_or("The player holding this track isn't connected")?;
     let stat = files.stat(&path.path).await.map_err(describe)?;
     let audio = audio_path(&shared.storage, &job.url, &stat, &path.path);
     let cached = tokio::fs::metadata(&audio)
@@ -113,7 +113,7 @@ async fn load(shared: &Arc<Shared>, job: &Job) -> Result<(), String> {
             crate::services::tracks::compute_track_hash(&audio)
         })
         .await
-        .map_err(|error| format!("Hashing the song failed: {error}"))??
+        .map_err(|error| format!("Hashing the track failed: {error}"))??
     };
     let library_track = tracks::track_id_by_hash(&shared.pool, &hash).await?;
 
@@ -149,9 +149,9 @@ async fn load(shared: &Arc<Shared>, job: &Job) -> Result<(), String> {
 
 fn describe(error: std::io::Error) -> String {
     match error.kind() {
-        std::io::ErrorKind::NotFound => "The song isn't on the player's media".into(),
+        std::io::ErrorKind::NotFound => "The track isn't on the player's media".into(),
         std::io::ErrorKind::TimedOut => "The player stopped answering".into(),
-        _ => format!("Couldn't copy the song from the player: {error}"),
+        _ => format!("Couldn't copy the track from the player: {error}"),
     }
 }
 
@@ -220,7 +220,7 @@ fn library_copy(storage: &StorageRoot, device: &[u8; 16], root: &str) -> PathBuf
     storage.deck_library_dir(&format!("{:x}", key.finalize()))
 }
 
-/// The grid of the song at `inside`, from the copy at `copy`. A copy that is
+/// The grid of the track at `inside`, from the copy at `copy`. A copy that is
 /// missing or can't be read has none.
 async fn read_grid(copy: &Path, inside: &str) -> Option<BeatGrid> {
     let root = copy.to_str()?;

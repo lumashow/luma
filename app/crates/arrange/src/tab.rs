@@ -86,7 +86,7 @@ pub(crate) fn open(s: &mut Luma, target: Target, _thread: Option<String>, tx: &m
                         editor.waveform = Some(Rc::new(waveform));
                     }
                     Err(error) => {
-                        log::warn!("Could not open the song's waveform: {error}");
+                        log::warn!("Could not open the track's waveform: {error}");
                         editor.load_failed = true;
                     }
                 }

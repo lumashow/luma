@@ -30,7 +30,7 @@ use luma_lib::agent::RequestUsage;
 use luma_ui::float::{self, Dismiss};
 use luma_ui::node::{AgentNode as _, Role as NodeRole};
 use luma_ui::{Enabled, fonts};
-use rune::{El, LineCap, Shape, Tx, row, text};
+use rune::{El, Tx, row, text};
 
 use crate::PanelKey;
 use crate::panel::set_usage_open;
@@ -39,13 +39,8 @@ use crate::theme::{self, Theme};
 /// A glyph's height: it reads as punctuation on the status line, not as a
 /// control sitting on it.
 pub const DIAMETER: f32 = 14.0;
-/// Track and fill share one width — a fill heavier than its track reads as a
-/// slider handle, and this is not draggable.
 const STROKE: f32 = 1.5;
 const HOT: f32 = 0.8;
-/// Enough that the polyline's corners fall below a physical pixel at this
-/// diameter.
-const SEGMENTS: usize = 48;
 
 pub fn gauge(_s: &Luma, key: &PanelKey, request: &RequestUsage, open: bool, theme: &Theme) -> El {
     let fraction = request.fraction();
@@ -82,8 +77,6 @@ pub fn gauge(_s: &Luma, key: &PanelKey, request: &RequestUsage, open: bool, them
     button.el()
 }
 
-/// Painted with no tween: a gauge that animated toward its new value would be
-/// showing a number that was never true.
 fn ring(fraction: Option<f32>, theme: &Theme) -> El {
     // Track `border_strong`, fill `text`: the pair has to read as *two* values
     // at a 1.5px stroke on a 14px circle, and at that width a muted fill sits
@@ -96,49 +89,13 @@ fn ring(fraction: Option<f32>, theme: &Theme) -> El {
     // and a gauge whose empty half is invisible cannot be read as a fraction —
     // it reads as an arc of unknown span. Measured at 1.5px on the panel's
     // ground, `border` (8% white) lands within noise of the ground itself.
-    let radius = (DIAMETER - STROKE) / 2.0;
-    let center = [DIAMETER / 2.0, DIAMETER / 2.0];
-    let mut shape = Shape::new().stroke_with(
-        arc(center, radius, 1.0),
-        false,
-        STROKE,
-        LineCap::Butt,
-        theme.border_strong,
-    );
-    if let Some(fraction) = fraction.filter(|fraction| *fraction > 0.0) {
-        let color = if fraction >= HOT {
-            theme.danger
-        } else {
-            theme.text
-        };
-        shape = shape.stroke_with(
-            arc(center, radius, fraction),
-            false,
-            STROKE,
-            LineCap::Butt,
-            color,
-        );
-    }
-    rune::canvas(shape).size(DIAMETER, DIAMETER)
-}
-
-/// Points along `turns` of a circle from twelve o'clock, clockwise — the
-/// direction a reader expects a dial to fill.
-fn arc(center: [f32; 2], radius: f32, turns: f32) -> Vec<[f32; 2]> {
-    let turns = turns.clamp(0.0, 1.0);
-    // At least one segment, so a fraction too small to round to a segment
-    // still paints a mark rather than vanishing.
-    let steps = ((SEGMENTS as f32 * turns).ceil() as usize).max(1);
-    (0..=steps)
-        .map(|step| {
-            let theta = std::f32::consts::TAU * turns * (step as f32 / steps as f32)
-                - std::f32::consts::FRAC_PI_2;
-            [
-                center[0] + radius * theta.cos(),
-                center[1] + radius * theta.sin(),
-            ]
-        })
-        .collect()
+    let fraction = fraction.unwrap_or(0.0);
+    let fill = if fraction >= HOT {
+        theme.danger
+    } else {
+        theme.text
+    };
+    luma_ui::progress::ring(DIAMETER, STROKE, fraction, theme.border_strong, fill)
 }
 
 /// Every row the provider reported, in the order the money is spent. The
@@ -259,19 +216,5 @@ mod tests {
         assert_eq!(percent(0.996), 99);
         assert_eq!(percent(1.0), 100);
         assert_eq!(percent(1.4), 100);
-    }
-
-    /// A gauge that vanished at 1% would be indistinguishable from a gauge
-    /// that had no reading at all.
-    #[test]
-    fn the_arc_starts_at_the_top_and_never_collapses_to_nothing() {
-        let center = [0.0, 0.0];
-        let quarter = arc(center, 10.0, 0.25);
-        let first = quarter.first().expect("an arc has a start");
-        assert!(first[0].abs() < 0.001, "starts on the vertical");
-        assert!(first[1] < 0.0, "starts above the centre");
-        let last = quarter.last().expect("an arc has an end");
-        assert!(last[0] > 0.0, "a quarter turn ends to the right");
-        assert!(arc(center, 10.0, 0.0001).len() >= 2, "still a line");
     }
 }

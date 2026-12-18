@@ -168,7 +168,7 @@ fn f32_slice_to_bytes(data: &[f32]) -> Vec<u8> {
     bytes
 }
 
-fn bytes_to_f32_vec(data: &[u8]) -> Vec<f32> {
+pub(super) fn bytes_to_f32_vec(data: &[u8]) -> Vec<f32> {
     data.chunks_exact(4)
         .map(|chunk| f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
         .collect()
@@ -193,7 +193,7 @@ fn band_envelopes_to_bytes(bands: Option<&BandEnvelopes>) -> Vec<u8> {
     bytes
 }
 
-fn bytes_to_band_envelopes(data: &[u8]) -> Option<BandEnvelopes> {
+pub(super) fn bytes_to_band_envelopes(data: &[u8]) -> Option<BandEnvelopes> {
     let floats = bytes_to_f32_vec(data);
     if !floats.len().is_multiple_of(3) {
         return None;

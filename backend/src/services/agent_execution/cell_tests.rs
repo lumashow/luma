@@ -74,21 +74,21 @@ async fn test_pool(dir: &Path) -> SqlitePool {
         .expect("pool")
 }
 
-/// The requests chats handed to other places, as a host would hear them.
+/// The pages turns showed, as a host would hear them.
 #[derive(Clone, Default)]
-struct Handoffs(Arc<std::sync::Mutex<Vec<crate::events::Handoff>>>);
+struct Shows(Arc<std::sync::Mutex<Vec<crate::events::Show>>>);
 
-impl crate::events::EventSink for Handoffs {
+impl crate::events::EventSink for Shows {
     fn emit(&self, event: crate::events::Event) {
-        if let crate::events::Event::AgentHandoff(handoff) = event {
-            self.0.lock().unwrap().push(handoff);
+        if let crate::events::Event::AgentShows(show) = event {
+            self.0.lock().unwrap().push(show);
         }
     }
 }
 
 struct Fixture {
     _dir: tempfile::TempDir,
-    handoffs: Handoffs,
+    shows: Shows,
     pool: SqlitePool,
     storage: StorageRoot,
     resources_root: PathBuf,
@@ -114,7 +114,7 @@ impl Fixture {
         let service = PythonWorkspaceService::with_env(storage.agent_workspaces_dir(), env);
 
         let controls = Arc::new(crate::controls::ControlBanks::default());
-        let handoffs = Handoffs::default();
+        let shows = Shows::default();
         let live = LiveHandles {
             auditions: None,
             perform: Arc::new(crate::perform::PerformSession::new(
@@ -138,14 +138,15 @@ impl Fixture {
                     dir.path().join("cache"),
                     None,
                 ),
-                events: crate::events::Events::new(handoffs.clone()),
+                events: crate::events::Events::new(shows.clone()),
                 tasks: crate::preprocessing::AnalysisTaskGroup::new(),
                 usage: crate::usage::Usage::off(),
             },
+            shown: Default::default(),
         };
         let f = Self {
             _dir: dir,
-            handoffs,
+            shows,
             pool,
             storage,
             resources_root: repo_resources_root(),
@@ -285,14 +286,20 @@ impl Fixture {
         .await
         .expect("create thread")
         .id;
+        self.open_session(&thread).await;
+        thread
+    }
+
+    /// Open `thread`'s session turn, which its cells attach to.
+    async fn open_session(&self, thread: &str) {
         crate::database::local::agent_threads::append_messages(
             &self.pool,
-            &thread,
+            thread,
             AppendAgentThreadMessagesInput {
-                operation_id: session_turn(&thread),
+                operation_id: session_turn(thread),
                 expected_head_message_id: None,
                 messages: vec![NewAgentThreadMessage {
-                    id: Some(session_turn(&thread)),
+                    id: Some(session_turn(thread)),
                     role: "session".into(),
                     parts: json!([{ "type": "text", "text": "Session opened." }]),
                 }],
@@ -301,7 +308,6 @@ impl Fixture {
         )
         .await
         .expect("open the thread's session");
-        thread
     }
 
     async fn editable_thread(&self) -> String {
@@ -856,6 +862,7 @@ impl Fixture {
         .await
         .expect("create venue thread")
         .id;
+        self.open_session(&thread).await;
         (venue_id, thread)
     }
 
@@ -867,7 +874,7 @@ impl Fixture {
                 venue_id: Some(venue_id.to_string()),
                 ..Default::default()
             },
-            None,
+            Some(session_turn(thread_id)),
             &|_| {},
         )
         .await
@@ -875,67 +882,69 @@ impl Fixture {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_venue_chat_finds_a_song_and_hands_the_request_to_its_chat() {
-    let Some(f) = Fixture::new("song hand-off").await else {
+async fn a_turn_on_the_rig_opens_a_track_and_edits_its_score() {
+    let Some(f) = Fixture::new("open a track").await else {
         return;
     };
     let (venue_id, thread) = f.empty_venue().await;
-    // The library lists the reader's own songs.
+    // The library lists the reader's own tracks.
     sqlx::query("UPDATE tracks SET uid = 'owner' WHERE id = ?")
         .bind(TRACK_ID)
         .execute(&f.pool)
         .await
         .unwrap();
+    let before = f.run_in_venue(&thread, &venue_id, "luma.track").await;
+    assert!(
+        before
+            .repr
+            .as_deref()
+            .is_some_and(|repr| repr.contains("no track is open")),
+        "{:?}",
+        before.repr
+    );
+
     let out = f
         .run_in_venue(
             &thread,
             &venue_id,
             r#"
-songs = luma.songs("hex")
-print(songs)
-luma.open_song(songs[0], brief="Make a light show for this song.")
+tracks = luma.tracks("hex")
+print(tracks)
+luma.views.arrange.open(tracks[0])
 "#,
         )
         .await;
-    expect_ok(&out, "hand a show to the song's chat");
+    expect_ok(&out, "open the track");
     assert!(out.stdout.contains("Hex — Surgeon"), "{}", out.stdout);
     assert!(out.stdout.contains("no score here yet"), "{}", out.stdout);
-    assert_eq!(out.repr.as_deref(), Some("True"), "{}", out.stdout);
 
-    let handed = std::mem::take(&mut *f.handoffs.0.lock().unwrap());
-    let [handoff] = &handed[..] else {
-        panic!("one hand-off, got {handed:?}");
+    let shown = std::mem::take(&mut *f.shows.0.lock().unwrap());
+    let [show] = &shown[..] else {
+        panic!("one page shown, got {shown:?}");
     };
-    assert_eq!(handoff.venue_id, venue_id);
-    assert_eq!(
-        handoff.brief.as_deref(),
-        Some("Make a light show for this song.")
-    );
-    let crate::events::HandoffPlace::Song { track_id, score_id } = &handoff.place else {
-        panic!("a song's score, got {:?}", handoff.place);
+    assert_eq!(show.venue_id, venue_id);
+    let crate::agent::Page::Score { track_id, score_id } = &show.page else {
+        panic!("a track's score, got {:?}", show.page);
     };
     assert_eq!(track_id, TRACK_ID);
-    let (track, venue): (String, String) =
-        sqlx::query_as("SELECT track_id, venue_id FROM scores WHERE id = ?")
-            .bind(score_id)
+
+    // The same turn's next cell edits the score it put on screen.
+    let track = f
+        .run_in_venue(&thread, &venue_id, "(luma.track.id, luma.track.editable)")
+        .await;
+    expect_ok(&track, "read the opened score");
+    assert_eq!(
+        track.repr.as_deref(),
+        Some(format!("('{TRACK_ID}', True)").as_str())
+    );
+    let opened: String =
+        sqlx::query_scalar("SELECT id FROM scores WHERE track_id = ? AND venue_id = ?")
+            .bind(TRACK_ID)
+            .bind(&venue_id)
             .fetch_one(&f.pool)
             .await
-            .expect("the score the hand-off names exists");
-    assert_eq!(
-        (track.as_str(), venue.as_str()),
-        (TRACK_ID, venue_id.as_str())
-    );
-
-    // The venue chat itself still has no score to edit.
-    let track = f.run_in_venue(&thread, &venue_id, "luma.track").await;
-    assert!(
-        track
-            .repr
-            .as_deref()
-            .is_some_and(|repr| repr.contains("no track is open")),
-        "{:?}",
-        track.repr
-    );
+            .unwrap();
+    assert_eq!(&opened, score_id);
     f.service.shutdown_all();
 }
 
@@ -1358,7 +1367,7 @@ async fn a_piece_the_catalog_does_not_have_is_refused() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_perform_thread_changes_the_set_and_a_venue_thread_cannot() {
+async fn a_perform_thread_changes_the_set_and_any_page_reaches_it() {
     let Some(f) = Fixture::new("perform facade").await else {
         return;
     };
@@ -1377,6 +1386,7 @@ async fn a_perform_thread_changes_the_set_and_a_venue_thread_cannot() {
     .await
     .expect("create Perform thread")
     .id;
+    f.open_session(&thread).await;
 
     let out = f
         .run_in_venue(
@@ -1433,8 +1443,8 @@ except luma.PerformRefused as error:
         elsewhere
             .repr
             .as_deref()
-            .is_some_and(|repr| repr.contains("only in the Perform tab")),
-        "{:?}",
+            .is_some_and(|repr| repr.contains("patterns=2")),
+        "the same set from the rig: {:?}",
         elsewhere.repr
     );
     f.service.shutdown_all();
@@ -1547,6 +1557,7 @@ async fn a_python_laser_clip_draws_beams_on_the_stage() {
     .await
     .expect("create venue thread")
     .id;
+    f.open_session(&rig).await;
     let built = f
         .run_in_venue(
             &rig,

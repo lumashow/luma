@@ -105,7 +105,7 @@ impl BeatMap {
     }
 }
 
-/// More beats than any song has: a tempo that asks for more is a mistake.
+/// More beats than any track has: a tempo that asks for more is a mistake.
 const MAX_BEATS: usize = 200_000;
 /// How far past an edge of the track, in seconds, a beat still counts as on
 /// it: a beat slid to the very start must not be lost to rounding.
@@ -351,7 +351,7 @@ mod tests {
     #[test]
     fn a_grid_slid_past_the_start_keeps_its_clips_on_their_beats() {
         // The first downbeat is the first beat: sliding it before the start of
-        // the song takes that bar line away, and sliding the other way makes
+        // the track takes that bar line away, and sliding the other way makes
         // room for a bar before it. Either way a clip moves by the slide alone.
         let before = grid(0.1, 0.5, 120, 0);
         for slide in [-0.3, 2.2] {
@@ -393,7 +393,7 @@ mod tests {
         assert!(near(f64::from(after.beats[1] - after.beats[0]), 0.4));
         assert!(near(f64::from(after.bpm), 150.));
         assert!(map.is_identity());
-        // The faster grid needs more beats to reach the end of the song.
+        // The faster grid needs more beats to reach the end of the track.
         assert!(after.beats.len() > before.beats.len());
         assert!(60. - f64::from(*after.beats.last().unwrap()) < 0.4);
     }

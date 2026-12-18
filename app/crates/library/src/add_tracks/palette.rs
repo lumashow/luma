@@ -12,7 +12,7 @@ use rune::{El, col, el, row, text};
 use super::deck_sources::ConnectLegend;
 use super::import::TrackImportActivity;
 use super::{AddTracks, ImportChoice, Purpose, Route, SUBMIT_KEY};
-use crate::songs_mut;
+use crate::library_mut;
 
 /// The body is handed no height: it takes whatever the card has left, which is
 /// what keeps a loading, empty or filtered list from resizing the dialog.
@@ -97,14 +97,14 @@ enum Filter {
 }
 
 fn field_of(s: &mut Luma, filter: Filter) -> &mut TextInput {
-    let songs = songs_mut(s);
-    match songs.dialog.as_mut() {
+    let tracks = library_mut(s);
+    match tracks.dialog.as_mut() {
         Some(state) => match filter {
             Filter::Browser => &mut state.browser_filter,
             Filter::Source => &mut state.source_filter,
             Filter::Sources => &mut state.sources_filter,
         },
-        None => &mut songs.orphan_field,
+        None => &mut tracks.orphan_field,
     }
 }
 
@@ -166,7 +166,7 @@ fn sources_filter_changed(s: &mut Luma) {
 }
 
 fn submit_chip(state: &AddTracks, route: Route, chord: Option<String>) -> Option<El> {
-    // Choosing a song to play imports nothing, and nor does adding a source.
+    // Choosing a track to play imports nothing, and nor does adding a source.
     if matches!(state.purpose, Purpose::PlayVirtual | Purpose::AddSource) {
         return None;
     }

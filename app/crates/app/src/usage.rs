@@ -35,7 +35,7 @@ fn screen(s: &Luma) -> Option<&'static str> {
         Some(Gate::AboutYou) => "about_you",
         None if s.shell.settings_open => "settings",
         None if s.venues.current().is_none() => "venues",
-        None if crate::shell::song_list_shown(s) => "songs",
+        None if crate::shell::track_list_shown(s) => "songs",
         None => match s.workspace.mode() {
             Mode::Rig => "rig",
             Mode::Arrange => "arrange",

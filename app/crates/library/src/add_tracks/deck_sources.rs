@@ -75,7 +75,7 @@ impl SourceKind {
 
     fn description(self) -> &'static str {
         match self {
-            Self::Virtual => "Play a song from your library",
+            Self::Virtual => "Play a track from your library",
             Self::StageLinq => "Denon DJ and Engine DJ players",
             Self::ProDjLink => "Pioneer CDJs on this network",
             Self::Rekordbox => "rekordbox on this computer",
@@ -104,7 +104,7 @@ impl SourceKind {
 
     fn no_decks(self) -> &'static str {
         match self {
-            Self::Virtual => "No song loaded",
+            Self::Virtual => "No track loaded",
             Self::Rekordbox => "Load a track in rekordbox",
             Self::StageLinq | Self::ProDjLink => "Load a track on a deck",
         }
@@ -238,7 +238,7 @@ pub(crate) fn connect_source(s: &mut Luma, kind: DeckKind, tx: &mut Tx) {
 }
 
 pub(super) fn choose_deck_source(s: &mut Luma, kind: SourceKind, tx: &mut Tx) {
-    // A song has to be chosen first, and choosing one is what adds it.
+    // A track has to be chosen first, and choosing one is what adds it.
     if kind == SourceKind::Virtual {
         super::navigation::route_to(s, Route::TrackBrowser, tx);
         return;
@@ -364,11 +364,11 @@ pub(super) fn connect_legend(
         let mut actions = row().gap(4.0);
         if kind == SourceKind::Virtual {
             actions = actions.child(
-                action("Change song", "library/source-change-song")
+                action("Change track", "library/source-change-track")
                     .on_press_tx(|s: &mut Luma, tx| {
                         super::navigation::route_to(s, Route::TrackBrowser, tx)
                     })
-                    .agent_node(Role::Button, "Change song"),
+                    .agent_node(Role::Button, "Change track"),
             );
         }
         actions.child(

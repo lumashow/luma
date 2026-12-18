@@ -6,7 +6,7 @@ use std::path::Path;
 use sqlx::SqlitePool;
 
 use super::LoadedTrack;
-use crate::database::local::tracks::{self, SongFile};
+use crate::database::local::tracks::{self, TrackFile};
 
 /// How close two files' lengths must be to be one recording in two formats.
 const SAME_RECORDING_SECONDS: f64 = 1.0;
@@ -16,7 +16,7 @@ const SAME_RECORDING_SECONDS: f64 = 1.0;
 /// `content_hash` is the audio the deck actually holds, when it has been
 /// copied. A source that names the file (StageLinQ) is matched among the
 /// library's files of that name in any format, so a score written on the WAV
-/// of a song plays when the deck holds its MP3: a file with a score in
+/// of a track plays when the deck holds its MP3: a file with a score in
 /// `venue_id` first, then the same audio, then the same filename. Any other is
 /// matched by metadata, in an ordered cascade where each stage narrows the
 /// last:
@@ -37,7 +37,7 @@ pub(crate) async fn find_track(
         let Some(filename) = stagelinq::extract_filename_from_network_path(path) else {
             return Ok(same_audio);
         };
-        let files = tracks::song_files(pool, file_stem(filename), venue_id).await?;
+        let files = tracks::track_files(pool, file_stem(filename), venue_id).await?;
         let best = best_file(&files, filename, same_audio.as_deref(), loaded.duration);
         return Ok(match (best, same_audio) {
             (Some(file), _) if file.scored => Some(file.id.clone()),
@@ -128,15 +128,15 @@ fn file_stem(filename: &str) -> &str {
         .unwrap_or(filename)
 }
 
-/// Which of a song's library files the deck holding `filename` plays. Another
+/// Which of a track's library files the deck holding `filename` plays. Another
 /// format counts only when its length says it is the same recording.
 fn best_file<'a>(
-    files: &'a [SongFile],
+    files: &'a [TrackFile],
     filename: &str,
     same_audio: Option<&str>,
     length: Option<f64>,
-) -> Option<&'a SongFile> {
-    let is_audio = |file: &SongFile| same_audio == Some(file.id.as_str());
+) -> Option<&'a TrackFile> {
+    let is_audio = |file: &TrackFile| same_audio == Some(file.id.as_str());
     let length = length.or_else(|| {
         files
             .iter()
@@ -221,8 +221,8 @@ mod tests {
         assert_eq!(before_the_copy.as_deref(), Some("same-name"));
     }
 
-    fn file(id: &str, name: &str, seconds: f64, scored: bool) -> SongFile {
-        SongFile {
+    fn file(id: &str, name: &str, seconds: f64, scored: bool) -> TrackFile {
+        TrackFile {
             id: id.into(),
             source_filename: name.into(),
             duration_seconds: Some(seconds),

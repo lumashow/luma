@@ -17,12 +17,9 @@ impl Pending {
         luma_lib::agent::said(&self.prompt.text, self.prompt.context.as_ref())
     }
 
-    pub fn attached(&self) -> String {
-        self.prompt
-            .context
-            .as_ref()
-            .map(|context| luma_lib::agent::turn_context_labels(context).join("  ·  "))
-            .unwrap_or_default()
+    /// `place` names the page it is sent from, when that moved.
+    pub fn attached(&self, place: Option<String>) -> String {
+        crate::transcript::attached(place, self.prompt.context.as_ref())
     }
 }
 
