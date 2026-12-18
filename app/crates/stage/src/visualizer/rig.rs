@@ -1,5 +1,5 @@
 use super::*;
-use luma_lib::models::venue_graph::ResolvedVenue;
+use luma_scene::catalog::{MODEL_PREFIX, mvr_object};
 
 /// The builder's catalog: the same supply the backend solves with, fixture
 /// bundle included. A builder that could not measure a housing would preview
@@ -362,7 +362,7 @@ impl Visualizer {
             self.environment(),
             self.render_controls.haze,
         );
-        let wanted = self.want_models(&scene, &rig.venue);
+        let wanted = self.want_models(&scene);
         draw_models(&mut scene, &self.models);
         self.framing = scene.framing(&definitions);
         self.camera = self.opening_pose();
@@ -391,38 +391,41 @@ impl Visualizer {
         wanted
     }
 
-    /// The models `scene` draws that are neither held nor being read, each
-    /// hash with a ref that names it. They count as being read from here.
-    fn want_models(
-        &mut self,
-        scene: &scene_desc::Scene,
-        venue: &ResolvedVenue,
-    ) -> BTreeMap<String, String> {
+    /// All the models share one decode budget. Replace the batch when the
+    /// set changes, and keep it across pose edits.
+    fn want_models(&mut self, scene: &scene_desc::Scene) -> BTreeMap<String, String> {
         let mut wanted = BTreeMap::new();
         for piece in &scene.pieces {
-            let scene_desc::Geometry::Model(model) = &piece.geometry else {
-                continue;
-            };
-            if self.models.contains_key(&model.hash) {
-                continue;
-            }
-            let node = venue.nodes.iter().find(|node| node.id == piece.id);
-            if let Some(catalog_ref) = node.and_then(|node| node.catalog_ref.clone()) {
-                self.models.insert(model.hash.clone(), None);
-                wanted.insert(model.hash.clone(), catalog_ref);
+            if let scene_desc::Geometry::Model(model) = &piece.geometry {
+                wanted.entry(model.hash.clone()).or_insert_with(|| {
+                    if mvr_object(&model.hash).is_some() {
+                        model.hash.clone()
+                    } else {
+                        format!("{MODEL_PREFIX}{}", model.hash)
+                    }
+                });
             }
         }
+        if self.models.keys().eq(wanted.keys()) {
+            return BTreeMap::new();
+        }
+        self.models = wanted.keys().map(|key| (key.clone(), None)).collect();
         wanted
     }
 
     fn models_landed(&mut self, asked: Vec<String>, mut landed: BTreeMap<String, Arc<Glb>>) {
-        for hash in asked {
-            match landed.remove(&hash) {
-                Some(model) => self.models.insert(hash, Some(model)),
-                // Forgotten, so the next read of the rig asks again.
-                None => self.models.remove(&hash),
-            };
+        if !self.models.keys().eq(asked.iter()) {
+            return; // A different set of pieces is already on stage.
         }
+        // A group with no geometry is still resolved once its archive is here.
+        let archives: std::collections::BTreeSet<_> = landed
+            .keys()
+            .filter_map(|key| mvr_object(key).map(|(hash, _)| hash.to_owned()))
+            .collect();
+        self.models.retain(|key, model| {
+            *model = landed.remove(key);
+            model.is_some() || mvr_object(key).is_some_and(|(hash, _)| archives.contains(hash))
+        });
         // A view nobody has moved is fitted again to what is now in the room.
         let untouched = !self.dragging_pose() && self.camera == self.opening_pose();
         let mut stage = self.stage.borrow_mut();
@@ -625,11 +628,46 @@ mod tests {
             .join("../../../resources/meshes/stage_lab/stage_praticavel_2x1x1.glb");
         let deck = Arc::new(luma_scene::mesh::load(&deck).unwrap());
         let stand_in = state.framing.bounds();
-        state.models_landed(vec![hash.clone()], BTreeMap::from([(hash.clone(), deck)]));
+        state.models_landed(
+            vec![hash.clone()],
+            BTreeMap::from([(hash.clone(), deck.clone())]),
+        );
         let framed = state.framing.bounds();
         assert_ne!(framed, stand_in, "framed by the model's own box");
 
         assert!(state.rig_reloaded(Ok(rig())).is_empty());
         assert_eq!(state.framing.bounds(), framed);
+
+        state.rig_reloaded(Ok(empty_rig()));
+        assert_eq!(
+            state.rig_reloaded(Ok(rig())),
+            wanted,
+            "removed models are released"
+        );
+
+        let object = format!("mvr:{hash}/deck");
+        let group = format!("mvr:{hash}/group");
+        let imported = || {
+            let mut imported = rig();
+            let nodes = &mut imported.venue.nodes;
+            let set = nodes.last_mut().unwrap();
+            set.catalog_ref = Some(object.clone());
+            let mut parent = set.clone();
+            parent.id = "group".into();
+            parent.catalog_ref = Some(group.clone());
+            nodes.push(parent);
+            imported
+        };
+        let batch = state.rig_reloaded(Ok(imported()));
+        assert_eq!(batch.len(), 2);
+        state.models_landed(
+            batch.into_keys().collect(),
+            BTreeMap::from([(object.clone(), deck)]),
+        );
+        state.models_landed(vec![hash], BTreeMap::new());
+        assert!(
+            state.rig_reloaded(Ok(imported())).is_empty(),
+            "an empty group must not reload the archive on every move"
+        );
     }
 }

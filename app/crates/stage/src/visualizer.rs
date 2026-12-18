@@ -99,8 +99,7 @@ pub struct Visualizer {
     /// the eye moved between two tabs.
     pub(crate) venue_id: String,
     venue_name: String,
-    /// The venue's imported models by hash, kept while it is open. `None` is
-    /// one still being read.
+    /// Only the current rig's models. `None` while loading or for an empty group.
     models: BTreeMap<String, Option<Arc<Glb>>>,
     /// Compared alongside [`Self::venue_id`] so moving between scores — of one
     /// track or of two — re-composites instead of tearing the stage down.
