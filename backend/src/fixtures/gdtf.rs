@@ -52,9 +52,18 @@ pub fn definition(file: &FixtureType, key: &str, mode: &str) -> Result<FixtureDe
         id: format!("{key}/{mode}"),
         manufacturer: file.manufacturer.clone(),
         model: file.name.clone(),
-        category: Some("moving_head".into()),
+        category: Some(
+            if !head.built.joints.is_empty() {
+                "moving_head"
+            } else if head.built.cells.len() > 1 {
+                "multi_head_array"
+            } else {
+                "static"
+            }
+            .into(),
+        ),
         control: head.control,
-        lumens: (lumens > 0.0).then_some(lumens),
+        lumens: (lumens > 0.0).then_some(lumens * head.built.sources.len() as f32),
         beam: Some([beam; 2]),
         import: Some(Import {
             base_plate: head.base_plate,

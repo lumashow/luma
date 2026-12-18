@@ -9,7 +9,9 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 
-use luma_fixture::control::{Attr, Channel as Slot, Control, Entry, Mode, Range, Ranges, State};
+use luma_fixture::control::{
+    Attr, CellRef, Channel as Slot, Control, Entry, Mode, Range, Ranges, State,
+};
 use roxmltree::Node;
 
 use crate::geometry::{Axis, Rig, Tree};
@@ -158,15 +160,13 @@ pub fn driver<'a>(channels: &[Channel<'a, '_>], attribute: &str) -> Result<&'a s
         .filter(|c| !c.slots.is_empty() && c.has(attribute));
     match (found.next(), found.next()) {
         (Some(c), None) => Ok(c.geometry),
-        (None, _) => refuse(format!(
-            "no {attribute} channel: only a moving head is read"
-        )),
+        (None, _) => refuse(format!("no {attribute} channel")),
         (Some(_), Some(_)) => refuse(format!("more than one {attribute} channel")),
     }
 }
 
 impl Channel<'_, '_> {
-    fn has(&self, attribute: &str) -> bool {
+    pub fn has(&self, attribute: &str) -> bool {
         self.functions.iter().any(|f| f.attribute == attribute)
     }
 
@@ -378,8 +378,8 @@ fn level(attribute: &str) -> Option<Attr> {
 fn drive(c: &Channel, rig: &Rig) -> Result<Option<(Attr, Vec<Range>)>, Refused> {
     Ok(match (c.has("Pan"), c.has("Tilt")) {
         (true, true) => return refuse("one channel is both Pan and Tilt"),
-        (true, false) => Some((Attr::Pan, c.position("Pan", rig.pan())?)),
-        (false, true) => Some((Attr::Tilt, c.position("Tilt", rig.tilt())?)),
+        (true, false) => Some((Attr::Pan, c.position("Pan", rig.axis(0)?)?)),
+        (false, true) => Some((Attr::Tilt, c.position("Tilt", rig.axis(1)?)?)),
         (false, false) => c
             .level()
             .map(|attr| (attr, Vec::new()))
@@ -410,7 +410,7 @@ pub fn control(
         .map_or(0, |last| last + 1);
     let mut slots: Vec<Option<Slot>> = vec![None; footprint];
     let mut travel = [[0.0; 2]; 2];
-    let mut seen: BTreeMap<Attr, u32> = BTreeMap::new();
+    let mut seen: BTreeMap<(Option<u32>, Attr), u32> = BTreeMap::new();
     let mut driven: Vec<(&Channel, Attr)> = Vec::new();
     for c in channels {
         if c.slots.is_empty() {
@@ -420,7 +420,7 @@ pub fn control(
             });
             continue;
         }
-        tree.find(c.geometry)?;
+        let part = tree.find(c.geometry)?;
         if c.functions.is_empty() {
             // A reserved channel: its slots are claimed, and nothing is said
             // about what they do.
@@ -455,11 +455,13 @@ pub fn control(
                 function: f.link.clone(),
             })
         }));
-        let count = seen.entry(attr).or_default();
+        let cell = rig.cell(part)?;
+        let count = seen.entry((cell, attr)).or_default();
         *count += 1;
         for (rank, &slot) in (0..).zip(&c.slots) {
             let channel = Slot {
                 rank,
+                cell: cell.map(CellRef::One),
                 n: (*count > 1).then_some(*count),
                 ranges: (rank == 0 && !ranges.is_empty()).then(|| Ranges::Inline(ranges.clone())),
                 ..plain(attr)

@@ -404,3 +404,61 @@ fn a_mode_with_no_light_to_drive_says_so() {
     assert!(!dark.supports_mode("Standard"));
     assert!(read(CHANNELS).supports_mode("Standard"));
 }
+
+#[test]
+fn two_fixed_rgb_beams_follow_their_own_cells_and_the_shared_master() {
+    let mut channels = String::from(
+        r#"<DMXChannel Offset="1" Geometry="Base"><LogicalChannel Attribute="Dimmer"><ChannelFunction Attribute="Dimmer"/></LogicalChannel></DMXChannel>"#,
+    );
+    for (offset, (geometry, colour)) in (2..).zip(
+        ["Right", "Left"]
+            .into_iter()
+            .flat_map(|g| ["R", "G", "B"].map(|c| (g, c))),
+    ) {
+        channels.push_str(&format!(r#"<DMXChannel Offset="{offset}" Geometry="{geometry}"><LogicalChannel Attribute="ColorAdd_{colour}"><ChannelFunction Attribute="ColorAdd_{colour}"/></LogicalChannel></DMXChannel>"#));
+    }
+    let xml = format!(
+        r#"<GDTF DataVersion="1.2"><FixtureType Name="Pair"><Geometries>
+<Geometry Name="Base"><Beam Name="Left" LuminousFlux="400"/><Beam Name="Right" LuminousFlux="400"/></Geometry></Geometries>
+<DMXModes>{}</DMXModes></FixtureType></GDTF>"#,
+        mode("RGB", &channels)
+    );
+    let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    zip.start_file("description.xml", SimpleFileOptions::default())
+        .unwrap();
+    zip.write_all(xml.as_bytes()).unwrap();
+    let file = luma_gdtf::read(&zip.finish().unwrap().into_inner()).unwrap();
+    let def = definition(&file, "pair", "RGB").unwrap();
+    assert_eq!(def.modes[0].heads.len(), 2);
+    assert_eq!(
+        def.physical
+            .as_ref()
+            .unwrap()
+            .bulb
+            .as_ref()
+            .unwrap()
+            .output_lumens,
+        Some(800.0)
+    );
+    let fixture = patched(&def, ADDRESS as i64);
+    let state = UniverseState {
+        primitives: [[1., 0., 0.], [0., 0., 1.]]
+            .into_iter()
+            .enumerate()
+            .map(|(i, rgb)| {
+                let mut p = white(1., [0.; 2]);
+                p.color = luma_patterns::color_space::from_linear_srgb(rgb).map(|v| v as f32);
+                (format!("{}:{i}", fixture.id), p)
+            })
+            .collect(),
+        lasers: vec![],
+    };
+    let defs = HashMap::from([(fixture.fixture_path.clone(), def)]);
+    let fixtures = [fixture];
+    let frame = |master| generate_dmx(&state, &fixtures, &defs, None, master, 0.)[&1];
+    assert_eq!(
+        &frame(1.)[ADDRESS - 1..ADDRESS + 6],
+        &[255, 0, 0, 255, 255, 0, 0]
+    );
+    assert_eq!(frame(0.)[ADDRESS - 1], 0);
+}

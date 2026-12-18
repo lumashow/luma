@@ -2,8 +2,8 @@
 //! fixture with: a [`Built`] and a [`Control`]. Section names below are the
 //! specification's (<https://github.com/mvrdevelopment/spec>).
 //!
-//! It reads one kind of fixture so far: a moving head, one beam on a tilt axis
-//! on a pan axis, patched at one address. Every mode is read by itself, and one
+//! It reads a single moving head, or matching fixed beams directly on a base,
+//! patched at one address. Every mode is read by itself, and one
 //! this crate cannot drive faithfully is [`Refused`] with the reason. What a
 //! readable mode has that Luma does not act on is in [`MovingHead::notes`], so
 //! a caller can show it; no channel is given a meaning its file does not state.
@@ -16,7 +16,7 @@
 //! GDTF is right-handed and Z-up, drawn hanging: the origin is the middle of
 //! the base plate, the front is `-Y` and a beam leaves along its own `-Z`.
 //! Luma's housing space (see `luma_fixture`) is Y-up with the front at `+Z` and
-//! the origin at the tilt pivot, so
+//! the origin at the tilt pivot (the base plate for fixed beams), so
 //!
 //! ```text
 //! housing_from_gdtf = T(-pivot) · (x, y, z) -> (x, z, -y)
@@ -232,11 +232,15 @@ fn moving_head(fixture: Node, mode: Node) -> Result<MovingHead, Refused> {
     let mut notes = Vec::new();
     let tree = geometry::Tree::read(fixture, text(mode, "Geometry"))?;
     let channels = dmx::channels(mode)?;
-    let rig = geometry::Rig::find(
-        &tree,
-        dmx::driver(&channels, "Pan")?,
-        dmx::driver(&channels, "Tilt")?,
-    )?;
+    let rig = if channels.iter().any(|c| c.has("Pan") || c.has("Tilt")) {
+        geometry::Rig::find(
+            &tree,
+            dmx::driver(&channels, "Pan")?,
+            dmx::driver(&channels, "Tilt")?,
+        )?
+    } else {
+        geometry::Rig::fixed(&tree)?
+    };
     let patch = dmx::control(mode, &channels, &tree, &rig, &mut notes)?;
     let (built, base_plate) = rig.build(&tree, patch.travel);
     tree.note_models(&mut notes);

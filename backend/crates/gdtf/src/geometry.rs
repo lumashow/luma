@@ -131,11 +131,10 @@ impl<'a, 'i> Tree<'a, 'i> {
     }
 }
 
-/// The parts of a moving head in its [`Tree`].
+/// A moving head or an array of matching fixed beams in its [`Tree`].
 pub struct Rig {
-    pan: Axis,
-    tilt: Axis,
-    lens: usize,
+    axes: Option<[Axis; 2]>,
+    lenses: Vec<usize>,
     pub beam: Beam,
 }
 
@@ -147,12 +146,54 @@ pub struct Axis {
 }
 
 impl Rig {
-    pub fn pan(&self) -> Axis {
-        self.pan
+    pub fn axis(&self, index: usize) -> Result<Axis, Refused> {
+        self.axes
+            .map(|axes| axes[index])
+            .ok_or_else(|| Refused("position channel on a fixed light".into()))
     }
 
-    pub fn tilt(&self) -> Axis {
-        self.tilt
+    /// Only direct children of the root. A channel on the root drives all
+    /// beams. A channel on a beam drives exactly its own cell.
+    pub fn fixed(tree: &Tree) -> Result<Self, Refused> {
+        let mut lenses = Vec::new();
+        for (i, part) in tree.parts.iter().enumerate() {
+            if part.node.has_tag_name("Axis") {
+                return refuse("fixed mode has an Axis");
+            }
+            if part.node.has_tag_name("Beam") {
+                if part.parent != Some(0) || part.world.z_axis.truncate().dot(DVec3::Z) < ALIGNED {
+                    return refuse("fixed beams must face down and be attached to the root");
+                }
+                lenses.push(i);
+            }
+        }
+        let Some((&first, others)) = lenses.split_first() else {
+            return refuse("no Beam");
+        };
+        if lenses.len() > 512 {
+            return refuse("more than 512 beams");
+        }
+        let optics = beam(tree.parts[first].node)?;
+        for &i in others {
+            if beam(tree.parts[i].node)? != optics {
+                return refuse("fixed beams have different optics");
+            }
+        }
+        Ok(Self {
+            axes: None,
+            lenses,
+            beam: optics,
+        })
+    }
+
+    pub fn cell(&self, part: usize) -> Result<Option<u32>, Refused> {
+        if self.axes.is_some() || part == 0 {
+            return Ok(None);
+        }
+        let Some(i) = self.lenses.iter().position(|&p| p == part) else {
+            return refuse("a fixed channel must address a beam or the whole fixture");
+        };
+        Ok((self.lenses.len() > 1).then(|| u32::try_from(i).expect("at most 512 beams")))
     }
 
     /// The head `pan` and `tilt` (geometry names) turn. Luma aims every head
@@ -187,15 +228,17 @@ impl Rig {
             return refuse("the tilt axis is off the pan axis");
         }
         Ok(Self {
-            pan: Axis {
-                part: pan,
-                sense: sense(p.z_axis.truncate(), DVec3::Z, "pan")?,
-            },
-            tilt: Axis {
-                part: tilt,
-                sense: sense(t.x_axis.truncate(), DVec3::NEG_X, "tilt")?,
-            },
-            lens,
+            axes: Some([
+                Axis {
+                    part: pan,
+                    sense: sense(p.z_axis.truncate(), DVec3::Z, "pan")?,
+                },
+                Axis {
+                    part: tilt,
+                    sense: sense(t.x_axis.truncate(), DVec3::NEG_X, "tilt")?,
+                },
+            ]),
+            lenses: vec![lens],
             beam: beam(tree.parts[lens].node)?,
         })
     }
@@ -203,7 +246,9 @@ impl Rig {
     /// The build, and the middle of the base plate in its space. `travel` is
     /// pan's and tilt's, in Luma's degrees.
     pub fn build(&self, tree: &Tree, travel: [[f32; 2]; 2]) -> (Built, Vec3) {
-        let pivot = HOUSING_FROM_GDTF * tree.parts[self.tilt.part].world.w_axis.truncate();
+        let pivot = self.axes.map_or(DVec3::ZERO, |[_, tilt]| {
+            HOUSING_FROM_GDTF * tree.parts[tilt.part].world.w_axis.truncate()
+        });
         let housing = DMat4::from_mat3_translation(HOUSING_FROM_GDTF, -pivot);
         // The tree's parts follow the housing root, which is node 0.
         let node = |part: usize| part + 1;
@@ -235,23 +280,30 @@ impl Rig {
                 }
                 .as_mat4(),
                 meshes: Vec::new(),
-                joint: [self.pan.part, self.tilt.part].iter().position(|&p| p == i),
+                joint: self
+                    .axes
+                    .and_then(|axes| axes.iter().position(|a| a.part == i)),
                 element: None,
             }
         }));
         #[allow(clippy::cast_possible_truncation)]
         let radius = self.beam.radius as f32;
-        let lens = node(self.lens);
         let size = [2.0 * radius; 2];
-        nodes[lens].meshes.push(disc(radius));
-        let built = Built {
-            nodes,
-            joints: vec![
-                joint(JointKind::Pan, self.pan, DVec3::Z, travel[0]),
-                joint(JointKind::Tilt, self.tilt, DVec3::X, travel[1]),
+        let joints = match self.axes {
+            Some([pan, tilt]) => vec![
+                joint(JointKind::Pan, pan, DVec3::Z, travel[0]),
+                joint(JointKind::Tilt, tilt, DVec3::X, travel[1]),
             ],
-            cells: vec![Cell {
-                index: 0,
+            None => Vec::new(),
+        };
+        let mut cells = Vec::new();
+        let mut heads = Vec::new();
+        let mut sources = Vec::new();
+        for (index, &part) in (0_u32..).zip(&self.lenses) {
+            let lens = node(part);
+            nodes[lens].meshes.push(disc(radius, index));
+            cells.push(Cell {
+                index,
                 node: Some(lens),
                 centre: Vec3::ZERO,
                 normal: Vec3::NEG_Z,
@@ -265,19 +317,26 @@ impl Rig {
                     material: MaterialSlot::Emitter,
                     colour: None,
                 }],
-            }],
-            heads: vec![Head {
+            });
+            heads.push(Head {
                 node: lens,
                 lens_centre: Vec3::ZERO,
                 beam: Vec3::NEG_Z,
                 size,
                 round: true,
-            }],
-            sources: vec![Source {
+            });
+            sources.push(Source {
                 node: lens,
                 position: Vec3::ZERO,
-                cells: vec![0],
-            }],
+                cells: vec![index],
+            });
+        }
+        let built = Built {
+            nodes,
+            joints,
+            cells,
+            heads,
+            sources,
             materials: default_materials(),
             housing_from_spec: housing.as_mat4(),
         };
@@ -310,7 +369,7 @@ fn beam(node: Node) -> Result<Beam, Refused> {
 
 /// The lens: a disc at the beam's origin, facing the way it leaves.
 #[allow(clippy::cast_precision_loss)]
-fn disc(radius: f32) -> Mesh {
+fn disc(radius: f32, index: u32) -> Mesh {
     let rim = (0..LENS_SIDES).map(|i| {
         let (y, x) = (i as f32 / LENS_SIDES as f32 * std::f32::consts::TAU).sin_cos();
         [x * radius, y * radius, 0.0]
@@ -318,7 +377,7 @@ fn disc(radius: f32) -> Mesh {
     let positions: Vec<[f32; 3]> = std::iter::once([0.0; 3]).chain(rim).collect();
     Mesh {
         material: MaterialSlot::Emitter,
-        cell: Some(0),
+        cell: Some(index),
         normals: vec![Vec3::NEG_Z.to_array(); positions.len()],
         positions,
         indices: (0..LENS_SIDES)

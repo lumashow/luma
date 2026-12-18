@@ -784,3 +784,62 @@ fn a_damaged_file_never_panics() {
         }
     }
 }
+
+fn fixed(beams: &str, channels: &str) -> Result<MovingHead, luma_gdtf::Refused> {
+    let xml = format!(
+        r#"<GDTF DataVersion="1.2"><FixtureType Name="Fixed">
+<Geometries><Geometry Name="Base">{beams}</Geometry></Geometries>
+<DMXModes><DMXMode Name="Standard" Geometry="Base"><DMXChannels>{channels}</DMXChannels></DMXMode></DMXModes>
+</FixtureType></GDTF>"#
+    );
+    read(&archive(&[("description.xml", xml.as_bytes())]))
+        .unwrap()
+        .modes
+        .remove(0)
+        .head
+}
+
+#[test]
+fn a_fixed_array_routes_channels_by_geometry_even_in_reverse_slot_order() {
+    let right = moved(DVec3::new(0.3, 0., -0.1));
+    let head=fixed(&format!(r#"<Beam Name="Left"/><Beam Name="Right" Position="{right}"/>"#),
+        r#"<DMXChannel Offset="1" Geometry="Right"><LogicalChannel Attribute="ColorAdd_R"><ChannelFunction Attribute="ColorAdd_R"/></LogicalChannel></DMXChannel>
+        <DMXChannel Offset="2" Geometry="Left"><LogicalChannel Attribute="ColorAdd_R"><ChannelFunction Attribute="ColorAdd_R"/></LogicalChannel></DMXChannel>
+        <DMXChannel Offset="3" Geometry="Base"><LogicalChannel Attribute="Dimmer"><ChannelFunction Attribute="Dimmer"/></LogicalChannel></DMXChannel>"#).unwrap();
+    let mode = resolved(&head);
+    let cell = |i: usize| {
+        mode.params
+            .iter()
+            .find(|p| p.bytes == [i])
+            .unwrap()
+            .cell
+            .map(|c| c.span())
+    };
+    assert_eq!(
+        [cell(0), cell(1), cell(2)],
+        [Some([1, 1]), Some([0, 0]), None]
+    );
+    assert!(head.built.joints.is_empty());
+    assert_eq!(head.built.sources[1].cells, [1]);
+    let worlds = library::worlds(&head.built, &[]);
+    let (p, d) = library::beam(&head.built, &worlds, 1).unwrap();
+    assert!(p.distance(Vec3::new(0.3, -0.1, 0.)) < 1e-6);
+    assert!(d.distance(Vec3::NEG_Y) < 1e-6);
+}
+
+#[test]
+fn a_static_beam_does_not_need_dummy_pan_and_tilt() {
+    let head = fixed(r#"<Beam Name="Beam"/>"#, &dimmer("1")).unwrap();
+    assert_eq!(head.built.heads.len(), 1);
+    assert_eq!(param(&resolved(&head), Attr::Dimmer).cell, None);
+    assert!(fixed(
+        r#"<Beam Name="Beam"/><Beam Name="B" BeamAngle="4"/>"#,
+        &dimmer("1")
+    )
+    .is_err());
+    assert!(fixed(
+        r#"<Axis Name="Arm"><Beam Name="Beam"/></Axis>"#,
+        &dimmer("1")
+    )
+    .is_err());
+}
