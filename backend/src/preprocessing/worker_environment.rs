@@ -122,11 +122,6 @@ impl WorkerEnvironment {
         python_env::ensure_worker_script_at(&self.cache_dir, name, source)
     }
 
-    #[must_use]
-    pub fn has_resource(&self, relative: &str) -> bool {
-        python_env::has_python_resource(self.resource_dir.as_deref(), relative)
-    }
-
     pub fn deploy_resource(&self, relative: &str) -> Result<PathBuf, String> {
         python_env::ensure_python_resource_dir_at(
             &self.cache_dir,

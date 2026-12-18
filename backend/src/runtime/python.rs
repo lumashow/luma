@@ -197,15 +197,6 @@ fn python_resource_candidates(resource_dir: Option<&Path>, relative: &str) -> Ve
     candidates
 }
 
-/// Whether this build has the python resource at all. An optional worker
-/// (the light model) is offered only when it does.
-#[must_use]
-pub fn has_python_resource(resource_dir: Option<&Path>, relative: &str) -> bool {
-    python_resource_candidates(resource_dir, relative)
-        .iter()
-        .any(|path| path.exists())
-}
-
 pub fn ensure_python_resource_dir_at(
     cache_dir: &Path,
     resource_dir: Option<&Path>,
@@ -287,10 +278,6 @@ pub fn ensure_python_resource_dir_at(
         return Err(failed("place", e));
     }
     Ok(dest_root)
-}
-
-pub(crate) fn deployed_resource_hash(deployed: &Path) -> Option<String> {
-    fs::read_to_string(deployed.join(RESOURCE_MARKER)).ok()
 }
 
 /// Hash of every file under `root`: each file contributes its relative path

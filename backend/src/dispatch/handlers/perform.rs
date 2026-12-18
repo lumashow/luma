@@ -6,7 +6,9 @@ use crate::database::local::venue_access::{Read, VenueAccess, VenueResource};
 use crate::dispatch::AppServices;
 use crate::error::CommandError;
 use crate::models::beat_grid::BeatGrid;
-use crate::models::perform::{PerformLayout, PerformPattern, PerformSource, PerformState};
+use crate::models::perform::{
+    LightStyle, PerformLayout, PerformPattern, PerformSource, PerformState,
+};
 use crate::models::waveforms::WaveformSignal;
 use crate::services::busk_page;
 use crate::services::perform_set::PerformSet;
@@ -77,7 +79,7 @@ pub async fn perform_set_latency(
     Ok(())
 }
 
-/// Make Live's light from audio with checkpoint `model` of the light model.
+/// Make Live's light from audio with light model `model`.
 pub async fn perform_light_model(
     services: &AppServices,
     model: String,
@@ -88,9 +90,13 @@ pub async fn perform_light_model(
         .map_err(CommandError::Invalid)
 }
 
-/// Judge Live's light from audio, waiting for the whole song, or stream it.
-pub async fn perform_judge_light(services: &AppServices, judged: bool) -> Result<(), CommandError> {
-    services.perform.judge_light(judged);
+/// Make Live's light from audio in `style`, or as the model would: at once,
+/// from each deck's next bar on.
+pub async fn perform_light_style(
+    services: &AppServices,
+    style: Option<LightStyle>,
+) -> Result<(), CommandError> {
+    services.perform.style_light(style);
     Ok(())
 }
 

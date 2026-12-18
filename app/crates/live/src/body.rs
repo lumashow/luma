@@ -10,8 +10,8 @@ use luma_lib::host_audio::HostAudioSnapshot;
 use luma_lib::models::beat_grid::BeatGrid;
 use luma_lib::models::groups::FixtureGroup;
 use luma_lib::models::perform::{
-    Cell, CellContent, DeckMatch, LayoutPage, ListValue, PerformClock, PerformDeck, PerformLayout,
-    PerformPattern, PerformSource, PerformState,
+    Cell, CellContent, DeckMatch, LayoutPage, LightStyle, ListValue, PerformClock, PerformDeck,
+    PerformLayout, PerformPattern, PerformSource, PerformState,
 };
 use luma_lib::services::groups::GroupNames;
 use luma_patterns::press::Button;
@@ -65,6 +65,7 @@ pub struct Perform {
     pub group_menu: bool,
     /// The light model's choices, from the deck panel's source bar, are open.
     pub light_menu: bool,
+    pub style_pick: StylePick,
     pub waves: HashMap<WaveKey, WaveState>,
     /// Each deck's GPU waveform strip, by deck id, made the first time its
     /// wave is on the GPU and kept across frames.
@@ -94,6 +95,20 @@ pub struct ValueEditor {
     pub picker: Option<luma_ui::arg::color::ColorArgEditor>,
 }
 
+/// The light style picked here, which what was polled may not show yet.
+#[derive(Clone, Debug)]
+pub enum StylePick {
+    /// What was polled is what is shown.
+    Polled,
+    /// A pick is on its way to the library; `newest` goes after it.
+    Sending { newest: Option<LightStyle> },
+    /// The library has `style`, shown for [`HELD_FOR`] from `at`.
+    Held {
+        style: Option<LightStyle>,
+        at: Instant,
+    },
+}
+
 impl Perform {
     pub fn new(venue_id: String, rev: rune::LiveRev) -> Self {
         Self {
@@ -118,6 +133,7 @@ impl Perform {
             value: None,
             group_menu: false,
             light_menu: false,
+            style_pick: StylePick::Polled,
             waves: HashMap::new(),
             wave_strips: RefCell::default(),
             grids: HashMap::new(),
@@ -207,6 +223,15 @@ impl Perform {
                 .as_ref()
                 .and_then(|follow| follow.bank.controls.get(name).copied())
                 .unwrap_or(rest),
+        }
+    }
+
+    /// The style light is made in, or `None` where that is left to the model.
+    pub fn light_style(&self) -> Option<&LightStyle> {
+        match &self.style_pick {
+            StylePick::Sending { newest } => newest.as_ref(),
+            StylePick::Held { style, at } if at.elapsed() < HELD_FOR => style.as_ref(),
+            _ => self.follow.as_ref()?.light_models.as_ref()?.style.as_ref(),
         }
     }
 

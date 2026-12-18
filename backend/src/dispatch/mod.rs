@@ -112,7 +112,7 @@ use crate::models::folders::Folder;
 use crate::models::groups::{FixtureGroup, GroupTreeNode};
 use crate::models::patch::{AutoPatchReport, DeviceKind, DmxRoute, NetworkInterface, OutputDevice, OutputHealth, UniverseCell};
 use crate::models::perform::{
-    PerformLayout, PerformPattern, PerformSource, PerformState,
+    LightStyle, PerformLayout, PerformPattern, PerformSource, PerformState,
 };
 use crate::models::scores::{Score, ScoreSummary};
 use crate::models::selection::Selection;
@@ -425,7 +425,7 @@ commands! {
     perform::perform_state() -> PerformState;
     perform::perform_set_latency(latency_ms: f32) -> ();
     perform::perform_light_model(model: String) -> ();
-    perform::perform_judge_light(judged: bool) -> ();
+    perform::perform_light_style(style: Option<LightStyle>) -> ();
     perform::list_perform_patterns(venue_id: String) -> Vec<PerformPattern>;
     perform::save_perform_pattern(venue_id: String, pattern: PerformPattern) -> PerformPattern;
     perform::delete_perform_pattern(venue_id: String, pattern_id: String) -> ();

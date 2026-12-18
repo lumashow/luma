@@ -11,11 +11,11 @@ use luma_core::{LibraryError, Luma};
 use luma_lib::controls::perform::PartKind;
 use luma_lib::dispatch::handlers::inputs::{Binding, Mode as InputMode};
 use luma_lib::models::perform::{
-    CellContent, ListValue, PerformLayout, PerformPattern, PerformSource,
+    CellContent, LightStyle, ListValue, PerformLayout, PerformPattern, PerformSource,
 };
 use rune::Tx;
 
-use crate::body::{self, HELD_FOR, Perform};
+use crate::body::{self, HELD_FOR, Perform, StylePick};
 use crate::deck_strip::{self, GridKey, Wave, WaveKey, WaveState};
 use crate::surface::{self, Edit, Rect};
 use crate::{Named, body_mut, live, live_mut};
@@ -1148,10 +1148,53 @@ pub fn choose_light_model(s: &mut Luma, target: &Target, model: &str) {
     after_request(s, "Could not change the light model", choose);
 }
 
-/// Judge the light after the whole song, or stream it as it is made.
-pub fn judge_light(s: &mut Luma, judged: bool) {
-    let judge = s.library.perform_judge_light(judged);
-    after_request(s, "Could not change how light is made", judge);
+/// The style light is made in from here on; `None` leaves it to the model.
+/// One pick is on its way to the library at a time, since two calls race on
+/// the runtime, and the newest goes after it.
+pub fn style_light(s: &mut Luma, target: &Target, style: Option<LightStyle>) {
+    let Some(state) = body_mut(s, target) else {
+        return;
+    };
+    if state.light_style() == style.as_ref() {
+        return;
+    }
+    let idle = !matches!(state.style_pick, StylePick::Sending { .. });
+    state.style_pick = StylePick::Sending { newest: style };
+    if idle {
+        send_style(s, target.clone());
+    }
+}
+
+fn send_style(s: &mut Luma, target: Target) {
+    let Some(state) = body_mut(s, &target) else {
+        return;
+    };
+    let StylePick::Sending { newest: style } = &state.style_pick else {
+        return;
+    };
+    let style = style.clone();
+    let send = s.library.perform_light_style(style.clone());
+    s.spawn_if(send, move |s, done, _| {
+        let failed = done.is_err();
+        if let Err(error) = done {
+            s.report_failure("Could not change how light is made", error);
+        }
+        let Some(state) = body_mut(s, &target) else {
+            return failed;
+        };
+        let newer = matches!(&state.style_pick, StylePick::Sending { newest } if *newest != style);
+        if failed {
+            state.style_pick = StylePick::Polled;
+        } else if newer {
+            send_style(s, target);
+        } else {
+            state.style_pick = StylePick::Held {
+                style,
+                at: Instant::now(),
+            };
+        }
+        failed
+    });
 }
 
 pub fn set_latency(s: &mut Luma, latency_ms: f64) {
