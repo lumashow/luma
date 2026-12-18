@@ -63,8 +63,12 @@ pub(crate) enum Here {
 
 impl Here {
     /// The venue a thread's turn is in and the page it is on, or `None` for
-    /// a thread with no venue, which has no library to offer.
-    pub(crate) fn of(thread: &AgentThread) -> Result<Option<(String, Self)>, String> {
+    /// a thread with no venue, which has no library to offer. `sent_from` is
+    /// the page the turn's prompt names; without one the route says.
+    pub(crate) fn of(
+        thread: &AgentThread,
+        sent_from: Option<Page>,
+    ) -> Result<Option<(String, Self)>, String> {
         let (venue_id, page) = match thread.route()? {
             ThreadRoute::Unbound => return Ok(None),
             ThreadRoute::Venue { venue_id } => (venue_id, Page::Rig),
@@ -84,7 +88,7 @@ impl Here {
         let here = if thread.parent_thread_id.is_some() {
             Self::Delegated
         } else {
-            Self::On(page)
+            Self::On(sent_from.unwrap_or(page))
         };
         Ok(Some((venue_id.to_owned(), here)))
     }

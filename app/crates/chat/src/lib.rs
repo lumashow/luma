@@ -129,14 +129,17 @@ fn target(scope: &ThreadScope) -> Option<Target> {
     })
 }
 
-/// What `target` shows, for a turn sent from it; `None` sends from no
-/// subject, as the song list does.
+/// What `target` shows, for a turn sent from it; `None` sends from the
+/// song list, which has its venue in scope and no subject of its own.
 pub(crate) fn turn_context(s: &Luma, target: Option<&Target>) -> TurnContext {
     let Some(target) = target else {
-        let songs = s.venues.current().is_some() && s.workspace.mode() == Mode::Arrange;
+        let songs = s
+            .venues
+            .current()
+            .filter(|_| s.workspace.mode() == Mode::Arrange);
         return TurnContext {
-            scope: None,
-            page: songs.then_some(Page::Songs),
+            scope: songs.map(ThreadScope::venue),
+            page: songs.map(|_| Page::Songs),
             moved_from: None,
             editor: None,
             perform: None,
@@ -344,7 +347,10 @@ pub(crate) fn sync_statuses(s: &mut Luma) {
 /// A turn was sent with `context`: its status shows on the page it names.
 pub(crate) fn sent_about(s: &mut Luma, context: &TurnContext) {
     let chat = chat_mut(s);
-    chat.about = context.scope.as_ref().and_then(target);
+    chat.about = match context.page {
+        Some(Page::Songs) => None,
+        _ => context.scope.as_ref().and_then(target),
+    };
     chat.unseen = false;
 }
 

@@ -280,7 +280,8 @@ pub async fn run_python_cell_inner(
         }
         None => None,
     };
-    let thread = crate::agent::context::execution_thread(pool, &thread_id, current_user_id).await?;
+    let (thread, sent_from) =
+        crate::agent::context::execution_turn(pool, &thread_id, current_user_id).await?;
 
     let mut resolved = resolve_scope(pool, &thread, requested_scope).await?;
     if let Some(draft) = draft_id.as_deref() {
@@ -384,7 +385,7 @@ pub async fn run_python_cell_inner(
             track.clone(),
         )
     });
-    let library = Here::of(&thread)?.map(|(venue_id, here)| {
+    let library = Here::of(&thread, sent_from)?.map(|(venue_id, here)| {
         LibraryHost::new(
             tokio::runtime::Handle::current(),
             pool.clone(),

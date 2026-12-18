@@ -1030,6 +1030,15 @@ pub async fn execution_thread(
     thread_id: &str,
     principal: &str,
 ) -> Result<AgentThread, String> {
+    Ok(execution_turn(pool, thread_id, principal).await?.0)
+}
+
+/// [`execution_thread`], and the page the latest prompt was sent from.
+pub async fn execution_turn(
+    pool: &SqlitePool,
+    thread_id: &str,
+    principal: &str,
+) -> Result<(AgentThread, Option<Page>), String> {
     let mut thread =
         crate::database::local::agent_threads::get_thread_row(pool, thread_id, principal).await?;
     let context: Option<String> = sqlx::query_scalar(
@@ -1053,8 +1062,9 @@ pub async fn execution_thread(
             .map_err(|error| format!("invalid turn context: {error}"))?;
         apply(&mut thread, &context);
         thread.route()?;
+        return Ok((thread, context.page));
     }
-    Ok(thread)
+    Ok((thread, None))
 }
 
 fn apply(thread: &mut AgentThread, context: &TurnContext) {

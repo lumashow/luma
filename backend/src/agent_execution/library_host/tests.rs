@@ -426,7 +426,7 @@ fn thread(kind: &str, subject: Option<(&str, &str)>, score: Option<&str>) -> Age
 #[test]
 fn every_turn_with_a_venue_can_reach_the_library() {
     let venue = Some(("venue", "venue"));
-    let at = |thread: &AgentThread| Here::of(thread).unwrap().map(|(_, here)| here);
+    let at = |thread: &AgentThread| Here::of(thread, None).unwrap().map(|(_, here)| here);
 
     assert_eq!(
         at(&thread("venue_rig", venue, None)),
@@ -445,6 +445,13 @@ fn every_turn_with_a_venue_can_reach_the_library() {
         Some(Here::On(score_page("song", "score")))
     );
     assert_eq!(at(&thread("unbound", None, None)), None);
+    // The song list sends with its venue in scope, and is the page it is on.
+    assert_eq!(
+        Here::of(&thread("venue_rig", venue, None), Some(Page::Songs))
+            .unwrap()
+            .map(|(_, here)| here),
+        Some(Here::On(Page::Songs))
+    );
 
     let mut child = thread("venue_rig", venue, None);
     child.parent_thread_id = Some("parent".into());

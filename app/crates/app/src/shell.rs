@@ -201,10 +201,10 @@ pub fn song_list_shown(s: &Luma) -> bool {
         && s.workspace.active().is_none()
 }
 
-/// The song list and settings are pages without an agent panel: it is not put
-/// away there, it is not part of them.
+/// Settings is the one page without an agent panel: it is not put away
+/// there, it is not part of it.
 pub fn page_has_agent(s: &Luma) -> bool {
-    !s.shell.settings_open && !song_list_shown(s)
+    !s.shell.settings_open
 }
 
 /// The one change that slides the panel, so it animates even when no input
