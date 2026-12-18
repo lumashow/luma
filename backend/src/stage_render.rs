@@ -348,10 +348,13 @@ pub async fn load_models(files: &VenueFiles, venue_id: &str, refs: Vec<String>) 
             models.insert(hash.to_string(), model.ok().map(|m| Arc::new(m.glb)));
         }
         for (archive, path, objects) in archives {
-            match scene_models(&archive, &path, &objects, &mut budget) {
+            let result = scene_models(&archive, &path, &objects, &mut budget);
+            // A failed download can be retried. Decoding the same archive
+            // on each pose edit cannot make it fit the budget.
+            models.extend(objects.into_values().map(|key| (key, None)));
+            match result {
                 Ok(found) => {
-                    models.extend(objects.into_values().map(|key| (key, None)));
-                    models.extend(found.into_iter().map(|(key, model)| (key, Some(model))));
+                    models.extend(found.into_iter().map(|(key, model)| (key, Some(model))))
                 }
                 Err(error) => log::warn!("[stage] scene {archive} is not drawn: {error}"),
             }

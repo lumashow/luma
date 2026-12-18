@@ -409,7 +409,11 @@ impl Visualizer {
         if self.models.keys().eq(wanted.keys()) {
             return BTreeMap::new();
         }
-        self.models = wanted.keys().map(|key| (key.clone(), None)).collect();
+        // Keep existing pieces visible while the replacement batch loads.
+        self.models = wanted
+            .keys()
+            .map(|key| (key.clone(), self.models.remove(key).flatten()))
+            .collect();
         wanted
     }
 
@@ -629,6 +633,23 @@ mod tests {
 
         assert!(state.rig_reloaded(Ok(rig())).is_empty());
         assert_eq!(state.framing.bounds(), framed);
+
+        let mut more = rig();
+        let mut extra = more.venue.nodes.last().unwrap().clone();
+        extra.id = "another".into();
+        extra.catalog_ref = Some(format!("glb:{}", "b".repeat(64)));
+        more.venue.nodes.push(extra);
+        assert_eq!(state.rig_reloaded(Ok(more)).len(), 2);
+        {
+            let stage = state.stage.borrow();
+            let scene = stage.scene.as_ref().unwrap();
+            assert!(
+                scene.pieces.iter().any(|piece| matches!(&piece.geometry,
+                    scene_desc::Geometry::Model(m) if m.hash == hash && m.glb.is_some()
+                )),
+                "the first model stays visible while the next loads"
+            );
+        }
 
         state.rig_reloaded(Ok(empty_rig()));
         assert_eq!(
