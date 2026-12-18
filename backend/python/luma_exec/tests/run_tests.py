@@ -511,6 +511,19 @@ def test_record_repr_is_compact_but_catalog_remains_explicit():
 
 
 @test
+def test_subprocess_sees_eof_and_the_next_cell_reaches_the_worker():
+    client = fresh()
+    result = ok(client.execute("""
+import subprocess, sys
+child = subprocess.run([sys.executable, "-c", "import sys; print(len(sys.stdin.read()))"],
+                       stdout=subprocess.PIPE, check=True, text=True)
+int(child.stdout)
+""", REV1))
+    assert result["repr"] == "0", result
+    assert ok(client.execute("6 * 7"))["repr"] == "42"
+
+
+@test
 def test_synchronous_host_call_round_trip():
     client = fresh()
     seen = []
