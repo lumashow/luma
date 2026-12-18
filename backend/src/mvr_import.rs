@@ -102,7 +102,15 @@ impl Plan<'_> {
             .object
             .parent
             .map_or_else(stage_from_mvr, |p| self.nodes[p].from_mvr);
-        let m = parent.inverse() * DAffine3::from_mat4(local) * node.from_mvr;
+        let target = DAffine3::from_mat4(local) * node.from_mvr;
+        if parent.matrix3.determinant() == 0.0 {
+            return None;
+        }
+        let m = parent.inverse() * target;
+        // A rotated, flattened parent can have a finite but unusable inverse.
+        if !(parent * m).abs_diff_eq(target, 1e-9) {
+            return None;
+        }
         let columns = [
             m.matrix3.x_axis,
             m.matrix3.y_axis,
@@ -206,7 +214,11 @@ fn affine(matrix: &Matrix) -> DAffine3 {
 /// Turning `linear` turns the result with it, so a moved node's leftover is the
 /// one it had, however often it is moved.
 fn rotation(linear: DMat3) -> DMat3 {
-    let z = linear.z_axis.try_normalize().unwrap_or(DVec3::Z);
+    let z = linear
+        .z_axis
+        .try_normalize()
+        .or_else(|| linear.x_axis.cross(linear.y_axis).try_normalize())
+        .unwrap_or(DVec3::Z);
     let x = linear.x_axis.reject_from_normalized(z);
     let x = if x.length() > 1e-9 * linear.x_axis.length() {
         x.normalize()
