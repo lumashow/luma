@@ -104,8 +104,8 @@ pub(crate) struct Tracks {
     landing: Option<String>,
     /// Bumped whenever [`Self::shown`] changes, so the virtual list rekeys.
     version: u64,
-    /// The completeness gauge the pointer is on, and whether its card is up.
-    hover: completeness::Hover,
+    /// The completeness gauge whose card is up: the pointer has rested on it.
+    hover: Option<completeness::Gauge>,
 }
 
 impl Tracks {
@@ -132,7 +132,7 @@ impl Tracks {
             arrival: None,
             landing: None,
             version: 0,
-            hover: completeness::Hover::Off,
+            hover: None,
         }
     }
 

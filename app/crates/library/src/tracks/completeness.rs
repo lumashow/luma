@@ -31,44 +31,8 @@ impl Gauge {
     }
 }
 
-/// Where the pointer is among the gauges. A card opens once the pointer has
-/// rested on its gauge a moment, so a pointer crossing the list on its way
-/// somewhere else opens none.
-#[derive(Clone, PartialEq, Eq, Debug, Default)]
-pub(crate) enum Hover {
-    #[default]
-    Off,
-    Resting(Gauge),
-    Open(Gauge),
-}
-
-impl Hover {
-    fn leave(&mut self, of: &Gauge) {
-        if let Hover::Resting(on) | Hover::Open(on) = self
-            && on == of
-        {
-            *self = Hover::Off;
-        }
-    }
-
-    /// The pointer has rested on `of` for [`OPEN_DELAY`]: true when that
-    /// opens its card, because it is still there.
-    fn rested(&mut self, of: &Gauge) -> bool {
-        let still = matches!(self, Hover::Resting(on) if on == of);
-        if still {
-            *self = Hover::Open(of.clone());
-        }
-        still
-    }
-
-    fn open(&self) -> Option<&Gauge> {
-        match self {
-            Hover::Open(gauge) => Some(gauge),
-            _ => None,
-        }
-    }
-}
-
+/// A card opens once the pointer has rested on its gauge a moment, so a
+/// pointer crossing the list on its way somewhere else opens none.
 const OPEN_DELAY: Duration = Duration::from_millis(450);
 
 const DIAMETER: f32 = 16.;
@@ -93,22 +57,14 @@ pub(crate) fn gauge(of: Gauge, completeness: f32, subject: &str) -> El {
             let Some(state) = page_mut(s) else {
                 return;
             };
-            if !inside {
-                state.hover.leave(&of);
-                return;
+            if inside {
+                state.hover = Some(of.clone());
+            } else if state.hover.as_ref() == Some(&of) {
+                // The pointer may already be resting on the next gauge.
+                state.hover = None;
             }
-            state.hover = Hover::Resting(of.clone());
-            let of = of.clone();
-            // The timer's commit is not the pointer's, so it asks for the
-            // card's entrance itself.
-            s.after_if(OPEN_DELAY, move |s, tx| {
-                let opens = page_mut(s).is_some_and(|state| state.hover.rested(&of));
-                if opens {
-                    tx.animated();
-                }
-                opens
-            });
         })
+        .hover_delays(OPEN_DELAY, Duration::ZERO)
         .agent_node(
             Role::Text,
             format!("{subject} lighting completeness: {}", percent(completeness)),
@@ -136,7 +92,7 @@ fn percent(completeness: f32) -> String {
 
 /// The card for the gauge the pointer is on, while its row is still listed.
 pub(crate) fn card(s: &Luma, state: &Tracks) -> Option<El> {
-    let gauge = state.hover.open()?;
+    let gauge = state.hover.as_ref()?;
     let completeness = match gauge {
         Gauge::Song(track) => s.songs.get(track)?.venue_completeness,
         Gauge::Score(score) => state.scores.as_ref()?.completeness(score)?,
@@ -193,6 +149,7 @@ fn bar(completeness: f32) -> El {
         .collect();
     let corner = BAR_HEIGHT / 2.;
     let filled = el()
+        .key("library/completeness-fill")
         .w(BAR_WIDTH * completeness.clamp(0.0, 1.0))
         .h_full()
         .clip_rounded(corner)
@@ -214,7 +171,7 @@ fn bar(completeness: f32) -> El {
 
 /// From the empty end to the value, a beat behind the card.
 fn pour() -> Transition {
-    let reveal = Transition::reveal(Edge::Trailing);
+    let reveal = Transition::reveal(Edge::Leading);
     Transition {
         springs: SpringPair::new(motion::SWEEP, motion::QUICK),
         ..reveal
@@ -229,42 +186,4 @@ fn liquid() -> ElementShader {
         LazyLock::new(|| ShaderSpec::new(include_str!("completeness.wgsl")));
     let still = luma_ui::runtime::Runtime::with(|runtime| runtime.reduced_motion);
     ElementShader::new(&*LIQUID).clock(!still)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn song(id: &str) -> Gauge {
-        Gauge::Song(id.into())
-    }
-
-    #[test]
-    fn a_card_opens_only_once_the_pointer_has_rested_on_its_gauge() {
-        let mut hover = Hover::Resting(song("a"));
-        assert_eq!(hover.open(), None);
-        assert!(hover.rested(&song("a")));
-        assert_eq!(hover.open(), Some(&song("a")));
-    }
-
-    #[test]
-    fn a_pointer_that_moved_on_opens_nothing_when_its_wait_ends() {
-        let mut left = Hover::Resting(song("a"));
-        left.leave(&song("a"));
-        assert!(!left.rested(&song("a")));
-        assert_eq!(left, Hover::Off);
-
-        let mut moved = Hover::Resting(song("b"));
-        assert!(!moved.rested(&song("a")));
-        assert_eq!(moved.open(), None);
-    }
-
-    #[test]
-    fn leaving_one_gauge_does_not_close_the_card_of_another() {
-        let mut hover = Hover::Open(song("b"));
-        hover.leave(&song("a"));
-        assert_eq!(hover.open(), Some(&song("b")));
-        hover.leave(&song("b"));
-        assert_eq!(hover, Hover::Off);
-    }
 }

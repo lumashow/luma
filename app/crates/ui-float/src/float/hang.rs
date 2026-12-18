@@ -55,6 +55,9 @@ const MENU_GAP: f32 = 6.0;
 
 const DRIFT: f32 = 2.0;
 
+/// How small a hover card starts, toward its trigger.
+const SWELL: f32 = 0.94;
+
 /// In points, as [`crate::dialog::sigma`] takes it.
 const HOVER_BLUR: f32 = 8.0;
 
@@ -149,13 +152,24 @@ pub fn hover_card(id: impl Into<String>, trigger: &str, content: El) -> El {
             .child(content)
             .child(rim(corner)),
     );
-    hang::<()>(
-        id.into(),
+    let id = id.into();
+    let side = Side::Left;
+    let resolved = rune::memo::anchor_placement(&id).map_or(side, |(side, _)| side);
+    let card = hang::<()>(
+        id.clone(),
         trigger,
-        (Side::Left, Align::Center, rpx(MENU_GAP)),
+        (side, Align::Center, rpx(MENU_GAP)),
         Dismiss::Never,
         plate,
     )
+    .transition(crate::reduced::transition(swell(resolved)));
+    // The shell lands its own changes at once, and so does a float's card:
+    // only an element that rides a parent's exit keeps its own under them.
+    crate::reduced::entrances(el())
+        .key(format!("{id}-host"))
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .transition(crate::reduced::transition(Transition::identity()))
+        .child(card)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -265,6 +279,32 @@ fn lift(side: Side) -> Transition {
             offset: toward,
             ..Effect::IDENTITY
         },
+        springs: SpringPair::new(motion::MENU_IN, motion::MENU_OUT),
+        ..Transition::identity()
+    }
+}
+
+/// A hover card has no press to answer, so the eye has nothing to follow it
+/// in by: it grows out of its trigger and fades, where a menu only settles.
+/// It fades through its blur for those few frames, which a card of a few
+/// words can afford and a menu over the stage does not.
+fn swell(side: Side) -> Transition {
+    let (toward, anchor) = match side {
+        Side::Bottom => (Vec2::new(0.0, -DRIFT), Vec2::new(0.5, 0.0)),
+        Side::Top => (Vec2::new(0.0, DRIFT), Vec2::new(0.5, 1.0)),
+        Side::Left => (Vec2::new(DRIFT, 0.0), Vec2::new(1.0, 0.5)),
+        Side::Right => (Vec2::new(-DRIFT, 0.0), Vec2::new(0.0, 0.5)),
+    };
+    let away = Effect {
+        opacity: 0.0,
+        scale: SWELL,
+        anchor,
+        offset: toward,
+        ..Effect::IDENTITY
+    };
+    Transition {
+        insertion: away,
+        removal: away,
         springs: SpringPair::new(motion::MENU_IN, motion::MENU_OUT),
         ..Transition::identity()
     }
