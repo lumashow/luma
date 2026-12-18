@@ -114,6 +114,23 @@ pub struct Budget {
     pixels: usize,
 }
 
+impl Budget {
+    /// A fixture shares the stage with other models. All its modes together
+    /// can use one such budget.
+    #[must_use]
+    pub fn fixture() -> Self {
+        Self {
+            nodes: 4096,
+            draws: 4096,
+            vertices: 250_000,
+            indices: 1_000_000,
+            drawn: 4_000_000,
+            encoded: 64 * 1024 * 1024,
+            pixels: 16 * 1024 * 1024,
+        }
+    }
+}
+
 impl Default for Budget {
     fn default() -> Self {
         Self {

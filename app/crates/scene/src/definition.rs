@@ -81,8 +81,8 @@ pub struct Model {
     pub node: usize,
     /// The model's space to the node's frame.
     pub local: Mat4,
-    /// Unique among the fixture's different meshes.
-    pub name: Arc<str>,
+    /// Stable across all modes that use the same file and model.
+    pub asset: Arc<str>,
     pub glb: Arc<Glb>,
 }
 

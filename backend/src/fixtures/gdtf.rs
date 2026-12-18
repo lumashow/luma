@@ -21,9 +21,9 @@ use crate::fixtures::library::{lower_profile, Profile};
 use crate::models::fixtures::FixtureDefinition;
 
 /// What the models of one mode draw together, however many geometries share
-/// one. What one takes to hold is [`Budget`]'s.
-const MAX_DRAWS: usize = 4096;
-const MAX_DRAWN_INDICES: usize = 16_000_000;
+/// one. [`Budget`] limits storage across all modes.
+const MAX_DRAWS: usize = 1024;
+const MAX_DRAWN_INDICES: usize = 2_000_000;
 /// Metres from its geometry a scaled model may reach.
 const MAX_REACH: f32 = 100.0;
 
@@ -48,7 +48,7 @@ pub struct File {
 }
 
 struct Decoded {
-    name: Arc<str>,
+    asset: Arc<str>,
     glb: Arc<Glb>,
     local: Mat4,
     omitted: BTreeSet<Omission>,
@@ -60,7 +60,7 @@ impl File {
     pub fn read(bytes: &[u8]) -> Result<Self, String> {
         Ok(Self {
             fixture: luma_gdtf::read(bytes).map_err(|e| e.to_string())?,
-            budget: Budget::default(),
+            budget: Budget::fixture(),
             decoded: HashMap::new(),
         })
     }
@@ -70,7 +70,8 @@ impl File {
     }
 }
 
-/// `mode` of `file`, with the id `<key>/<mode>`.
+/// `mode` of `source`, with the id `<key>/<mode>`. Decode off the UI thread.
+/// Earlier modes have first claim on the shared model budget.
 ///
 /// `key` names the file's bytes, such as their hash, and holds no `/`. The
 /// file's own `FixtureTypeID` will not do: revisions of a fixture share it.
@@ -94,7 +95,7 @@ pub fn definition(source: &mut File, key: &str, mode: &str) -> Result<FixtureDef
     let mut notes = head.notes;
     let drawn = Arc::new(Imported {
         base_plate: head.base_plate,
-        models: models(source, &mut notes),
+        models: models(source, key, &mut notes),
     });
     #[allow(clippy::cast_possible_truncation)]
     let [beam, lumens] = [head.beam.beam_angle, head.beam.lumens].map(|v| v as f32);
@@ -127,7 +128,7 @@ pub fn definition(source: &mut File, key: &str, mode: &str) -> Result<FixtureDef
 /// Puts each [`Note::Undrawn`] geometry's model on its node and drops the
 /// note. A geometry whose model is not embedded, cannot be read or is past the
 /// bounds keeps it, and draws its lens alone.
-fn models(source: &mut File, notes: &mut Vec<Note>) -> Vec<Model> {
+fn models(source: &mut File, key: &str, notes: &mut Vec<Note>) -> Vec<Model> {
     let File {
         fixture,
         budget,
@@ -144,7 +145,7 @@ fn models(source: &mut File, notes: &mut Vec<Note>) -> Vec<Model> {
         };
         let mesh = decoded.entry(model.clone()).or_insert_with(|| {
             let file = fixture.models.iter().find(|f| f.name == *model)?;
-            decode(file, budget)
+            decode(file, key, budget)
                 .map_err(|why| log::warn!("model {model:?} is not drawn: {why}"))
                 .ok()
         });
@@ -166,7 +167,7 @@ fn models(source: &mut File, notes: &mut Vec<Note>) -> Vec<Model> {
         placed.push(Model {
             node: *node,
             local: mesh.local,
-            name: mesh.name.clone(),
+            asset: mesh.asset.clone(),
             glb: mesh.glb.clone(),
         });
     }
@@ -176,14 +177,14 @@ fn models(source: &mut File, notes: &mut Vec<Note>) -> Vec<Model> {
 
 /// A model's mesh, what takes it into its geometry's frame, and what of the
 /// file it leaves out.
-fn decode(file: &luma_gdtf::Model, budget: &mut Budget) -> Result<Decoded, String> {
+fn decode(file: &luma_gdtf::Model, key: &str, budget: &mut Budget) -> Result<Decoded, String> {
     let import::Import { glb, omitted } =
         import::from_slice_within(&file.glb, budget).map_err(|why| format!("{why:#}"))?;
     let (lo, hi) = glb.bounds();
     // glTF is Y-up: GDTF's (x, y, z) is its (x, -z, y).
     let extent = (hi - lo).xzy();
     let scale = Vec3::from_array(std::array::from_fn(|i| {
-        if file.size[i] > 0.0 && extent[i] > 1e-6 {
+        if file.size[i] > 1e-6 && extent[i] > 1e-6 {
             file.size[i] / extent[i]
         } else {
             1.0
@@ -199,7 +200,7 @@ fn decode(file: &luma_gdtf::Model, budget: &mut Budget) -> Result<Decoded, Strin
         (count + 1, total + glb.primitives[p].indices.len())
     });
     Ok(Decoded {
-        name: Arc::from(file.name.as_str()),
+        asset: format!("gdtf:{key}#model:{}", file.name).into(),
         glb: Arc::new(glb),
         local: Mat4::from_scale(scale) * upright,
         omitted,

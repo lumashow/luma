@@ -525,7 +525,6 @@ pub(crate) fn housing_draws(
         if let Some(imported) = &def.imported {
             draws.extend(crate::library_housing::model_draws(
                 imported,
-                fixture_path,
                 base,
                 &worlds,
                 bank,
@@ -1155,7 +1154,6 @@ pub fn build_at(
             if let Some(imported) = &def.imported {
                 draws.extend(crate::library_housing::model_draws(
                     imported,
-                    &fixture.fixture_path,
                     base,
                     &worlds,
                     &mut bank,
@@ -1683,6 +1681,19 @@ pub fn build_at(
             })
         })
         .transpose()?;
+
+    // The GPU concatenates all distinct meshes into two buffers.
+    // A per-file limit alone cannot guarantee either one fits.
+    let mut vertices = 0u64;
+    let mut indices = 0u64;
+    for mesh in bank.meshes() {
+        vertices += std::mem::size_of_val(&*mesh.vertices) as u64;
+        indices += std::mem::size_of_val(&*mesh.indices) as u64;
+    }
+    anyhow::ensure!(
+        vertices.max(indices) <= 256 * 1024 * 1024,
+        "The rig has too much geometry to draw"
+    );
 
     let mut frame = Frame {
         meshes: bank.meshes,

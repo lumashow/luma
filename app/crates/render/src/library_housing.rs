@@ -83,23 +83,26 @@ pub(crate) fn draws(
 /// The models of an imported fixture, on the same node frames as [`draws`].
 pub(crate) fn model_draws<'a>(
     imported: &'a Imported,
-    key: &'a str,
     base: Mat4,
     worlds: &'a [Mat4],
     bank: &'a mut Bank,
     editor_object: Option<&'a EditorObject>,
 ) -> impl Iterator<Item = Draw> + 'a {
     imported.models.iter().flat_map(move |model| {
-        let asset = format!("{key}#model:{}", model.name);
         let root = base * worlds[model.node] * model.local;
         let nodes = model.glb.world_matrices(root, &Default::default());
         let mut out = Vec::new();
         for (node, world) in model.glb.nodes.iter().zip(nodes) {
-            out.extend(
-                node.primitives
-                    .iter()
-                    .map(|&p| glb_draw(bank, &asset, &model.glb, p, world, editor_object.cloned())),
-            );
+            out.extend(node.primitives.iter().map(|&p| {
+                glb_draw(
+                    bank,
+                    &model.asset,
+                    &model.glb,
+                    p,
+                    world,
+                    editor_object.cloned(),
+                )
+            }));
         }
         out
     })

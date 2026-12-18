@@ -268,6 +268,12 @@ fn a_model_that_cannot_be_drawn_keeps_its_note_and_the_lens() {
     lens_only(plain, "models/gltf/m.glb", b"not a model".to_vec());
     // More parts than a fixture may draw.
     lens_only(plain, "models/gltf/m.glb", glb(&grey(0.1), 5000));
+    // Below a micrometre, keep the authored size. Scaling to the declared
+    // length here would overflow the normal transform.
+    let tiny = r#"<Model Name="Base" File="m" Length="1e-22"/>"#;
+    let def = moving(tiny, &[("models/gltf/m.glb", whole.clone())]);
+    let import = def.library.as_ref().unwrap().import.as_ref().unwrap();
+    assert_eq!(import.drawn.models[0].local.x_axis.length(), 1.0);
     // A declared size that would fling its corners away.
     let huge = r#"<Model Name="Base" File="m" Length="1e30"/>"#;
     lens_only(huge, "models/gltf/m.glb", whole);
@@ -285,7 +291,9 @@ fn modes_share_the_mesh_and_each_reports_its_omissions() {
             model: "Base".into(),
             what: "transparency".into(),
         }));
-        import.drawn.models[0].glb.clone()
+        let model = &import.drawn.models[0];
+        (model.glb.clone(), model.asset.clone())
     });
-    assert!(Arc::ptr_eq(&a, &b));
+    assert!(Arc::ptr_eq(&a.0, &b.0));
+    assert_eq!(a.1, b.1);
 }
