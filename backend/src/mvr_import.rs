@@ -9,12 +9,9 @@
 //! around, which is not the base plate MVR places.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::mem::size_of_val;
-use std::sync::Arc;
 
 use glam::{DAffine3, DMat3, DMat4, DVec3};
 use luma_mvr::{Matrix, Mvr, Object};
-use luma_scene::mesh::Glb;
 use luma_scene::patch::{Footprint, Occupancy, MAX_UNIVERSE};
 use luma_scene::venue::LocalTransform;
 use sha2::{Digest, Sha256};
@@ -267,8 +264,11 @@ fn define(mvr: &Mvr, mut left: usize) -> (BTreeMap<String, FixtureDefinition>, I
                 .as_mut()
                 .map_err(|why| why.clone())
                 .and_then(|(hash, file)| {
+                    if left == 0 {
+                        return Err(full());
+                    }
                     let definition = gdtf::definition(file, hash, mode)?;
-                    left = left.saturating_sub(held(&definition, &mut counted));
+                    left = left.saturating_sub(gdtf::held(&definition, &mut counted));
                     if left == 0 {
                         return Err(full());
                     }
@@ -289,29 +289,6 @@ fn open(mvr: &Mvr, spec: &str) -> Result<(String, gdtf::File), String> {
     let data = gdtf_file(mvr, spec).map_err(|e| e.to_string())?;
     let file = gdtf::File::read(&data)?;
     Ok((format!("{:x}", Sha256::digest(&data)), file))
-}
-
-/// About how many bytes `definition` holds, but for the models in `counted`,
-/// which the modes of a file share. The rest is taken at the length of what it
-/// prints, which is everything else in it.
-fn held(definition: &FixtureDefinition, counted: &mut BTreeSet<*const Glb>) -> usize {
-    let import = definition.library.as_ref().and_then(|l| l.import.as_ref());
-    let models = import.iter().flat_map(|i| &i.drawn.models);
-    let models = models
-        .filter(|m| counted.insert(Arc::as_ptr(&m.glb)))
-        .map(|m| glb_bytes(&m.glb));
-    format!("{definition:?}").len() + models.sum::<usize>()
-}
-
-fn glb_bytes(glb: &Glb) -> usize {
-    let name = |name: &Option<String>| name.as_ref().map_or(0, String::len);
-    let nodes = glb.nodes.iter().map(|n| size_of_val(n) + name(&n.name));
-    let images = glb.images.iter().map(|i| i.rgba.len());
-    let primitives = glb
-        .primitives
-        .iter()
-        .map(|p| size_of_val(&*p.vertices) + size_of_val(&*p.indices) + name(&p.material_name));
-    nodes.chain(images).chain(primitives).sum()
 }
 
 fn patch(
