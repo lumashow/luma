@@ -55,12 +55,7 @@ fn venue() -> VenueGraph {
             .attach(&id, edge, sockets)
             .unwrap_or_else(|e| panic!("{id}: {e}"));
     };
-    let on_floor = |my_socket: &str, yaw: f64| Edge {
-        parent: "venue".into(),
-        my_socket: my_socket.into(),
-        their_socket: FLOOR_SOCKET.into(),
-        roll: yaw,
-    };
+    let on_floor = |my_socket: &str, yaw: f64| Edge::mated("venue", my_socket, FLOOR_SOCKET, yaw);
 
     // A deck on the floor, yawed off-axis, with a second deck butted onto its
     // right edge — the edge-mode joint, which is the one that used to tie an
@@ -83,12 +78,7 @@ fn venue() -> VenueGraph {
             "stage_lab/stage_praticavel_1x1.glb",
             &[],
         ),
-        Edge {
-            parent: "deck_a".into(),
-            my_socket: "edge_left".into(),
-            their_socket: "edge_right".into(),
-            roll: 0.0,
-        },
+        Edge::mated("deck_a", "edge_left", "edge_right", 0.0),
     );
 
     // A generated truss standing on a deck corner, at a span the palette does
@@ -96,33 +86,18 @@ fn venue() -> VenueGraph {
     attach(
         &mut graph,
         node("tower", NodeKind::Tower, "truss/straight", &[("span", 4.5)]),
-        Edge {
-            parent: "deck_a".into(),
-            my_socket: "end_a".into(),
-            their_socket: "corner_fl".into(),
-            roll: 0.0,
-        },
+        Edge::mated("deck_a", "end_a", "corner_fl", 0.0),
     );
     // A corner block on top of it, then a run out of the corner.
     attach(
         &mut graph,
         node("corner", NodeKind::Piece, "truss/corner", &[]),
-        Edge {
-            parent: "tower".into(),
-            my_socket: "face_-x".into(),
-            their_socket: "end_b".into(),
-            roll: 0.0,
-        },
+        Edge::mated("tower", "face_-x", "end_b", 0.0),
     );
     attach(
         &mut graph,
         node("run", NodeKind::Run, "truss/straight", &[("span", 6.0)]),
-        Edge {
-            parent: "corner".into(),
-            my_socket: "end_a".into(),
-            their_socket: "face_-z".into(),
-            roll: 0.0,
-        },
+        Edge::mated("corner", "end_a", "face_-z", 0.0),
     );
 
     // A second stick standing on the far corner, bolted at one end and open at
@@ -132,12 +107,7 @@ fn venue() -> VenueGraph {
     attach(
         &mut graph,
         node("post", NodeKind::Tower, "truss/straight", &[("span", 2.0)]),
-        Edge {
-            parent: "deck_a".into(),
-            my_socket: "end_a".into(),
-            their_socket: "corner_br".into(),
-            roll: 0.0,
-        },
+        Edge::mated("deck_a", "end_a", "corner_br", 0.0),
     );
 
     // A fixture on the grid — flown, beam down — and one on the floor, beam up.
@@ -149,12 +119,7 @@ fn venue() -> VenueGraph {
             "fixture:flown",
             &[("u", -1.0), ("v", 3.0), ("trim", 6.5)],
         ),
-        Edge {
-            parent: "venue".into(),
-            my_socket: FIXTURE_CLAMP_SOCKET.into(),
-            their_socket: RIG_SOCKET.into(),
-            roll: 0.0,
-        },
+        Edge::mated("venue", FIXTURE_CLAMP_SOCKET, RIG_SOCKET, 0.0),
     );
     attach(
         &mut graph,
@@ -183,12 +148,7 @@ fn venue() -> VenueGraph {
                 ("tilt", 0.9),
             ],
         ),
-        Edge {
-            parent: "venue".into(),
-            my_socket: FIXTURE_CLAMP_SOCKET.into(),
-            their_socket: RIG_SOCKET.into(),
-            roll: 0.0,
-        },
+        Edge::mated("venue", FIXTURE_CLAMP_SOCKET, RIG_SOCKET, 0.0),
     );
 
     // A stick flown from the rig plane, with a head on its underside.
@@ -207,22 +167,12 @@ fn venue() -> VenueGraph {
             "truss/straight",
             &[("span", 3.0)],
         ),
-        Edge {
-            parent: "venue".into(),
-            my_socket: "seat".into(),
-            their_socket: RIG_SOCKET.into(),
-            roll: 0.0,
-        },
+        Edge::mated("venue", "seat", RIG_SOCKET, 0.0),
     );
     attach(
         &mut graph,
         node("under_truss", NodeKind::Fixture, "fixture:under", &[]),
-        Edge {
-            parent: "flown_truss".into(),
-            my_socket: FIXTURE_CLAMP_SOCKET.into(),
-            their_socket: "face_-y".into(),
-            roll: 0.0,
-        },
+        Edge::mated("flown_truss", FIXTURE_CLAMP_SOCKET, "face_-y", 0.0),
     );
 
     // An array of five speakers spread over four metres of the deck top.
@@ -261,7 +211,7 @@ fn venue() -> VenueGraph {
 ///
 /// There is no fixture bundle here, so every `fixture:*` ref is answered with
 /// [`luma_scene::catalog::StatedHousing::stock_head`].
-struct Sockets(VenueSockets);
+pub(crate) struct Sockets(VenueSockets);
 
 impl luma_scene::venue::NodeSockets for Sockets {
     fn is_known(&self, node: &Node) -> bool {
@@ -273,7 +223,7 @@ impl luma_scene::venue::NodeSockets for Sockets {
     }
 }
 
-fn catalog() -> &'static Sockets {
+pub(crate) fn catalog() -> &'static Sockets {
     static SOCKETS: std::sync::OnceLock<Sockets> = std::sync::OnceLock::new();
     SOCKETS.get_or_init(|| {
         Sockets(
@@ -377,6 +327,7 @@ fn every_joint_seats_its_socket_where_its_parameters_say() {
     let solved = resolve(&graph, catalog());
     let mut seated = 0;
     for (node, edge) in graph.relations() {
+        let mate = edge.mate().expect("every node of this rig is bolted");
         if node.params.lookup("pan").is_some() || node.params.lookup("tilt").is_some() {
             continue;
         }
@@ -384,7 +335,7 @@ fn every_joint_seats_its_socket_where_its_parameters_say() {
             .pose(&edge.parent)
             .expect("the parent is placed")
             .world;
-        let host = socket_of(&graph, &edge.parent, &edge.their_socket);
+        let host = socket_of(&graph, &edge.parent, &mate.their_socket);
         let normal = host.normal.normalize();
         let across = (host.tangent - normal * normal.dot(host.tangent)).normalize();
         let along = normal.cross(across);
@@ -393,14 +344,14 @@ fn every_joint_seats_its_socket_where_its_parameters_say() {
             + parent.transform_vector3(across * param("u") + along * param("v"))
             + WORLD_UP * param("trim");
 
-        let held = world_socket(&solved, &graph, &node.id, &edge.my_socket);
+        let held = world_socket(&solved, &graph, &node.id, &mate.my_socket);
         assert!(
             held.abs_diff_eq(seat, 1e-9),
             "{}'s {} is at {held}, not on its seat {seat} on {}'s {}",
             node.id,
-            edge.my_socket,
+            mate.my_socket,
             edge.parent,
-            edge.their_socket
+            mate.their_socket
         );
         seated += 1;
     }
@@ -453,10 +404,15 @@ fn decks_butted_edge_to_edge_turn_together() {
     let basis = |id: &str| DMat3::from_mat4(solved.pose(id).expect("placed").world);
     assert!(basis("deck_b").abs_diff_eq(basis("deck_a"), 1e-12));
 
-    let roll = graph.edge("deck_a").expect("on the floor").roll;
+    let bolted = "a deck is bolted to the floor";
+    let roll = graph
+        .edge("deck_a")
+        .and_then(|e| e.mate())
+        .expect(bolted)
+        .roll;
     let mut unrolled = venue();
     let mut edge = unrolled.edge("deck_a").expect("on the floor").clone();
-    edge.roll = 0.0;
+    edge.mate_mut().expect(bolted).roll = 0.0;
     let deck = unrolled.node("deck_a").expect("in the rig").clone();
     unrolled.insert_placed(deck, edge);
     let square = resolve(&unrolled, catalog());
@@ -536,8 +492,9 @@ fn the_solve_measures_the_far_end_and_reports_every_open_end() {
 
     let mut claimed: BTreeSet<(String, String)> = BTreeSet::new();
     for (node, edge) in graph.relations() {
-        claimed.insert((node.id.clone(), edge.my_socket.clone()));
-        claimed.insert((edge.parent.clone(), edge.their_socket.clone()));
+        let mate = edge.mate().expect("every node of this rig is bolted");
+        claimed.insert((node.id.clone(), mate.my_socket.clone()));
+        claimed.insert((edge.parent.clone(), mate.their_socket.clone()));
     }
     claimed.insert((check.node.clone(), check.my_socket.clone()));
     claimed.insert((check.target_node.clone(), check.target_socket.clone()));
@@ -728,12 +685,7 @@ fn mark_and_stick(u: f64, v: f64) -> (String, DVec3) {
         graph
             .attach(
                 &id,
-                Edge {
-                    parent: "venue".into(),
-                    my_socket: socket.into(),
-                    their_socket: FLOOR_SOCKET.into(),
-                    roll: 0.0,
-                },
+                Edge::mated("venue", socket, FLOOR_SOCKET, 0.0),
                 catalog(),
             )
             .unwrap_or_else(|e| panic!("{id}: {e}"));

@@ -26,13 +26,12 @@
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use luma_scene::venue::{Edge, EdgeColumns};
 use uuid::Uuid;
 
 use crate::database::local::deletes;
 use crate::database::local::venue_access::{AuthorizedVenue, VenueAccess, Write};
-use crate::models::venue_graph::{
-    NodePlacement, VenueConstraint, VenueGraphRows, VenueMembership, VenueNode,
-};
+use crate::models::venue_graph::{VenueConstraint, VenueGraphRows, VenueMembership, VenueNode};
 
 static RIG_GENERATION: AtomicU64 = AtomicU64::new(0);
 
@@ -58,8 +57,8 @@ pub const RIG_TABLES: &[&str] = &[
     "venue_constraints",
 ];
 
-/// One `venue_nodes` row as SQLite hands it over: the placement as four
-/// nullable columns, which the schema's CHECK keeps all-or-nothing.
+/// One `venue_nodes` row as SQLite hands it over: the placement as nullable
+/// columns, which the schema's CHECK keeps to none, a joint or a transform.
 #[derive(sqlx::FromRow)]
 struct NodeRow {
     id: String,
@@ -71,30 +70,69 @@ struct NodeRow {
     my_socket: Option<String>,
     their_socket: Option<String>,
     roll: Option<f64>,
+    transform: Option<String>,
 }
 
-impl From<NodeRow> for VenueNode {
-    fn from(row: NodeRow) -> Self {
-        let placement = match (row.parent_id, row.my_socket, row.their_socket, row.roll) {
-            (Some(parent), Some(my_socket), Some(their_socket), Some(roll)) => {
-                Some(NodePlacement {
-                    parent,
-                    my_socket,
-                    their_socket,
-                    roll,
-                })
-            }
-            _ => None,
+impl TryFrom<NodeRow> for VenueNode {
+    type Error = String;
+
+    fn try_from(row: NodeRow) -> Result<Self, String> {
+        let unreadable = |error: &dyn std::fmt::Display| {
+            format!("Failed to read where venue node {} hangs: {error}", row.id)
         };
-        VenueNode {
+        let columns = EdgeColumns {
+            parent: row.parent_id,
+            my_socket: row.my_socket,
+            their_socket: row.their_socket,
+            roll: row.roll,
+            transform: row
+                .transform
+                .as_deref()
+                .map(serde_json::from_str)
+                .transpose()
+                .map_err(|error| unreadable(&error))?,
+        };
+        let placement = if columns == EdgeColumns::default() {
+            None
+        } else {
+            Some(Edge::try_from(columns).map_err(|error| unreadable(&error))?)
+        };
+        Ok(VenueNode {
             id: row.id,
             venue_id: row.venue_id,
             kind: row.kind,
             catalog_ref: row.catalog_ref,
             label: row.label,
             placement,
-        }
+        })
     }
+}
+
+/// The placement columns a write binds, in the order every statement here
+/// names them: parent, the two sockets, roll, transform. All NULL for the
+/// root.
+type PlacementBinds = (
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<f64>,
+    Option<String>,
+);
+
+fn placement_binds(placement: Option<&Edge>) -> PlacementBinds {
+    let columns = placement
+        .cloned()
+        .map(EdgeColumns::from)
+        .unwrap_or_default();
+    (
+        columns.parent,
+        columns.my_socket,
+        columns.their_socket,
+        columns.roll,
+        columns
+            .transform
+            .map(|transform| serde_json::json!(transform).to_string()),
+    )
 }
 
 pub async fn get_graph(access: &mut impl AuthorizedVenue) -> Result<VenueGraphRows, String> {
@@ -109,7 +147,8 @@ pub async fn get_graph(access: &mut impl AuthorizedVenue) -> Result<VenueGraphRo
     let nodes = sqlx::query_as::<_, NodeRow>(
         "SELECT node.id, node.venue_id, node.kind,
                 COALESCE(fixture.fixture_path, node.catalog_ref) AS catalog_ref,
-                node.label, node.parent_id, node.my_socket, node.their_socket, node.roll
+                node.label, node.parent_id, node.my_socket, node.their_socket, node.roll,
+                node.transform
          FROM venue_nodes node
          LEFT JOIN fixtures fixture
                 ON fixture.id = node.id AND node.kind = 'fixture'
@@ -120,8 +159,8 @@ pub async fn get_graph(access: &mut impl AuthorizedVenue) -> Result<VenueGraphRo
     .await
     .map_err(|e| format!("Failed to read venue nodes: {e}"))?
     .into_iter()
-    .map(VenueNode::from)
-    .collect();
+    .map(VenueNode::try_from)
+    .collect::<Result<_, _>>()?;
 
     let param_rows: Vec<(String, String, f64)> = sqlx::query_as(
         "SELECT param.node_id, param.key, param.value
@@ -189,15 +228,16 @@ pub async fn insert_node_with_id(
     kind: &str,
     catalog_ref: Option<&str>,
     label: Option<&str>,
-    placement: Option<&NodePlacement>,
+    placement: Option<&Edge>,
 ) -> Result<(), String> {
     let venue_id = access.venue_id().to_string();
     let principal = access.principal().to_owned();
+    let (parent, my_socket, their_socket, roll, transform) = placement_binds(placement);
     sqlx::query(
         "INSERT INTO venue_nodes
              (id, uid, venue_id, kind, catalog_ref, label,
-              parent_id, my_socket, their_socket, roll)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+              parent_id, my_socket, their_socket, roll, transform)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(id)
     .bind(principal)
@@ -205,10 +245,11 @@ pub async fn insert_node_with_id(
     .bind(kind)
     .bind(catalog_ref)
     .bind(label)
-    .bind(placement.map(|p| p.parent.as_str()))
-    .bind(placement.map(|p| p.my_socket.as_str()))
-    .bind(placement.map(|p| p.their_socket.as_str()))
-    .bind(placement.map(|p| p.roll))
+    .bind(parent)
+    .bind(my_socket)
+    .bind(their_socket)
+    .bind(roll)
+    .bind(transform)
     .execute(&mut *access.connection())
     .await
     .map_err(|e| format!("Failed to insert venue node: {e}"))?;
@@ -223,20 +264,22 @@ pub async fn update_node(
     node: &VenueNode,
 ) -> Result<(), String> {
     let venue_id = access.venue_id().to_string();
-    let placement = node.placement.as_ref();
+    let (parent, my_socket, their_socket, roll, transform) =
+        placement_binds(node.placement.as_ref());
     sqlx::query(
         "UPDATE venue_nodes
          SET kind = ?, catalog_ref = ?, label = ?,
-             parent_id = ?, my_socket = ?, their_socket = ?, roll = ?
+             parent_id = ?, my_socket = ?, their_socket = ?, roll = ?, transform = ?
          WHERE id = ? AND venue_id = ?",
     )
     .bind(&node.kind)
     .bind(&node.catalog_ref)
     .bind(&node.label)
-    .bind(placement.map(|p| p.parent.as_str()))
-    .bind(placement.map(|p| p.my_socket.as_str()))
-    .bind(placement.map(|p| p.their_socket.as_str()))
-    .bind(placement.map(|p| p.roll))
+    .bind(parent)
+    .bind(my_socket)
+    .bind(their_socket)
+    .bind(roll)
+    .bind(transform)
     .bind(&node.id)
     .bind(venue_id)
     .execute(&mut *access.connection())
@@ -268,17 +311,20 @@ pub async fn delete_constraint(
 pub async fn set_placement(
     access: &mut VenueAccess<'_, Write>,
     node_id: &str,
-    placement: &NodePlacement,
+    placement: &Edge,
 ) -> Result<(), String> {
     let venue_id = access.venue_id().to_owned();
+    let (parent, my_socket, their_socket, roll, transform) = placement_binds(Some(placement));
     sqlx::query(
-        "UPDATE venue_nodes SET parent_id = ?, my_socket = ?, their_socket = ?, roll = ?
+        "UPDATE venue_nodes
+         SET parent_id = ?, my_socket = ?, their_socket = ?, roll = ?, transform = ?
          WHERE id = ? AND venue_id = ?",
     )
-    .bind(&placement.parent)
-    .bind(&placement.my_socket)
-    .bind(&placement.their_socket)
-    .bind(placement.roll)
+    .bind(parent)
+    .bind(my_socket)
+    .bind(their_socket)
+    .bind(roll)
+    .bind(transform)
     .bind(node_id)
     .bind(venue_id)
     .execute(&mut *access.connection())

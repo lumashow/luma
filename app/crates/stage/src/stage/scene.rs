@@ -92,9 +92,7 @@ impl Build {
                 },
                 luma_scene::venue::Edge {
                     parent,
-                    my_socket: step.my_socket.clone(),
-                    their_socket: step.their_socket.clone(),
-                    roll: step.yaw,
+                    attachment: step.attachment.clone(),
                 },
             );
             minted.insert(step.source.clone(), id);
@@ -145,6 +143,7 @@ impl Build {
             return None;
         };
         luma_lib::services::stage_ops::duplicate_plan(&self.graph, root, parent, their_socket, flip)
+            .ok()
     }
 }
 
@@ -346,12 +345,15 @@ mod tests {
     fn row(step: &CopyStep, parent: &str) -> (String, String, String, String, i64, i64) {
         #[allow(clippy::cast_possible_truncation)]
         let round = |value: f64| (value * 1e6).round() as i64;
+        let luma_scene::venue::Attachment::Socket(mate) = &step.attachment else {
+            panic!("the wing is bolted throughout");
+        };
         (
             parent.to_string(),
-            step.my_socket.clone(),
-            step.their_socket.clone(),
+            mate.my_socket.clone(),
+            mate.their_socket.clone(),
             step.catalog_ref.clone().unwrap_or_default(),
-            round(step.yaw),
+            round(mate.roll),
             round(step.params.get("u").copied().unwrap_or_default()),
         )
     }
@@ -415,7 +417,11 @@ mod tests {
             .into_iter()
             .map(|id| {
                 let node = build.graph.node(id).expect("the hand-built node");
-                let edge = build.graph.edge(id).expect("its edge");
+                let mate = build
+                    .graph
+                    .edge(id)
+                    .and_then(|e| e.mate())
+                    .expect("its joint");
                 #[allow(clippy::cast_possible_truncation)]
                 let round = |value: f64| (value * 1e6).round() as i64;
                 (
@@ -428,10 +434,10 @@ mod tests {
                         _ => "arm_l",
                     }
                     .to_string(),
-                    edge.my_socket.clone(),
-                    edge.their_socket.clone(),
+                    mate.my_socket.clone(),
+                    mate.their_socket.clone(),
                     node.catalog_ref.clone().unwrap_or_default(),
-                    round(edge.roll),
+                    round(mate.roll),
                     round(node.params.get("u", 0.0)),
                 )
             })

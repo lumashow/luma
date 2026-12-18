@@ -32,8 +32,8 @@ use luma_scene::build;
 use luma_scene::catalog::VenueSockets;
 use luma_scene::sockets::{ResolvedSocket, SocketType};
 use luma_scene::venue::{
-    sockets_of, Constraint, Edge, Node, NodeKind, NodeSockets as _, Params,
-    ResolvedVenue as Solved, VenueGraph, FLOOR_SOCKET,
+    sockets_of, Attachment, Constraint, Edge, Node, NodeKind, NodeSockets as _, Params,
+    ResolvedVenue as Solved, VenueGraph, FLOOR_SOCKET, SEAT_PARAMS,
 };
 use sqlx::SqlitePool;
 
@@ -264,12 +264,12 @@ impl<'a> Stage<'a> {
                 (socket, true)
             }
         };
-        let edge = Edge {
-            parent: parent_id.to_string(),
-            my_socket: my_socket.clone(),
-            their_socket: their_socket.to_string(),
-            roll: yaw,
-        };
+        let edge = Edge::mated(
+            parent_id.to_string(),
+            my_socket.clone(),
+            their_socket.to_string(),
+            yaw,
+        );
         let node_id = self
             .insert(&mut access, kind, catalog_ref, label, params, edge)
             .await?;
@@ -327,12 +327,7 @@ impl<'a> Stage<'a> {
             Some(name) => name.to_string(),
             None => self.seat_socket(kind, catalog_ref, &params)?,
         };
-        let edge = Edge {
-            parent: parent_id,
-            my_socket,
-            their_socket: surface.to_string(),
-            roll: yaw,
-        };
+        let edge = Edge::mated(parent_id, my_socket, surface.to_string(), yaw);
         let node_id = self
             .insert(&mut access, kind, catalog_ref, label, params, edge)
             .await?;
@@ -408,7 +403,7 @@ impl<'a> Stage<'a> {
         let (_, edge) = parameter_edit(&graph, node_id, &params)?;
         if params.remove("yaw").is_some() {
             let edge = edge.expect("parameter_edit validated the yaw edge");
-            venue_graph_db::set_placement(&mut access, node_id, &(&edge).into()).await?;
+            venue_graph_db::set_placement(&mut access, node_id, &edge).await?;
         }
         venue_graph_db::set_params(&mut access, node_id, &keep(params)).await?;
         if label.is_some() {
@@ -437,9 +432,7 @@ impl<'a> Stage<'a> {
         } else {
             let held = graph
                 .relations()
-                .filter(|(_, edge)| {
-                    edge.parent == root && WALL_SOCKETS.contains(&edge.their_socket.as_str())
-                })
+                .filter(|(_, edge)| WALL_SOCKETS.iter().any(|wall| edge.is_on(&root, wall)))
                 .count();
             if held > 0 {
                 return Err(StageError::Refused(format!(
@@ -559,12 +552,12 @@ impl<'a> Stage<'a> {
             .filter(|r| (length - r.gap_m).abs() <= f64::EPSILON.max(1e-6))
             .map(|r| (r.node_id, r.socket));
 
-        let edge = Edge {
-            parent: node_id.to_string(),
-            my_socket: RUN_NEAR_END.to_string(),
-            their_socket: socket.to_string(),
-            roll: 0.0,
-        };
+        let edge = Edge::mated(
+            node_id.to_string(),
+            RUN_NEAR_END.to_string(),
+            socket.to_string(),
+            0.0,
+        );
         let node = self
             .insert(
                 &mut access,
@@ -619,8 +612,7 @@ impl<'a> Stage<'a> {
         let mut access = self.write().await?;
         require_in_venue(&mut access, &[node_id, parent_id]).await?;
         let graph = venue_graph::graph(&mut access).await?;
-        let steps = duplicate_plan(&graph, node_id, parent_id, their_socket, flip)
-            .ok_or_else(|| StageError::NotFound(format!("`{node_id}` is not in this venue")))?;
+        let steps = duplicate_plan(&graph, node_id, parent_id, their_socket, flip)?;
         drop(graph);
 
         let patch = crate::database::local::fixtures::get_patched_fixtures(&mut access).await?;
@@ -643,9 +635,7 @@ impl<'a> Stage<'a> {
             };
             let edge = Edge {
                 parent,
-                my_socket: step.my_socket,
-                their_socket: step.their_socket,
-                roll: step.yaw,
+                attachment: step.attachment,
             };
             let copy = if step.kind == NodeKind::Fixture {
                 let source = patch
@@ -800,15 +790,19 @@ impl<'a> Stage<'a> {
                 .map_or(0.0, |node| node.params.get(key, 0.0))
         };
         let (across, trim) = (own("v"), own("trim"));
-        let (host, socket) = match to {
-            Some((host, socket)) => (host.map(str::to_string), socket.to_string()),
-            None => (
+        let (host, socket) = match (to, edge.mate()) {
+            (Some((host, socket)), _) => (host.map(str::to_string), socket.to_string()),
+            (None, Some(mate)) => (
                 (edge.parent != graph.root()).then_some(edge.parent.clone()),
-                edge.their_socket.clone(),
+                mate.their_socket.clone(),
             ),
+            (None, None) => {
+                return Err(StageError::Refused(format!(
+                    "`{node_id}` hangs on no face to move along: name the face to hang it on"
+                )))
+            }
         };
-        let stays =
-            host.as_deref().unwrap_or(graph.root()) == edge.parent && socket == edge.their_socket;
+        let stays = edge.is_on(host.as_deref().unwrap_or(graph.root()), &socket);
         drop(graph);
         let along_only = layout.on_face().is_ok();
         let (mut place, mut trim_m) = self
@@ -835,6 +829,38 @@ impl<'a> Stage<'a> {
         })
     }
 
+    /// Hang a placed node somewhere else, by a socket or by a transform,
+    /// keeping its id, its children and, for a light, its address and groups.
+    ///
+    /// [`luma_scene::venue::LocalTransform::between`] gives the transform that
+    /// moves a node to another parent without moving it in the room. What was
+    /// said about the surface it hung on goes with that surface: on a socket it
+    /// lands flush. A light keeps its rest aim, which is off its own mount.
+    ///
+    /// The server refuses a transform until the data is at format 8
+    /// (`supabase/migrations/20261218130000_free_placement.sql`), so nothing a
+    /// person can reach calls this before then.
+    pub async fn rehang(&self, node_id: &str, edge: Edge) -> Result<PlacementReport> {
+        let mut access = self.write().await?;
+        require_in_venue(&mut access, &[node_id, &edge.parent]).await?;
+        let graph = venue_graph::graph(&mut access).await?;
+        let mut node = graph
+            .node(node_id)
+            .cloned()
+            .ok_or_else(|| StageError::NotFound(format!("node `{node_id}` does not exist")))?;
+        node.params = node
+            .params
+            .iter()
+            .filter(|(key, _)| !SEAT_PARAMS.contains(key))
+            .map(|(key, value)| (key.to_string(), value))
+            .collect();
+        self.admit(&mut access, node, &edge).await?;
+        venue_graph_db::set_placement(&mut access, node_id, &edge).await?;
+        let cleared = SEAT_PARAMS.map(|key| (key.to_string(), None)).into();
+        venue_graph_db::set_params(&mut access, node_id, &cleared).await?;
+        self.report(access, node_id).await
+    }
+
     /// `member_node_id` names *any* fixture of the row; the row is derived —
     /// every fixture of the same model chained on the same host face — never
     /// stored, so there is no row id to go stale. The lights of the row stay
@@ -858,6 +884,11 @@ impl<'a> Stage<'a> {
             return Err(StageError::Refused(
                 "only a fixture's row can be redistributed".into(),
             ));
+        };
+        let Some(mate) = edge.mate() else {
+            return Err(StageError::Refused(format!(
+                "`{member_node_id}` hangs on no face, so it is in no row"
+            )));
         };
         let rows = crate::database::local::fixtures::get_patched_fixtures(&mut access).await?;
         let Some(member) = rows.iter().find(|row| row.id == member_node_id) else {
@@ -887,7 +918,7 @@ impl<'a> Stage<'a> {
             self.resources_root,
             distribute_service::Request {
                 host_node: host_node.as_deref(),
-                host_socket: Some(&edge.their_socket),
+                host_socket: Some(&mate.their_socket),
                 fixture_path: &path,
                 mode_name: &mode,
                 count,
@@ -1102,7 +1133,7 @@ impl<'a> Stage<'a> {
             kind,
             catalog_ref,
             label,
-            Some(&(&edge).into()),
+            Some(&edge),
         )
         .await?;
         if !params.is_empty() {
@@ -1150,7 +1181,7 @@ impl<'a> Stage<'a> {
                 footprint,
                 pinned: false,
                 name: fixture_create::Naming::Minted(term),
-                placement: (&edge).into(),
+                placement: edge.clone(),
             },
         )
         .await?;
@@ -1188,12 +1219,24 @@ impl<'a> Stage<'a> {
         graph
             .attach(&id, edge.clone(), supply)
             .map_err(|e| StageError::Refused(e.to_string()))?;
+        // A transform is where something already stands, in a rig somebody
+        // else drew: overlapping boxes there are not a mistake to refuse.
+        if edge.mate().is_none() {
+            return Ok(());
+        }
         let solved = luma_scene::venue::resolve(&graph, supply);
         let (Some(bounds), Some(pose)) = (bounds, solved.pose(&id)) else {
             return Ok(());
         };
         let scene = build::Scene::new(&graph, &solved, supply);
-        match scene.blocker(&pose.world, bounds, &[&id, &edge.parent]) {
+        // What hangs on the node moves with it, so it is not in its way.
+        let own = graph.subtree(&id);
+        let aside: Vec<&str> = own
+            .iter()
+            .chain([&edge.parent])
+            .map(String::as_str)
+            .collect();
+        match scene.blocker(&pose.world, bounds, &aside) {
             Some((node, label)) => Err(StageError::Refused(
                 build::Refusal::Collision { node, label }.to_string(),
             )),
@@ -1792,17 +1835,19 @@ impl<'a> Stage<'a> {
             let solved = venue_graph::resolved(&mut access, self.resources_root).await?;
             let plan = build::compile(&build::Scene::new(&graph, &solved, supply), request)
                 .map_err(|refusal| StageError::Refused(refusal.to_string()))?;
-            let parent_edge = graph.edge(&plan.edge.parent).cloned();
+            let parent_edge = graph.edge(&plan.parent).cloned();
             (plan, parent_edge)
         };
 
         // The joint whose exit this piece chose is re-rolled *first*: the child
         // mates the face that roll moved.
-        if let (Some(roll), Some(edge)) = (plan.parent_roll, parent_edge) {
-            if (edge.roll - roll).abs() > f64::EPSILON {
-                let rolled = Edge { roll, ..edge };
-                venue_graph_db::set_placement(&mut access, &plan.edge.parent, &(&rolled).into())
-                    .await?;
+        if let (Some(roll), Some(mut edge)) = (plan.parent_roll, parent_edge) {
+            if let Some(mate) = edge
+                .mate_mut()
+                .filter(|mate| (mate.roll - roll).abs() > f64::EPSILON)
+            {
+                mate.roll = roll;
+                venue_graph_db::set_placement(&mut access, &plan.parent, &edge).await?;
             }
         }
         let node_id = self
@@ -1812,7 +1857,7 @@ impl<'a> Stage<'a> {
                 Some(&plan.catalog_ref),
                 plan.label.as_deref(),
                 plan.params.clone(),
-                plan.edge.clone(),
+                plan.edge(),
             )
             .await?;
         if let Some((mine, target_node, target_socket)) = plan.constraint.clone() {
@@ -1970,11 +2015,18 @@ impl<'a> Stage<'a> {
                     None => continue,
                 }
             };
+            let mut edge = Edge {
+                parent,
+                attachment: edge.attachment.clone(),
+            };
             let mut params: BTreeMap<String, f64> = node
                 .params
                 .iter()
                 .map(|(k, v)| (k.to_string(), v))
                 .collect();
+            if let Some(mate) = edge.mate_mut().filter(|_| on_floor) {
+                mate.roll += yaw;
+            }
             if on_floor {
                 let (u, v) = (
                     params.get("u").copied().unwrap_or(0.0),
@@ -1992,12 +2044,7 @@ impl<'a> Stage<'a> {
                     node.catalog_ref.as_deref(),
                     node.label.as_deref(),
                     params,
-                    Edge {
-                        parent,
-                        my_socket: edge.my_socket.clone(),
-                        their_socket: edge.their_socket.clone(),
-                        roll: if on_floor { edge.roll + yaw } else { edge.roll },
-                    },
+                    edge,
                 )
                 .await?;
             if on_floor {
@@ -2087,65 +2134,70 @@ pub fn catalog(resources_root: &Path) -> Result<StageCatalog> {
 /// turns the child over as well as the host — mirroring only the host's side
 /// built a wing that met its parent on a different socket than the hand-built
 /// opposite does.
-#[must_use]
+///
+/// A copy lands on a socket, so a node placed by a transform has nothing to
+/// land by and is refused. Inside the copy a transform is carried as it is:
+/// the parent it is measured from is copied too. It has no mirror, because a
+/// mirrored piece is not the same piece turned, so a flip is refused.
 pub fn duplicate_plan(
     graph: &VenueGraph,
     node_id: &str,
     parent_id: &str,
     their_socket: &str,
     flip: bool,
-) -> Option<Vec<CopyStep>> {
-    let source = graph.node(node_id)?;
-    // The copy meets its new host by the same socket the original does, so a
-    // wing bolted by a truss end is bolted by a truss end. The root has no
-    // edge and is not something to copy.
-    let edge = graph.edge(node_id)?;
-    let my_socket = if flip {
-        mirror_socket(&edge.my_socket)
-    } else {
-        edge.my_socket.clone()
-    };
-    let yaw = if flip { -edge.roll } else { edge.roll };
-    let mut steps = vec![CopyStep {
-        source: node_id.to_string(),
-        kind: source.kind,
-        catalog_ref: source.catalog_ref.clone(),
-        label: source.label.clone(),
-        parent: parent_id.to_string(),
-        my_socket,
-        their_socket: their_socket.to_string(),
-        yaw,
-        params: mirrored(source, flip),
-    }];
-    for id in graph
-        .subtree(node_id)
-        .into_iter()
-        .filter(|id| id != node_id)
-    {
+) -> Result<Vec<CopyStep>> {
+    let mut steps = Vec::new();
+    for id in graph.subtree(node_id) {
         // Every node of a subtree hangs on its parent; one that did not would
         // leave its own children nowhere to go, so the plan is refused whole.
-        let (node, edge) = (graph.node(&id)?, graph.edge(&id)?);
+        // The venue root has no edge and is not something to copy.
+        let (Some(node), Some(edge)) = (graph.node(&id), graph.edge(&id)) else {
+            return Err(StageError::NotFound(format!(
+                "`{node_id}` is not in this venue"
+            )));
+        };
+        let is_root = id == node_id;
+        let mut attachment = edge.attachment.clone();
+        match &mut attachment {
+            Attachment::Socket(mate) => {
+                if flip {
+                    mate.my_socket = mirror_socket(&mate.my_socket);
+                    mate.their_socket = mirror_socket(&mate.their_socket);
+                    mate.roll = -mate.roll;
+                }
+                // The copy meets its new host by the same socket the original
+                // does, so a wing bolted by a truss end is bolted by a truss end.
+                if is_root {
+                    mate.their_socket = their_socket.to_string();
+                }
+            }
+            Attachment::Free(_) if is_root => {
+                return Err(StageError::Refused(format!(
+                    "`{id}` is held by no socket, so a copy of it has none to land by"
+                )));
+            }
+            Attachment::Free(_) if flip => {
+                return Err(StageError::Refused(format!(
+                    "`{id}` is held by a transform, which cannot be mirrored"
+                )));
+            }
+            Attachment::Free(_) => {}
+        }
         steps.push(CopyStep {
             source: id.clone(),
             kind: node.kind,
             catalog_ref: node.catalog_ref.clone(),
             label: node.label.clone(),
-            parent: edge.parent.clone(),
-            my_socket: if flip {
-                mirror_socket(&edge.my_socket)
+            parent: if is_root {
+                parent_id.to_string()
             } else {
-                edge.my_socket.clone()
+                edge.parent.clone()
             },
-            their_socket: if flip {
-                mirror_socket(&edge.their_socket)
-            } else {
-                edge.their_socket.clone()
-            },
-            yaw: if flip { -edge.roll } else { edge.roll },
+            attachment,
             params: mirrored(node, flip),
         });
     }
-    Some(steps)
+    Ok(steps)
 }
 
 pub struct CopyStep {
@@ -2156,10 +2208,7 @@ pub struct CopyStep {
     pub label: Option<String>,
     /// The *source* parent for a descendant; the landing host for the root.
     pub parent: String,
-    pub my_socket: String,
-    pub their_socket: String,
-    /// Radians about the shared normal.
-    pub yaw: f64,
+    pub attachment: Attachment,
     pub params: BTreeMap<String, f64>,
 }
 
@@ -2492,12 +2541,17 @@ fn write_branch(
             line.push_str(&format!("  \"{label}\""));
         }
         if let Some(edge) = graph.edge(id) {
-            line.push_str(&format!(
-                "  by {} on .{}",
-                edge.my_socket, edge.their_socket
-            ));
-            if edge.roll.abs() > f64::EPSILON {
-                line.push_str(&format!("  yaw={:.0}deg", edge.roll.to_degrees()));
+            match edge.mate() {
+                Some(mate) => {
+                    line.push_str(&format!(
+                        "  by {} on .{}",
+                        mate.my_socket, mate.their_socket
+                    ));
+                    if mate.roll.abs() > f64::EPSILON {
+                        line.push_str(&format!("  yaw={:.0}deg", mate.roll.to_degrees()));
+                    }
+                }
+                None => line.push_str("  by a transform"),
             }
         }
         for (key, value) in node.params.iter() {
@@ -2670,10 +2724,7 @@ fn parameter_edit(
         .cloned()
         .ok_or_else(|| StageError::NotFound(format!("node `{node_id}` does not exist")))?;
     let mut edge = graph.edge(node_id).cloned();
-    let mut names = node.parameter_names();
-    if edge.is_some() {
-        names.push("yaw");
-    }
+    let names = node.parameter_names(edge.as_ref());
     for (key, value) in params {
         if !names.contains(&key.as_str()) {
             return Err(StageError::Refused(format!(
@@ -2688,7 +2739,10 @@ fn parameter_edit(
             )));
         }
         if key == "yaw" {
-            edge.as_mut().expect("yaw requires an edge").roll = *value;
+            edge.as_mut()
+                .and_then(Edge::mate_mut)
+                .expect("only a mated node takes a yaw")
+                .roll = *value;
         } else {
             node.params.set(key.clone(), *value);
         }

@@ -1,5 +1,5 @@
-//! Reads an MVR (DIN SPEC 15801, <https://github.com/mvrdevelopment/spec>) and
-//! moves objects in it.
+//! Reads an MVR (DIN SPEC 15801, <https://github.com/mvrdevelopment/spec>),
+//! moves objects in it, and writes new ones ([`Mvr::new`]).
 //!
 //! The archive a caller hands over is the one it keeps: [`Mvr::with_matrices`]
 //! rewrites the `<Matrix>` of the objects it moves, and copies the rest of the
@@ -13,6 +13,10 @@ use std::sync::Arc;
 
 use roxmltree::{Document, Node, ParsingOptions};
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
+
+mod write;
+
+pub use write::{Content, Fixture, Layer, SceneNode};
 
 const SCENE: &str = "GeneralSceneDescription.xml";
 const MAX_ARCHIVE: usize = 512 << 20;

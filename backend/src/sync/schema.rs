@@ -10,7 +10,8 @@ use luma_sync::powersync::sdk::schema::{PendingStatement, PendingStatementValue,
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     /// What a person or an agent made. Its id is a random UUID the writer
-    /// generates, and the server never deletes it: a delete uploads as a flag.
+    /// generates, except a venue's file, which is named by its content. The
+    /// server never deletes it: a delete uploads as a flag.
     Source,
     /// Computed from audio. A cache, deleted for real and rebuilt.
     Derived,
@@ -38,6 +39,10 @@ pub struct SyncedTable {
     /// slot another id holds takes the slot over. Empty for a table found by
     /// id alone.
     pub slot: &'static [&'static str],
+    /// The columns that are one value between them, so an update that changes
+    /// any uploads all. The server lays a patch over the row as it stands:
+    /// sent apart, two devices' edits would merge into a value neither made.
+    pub together: &'static [&'static str],
     /// Local-only `NOT NULL` columns a download has to fill, and the SQL that
     /// fills them. A `?` in the expression binds the row's id.
     ///
@@ -106,6 +111,11 @@ impl SyncedTable {
         self
     }
 
+    const fn together(mut self, columns: &'static [&'static str]) -> Self {
+        self.together = columns;
+        self
+    }
+
     const fn chat(mut self, thread: &'static str) -> Self {
         self.chat = Some(thread);
         self
@@ -138,6 +148,7 @@ macro_rules! table {
             uid: $uid,
             columns: &[$($column),*],
             slot: &[],
+            together: &[],
             local_defaults: &[$(($local, $fill)),*],
             chat: None,
         }
@@ -246,10 +257,19 @@ pub const SYNCED_TABLES: &[SyncedTable] = &[
             "my_socket",
             "their_socket",
             "roll",
+            "transform",
             "created_at",
             "updated_at"
         ]
-    ),
+    )
+    // Where the node hangs: a transform is measured from its parent.
+    .together(&[
+        "parent_id",
+        "my_socket",
+        "their_socket",
+        "roll",
+        "transform",
+    ]),
     table!(
         "venue_node_params",
         Source,
@@ -544,6 +564,24 @@ pub const SYNCED_TABLES: &[SyncedTable] = &[
         ]
     ),
     table!(
+        "venue_files",
+        Source,
+        "@.id",
+        "uid",
+        [
+            "id",
+            "uid",
+            "venue_id",
+            "sha256",
+            "byte_size",
+            "name",
+            "media_type",
+            "storage_path",
+            "created_at",
+            "updated_at"
+        ]
+    ),
+    table!(
         "laser_limits",
         Source,
         "@.id",
@@ -730,12 +768,27 @@ pub fn column_expression(column: &str) -> &'static str {
         column if BOOLEAN_COLUMNS.contains(&column) => {
             "CASE WHEN ? IN (1, '1', 'true', 'TRUE', 't') THEN 1 ELSE 0 END"
         }
-        "universe" | "address" | "num_channels" | "track_number" | "disc_number" | "head_index"
-        | "display_order" | "z_index" | "processor_version" | "beats_per_bar" | "depth"
-        | "message_count" | "rating" | "turns" | "input_tokens" | "output_tokens"
-        | "cache_creation_tokens" | "cache_read_tokens" | "duration_ms" | "subagents" => {
-            "CAST(? AS INTEGER)"
-        }
+        "universe"
+        | "address"
+        | "num_channels"
+        | "track_number"
+        | "disc_number"
+        | "head_index"
+        | "display_order"
+        | "z_index"
+        | "processor_version"
+        | "beats_per_bar"
+        | "depth"
+        | "message_count"
+        | "rating"
+        | "turns"
+        | "subagents"
+        | "input_tokens"
+        | "output_tokens"
+        | "cache_creation_tokens"
+        | "cache_read_tokens"
+        | "duration_ms"
+        | "byte_size" => "CAST(? AS INTEGER)",
         "axis_lr" | "axis_fb" | "axis_ab" | "roll" | "value" | "duration_seconds" | "bpm"
         | "downbeat_offset" | "start" | "duration" | "cost_usd" => "CAST(? AS REAL)",
         _ => "?",

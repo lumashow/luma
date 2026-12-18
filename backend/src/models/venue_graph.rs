@@ -35,42 +35,7 @@ pub struct VenueNode {
     pub label: Option<String>,
     /// Where it hangs. `None` on the root, and only there: the schema refuses
     /// any other node without one.
-    pub placement: Option<NodePlacement>,
-}
-
-/// Where a node hangs: whose socket it is bolted to, by which of its own, and
-/// how far it is turned about the joint.
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct NodePlacement {
-    pub parent: String,
-    pub my_socket: String,
-    pub their_socket: String,
-    /// Radians about the shared normal — *yaw* on a surface placement.
-    pub roll: f64,
-}
-
-impl NodePlacement {
-    #[must_use]
-    pub fn edge(&self) -> Edge {
-        Edge {
-            parent: self.parent.clone(),
-            my_socket: self.my_socket.clone(),
-            their_socket: self.their_socket.clone(),
-            roll: self.roll,
-        }
-    }
-}
-
-impl From<&Edge> for NodePlacement {
-    fn from(edge: &Edge) -> Self {
-        Self {
-            parent: edge.parent.clone(),
-            my_socket: edge.my_socket.clone(),
-            their_socket: edge.their_socket.clone(),
-            roll: edge.roll,
-        }
-    }
+    pub placement: Option<Edge>,
 }
 
 /// One `venue_constraints` row: a far end, checked after the solve.
@@ -189,7 +154,7 @@ impl VenueGraphRows {
                 continue;
             };
             match node_of(row) {
-                Some(node) => graph.insert_placed(node, placement.edge()),
+                Some(node) => graph.insert_placed(node, placement.clone()),
                 None => graph.warn(&row.id, Warning::UnknownKind(row.kind.clone())),
             }
         }
@@ -670,12 +635,12 @@ mod tests {
             kind: kind.to_string(),
             catalog_ref: Some("deck".into()),
             label: None,
-            placement: Some(NodePlacement {
-                parent: parent.to_string(),
-                my_socket: "bottom".into(),
-                their_socket: their_socket.to_string(),
-                roll: 0.0,
-            }),
+            placement: Some(Edge::mated(
+                parent.to_string(),
+                "bottom",
+                their_socket.to_string(),
+                0.0,
+            )),
         }
     }
 

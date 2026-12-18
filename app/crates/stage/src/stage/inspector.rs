@@ -125,20 +125,18 @@ pub(crate) fn selection_controls(s: &Luma, build: &Build) -> Option<El> {
     let height = build
         .graph
         .edge(&selected.node)
-        .and_then(|edge| build.room.socket_world(&selected.node, &edge.my_socket))
+        .and_then(|edge| edge.mate())
+        .and_then(|mate| build.room.socket_world(&selected.node, &mate.my_socket))
         .map(|pose| pose.y);
     if let Some(height) = height {
         let liftable = build.graph.edge(&selected.node).is_some_and(|edge| {
-            build
-                .room
-                .socket(&edge.parent, &edge.their_socket)
-                .is_some_and(|host| {
-                    host.socket_type.kind() == luma_scene::sockets::SocketKind::Surface
-                        && build
-                            .room
-                            .pose(&edge.parent)
-                            .is_some_and(|pose| pose.transform_vector3(host.normal).y.abs() > 0.001)
-                })
+            build.host_socket(edge).is_some_and(|host| {
+                host.socket_type.kind() == luma_scene::sockets::SocketKind::Surface
+                    && build
+                        .room
+                        .pose(&edge.parent)
+                        .is_some_and(|pose| pose.transform_vector3(host.normal).y.abs() > 0.001)
+            })
         });
         let base = height - selected.trim;
         let (surface_name, support) = build
