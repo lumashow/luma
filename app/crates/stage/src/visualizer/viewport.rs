@@ -764,7 +764,9 @@ fn pointer(s: &mut Luma, drag: &mut rune::Drag, tx: &mut Tx) {
             }
         }
         rune::Phase::Up => {
-            if button == rune::PointerButton::Primary {
+            if button == rune::PointerButton::Primary && drag.cancelled() {
+                state.cancel_edit();
+            } else if button == rune::PointerButton::Primary {
                 let selecting = state.editor_drag.is_some();
                 let place = state.editor_release(at);
                 let venue = state.venue_id.clone();

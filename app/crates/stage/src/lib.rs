@@ -158,7 +158,7 @@ fn on_action(s: &mut Luma, action: Action, tx: &mut Tx) -> bool {
         Action::ZoomStageIn => zoom(s, visualizer::ZOOM_IN),
         Action::ZoomStageOut => zoom(s, visualizer::ZOOM_OUT),
         Action::ExportStageCamera => visualizer_mut(s).map(Visualizer::export_camera).is_some(),
-        Action::FocusStageSelection => visualizer_mut(s).is_some_and(Visualizer::focus_selection),
+        Action::FocusStageSelection => visualizer_mut(s).map(Visualizer::frame_view).is_some(),
         Action::GizmoTranslate => gizmo(s, luma_scene::GizmoMode::Translate),
         Action::GizmoRotate => gizmo(s, luma_scene::GizmoMode::Rotate),
         Action::DismissOverlay if s.shell.overlay.is_none() => visualizer_mut(s)
