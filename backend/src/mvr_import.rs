@@ -82,14 +82,17 @@ impl Plan<'_> {
     #[must_use]
     pub fn matrix(&self, index: usize, local: LocalTransform) -> Option<Matrix> {
         let node = &self.nodes[index];
-        if local == node.local {
+        // A JSON round trip can change the last digit of a quaternion.
+        // Preserve the source matrix for poses equal to a nanometre and a nanoradian.
+        let local = local.matrix();
+        if local.abs_diff_eq(node.local.matrix(), 1e-9) {
             return Some(node.object.matrix);
         }
         let parent = node
             .object
             .parent
             .map_or_else(stage_from_mvr, |p| self.nodes[p].from_mvr);
-        let m = parent.inverse() * DAffine3::from_mat4(local.matrix()) * node.from_mvr;
+        let m = parent.inverse() * DAffine3::from_mat4(local) * node.from_mvr;
         let columns = [
             m.matrix3.x_axis,
             m.matrix3.y_axis,

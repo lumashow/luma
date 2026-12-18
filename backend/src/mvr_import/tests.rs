@@ -262,3 +262,18 @@ fn a_moved_node_writes_the_matrix_that_puts_it_there() {
         near(DVec3::from(got), want);
     }
 }
+
+#[test]
+fn storing_a_rotated_rig_does_not_mark_it_as_edited() {
+    let (s, c) = 30_f64.to_radians().sin_cos();
+    let axes = format!("{{{c},{s},0}}{{-{s},{c},0}}{{0,0,1}}");
+    let mvr = scene(&format!(
+        r#"<GroupObject uuid="bar">{}</GroupObject>"#,
+        matrix(&axes, [1., 2., 3.]),
+    ));
+    let plan = plan(&mvr).unwrap();
+    let i = index(&plan, "bar");
+    let stored = serde_json::json!(plan.nodes[i].local).to_string();
+    let read = serde_json::from_str(&stored).unwrap();
+    assert_eq!(plan.matrix(i, read), Some(mvr.objects()[i].matrix));
+}
