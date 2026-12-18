@@ -54,7 +54,7 @@ const INCOMING: &str = ".incoming";
 /// A file no row names any more, from when that was first seen. Kept a while,
 /// because a resync takes every row away and brings it back, and this may be
 /// the only copy.
-const ORPHAN: &str = "orphan";
+pub(crate) const ORPHAN: &str = "orphan";
 const KEEP_ORPHANS: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 const KEEP_INCOMING: Duration = Duration::from_secs(24 * 60 * 60);
 
@@ -1162,8 +1162,15 @@ mod tests {
         assert_eq!(stats.errors, Vec::<String>::new());
         assert_eq!(stats.venue_files_downloaded, 1);
         assert!(!imported::awaiting_file(&path));
+        // Switch away, sweep, then return before the next media pass.
+        let file = bob.files.disk.path("room", &digest);
+        let parked = file.with_extension(ORPHAN);
+        std::fs::rename(&file, &parked).unwrap();
+        assert!(!imported::awaiting_file(&path));
         let definition = crate::fixtures::definition(resources, &path).unwrap();
         assert_eq!(definition.model, "Second device");
+        assert!(parked.is_file());
+        assert_eq!(bob.files.fetch("room", &digest).await.unwrap(), file);
     }
 
     #[tokio::test]
