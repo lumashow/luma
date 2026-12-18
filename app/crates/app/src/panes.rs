@@ -42,10 +42,17 @@ pub struct Panes {
     slide: Option<Slide>,
 }
 
+/// The agent panel on its way from `from` open to what the toggle asked
+/// for, `at` open now. The shell moves it a frame at a time rather than
+/// leaving it to a spring, so the page beside it is laid out at each width:
+/// a spring moves the page's edge while its contents land at their last
+/// place, and everything held to the right jumps out and drifts back.
 #[derive(Clone, Copy)]
-enum Slide {
-    Asked,
-    Since(f64),
+struct Slide {
+    from: f32,
+    at: f32,
+    /// The clock at the slide's first frame.
+    since: Option<f64>,
 }
 
 impl Default for Panes {
@@ -101,36 +108,47 @@ pub fn agent_open_width(s: &Luma, window_width: f32) -> Option<f32> {
     seats.then(|| panes(s).agent.resolve(room).0)
 }
 
+/// After the toggle: slide from where the panel is drawn, which mid-slide
+/// is part of the way.
 pub fn slide_agent(s: &mut Luma) {
-    if !luma_core::runtime::Runtime::with(|runtime| runtime.reduced_motion) {
-        panes_mut(s).slide = Some(Slide::Asked);
+    if luma_core::runtime::Runtime::with(|runtime| runtime.reduced_motion) {
+        return;
+    }
+    let shut = if s.shell.agent_hidden { 1.0 } else { 0.0 };
+    let panes = panes_mut(s);
+    let at = panes.slide.map_or(shut, |slide| slide.at);
+    panes.slide = Some(Slide {
+        from: at,
+        at,
+        since: None,
+    });
+}
+
+/// How far open the agent panel is drawn, 0 to 1.
+pub fn agent_openness(s: &Luma) -> f32 {
+    match panes(s).slide {
+        Some(slide) => slide.at,
+        None if s.shell.agent_hidden => 0.0,
+        None => 1.0,
     }
 }
 
-pub fn sliding(s: &Luma) -> bool {
-    panes(s).slide.is_some()
-}
-
-/// True when the slide ended, which unmounts a panel that slid shut.
+/// True while the panel slides: each frame of it lays the row out again.
 pub fn frame(s: &mut Luma, clock: f64, tx: &mut Tx) -> bool {
     let lasts = luma_ui::motion::SWEEP_MS as f64 / 1000.0;
+    let to = if s.shell.agent_hidden { 0.0 } else { 1.0 };
     let panes = panes_mut(s);
-    match panes.slide {
-        None => false,
-        Some(Slide::Asked) => {
-            panes.slide = Some(Slide::Since(clock));
-            tx.wake_after(Duration::ZERO);
-            false
-        }
-        Some(Slide::Since(start)) if clock - start >= lasts => {
-            panes.slide = None;
-            true
-        }
-        Some(Slide::Since(_)) => {
-            tx.wake_after(Duration::ZERO);
-            false
-        }
+    let Some(slide) = &mut panes.slide else {
+        return false;
+    };
+    let x = ((clock - *slide.since.get_or_insert(clock)) / lasts) as f32;
+    slide.at = slide.from + (to - slide.from) * pane::surface_openness(x);
+    if x >= 1.0 {
+        panes.slide = None;
+    } else {
+        tx.wake_after(Duration::ZERO);
     }
+    true
 }
 
 pub fn agent_grip(width: f32, page: f32) -> El {

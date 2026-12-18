@@ -27,13 +27,17 @@ impl Editor {
             return None;
         }
         let offset = ((y - layout.start) / layout.lane).max(0.);
-        if let Some((start, end)) = self.cursor.filter(|cursor| !cursor.audio).and_then(|cursor| {
-            let (start, end) = cursor.span()?;
-            let (top, bottom) = cursor.rows();
-            let row = offset.floor() as usize;
-            (time >= start && time <= end && (top..=bottom).contains(&row))
-                .then_some((start.max(0.), end.min(f64::from(self.transport.duration))))
-        }) {
+        if let Some((start, end)) = self
+            .cursor
+            .filter(|cursor| !cursor.audio)
+            .and_then(|cursor| {
+                let (start, end) = cursor.span()?;
+                let (top, bottom) = cursor.rows();
+                let row = offset.floor() as usize;
+                (time >= start && time <= end && (top..=bottom).contains(&row))
+                    .then_some((start.max(0.), end.min(f64::from(self.transport.duration))))
+            })
+        {
             return (end - start >= MIN_CLIP).then_some(InsertMenu {
                 start,
                 end,

@@ -12,7 +12,7 @@ mod picker;
 
 pub use hang::{
     Corner, Dismiss, Dismissal, MenuVisibility, anchored_above, anchored_at, anchored_below,
-    anchored_below_end, anchored_left, mount, plates_at, take_mounted,
+    anchored_below_end, anchored_left, hover_card, mount, plates_at, take_mounted,
 };
 pub use luma_ui_base::chip::{PICKER_CHIP_PAD, chip_label, chip_plate, label};
 pub use luma_ui_text::field;

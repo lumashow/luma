@@ -1,6 +1,7 @@
 pub mod agent_threads;
 pub mod auth;
 pub mod beat_validations;
+pub(crate) mod completeness;
 pub mod database;
 pub mod deletes;
 pub mod feedback;

@@ -84,7 +84,7 @@ pub(crate) fn on_frame(s: &mut Luma, _clock: f64, tx: &mut Tx) -> bool {
         .of_mode(Mode::Arrange)
         .map(|slot| slot.target.clone())
     else {
-        // The song list is up, its tabs open behind it: none of them plays.
+        // The track list is up, its tabs open behind it: none of them plays.
         if crate::arrange_ref(s)
             .editors
             .values()
@@ -158,7 +158,7 @@ pub(crate) fn on_frame(s: &mut Luma, _clock: f64, tx: &mut Tx) -> bool {
     closed
 }
 
-/// The song plays for the page it is arranged on; any other page stops it.
+/// The track plays for the page it is arranged on; any other page stops it.
 /// Marked paused at once, so the frames until the transport answers do not
 /// ask again.
 fn pause_away(s: &mut Luma, target: &Target) {
@@ -256,7 +256,7 @@ fn activate(s: &mut Luma, target: &Target) {
         }
         if let Err(error) = result {
             editor.transport.ready = false;
-            s.report_failure("Could not load the song for playback", error);
+            s.report_failure("Could not load the track for playback", error);
             return;
         }
         let (position, region) = (
@@ -274,7 +274,7 @@ fn activate(s: &mut Luma, target: &Target) {
             editor.transport.ready = result.is_ok();
             editor.rev += 1;
             if let Err(error) = result {
-                s.report_failure("Could not load the song for playback", error);
+                s.report_failure("Could not load the track for playback", error);
             }
             poll(s, &target, session);
         });

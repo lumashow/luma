@@ -112,9 +112,7 @@ pub fn main() {
         .args(["--inspect-socket".to_owned(), socket.display().to_string()])
         .on_frame_drawn({
             let nodes = Arc::clone(&nodes);
-            move |rt| {
-                *nodes.lock().unwrap_or_else(|e| e.into_inner()) = read_nodes(rt)
-            }
+            move |rt| *nodes.lock().unwrap_or_else(|e| e.into_inner()) = read_nodes(rt)
         })
         .on_frame_encoded({
             let frames = frames.clone();
@@ -303,16 +301,16 @@ fn open_score(driver: &Driver, venue: &str, track: &str) -> Result<(), String> {
         nodes
             .iter()
             .any(|node| node.role == "button" && node.label.starts_with(&title))
-            && find(nodes, "card", "Song list").is_none()
+            && find(nodes, "card", "Track list").is_none()
     };
     // A venue comes back in the mode and on the score it was left in.
     driver.wait(Duration::from_secs(1));
     if !open(&driver.nodes()) {
-        if find(&driver.nodes(), "card", "Song list").is_none() {
-            driver.action("luma::ShowSongList")?;
+        if find(&driver.nodes(), "card", "Track list").is_none() {
+            driver.action("luma::ShowTrackList")?;
         }
-        driver.until("the song list", |nodes| {
-            find(nodes, "card", "Song list").map(|_| ())
+        driver.until("the track list", |nodes| {
+            find(nodes, "card", "Track list").map(|_| ())
         })?;
         let scores = format!("Scores of {track}");
         if find(&driver.nodes(), "card", &scores).is_none() {

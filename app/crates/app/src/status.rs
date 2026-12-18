@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use luma_core::library::LibraryError;
 use luma_core::shell::Gate;
-use luma_core::songs::InFlight;
+use luma_core::tracks::InFlight;
 use luma_core::{Event, Luma};
 use luma_lib::models::background::{BackgroundWork, JobKind, JobState};
 use luma_lib::models::sync::{SyncStatus, SyncSummary};
@@ -172,11 +172,11 @@ fn in_flight(work: &BackgroundWork) -> HashMap<String, InFlight> {
                 && matches!(job.state, JobState::Running | JobState::Queued)
         })
         .filter_map(|job| {
-            let song = InFlight {
+            let track = InFlight {
                 doing: job.what.clone(),
                 unheard: job.unheard,
             };
-            Some((job.track_id.clone()?, song))
+            Some((job.track_id.clone()?, track))
         })
         .collect()
 }
@@ -194,7 +194,7 @@ pub fn watch_background(s: &mut Luma) {
     });
 }
 
-/// A look between two polls, as songs are imported: their chats hold a message
+/// A look between two polls, as tracks are imported: their chats hold a message
 /// from the first moment they can be opened.
 pub fn look_at_background(s: &mut Luma) {
     let read = s.library.background_work();
@@ -207,7 +207,7 @@ fn background_read(
     tx: &mut Tx,
 ) -> bool {
     if let Ok(work) = &result {
-        let moved = s.songs.analysis_moved(in_flight(work));
+        let moved = s.tracks.analysis_moved(in_flight(work));
         if !moved.is_empty() {
             s.emit(Event::AnalysisMoved(moved), tx);
         }

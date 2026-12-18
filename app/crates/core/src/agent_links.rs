@@ -25,8 +25,8 @@ impl ChatStatus {
 pub struct AgentLinks {
     pub editor: Option<fn(&Luma, &Target) -> Option<EditorState>>,
     pub perform: Option<fn(&Luma, &Target) -> Option<PerformView>>,
+    /// The conversation's status, on the page its latest turn was sent from.
     pub statuses: HashMap<Target, ChatStatus>,
-    pub thread: Option<fn(&Luma, &Target) -> Option<String>>,
 }
 
 impl Luma {

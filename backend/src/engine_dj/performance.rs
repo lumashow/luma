@@ -8,7 +8,7 @@ use crate::models::beat_grid::BeatGrid;
 
 /// Engine counts four beats to the bar: beat 0, 4, 8 and so on start one.
 const BEATS_PER_BAR: i64 = 4;
-/// More beats than any song has, to refuse a corrupt marker before expanding it.
+/// More beats than any track has, to refuse a corrupt marker before expanding it.
 const MAX_BEATS: i64 = 200_000;
 const MARKER_BYTES: usize = 24;
 

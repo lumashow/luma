@@ -68,7 +68,7 @@ impl Tab {
     fn description(self) -> &'static str {
         match self {
             Tab::General => "How Luma plays and draws on this machine.",
-            Tab::Account => "Who this library belongs to.",
+            Tab::Account => "Who this library belongs to, and what Luma may do with it.",
             Tab::Ai => "The agent that works beside you, and the keys it uses.",
             Tab::Shortcuts => {
                 "The keys that ask for each command. Click a shortcut to record a new one."
@@ -789,7 +789,7 @@ fn search_field(state: &Page) -> El {
                     .build(),
             ),
         )
-        // The label is the field's value once it has one, as the song list's
+        // The label is the field's value once it has one, as the track list's
         // search does: a driver asks what it says.
         .agent_node(Role::Input, label.to_string())
 }
@@ -820,7 +820,7 @@ fn page_column(s: &Luma, state: &Page, values: &AppSettings, cx: &mut Cx<Luma>) 
         .pb(48.);
     let mut sections = |tab| match tab {
         Tab::General => general(values),
-        Tab::Account => account(s, state),
+        Tab::Account => account(s, state, values),
         Tab::Ai => ai(state, values, cx),
         Tab::Shortcuts => shortcuts_sections(s, state),
         Tab::About => about(s, values),
@@ -943,18 +943,6 @@ fn general(values: &AppSettings) -> Vec<Section> {
                 ),
             ],
             None,
-        ),
-        section(
-            "Privacy",
-            vec![checkbox(
-                key::USAGE_DATA,
-                "Send anonymous usage data",
-                values.usage_data,
-                Some(
-                    "What you use, what fails and your hardware. Never your email, files or names.",
-                ),
-            )],
-            (!values.usage_armed).then_some("This build sends nothing."),
         ),
     ]
 }
@@ -1384,7 +1372,7 @@ fn key_placeholder(status: &ApiKeyStatus) -> String {
     }
 }
 
-fn account(s: &Luma, state: &Page) -> Vec<Section> {
+fn account(s: &Luma, state: &Page, values: &AppSettings) -> Vec<Section> {
     // The address where the session carries one: see `Account::label`. The
     // page is part of the shell, which is only drawn for a signed-in account.
     let identity = s
@@ -1402,7 +1390,7 @@ fn account(s: &Luma, state: &Page) -> Vec<Section> {
         setting("Signed in as", None, readonly_value(&identity, "")),
         setting(
             "Sign out",
-            Some("Your venues and songs stay on this computer for the next time you sign in."),
+            Some("Your venues and tracks stay on this computer for the next time you sign in."),
             luma_ui::button(label, Enabled::from(!signing_out))
                 .key("settings/sign-out")
                 .on_press_tx(|s: &mut Luma, tx| s.emit(Event::SignOut, tx))
@@ -1410,12 +1398,16 @@ fn account(s: &Luma, state: &Page) -> Vec<Section> {
                 .el(),
         ),
     ];
-    vec![section("Account", rows, None), your_data(&state.choices)]
+    vec![
+        section("Account", rows, None),
+        privacy(&state.choices, values),
+    ]
 }
 
-/// The account's two choices. They are the server's to hold, so without an
-/// answer from it the rows say so and offer nothing to press.
-fn your_data(choices: &Choices) -> Section {
+/// The account's two choices, and this device's usage data. The account's are
+/// the server's to hold, so without an answer from it those rows say so and
+/// offer nothing to press.
+fn privacy(choices: &Choices, values: &AppSettings) -> Section {
     let (held, waiting) = match choices {
         Choices::Held(held) => (Some(*held), ""),
         Choices::Loading => (None, "Loading…"),
@@ -1431,26 +1423,38 @@ fn your_data(choices: &Choices) -> Section {
         row(
             "sync-chats",
             "Sync chats between devices",
-            "Off, a chat you start stays on the computer you start it on, for good. Chats that already sync keep syncing until you delete them. A computer on an older Luma follows once it updates.",
+            "Off, chats you start stay on this computer for good. Synced chats keep syncing.",
             held.map(|held| held.sync_chats),
             |s, to| data_choices(s, Some(to), None),
         ),
         row(
             "train-on-shows",
             "Let Luma train on my scores and venues",
-            "Off, your scores and venues are left out of model training from now on. Uploaded audio is not part of this choice.",
+            "Off, they are left out from now on. Uploaded audio is not covered.",
             held.map(|held| held.train_on_shows),
             |s, to| data_choices(s, None, Some(to)),
         ),
+        checkbox(
+            key::USAGE_DATA,
+            "Send anonymous usage data",
+            values.usage_data,
+            Some(if values.usage_armed {
+                "What you use, what fails and your hardware. Never your email, files or names."
+            } else {
+                "This build sends nothing."
+            }),
+        ),
     ];
     let note = match choices {
-        Choices::Unreachable if agents_allowed() => {
-            Some("Luma could not be reached, so these cannot be read or changed right now.")
-        }
-        Choices::Unreachable => Some("This library is not connected to an account."),
+        Choices::Unreachable if agents_allowed() => Some(
+            "Luma could not be reached, so chat sync and training cannot be changed right now.",
+        ),
+        Choices::Unreachable => Some(
+            "This library is not connected to an account, so chat sync and training cannot be changed.",
+        ),
         Choices::Loading | Choices::Held(_) => None,
     };
-    section("Your data", rows, note)
+    section("Privacy", rows, note)
 }
 
 fn about(s: &Luma, values: &AppSettings) -> Vec<Section> {

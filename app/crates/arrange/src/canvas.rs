@@ -58,11 +58,11 @@ pub(crate) fn empty() -> El {
 }
 
 pub(crate) fn screen(s: &Luma, editor: &Editor, cx: &mut Cx<Luma>) -> El {
-    // Only a song that could not be opened takes the screen: there is nothing
+    // Only a track that could not be opened takes the screen: there is nothing
     // behind it to show. A write that came back refused leaves a perfectly
     // good timeline on screen and says so in the status bar.
     let body = match (editor.load_failed, editor.waveform.is_some()) {
-        (true, false) => luma_ui::plate("Could not open this song", ladder::muted_foreground())
+        (true, false) => luma_ui::plate("Could not open this track", ladder::muted_foreground())
             .key("arrange/failed"),
         (false, false) => {
             luma_ui::plate("Loading track…", ladder::muted_foreground()).key("arrange/loading")

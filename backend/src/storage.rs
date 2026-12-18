@@ -123,14 +123,14 @@ impl StorageRoot {
         self.mert_dir().join(format!("{track_hash}.drum.npy"))
     }
 
-    /// `<root>/deck-media/audio` — songs copied from a DJ player, most recently
+    /// `<root>/deck-media/audio` — tracks copied from a DJ player, most recently
     /// used kept. Never part of the library or synced.
     pub fn deck_audio_dir(&self) -> PathBuf {
         self.0.join("deck-media").join("audio")
     }
 
     /// `<root>/deck-media/light` — light the light model made from deck
-    /// songs, most recently used kept. Never part of the library or synced.
+    /// tracks, most recently used kept. Never part of the library or synced.
     pub fn deck_light_dir(&self) -> PathBuf {
         self.0.join("deck-media").join("light")
     }

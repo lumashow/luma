@@ -5,7 +5,7 @@ pub mod types;
 use std::path::{Path, PathBuf};
 
 /// Resolve an Engine DJ relative path to an absolute path.
-/// Engine DJ stores paths like `../../Music Library/song.mp3` relative to Database2/.
+/// Engine DJ stores paths like `../../Music Library/track.mp3` relative to Database2/.
 /// We resolve relative to the Engine Library root.
 pub fn resolve_engine_path(library_path: &str, relative_path: &str) -> PathBuf {
     let base = Path::new(library_path);

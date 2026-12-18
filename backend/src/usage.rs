@@ -321,7 +321,7 @@ impl Event {
             .with("refused", count(refused))
     }
 
-    /// The whole import failed, rather than songs in it.
+    /// The whole import failed, rather than tracks in it.
     #[must_use]
     pub fn import_failed(source: &'static str, error: &str) -> Self {
         Self::new("import_failed")
@@ -329,7 +329,7 @@ impl Event {
             .because(Failure::read(error))
     }
 
-    /// One song was turned away: `refusal` is what the person is told, the
+    /// One track was turned away: `refusal` is what the person is told, the
     /// reason is what `error` says.
     #[must_use]
     pub fn song_refused(source: &'static str, refusal: &'static str, error: &str) -> Self {
@@ -339,7 +339,7 @@ impl Event {
             .because(Failure::read(error))
     }
 
-    /// An import's analysis ran to its end; `failed` is how many of its songs
+    /// An import's analysis ran to its end; `failed` is how many of its tracks
     /// are missing a step.
     #[must_use]
     pub fn analysis_finished(songs: usize, failed: usize) -> Self {
@@ -348,7 +348,7 @@ impl Event {
             .with("failed", count(failed))
     }
 
-    /// One analysis step worked on one song.
+    /// One analysis step worked on one track.
     #[must_use]
     pub fn step_finished(step: &'static str, took: Duration) -> Self {
         Self::folded("step_finished")
@@ -356,7 +356,7 @@ impl Event {
             .with("took", Value::Fixed(took_range(took)))
     }
 
-    /// One analysis step failed on one song. `error` is the whole report, the
+    /// One analysis step failed on one track. `error` is the whole report, the
     /// worker's traceback included.
     #[must_use]
     pub fn step_failed(step: &'static str, error: &str, took: Duration) -> Self {
@@ -558,7 +558,7 @@ impl Event {
     }
 
     /// A control was clicked. `label` is its label only where the code spells
-    /// it ("Back"); a control named after a venue, a song or anything else a
+    /// it ("Back"); a control named after a venue, a track or anything else a
     /// person made is its role alone.
     #[must_use]
     pub fn clicked(role: &'static str, label: Option<&'static str>, screen: &'static str) -> Self {

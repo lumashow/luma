@@ -17,8 +17,8 @@ use sqlx::SqlitePool;
 
 use super::hand_edits;
 use super::model::ContentBlock;
-use super::transcript::{AgentChatMessage, AgentChatPart};
-use super::{TurnContext, UserPrompt};
+use super::transcript::{AgentChatMessage, AgentChatPart, Role};
+use super::{Page, TurnContext, UserPrompt};
 use crate::storage::StorageRoot;
 
 pub const PART_TYPE: &str = "data-luma-context";
@@ -727,6 +727,9 @@ pub fn render(context: &TurnContext) -> String {
     } else {
         let _ = writeln!(out, "{}", ids.join("  "));
     }
+    if let Some(page) = &context.page {
+        let _ = writeln!(out, "Page: {}", page.describe());
+    }
     if let Some(editor) = &context.editor {
         render_editor(&mut out, editor);
     }
@@ -902,6 +905,26 @@ fn render_editor(out: &mut String, editor: &EditorState) {
     }
 }
 
+/// The page the user message at `ix` was sent from, when it is the first
+/// to name one or another than the last message that did: where its label
+/// says the user wrote from. Moving between pages without writing is no
+/// move.
+#[must_use]
+pub fn page_moved(messages: &[AgentChatMessage], ix: usize) -> Option<Page> {
+    let message = messages.get(ix)?;
+    if message.role != Role::User {
+        return None;
+    }
+    let page = of_message(message)?.page?;
+    let before = messages[..ix]
+        .iter()
+        .rev()
+        .filter(|message| message.role == Role::User)
+        .filter_map(of_message)
+        .find_map(|context| context.page);
+    (before.as_ref() != Some(&page)).then_some(page)
+}
+
 /// Comments are not among the labels: they are what the user said, see [`said`].
 #[must_use]
 pub fn labels(context: &TurnContext) -> Vec<String> {
@@ -990,11 +1013,27 @@ fn lanes(first: usize, last: usize) -> String {
     }
 }
 
+/// The thread as its current turn sees it: routed to what the latest prompt's
+/// context names — nothing, for a prompt sent from no subject — so a
+/// conversation's turns may move between scores, rooms and Perform sets. A
+/// thread none of whose prompts carry a context (an MCP session's, a
+/// subagent's first) keeps the route it was created with. Python's scope,
+/// a subagent's draft and the document a turn watches are all read here, from
+/// durable rows, never from what a model or a caller asserts.
 pub async fn execution_thread(
     pool: &SqlitePool,
     thread_id: &str,
     principal: &str,
 ) -> Result<AgentThread, String> {
+    Ok(execution_turn(pool, thread_id, principal).await?.0)
+}
+
+/// [`execution_thread`], and what the latest prompt was sent with.
+pub async fn execution_turn(
+    pool: &SqlitePool,
+    thread_id: &str,
+    principal: &str,
+) -> Result<(AgentThread, Option<TurnContext>), String> {
     let mut thread =
         crate::database::local::agent_threads::get_thread_row(pool, thread_id, principal).await?;
     let context: Option<String> = sqlx::query_scalar(
@@ -1018,8 +1057,9 @@ pub async fn execution_thread(
             .map_err(|error| format!("invalid turn context: {error}"))?;
         apply(&mut thread, &context);
         thread.route()?;
+        return Ok((thread, Some(context)));
     }
-    Ok(thread)
+    Ok((thread, None))
 }
 
 fn apply(thread: &mut AgentThread, context: &TurnContext) {
@@ -1063,9 +1103,11 @@ mod tests {
     fn track_context(editor: EditorState) -> TurnContext {
         TurnContext {
             scope: Some(ThreadScope::track("track-1", "venue-1", "score-1")),
+            page: None,
             editor: Some(editor),
             perform: None,
             comments: Vec::new(),
+            tabs: Vec::new(),
         }
     }
 
@@ -1320,9 +1362,11 @@ mod tests {
         assert_eq!(view.playing.len(), 1, "only the pattern whose pad is on");
         let text = render(&TurnContext {
             scope: Some(ThreadScope::perform("venue-1")),
+            page: None,
             editor: None,
             perform: Some(view),
             comments: Vec::new(),
+            tabs: Vec::new(),
         });
         assert!(
             text.starts_with("<editor-context>\nVenue: venue-1\n"),
@@ -1419,9 +1463,11 @@ mod tests {
     fn an_old_context_row_still_parses() {
         let mut old = serde_json::to_value(TurnContext {
             scope: Some(ThreadScope::track("track-1", "venue-1", "score-1")),
+            page: None,
             editor: None,
             perform: None,
             comments: Vec::new(),
+            tabs: Vec::new(),
         })
         .expect("context");
         let object = old.as_object_mut().expect("object");
@@ -1444,10 +1490,64 @@ mod tests {
         );
         let empty = TurnContext {
             scope: None,
+            page: None,
             editor: None,
             perform: None,
             comments: Vec::new(),
+            tabs: Vec::new(),
         };
         assert!(render(&empty).contains("No track or venue is open."));
+    }
+
+    #[test]
+    fn a_message_names_its_page_first_and_when_it_moved() {
+        let said = |id: &str, page: Option<Page>| AgentChatMessage {
+            id: id.into(),
+            role: Role::User,
+            parts: vec![
+                AgentChatPart::Text { text: id.into() },
+                part(&TurnContext {
+                    scope: None,
+                    page,
+                    editor: None,
+                    perform: None,
+                    comments: Vec::new(),
+                    tabs: Vec::new(),
+                }),
+            ],
+        };
+        let reply = AgentChatMessage {
+            id: "reply".into(),
+            role: Role::Assistant,
+            parts: vec![AgentChatPart::Text { text: "ok".into() }],
+        };
+        let score = Page::Score {
+            track_id: "t".into(),
+            score_id: "s".into(),
+        };
+        let messages = [
+            said("first", Some(Page::Rig)),
+            reply.clone(),
+            said("again", Some(Page::Rig)),
+            said("nowhere", None),
+            said("moved", Some(score.clone())),
+            reply,
+            said("back", Some(Page::Rig)),
+        ];
+        let moved: Vec<_> = (0..messages.len())
+            .map(|ix| page_moved(&messages, ix))
+            .collect();
+        assert_eq!(
+            moved,
+            [
+                Some(Page::Rig),
+                None,
+                None,
+                None,
+                Some(score),
+                None,
+                Some(Page::Rig)
+            ]
+        );
     }
 }

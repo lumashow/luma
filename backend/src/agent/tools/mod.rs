@@ -20,7 +20,6 @@ use super::model::{ContentBlock, ToolSpec};
 use super::subagent::SubagentSnapshot;
 use super::{AgentService, TurnEvent};
 use crate::dispatch::AppServices;
-use crate::models::agent_execution::PythonScopeInput;
 
 /// Distinct from what the tool *stores*: the transcript keeps the full capture,
 /// the model sees a clamped, notebook-shaped rendering of it.
@@ -57,9 +56,6 @@ pub struct ToolContext<'a> {
     /// A detached authored document this call may write. `None` writes the
     /// thread's own.
     pub draft_id: Option<&'a str>,
-    /// What the agent is looking at, resolved from the thread — never asserted
-    /// by the model.
-    pub scope: &'a PythonScopeInput,
     /// Live state for the host, for a call whose work outlasts a chip.
     pub progress: &'a ToolProgress,
 }

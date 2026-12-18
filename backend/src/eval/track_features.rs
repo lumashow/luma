@@ -66,7 +66,7 @@ pub(crate) async fn prepare(
     prepare_file(storage, &path.file_path, &path.track_hash, grid, requests)
 }
 
-/// [`prepare`] for a song known by its file and hash rather than a library
+/// [`prepare`] for a track known by its file and hash rather than a library
 /// track: a Live deck's own copy.
 pub(crate) fn prepare_file(
     storage: &StorageRoot,

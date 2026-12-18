@@ -256,7 +256,7 @@ async fn disconnecting_the_virtual_deck_stops_its_song() {
     })
     .await;
 
-    // Choosing the virtual deck again keeps the same song going.
+    // Choosing the virtual deck again keeps the same track going.
     services
         .perform
         .start(venue, PerformSource::Virtual)
@@ -972,7 +972,7 @@ async fn a_speed_fader_changes_a_chases_rate_on_the_bar() {
 }
 
 // ---------------------------------------------------------------------------
-// Light made from a deck's song
+// Light made from a deck's track
 // ---------------------------------------------------------------------------
 
 use std::sync::{Arc, Mutex};
@@ -1015,7 +1015,7 @@ fn red_clips() -> Clips {
 
 /// A light model that makes every head red, and remembers what it was asked.
 /// `streaming` sends the clip and never finishes, as a model still making
-/// the rest of the song.
+/// the rest of the track.
 #[derive(Default)]
 struct FakeLight {
     asked: Mutex<Vec<(u8, LightRequest)>>,
@@ -1062,7 +1062,7 @@ fn lit_session(services: &AppServices, light: Arc<FakeLight>) -> super::PerformS
     )
 }
 
-fn give_song(session: &super::PerformSession, deck: u8) {
+fn give_track(session: &super::PerformSession, deck: u8) {
     let (run, load) = {
         let state = session.shared.lock();
         (state.run, state.decks[&deck].load)
@@ -1122,7 +1122,7 @@ async fn lit_deck(
         "no song yet, and the deck says so: {:?}",
         state.decks[0].light
     );
-    give_song(&session, 1);
+    give_track(&session, 1);
     if !light.streaming {
         until_on(&session, |state| state.decks[0].light == LightStatus::Ready).await;
     }
@@ -1284,7 +1284,7 @@ async fn another_checkpoint_lights_the_lit_deck_again_and_leaves_a_scored_one() 
     });
     let (session, rkbx) = lit_deck(&services, &venue, light.clone()).await;
     // Deck 2 plays the library's "Strobe", which has a score here, and has
-    // its song too.
+    // its track too.
     rkbx.load(1, "Strobe", "deadmau5", 120.0);
     let scored = |state: &PerformState| {
         state.decks.iter().any(|deck| {
@@ -1299,7 +1299,7 @@ async fn another_checkpoint_lights_the_lit_deck_again_and_leaves_a_scored_one() 
         })
     };
     until_on(&session, scored).await;
-    give_song(&session, 2);
+    give_track(&session, 2);
     let asked = |light: &FakeLight| -> Vec<(u8, Option<String>)> {
         let asked = light.asked.lock().unwrap();
         asked

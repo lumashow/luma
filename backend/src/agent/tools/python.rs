@@ -17,7 +17,9 @@ use super::{clamp_for_model, Tool, ToolContext, ToolOutcome};
 use crate::agent::figures;
 use crate::agent::model::ContentBlock;
 use crate::agent_execution::workspace::PythonWorkspaceService;
-use crate::models::agent_execution::{PythonCellResult, PythonStoredFigure, PythonToolOutput};
+use crate::models::agent_execution::{
+    PythonCellResult, PythonScopeInput, PythonStoredFigure, PythonToolOutput,
+};
 use crate::services::agent_execution::{
     cancel_python_cell_inner, resolve_execution_id, run_python_cell_inner,
 };
@@ -124,7 +126,9 @@ impl Tool for PythonTool {
             &live,
             ctx.thread_id.to_string(),
             args.code,
-            ctx.scope.clone(),
+            // The cell's scope is the turn's, read from its durable prompt;
+            // the loop asserts none of its own.
+            PythonScopeInput::default(),
             Some(ctx.turn_message_id.to_string()),
             &principal,
             ctx.execution_id.map(str::to_string),

@@ -51,7 +51,9 @@ impl Editor {
                         .is_some_and(|(start, end)| (start..=end).contains(&time))
             });
             if !swept {
-                let snapped = self.snapped(time).clamp(0., f64::from(self.transport.duration));
+                let snapped = self
+                    .snapped(time)
+                    .clamp(0., f64::from(self.transport.duration));
                 self.put_audio_cursor(snapped);
             }
             return;

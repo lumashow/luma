@@ -2,6 +2,7 @@ use sqlx::{FromRow, SqliteConnection, SqlitePool};
 use std::collections::HashMap;
 use uuid::Uuid;
 
+use crate::database::local::completeness::{self, Scores};
 use crate::database::local::deletes;
 use crate::database::local::scores::rows;
 use crate::database::local::track_access::{Operate, VisibleTrackAccess};
@@ -87,90 +88,18 @@ pub async fn list_tracks_enriched_for_connection(
     .await
     .map_err(|e| format!("Failed to list enriched tracks: {}", e))?;
 
-    // Coverage: union of annotation intervals per track, scoped to the
-    // active venue. Done in Rust because SQLite gaps-and-islands SQL is
-    // noisy and this set is small.
+    // A track is as finished as the most finished of its scores here.
     if !vid.is_empty() {
-        let mut intervals: Vec<(String, f64, f64)> = Vec::new();
-        let clips: Vec<(String, String, f64, f64)> = sqlx::query_as(
-            "SELECT s.id, s.track_id, clip.start, clip.duration
-             FROM scores s
-             JOIN clips clip ON clip.score_id = s.id
-             JOIN auth_venue_access access ON access.venue_id = s.venue_id
-             WHERE s.venue_id = ?
-             ORDER BY s.track_id, s.id, clip.start",
-        )
-        .bind(vid)
-        .fetch_all(&mut *connection)
-        .await
-        .map_err(|error| format!("Failed to load annotation intervals: {error}"))?;
-        let mut clocks = HashMap::new();
-        // Clips are in beats of the grid their score was written against.
-        for (score_id, track_id, start, duration) in clips {
-            if !clocks.contains_key(&score_id) {
-                let grid = get_track_beats_for_connection(
-                    connection,
-                    Grid::of_score(&track_id, &score_id),
-                )
-                .await?;
-                clocks.insert(
-                    score_id.clone(),
-                    grid.map(|grid| grid.timeline())
-                        .transpose()
-                        .map_err(|error| error.to_string())?,
-                );
-            }
-            // A score may arrive before its beat metadata. Its clip count is
-            // already known; time coverage waits for that grid.
-            let Some(clock) = clocks[&score_id].as_ref() else {
-                continue;
-            };
-            intervals.push((
-                track_id.clone(),
-                clock.seconds_at(start).map_err(|error| error.to_string())?,
-                clock
-                    .seconds_at(start + duration)
-                    .map_err(|error| error.to_string())?,
-            ));
+        let mut best: HashMap<String, f32> = HashMap::new();
+        for (_, track_id, completeness) in
+            completeness::estimate(connection, Scores::InVenue(vid)).await?
+        {
+            let best = best.entry(track_id).or_default();
+            *best = best.max(completeness);
         }
-
-        intervals.sort_by(|left, right| left.0.cmp(&right.0).then(left.1.total_cmp(&right.1)));
-        let mut coverage: std::collections::HashMap<String, f64> = std::collections::HashMap::new();
-        let mut cur_track: Option<String> = None;
-        let mut cur_start = 0.0_f64;
-        let mut cur_end = 0.0_f64;
-        let mut acc = 0.0_f64;
-        for (track_id, start, end) in intervals {
-            if start >= end {
-                continue;
-            }
-            if cur_track.as_deref() != Some(track_id.as_str()) {
-                if let Some(prev) = cur_track.take() {
-                    acc += cur_end - cur_start;
-                    *coverage.entry(prev).or_insert(0.0) += acc;
-                }
-                cur_track = Some(track_id);
-                cur_start = start;
-                cur_end = end;
-                acc = 0.0;
-            } else if start <= cur_end {
-                if end > cur_end {
-                    cur_end = end;
-                }
-            } else {
-                acc += cur_end - cur_start;
-                cur_start = start;
-                cur_end = end;
-            }
-        }
-        if let Some(prev) = cur_track.take() {
-            acc += cur_end - cur_start;
-            *coverage.entry(prev).or_insert(0.0) += acc;
-        }
-
         for row in rows.iter_mut() {
-            if let Some(c) = coverage.get(&row.id) {
-                row.venue_annotation_coverage_seconds = *c;
+            if let Some(completeness) = best.get(&row.id) {
+                row.venue_completeness = *completeness;
             }
         }
     }
@@ -202,7 +131,7 @@ pub async fn get_track_by_id(
 /// same source item or bytes.
 ///
 /// [`insert_track_record`] decides with this inside its transaction. An
-/// import may also ask first, to skip work on a song it already has; that
+/// import may also ask first, to skip work on a track it already has; that
 /// answer is a shortcut, and the insert still has the last word.
 pub async fn existing_track(
     connection: &mut sqlx::SqliteConnection,
@@ -470,7 +399,7 @@ macro_rules! grid_columns {
 /// scores name the one they were written against, so this adds a row rather
 /// than replacing one. The row it adds is the track's current grid
 /// ([`current_grid`]). A detection that finds the grid the track already has
-/// writes nothing: analysing a song again must not grow the table, or the
+/// writes nothing: analysing a track again must not grow the table, or the
 /// server's history, with copies.
 pub async fn record_track_beats(
     connection: &mut SqliteConnection,
@@ -885,7 +814,7 @@ impl<'a> Grid<'a> {
     }
 
     /// The grid `score_id` was written against (`scores.grid_id`), so its
-    /// clips stay where they were put when the song is analysed again. A
+    /// clips stay where they were put when the track is analysed again. A
     /// score that names no grid, or one this device does not hold, reads its
     /// track's current grid.
     pub fn of_score(track_id: &'a str, score_id: &'a str) -> Self {
@@ -1169,7 +1098,7 @@ pub async fn get_match_candidates(
 }
 
 #[derive(FromRow)]
-pub struct SongFile {
+pub struct TrackFile {
     pub id: String,
     pub source_filename: String,
     pub duration_seconds: Option<f64>,
@@ -1177,12 +1106,12 @@ pub struct SongFile {
     pub scored: bool,
 }
 
-pub async fn song_files(
+pub async fn track_files(
     pool: &SqlitePool,
     stem: &str,
     venue_id: &str,
-) -> Result<Vec<SongFile>, String> {
-    sqlx::query_as::<_, SongFile>(
+) -> Result<Vec<TrackFile>, String> {
+    sqlx::query_as::<_, TrackFile>(
         "SELECT t.id, t.source_filename, t.duration_seconds,
                 EXISTS (SELECT 1 FROM scores score
                         JOIN clips clip ON clip.score_id = score.id
@@ -1196,7 +1125,7 @@ pub async fn song_files(
     .bind(venue_id)
     .fetch_all(pool)
     .await
-    .map_err(|e| format!("Failed to fetch a song's files: {e}"))
+    .map_err(|e| format!("Failed to fetch a track's files: {e}"))
 }
 
 pub async fn track_id_by_hash(
@@ -1303,7 +1232,7 @@ mod tests {
             .unwrap()
     }
 
-    async fn song_in_a_room(pool: &SqlitePool) {
+    async fn track_in_a_room(pool: &SqlitePool) {
         sqlx::query(
             "INSERT INTO venues (id, uid, name) VALUES ('room', 'alice', 'Room');
              INSERT INTO tracks (id, uid, track_hash, file_path)
@@ -1320,7 +1249,7 @@ mod tests {
     #[tokio::test]
     async fn analysing_again_adds_a_grid_only_when_it_finds_another() {
         let (_directory, pool) = test_pool().await;
-        song_in_a_room(&pool).await;
+        track_in_a_room(&pool).await;
         let current = || async { get_track_beats(&pool, Grid::current("song")).await.unwrap() };
         assert_eq!(current().await, None);
 
@@ -1382,7 +1311,7 @@ mod tests {
         assert_eq!(grid_count(&pool, "song").await, 3);
         assert_eq!(current().await, Some(grid_at(120.)));
 
-        // The song still lists once, at its current tempo.
+        // The track still lists once, at its current tempo.
         let listed = list_tracks_enriched(&pool, None).await.unwrap();
         assert_eq!(
             listed.iter().map(|row| row.bpm).collect::<Vec<_>>(),
@@ -1396,7 +1325,7 @@ mod tests {
     #[tokio::test]
     async fn a_newer_detector_that_agrees_still_stamps_the_track() {
         let (_directory, pool) = test_pool().await;
-        song_in_a_room(&pool).await;
+        track_in_a_room(&pool).await;
         record_track_beats(
             &mut *pool.acquire().await.unwrap(),
             "song",
@@ -1439,7 +1368,7 @@ mod tests {
     #[tokio::test]
     async fn the_grid_just_written_is_current_whatever_the_clocks_say() {
         let (_directory, pool) = test_pool().await;
-        song_in_a_room(&pool).await;
+        track_in_a_room(&pool).await;
         sqlx::query(
             "INSERT INTO track_beats (id, track_id, uid, beats_json, downbeats_json, created_at)
              VALUES ('ahead', 'song', 'alice', '[0,1,2,3,4]', '[0,4]', '2999-01-01 00:00:00')",
@@ -1465,7 +1394,7 @@ mod tests {
     async fn duplicating_a_score_keeps_graph_fields_on_the_new_clip() {
         use crate::services::catalog;
         let (_directory, pool) = test_pool().await;
-        song_in_a_room(&pool).await;
+        track_in_a_room(&pool).await;
         let source = catalog::create_score(
             &pool,
             "song",
@@ -1503,7 +1432,7 @@ mod tests {
     async fn a_score_reads_the_grid_it_was_written_against() {
         use crate::services::catalog;
         let (_directory, pool) = test_pool().await;
-        song_in_a_room(&pool).await;
+        track_in_a_room(&pool).await;
         let beats = |score: &str| {
             let score = score.to_owned();
             let pool = pool.clone();
@@ -1514,7 +1443,7 @@ mod tests {
             }
         };
 
-        // A score made before the song is analysed names no grid until the
+        // A score made before the track is analysed names no grid until the
         // first one is found, and keeps that one from then on.
         let early = catalog::create_score(
             &pool,
@@ -1546,27 +1475,7 @@ mod tests {
         .await
         .unwrap();
         assert!(written.grid_id.is_some());
-        // Four beats of it, which the song list measures in seconds.
-        sqlx::query(
-            "INSERT INTO clips
-             (id, uid, score_id, graph_json, graph, start, duration, seed, selection_json,
-              blend_mode)
-             VALUES (?2, 'alice', ?1, '{\"version\":1,\"nodes\":{}}', '', 0, 4, '0',
-                     '{\"all\":true}', 'replace')",
-        )
-        .bind(&written.id)
-        .bind(Uuid::new_v4().to_string())
-        .execute(&pool)
-        .await
-        .unwrap();
-        let coverage = || async {
-            list_tracks_enriched(&pool, Some("room")).await.unwrap()[0]
-                .venue_annotation_coverage_seconds
-        };
-        let before = coverage().await;
-        assert!(before > 0.);
-
-        // The song is analysed again and found at half the tempo.
+        // The track is analysed again and found at half the tempo.
         record_track_beats(
             &mut *pool.acquire().await.unwrap(),
             "song",
@@ -1576,7 +1485,6 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(beats(&written.id).await, Some(grid_at(120.)));
-        assert_eq!(coverage().await, before);
         assert_eq!(beats(&early.id).await, Some(grid_at(120.)));
 
         // A copy holds the same clips, so it names the same grid; a new
@@ -1732,7 +1640,7 @@ mod tests {
         use crate::preprocessing::workers::beat_grid::BeatGridPreprocessor;
         use crate::services::catalog;
         let (_directory, pool) = test_pool().await;
-        song_in_a_room(&pool).await;
+        track_in_a_room(&pool).await;
         // Sixteen bars at 120 from a quarter second in.
         let beats: Vec<f32> = (0..64).map(|beat| 0.25 + 0.5 * beat as f32).collect();
         let detected = BeatGrid {
@@ -1969,7 +1877,7 @@ mod tests {
         assert_eq!(rows.len(), 1, "Alice's own track remains visible");
         assert_eq!(rows[0].venue_score_count, 0);
         assert_eq!(rows[0].venue_annotation_count, 0);
-        assert_eq!(rows[0].venue_annotation_coverage_seconds, 0.0);
+        assert_eq!(rows[0].venue_completeness, 0.0);
         assert!(!rows[0].is_in_venue);
     }
 

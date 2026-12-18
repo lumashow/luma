@@ -7,7 +7,7 @@ use rune::{El, GrowthSpec, ScrollSpec, Tx, col, el};
 
 use super::rows::{empty_body, loading_body, retry_body, track_row, track_title};
 use super::{AddTracks, Purpose, dialog, dialog_mut};
-use crate::tracks::{page, songs_landed};
+use crate::tracks::{page, tracks_landed};
 
 pub(super) fn pick_library_track(s: &mut Luma, track_id: String, tx: &mut Tx) {
     let Some(purpose) = dialog(s).map(|state| state.purpose) else {
@@ -48,7 +48,7 @@ pub(super) fn refresh_open_track_browser(s: &mut Luma) {
                 state.refilter_browser();
             }
             Err(error) => {
-                log::warn!("Could not load the library's songs: {error}");
+                log::warn!("Could not load the library's tracks: {error}");
                 state.browser_failed = true;
             }
         }
@@ -71,7 +71,7 @@ fn add_track_to_venue(s: &mut Luma, track_id: String) {
     };
     let (instance, venue_id) = (state.instance, state.venue_id.clone());
     let Some(venue_generation) = page(s)
-        .filter(|songs| songs.venue_id() == venue_id)
+        .filter(|tracks| tracks.venue_id() == venue_id)
         .map(crate::tracks::Tracks::load_generation)
     else {
         return;
@@ -84,7 +84,7 @@ fn add_track_to_venue(s: &mut Luma, track_id: String) {
                 let rows = s.library.tracks(&venue_id);
                 s.spawn(rows, move |s, rows, tx| {
                     if let Ok(rows) = rows {
-                        songs_landed(s, &venue_id, venue_generation, Ok(rows), tx);
+                        tracks_landed(s, &venue_id, venue_generation, Ok(rows), tx);
                     }
                     if dialog(s).is_some_and(|state| state.instance == instance) {
                         super::close(s, tx);
@@ -93,7 +93,7 @@ fn add_track_to_venue(s: &mut Luma, track_id: String) {
             }
             Err(error) => {
                 if still_open(s) {
-                    s.report_failure("Could not add the song to this venue", error);
+                    s.report_failure("Could not add the track to this venue", error);
                 }
             }
         }
@@ -107,7 +107,7 @@ pub(super) fn row_key(track_id: &str) -> String {
 pub(super) fn track_browser(s: &Luma, state: &AddTracks) -> El {
     if state.browser_failed {
         return retry_body(
-            "Could not load the songs".to_string(),
+            "Could not load the tracks".to_string(),
             |s: &mut Luma, _: &mut Tx| refresh_open_track_browser(s),
             None,
         );
@@ -116,7 +116,7 @@ pub(super) fn track_browser(s: &Luma, state: &AddTracks) -> El {
         return loading_body("library/add-tracks-browser-skeleton", "Loading all tracks…");
     }
     if state.browser_shown.is_empty() {
-        // Distinct from the song list's "No tracks imported", which is about
+        // Distinct from the track list's "No tracks imported", which is about
         // one venue: this list is the whole library, and a driver (or a
         // reader) needs to be able to tell the two sentences apart.
         return empty_body(if state.browser_query().is_empty() {

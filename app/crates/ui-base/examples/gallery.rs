@@ -157,6 +157,9 @@ fn view(g: &Gallery, _: &mut Cx<Gallery>) -> El {
         .child(caption("A caption"))
         .child(notice::line("The venue was not saved"))
         .child(el().w(320.).child(progress::bar(0.4)))
+        .child(row().gap(8.).children([0., 0.25, 0.6, 1.].map(|fraction| {
+            progress::ring(16., 2., fraction, glass::ink(0.14), ladder::foreground())
+        })))
         .child(
             row()
                 .h(40.)
@@ -225,7 +228,7 @@ fn pane_demo(g: &Gallery) -> El {
 
 /// A list whose highlight follows a selection the pointer does not make, as a
 /// keyboard move does: hover a row, leave it and press Next. The library's
-/// song rows, whose hover fades out but whose selection lands at once.
+/// track rows, whose hover fades out but whose selection lands at once.
 fn selection_demo(g: &Gallery) -> El {
     let rows = col().w(240.).children((0..3).map(|i| {
         let row = instant_paint(row())
