@@ -77,6 +77,8 @@ pub fn from_slice(bytes: &[u8]) -> Result<Glb> {
             emissive_image: None,
         }],
         images: Vec::new(),
+        primitive_keys: Vec::new(),
+        image_keys: Vec::new(),
         measured: std::sync::OnceLock::new(),
         node_measured: std::sync::OnceLock::new(),
     };

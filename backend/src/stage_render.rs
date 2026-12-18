@@ -19,14 +19,16 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, OnceLock};
 
-use glam::Vec3;
+use glam::{DMat4, Mat4, Vec3};
+use luma_mvr::Mvr;
 use luma_render::frame::Moment;
 use luma_render::scene_desc::{self, RenderSettings};
 use luma_render::{assets, build_frame_at, footage, Renderer, DEFAULT_SUBFRAMES};
-use luma_scene::catalog::model_hash;
+use luma_scene::catalog::{model_hash, mvr_object};
 use luma_scene::coords;
 use luma_scene::environment::{VenueEnvironment, VenueHaze};
-use luma_scene::mesh::{import, Glb};
+use luma_scene::mesh::import::{self, Budget};
+use luma_scene::mesh::{box_mesh, Glb, Material, Placed};
 use luma_scene::strobe::Slice;
 use luma_scene::venue::ResolvedVenue;
 use luma_scene::{Camera, View, Viewfinder};
@@ -39,6 +41,7 @@ use crate::models::fixtures::{FixtureDefinition, PatchedFixture};
 use crate::models::selection::Selection;
 use crate::models::universe::{PrimitiveState, UniverseState};
 use crate::models::venue_graph::ResolvedNode;
+use crate::mvr_import;
 use crate::services::groups::{self, ResolvedFixture};
 use crate::sync::venue_files::{FileHash, VenueFiles};
 
@@ -89,8 +92,8 @@ pub struct VenueGeometry {
     pub lasers: crate::laser::LaserRig,
     /// Whose files [`Self::load_models`] reads.
     pub venue_id: String,
-    /// The venue's imported models, by hash, once [`Self::load_models`] has
-    /// read them.
+    /// The venue's imported models, by [`scene_desc::Model::hash`], once
+    /// [`Self::load_models`] has read them.
     pub models: BTreeMap<String, Arc<Glb>>,
 }
 
@@ -141,24 +144,15 @@ impl VenueGeometry {
         })
     }
 
-    /// Read the models the venue's pieces name, downloading what this device
-    /// lacks, so [`Self::pieces`] draws them. One that cannot be had is logged
-    /// and draws nothing.
+    /// [`load_models`] for the venue's pieces, so [`Self::pieces`] draws them.
     pub async fn load_models(&mut self, files: &VenueFiles) {
-        let hashes: BTreeSet<FileHash> = self
+        let refs = self
             .venue
             .poses()
             .filter(|pose| pose.is_set_piece())
-            .filter_map(|pose| model_hash(pose.catalog_ref.as_deref()?)?.parse().ok())
+            .filter_map(|pose| pose.catalog_ref.clone())
             .collect();
-        for hash in hashes {
-            match load_model(files, &self.venue_id, &hash).await {
-                Ok(model) => {
-                    self.models.insert(hash.to_string(), model);
-                }
-                Err(error) => log::warn!("[stage] model {hash} is not drawn: {error}"),
-            }
-        }
+        self.models = load_models(files, &self.venue_id, refs).await;
     }
 
     #[must_use]
@@ -287,14 +281,171 @@ impl VenueGeometry {
         self.venue
             .poses()
             .filter_map(|pose| piece_of(&ResolvedNode::from(pose)))
-            .map(|mut piece| {
+            .filter_map(|mut piece| {
                 if let scene_desc::Geometry::Model(model) = &mut piece.geometry {
                     model.glb = self.models.get(&model.hash).cloned();
+                    // A group in an imported scene is no object: without this
+                    // the camera and the house lights would make room for it.
+                    if model.glb.is_none() && mvr_object(&model.hash).is_some() {
+                        return None;
+                    }
                 }
-                piece
+                Some(piece)
             })
             .collect()
     }
+}
+
+/// The models `refs` name, by [`scene_desc::Model::hash`]: the hash of a
+/// `glb:` ref, or the whole of an `mvr:` one. Other refs are passed over. What
+/// this device lacks is downloaded; what cannot be had is logged and absent.
+pub async fn load_models(
+    files: &VenueFiles,
+    venue_id: &str,
+    refs: Vec<String>,
+) -> BTreeMap<String, Arc<Glb>> {
+    let mut hashes = BTreeSet::new();
+    // Per archive, the ref of each object wanted of it, by UUID.
+    let mut scenes: BTreeMap<FileHash, BTreeMap<String, String>> = BTreeMap::new();
+    for catalog_ref in refs {
+        if let Some(Ok(hash)) = model_hash(&catalog_ref).map(str::parse::<FileHash>) {
+            hashes.insert(hash);
+        } else if let Some((archive, object)) = mvr_object(&catalog_ref) {
+            if let Ok(archive) = archive.parse() {
+                let object = object.to_string();
+                scenes
+                    .entry(archive)
+                    .or_default()
+                    .insert(object, catalog_ref);
+            }
+        }
+    }
+
+    let mut models = BTreeMap::new();
+    for hash in hashes {
+        match load_model(files, venue_id, &hash).await {
+            Ok(model) => {
+                models.insert(hash.to_string(), model);
+            }
+            Err(error) => log::warn!("[stage] model {hash} is not drawn: {error}"),
+        }
+    }
+    let mut archives = Vec::new();
+    for (archive, objects) in scenes {
+        match files.fetch(venue_id, &archive).await {
+            Ok(path) => archives.push((archive, path, objects)),
+            Err(error) => log::warn!("[stage] scene {archive} is not drawn: {error}"),
+        }
+    }
+    let decoded = tokio::task::spawn_blocking(move || {
+        // Shared by every archive, so that the venue as a whole stays in bounds.
+        let mut budget = Budget::default();
+        let mut models = Vec::new();
+        for (archive, path, objects) in archives {
+            match scene_models(&archive, &path, &objects, &mut budget) {
+                Ok(found) => models.extend(found),
+                Err(error) => log::warn!("[stage] scene {archive} is not drawn: {error}"),
+            }
+        }
+        models
+    });
+    match decoded.await {
+        Ok(found) => models.extend(found),
+        Err(error) => log::warn!("[stage] imported scenes are not drawn: {error}"),
+    }
+    models
+}
+
+/// The models of the `objects` of one archive, by their refs. An object is its
+/// meshes where the file places them. A fixture Luma does not patch and the
+/// file draws nothing for is a box, so that it is not lost.
+fn scene_models(
+    archive: &FileHash,
+    path: &Path,
+    objects: &BTreeMap<String, String>,
+    budget: &mut Budget,
+) -> Result<Vec<(String, Arc<Glb>)>, String> {
+    let bytes = std::fs::read(path).map_err(|error| error.to_string())?;
+    let mvr = Mvr::read(bytes).map_err(|error| error.to_string())?;
+    let plan = mvr_import::plan(&mvr)?;
+    let scene = mvr_import::meshes::meshes(&mvr, &plan)?;
+    if !scene.missing.is_empty() {
+        let missing = Vec::from_iter(scene.missing.iter().map(String::as_str)).join(", ");
+        log::warn!("[stage] scene {archive} lacks: {missing}");
+    }
+
+    let wanted = |node: usize| objects.get(&plan.nodes[node].object.uuid);
+    // By file and whether mirrored: each file is decoded once, and wound the
+    // other way at most once.
+    type Source = (usize, bool);
+    let mut decoded: HashMap<Source, Option<(String, Glb)>> = HashMap::new();
+    let mut copies: BTreeMap<usize, Vec<(Source, Mat4)>> = BTreeMap::new();
+    for instance in scene.instances.iter().filter(|i| wanted(i.node).is_some()) {
+        let at = DMat4::from(instance.transform).as_mat4();
+        // Scaled to nothing along some axis, it has no side to light.
+        if !at.is_finite() || !at.inverse().is_finite() {
+            continue;
+        }
+        let file = instance.file;
+        let name = &scene.files[file].name;
+        let mirrored = at.determinant() < 0.0;
+        decoded.entry((file, false)).or_insert_with(|| {
+            let glb = scene.decode(file, budget);
+            let glb = glb.map_err(|error| log::warn!("[stage] {error}")).ok()?;
+            Some((format!("mvr:{archive}/{name}"), glb))
+        });
+        if mirrored && !decoded.contains_key(&(file, true)) {
+            let turned = decoded[&(file, false)].as_ref().and_then(|(key, glb)| {
+                budget
+                    .mirror(glb)
+                    .map_err(|error| log::warn!("[stage] {name}: {error}"))
+                    .ok()?;
+                Some((format!("{key} mirrored"), glb.mirrored()))
+            });
+            decoded.insert((file, true), turned);
+        }
+        let key = (file, mirrored);
+        let Some((_, glb)) = &decoded[&key] else {
+            continue;
+        };
+        match budget.draw(glb) {
+            Ok(()) => copies.entry(instance.node).or_default().push((key, at)),
+            Err(error) => log::warn!("[stage] {name}: {error}"),
+        }
+    }
+
+    let mut models = Vec::new();
+    for (node, planned) in plan.nodes.iter().enumerate() {
+        let Some(catalog_ref) = wanted(node) else {
+            continue;
+        };
+        let model = if let Some(copies) = copies.get(&node) {
+            Glb::assembled(copies.iter().filter_map(|(source, at)| {
+                let (key, model) = decoded[source].as_ref()?;
+                Some(Placed {
+                    model,
+                    key,
+                    at: *at,
+                })
+            }))
+        } else if planned.fixture.is_some() {
+            unsupported_fixture()
+        } else {
+            continue;
+        };
+        models.push((catalog_ref.clone(), Arc::new(model)));
+    }
+    Ok(models)
+}
+
+/// An orange box, lit from within so that a dark room shows it.
+fn unsupported_fixture() -> Glb {
+    let material = Material {
+        base_color: Vec3::new(0.8, 0.25, 0.0),
+        emissive: Vec3::new(0.2, 0.06, 0.0),
+        ..Material::default()
+    };
+    Glb::solid(box_mesh(Vec3::splat(0.3)), material)
 }
 
 async fn load_model(

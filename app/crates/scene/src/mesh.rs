@@ -138,6 +138,7 @@ pub struct Primitive {
 }
 
 /// One glTF node. Names matter: fixture articulation hangs off `arm`/`head`.
+#[derive(Clone)]
 pub struct Node {
     pub name: Option<String>,
     /// Index of the parent node, always lower than this node's own.
@@ -152,6 +153,11 @@ pub struct Glb {
     pub nodes: Vec<Node>,
     pub primitives: Vec<Primitive>,
     pub images: Vec<Image>,
+    /// Names for the data of a model [`Self::assembled`] from others, so that
+    /// each source is uploaded once however many models hold it. Empty for a
+    /// file's own, which is named after the file.
+    pub primitive_keys: Vec<String>,
+    pub image_keys: Vec<String>,
     /// [`Self::bounds`], measured once. The walk is over every vertex of the
     /// file, and frame assembly asks for it once per fixture and once per
     /// piece, every frame, for an answer that cannot change: a loaded GLB is
@@ -159,6 +165,14 @@ pub struct Glb {
     measured: std::sync::OnceLock<(Vec3, Vec3)>,
     /// [`Self::node_bounds`], measured once for the same reason.
     node_measured: std::sync::OnceLock<Vec<Option<(Vec3, Vec3)>>>,
+}
+
+/// One copy of a model in [`Glb::assembled`].
+pub struct Placed<'a> {
+    pub model: &'a Glb,
+    /// Names the model's data: equal keys, equal bytes.
+    pub key: &'a str,
+    pub at: Mat4,
 }
 
 impl Glb {
@@ -171,6 +185,114 @@ impl Glb {
             .map(|p| size_of_val(&*p.vertices) + size_of_val(&*p.indices));
         let images = self.images.iter().map(|image| image.rgba.len());
         meshes.chain(images).sum()
+    }
+
+    /// Copies of models as one model, each stored once and shared with its
+    /// source. A copy whose `at` mirrors it must be of a [`Self::mirrored`]
+    /// model.
+    #[must_use]
+    pub fn assembled<'a>(copies: impl IntoIterator<Item = Placed<'a>>) -> Self {
+        let mut out = Self::unmeasured(Vec::new(), Vec::new(), Vec::new());
+        // Where each source's primitives start.
+        let mut held = HashMap::new();
+        for Placed { model, key, at } in copies {
+            let first = *held.entry(key).or_insert_with(|| {
+                let (first, first_image) = (out.primitives.len(), out.images.len());
+                for (i, primitive) in model.primitives.iter().enumerate() {
+                    let mut primitive = primitive.clone();
+                    for image in [
+                        &mut primitive.base_color_image,
+                        &mut primitive.normal_image,
+                        &mut primitive.metallic_roughness_image,
+                        &mut primitive.occlusion_image,
+                        &mut primitive.emissive_image,
+                    ]
+                    .into_iter()
+                    .flatten()
+                    {
+                        *image += first_image;
+                    }
+                    out.primitives.push(primitive);
+                    out.primitive_keys.push(format!("{key}#{i}"));
+                }
+                out.image_keys
+                    .extend((0..model.images.len()).map(|i| format!("{key}#img{i}")));
+                out.images.extend_from_slice(&model.images);
+                first
+            });
+            let root = out.nodes.len();
+            out.nodes.push(Node {
+                name: None,
+                parent: None,
+                local: at,
+                primitives: Vec::new(),
+            });
+            out.nodes.extend(model.nodes.iter().map(|node| Node {
+                name: node.name.clone(),
+                parent: Some(node.parent.map_or(root, |p| root + 1 + p)),
+                local: node.local,
+                primitives: node.primitives.iter().map(|p| first + p).collect(),
+            }));
+        }
+        out.measured()
+    }
+
+    /// The same model with every triangle wound the other way: the shader tells
+    /// a face's front by its winding, which a mirrored placement turns around.
+    /// Vertices and pictures are shared.
+    #[must_use]
+    pub fn mirrored(&self) -> Self {
+        let primitives = self.primitives.iter().map(|primitive| Primitive {
+            indices: reversed(&primitive.indices),
+            ..primitive.clone()
+        });
+        Self::unmeasured(
+            self.nodes.clone(),
+            primitives.collect(),
+            self.images.clone(),
+        )
+        .measured()
+    }
+
+    /// One mesh at the origin.
+    #[must_use]
+    pub fn solid(mesh: MeshData, material: Material) -> Self {
+        let node = Node {
+            name: None,
+            parent: None,
+            local: Mat4::IDENTITY,
+            primitives: vec![0],
+        };
+        let primitive = Primitive {
+            vertices: mesh.vertices,
+            indices: mesh.indices,
+            material,
+            material_name: None,
+            base_color_image: None,
+            normal_image: None,
+            metallic_roughness_image: None,
+            occlusion_image: None,
+            emissive_image: None,
+        };
+        Self::unmeasured(vec![node], vec![primitive], Vec::new()).measured()
+    }
+
+    fn unmeasured(nodes: Vec<Node>, primitives: Vec<Primitive>, images: Vec<Image>) -> Self {
+        Self {
+            nodes,
+            primitives,
+            images,
+            primitive_keys: Vec::new(),
+            image_keys: Vec::new(),
+            measured: std::sync::OnceLock::new(),
+            node_measured: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// Measured here, off the UI thread, so frame assembly never waits.
+    fn measured(self) -> Self {
+        let _ = (self.bounds(), self.node_bounds(0));
+        self
     }
 
     /// World matrices for every node, parents before children.
@@ -281,6 +403,47 @@ fn walk(
     }
 }
 
+/// Triangles wound the other way.
+fn reversed(indices: &[u32]) -> Arc<[u32]> {
+    let (triangles, _) = indices.as_chunks::<3>();
+    triangles.iter().flat_map(|&[a, b, c]| [a, c, b]).collect()
+}
+
+/// A box of `size` about the origin.
+#[must_use]
+pub fn box_mesh(size: Vec3) -> MeshData {
+    let h = size / 2.0;
+    let faces: [(Vec3, Vec3, Vec3); 6] = [
+        (Vec3::X, Vec3::Y, Vec3::Z),
+        (-Vec3::X, Vec3::Y, -Vec3::Z),
+        (Vec3::Y, -Vec3::X, Vec3::Z),
+        (-Vec3::Y, Vec3::X, Vec3::Z),
+        (Vec3::Z, Vec3::X, Vec3::Y),
+        (-Vec3::Z, -Vec3::X, Vec3::Y),
+    ];
+    let mut vertices = Vec::new();
+    let mut indices = Vec::new();
+    for (n, u, v) in faces {
+        let centre = n * h.dot(n.abs());
+        let (du, dv) = (u * h.dot(u.abs()), v * h.dot(v.abs()));
+        let base = vertices.len() as u32;
+        for (su, sv) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
+            vertices.push(Vertex {
+                position: (centre + du * su + dv * sv).to_array(),
+                normal: n.to_array(),
+                uv: [0.0, 0.0],
+                tangent: u.extend(1.0).to_array(),
+            });
+        }
+        indices.extend([base, base + 1, base + 2, base, base + 2, base + 3]);
+    }
+    MeshData {
+        key: String::new(),
+        vertices: vertices.into(),
+        indices: indices.into(),
+    }
+}
+
 /// Read a mesh the app ships. It follows the file's links to other files and
 /// trusts its offsets and sizes, so a file from anywhere else goes through
 /// [`import`].
@@ -293,13 +456,8 @@ pub fn load(path: &Path) -> anyhow::Result<Glb> {
             walk(&node, None, &buffers, &mut nodes, &mut primitives);
         }
     }
-    Ok(Glb {
-        nodes,
-        primitives,
-        images: images.iter().map(to_rgba8).collect(),
-        measured: std::sync::OnceLock::new(),
-        node_measured: std::sync::OnceLock::new(),
-    })
+    let images = images.iter().map(to_rgba8).collect();
+    Ok(Glb::unmeasured(nodes, primitives, images))
 }
 
 /// Widen whatever channel layout the decoder produced to RGBA8. glTF images are

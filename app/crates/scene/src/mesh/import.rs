@@ -20,7 +20,7 @@ use gltf::json::validation::Validate;
 use gltf::mesh::{Mode, Semantic};
 use gltf::texture::WrappingMode;
 
-use super::{Glb, Image, Maps, Node, Primitive, read_primitive};
+use super::{Glb, Image, Maps, Node, Primitive, read_primitive, reversed};
 
 /// The largest file read.
 pub const MAX_FILE_BYTES: u64 = 256 * 1024 * 1024;
@@ -145,6 +145,35 @@ impl Default for Budget {
     }
 }
 
+impl Budget {
+    /// Pay for what a model decoded by another reader stores.
+    pub fn store(&mut self, model: &Glb) -> Result<()> {
+        for primitive in &model.primitives {
+            spend(&mut self.vertices, primitive.vertices.len(), "vertices")?;
+            spend(&mut self.indices, primitive.indices.len(), "triangles")?;
+        }
+        Ok(())
+    }
+
+    /// Pay for the indices of a [`Glb::mirrored`] copy.
+    pub fn mirror(&mut self, model: &Glb) -> Result<()> {
+        let indices = model.primitives.iter().map(|p| p.indices.len()).sum();
+        spend(&mut self.indices, indices, "triangles")
+    }
+
+    /// Pay for drawing a decoded model once more.
+    pub fn draw(&mut self, model: &Glb) -> Result<()> {
+        spend(&mut self.nodes, model.nodes.len(), "nodes")?;
+        for &p in model.nodes.iter().flat_map(|node| &node.primitives) {
+            let primitive = &model.primitives[p];
+            spend(&mut self.draws, 1, "separate parts")?;
+            let drawn = primitive.vertices.len() + primitive.indices.len();
+            spend(&mut self.drawn, drawn, "triangles")?;
+        }
+        Ok(())
+    }
+}
+
 fn spend(left: &mut usize, amount: usize, what: &str) -> Result<()> {
     *left = left
         .checked_sub(amount)
@@ -181,7 +210,8 @@ pub fn from_slice_within(bytes: &[u8], budget: &mut Budget) -> Result<Import> {
     import_within(bytes, &Siblings::new(), budget)
 }
 
-fn import_within(bytes: &[u8], siblings: &Siblings, budget: &mut Budget) -> Result<Import> {
+/// [`from_slice_with_siblings`] for one of several models held together.
+pub fn import_within(bytes: &[u8], siblings: &Siblings, budget: &mut Budget) -> Result<Import> {
     ensure!(
         bytes.len() as u64 <= MAX_FILE_BYTES,
         "the file is larger than {} MB",
@@ -211,6 +241,8 @@ fn import_within(bytes: &[u8], siblings: &Siblings, budget: &mut Budget) -> Resu
         nodes,
         primitives: importer.primitives,
         images: importer.images,
+        primitive_keys: Vec::new(),
+        image_keys: Vec::new(),
         measured: std::sync::OnceLock::new(),
         node_measured: std::sync::OnceLock::new(),
     };
@@ -516,11 +548,7 @@ impl<'a> Importer<'a> {
                         primitive.indices.len(),
                         "triangles",
                     )?;
-                    primitive.indices = primitive
-                        .indices
-                        .chunks_exact(3)
-                        .flat_map(|t| [t[0], t[2], t[1]])
-                        .collect();
+                    primitive.indices = reversed(&primitive.indices);
                 }
                 at.push(self.primitives.len());
                 self.primitives.push(primitive);
@@ -960,6 +988,19 @@ mod tests {
 
     fn close(a: Vec3, b: Vec3) -> bool {
         a.abs_diff_eq(b, 1e-5)
+    }
+
+    #[test]
+    fn copies_of_a_model_are_paid_for_until_the_budget_runs_out() {
+        let glb = Model::triangle().import().glb;
+        // Three vertices and three indices to a copy.
+        let mut budget = Budget {
+            drawn: 12,
+            ..Budget::default()
+        };
+        assert!(budget.draw(&glb).is_ok());
+        assert!(budget.draw(&glb).is_ok());
+        assert!(budget.draw(&glb).is_err());
     }
 
     #[test]

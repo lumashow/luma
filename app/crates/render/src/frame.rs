@@ -13,8 +13,8 @@ use luma_scene::luminaire::{
     Lens, Luminaire, ModelKind, PIXEL_FIELD_DEG, beam_direction, cone_from_opening, is_procedural,
     lens_for, luminaire_for, model_kind, output_lumens, pixel_lens,
 };
-use luma_scene::mesh::{Glb, Image, Material, MeshData, Vertex};
 use luma_scene::Aabb;
+use luma_scene::mesh::{box_mesh, Glb, Image, Material, MeshData, Vertex};
 
 pub type Definitions = std::collections::BTreeMap<String, Definition>;
 
@@ -695,13 +695,18 @@ pub(crate) fn glb_draw(
     editor_object: Option<EditorObject>,
 ) -> Draw {
     let prim = &glb.primitives[p];
-    let mesh = bank.insert(format!("{asset}#{p}"), || MeshData {
+    let named = |keys: &[String], i: usize, kind: &str| {
+        keys.get(i)
+            .cloned()
+            .unwrap_or_else(|| format!("{asset}#{kind}{i}"))
+    };
+    let mesh = bank.insert(named(&glb.primitive_keys, p, ""), || MeshData {
         key: String::new(),
         vertices: Arc::clone(&prim.vertices),
         indices: Arc::clone(&prim.indices),
     });
     let mut image = |i: usize| {
-        bank.insert_image(format!("{asset}#img{i}"), || Image {
+        bank.insert_image(named(&glb.image_keys, i, "img"), || Image {
             width: glb.images[i].width,
             height: glb.images[i].height,
             rgba: glb.images[i].rgba.clone(),
@@ -768,39 +773,6 @@ fn pixel_positions(def: &Definition, head_count: usize) -> Vec<Vec3> {
         }
     }
     out
-}
-
-pub(crate) fn box_mesh(size: Vec3) -> MeshData {
-    let h = size / 2.0;
-    let faces: [(Vec3, Vec3, Vec3); 6] = [
-        (Vec3::X, Vec3::Y, Vec3::Z),
-        (-Vec3::X, Vec3::Y, -Vec3::Z),
-        (Vec3::Y, -Vec3::X, Vec3::Z),
-        (-Vec3::Y, Vec3::X, Vec3::Z),
-        (Vec3::Z, Vec3::X, Vec3::Y),
-        (-Vec3::Z, -Vec3::X, Vec3::Y),
-    ];
-    let mut vertices = Vec::new();
-    let mut indices = Vec::new();
-    for (n, u, v) in faces {
-        let centre = n * h.dot(n.abs());
-        let (du, dv) = (u * h.dot(u.abs()), v * h.dot(v.abs()));
-        let base = vertices.len() as u32;
-        for (su, sv) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
-            vertices.push(Vertex {
-                position: (centre + du * su + dv * sv).to_array(),
-                normal: n.to_array(),
-                uv: [0.0, 0.0],
-                tangent: u.extend(1.0).to_array(),
-            });
-        }
-        indices.extend([base, base + 1, base + 2, base, base + 2, base + 3]);
-    }
-    MeshData {
-        key: String::new(),
-        vertices: vertices.into(),
-        indices: indices.into(),
-    }
 }
 
 /// Not one quad. The outdoor ground is 400 km wide, and the rasteriser's

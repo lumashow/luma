@@ -1263,9 +1263,20 @@ pub const MODEL_PREFIX: &str = "glb:";
 /// is a synced row's, so only a well-formed hash counts.
 #[must_use]
 pub fn model_hash(catalog_ref: &str) -> Option<&str> {
-    catalog_ref.strip_prefix(MODEL_PREFIX).filter(|hash| {
-        hash.len() == 64 && hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-    })
+    sha256(catalog_ref.strip_prefix(MODEL_PREFIX)?)
+}
+
+fn sha256(hash: &str) -> Option<&str> {
+    let hex = |b| matches!(b, b'0'..=b'9' | b'a'..=b'f');
+    (hash.len() == 64 && hash.bytes().all(hex)).then_some(hash)
+}
+
+/// The archive hash and object UUID of an `mvr:<sha256>/<uuid>` ref: a thing
+/// of an imported scene, whose looks are in the archive.
+#[must_use]
+pub fn mvr_object(catalog_ref: &str) -> Option<(&str, &str)> {
+    let (hash, object) = catalog_ref.strip_prefix("mvr:")?.split_once('/')?;
+    sha256(hash).map(|hash| (hash, object))
 }
 
 impl NodeSockets for VenueSockets {

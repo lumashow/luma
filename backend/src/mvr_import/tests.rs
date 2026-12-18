@@ -509,8 +509,8 @@ fn models_stand_where_the_file_has_them() {
     }
 
     assert_eq!(meshes.textures.len(), 1);
-    let import = meshes.glb(0).unwrap();
-    assert_eq!(&*import.glb.images[0].rgba, [200, 100, 50, 255]);
+    let glb = meshes.decode(0, &mut Default::default()).unwrap();
+    assert_eq!(&*glb.images[0].rgba, [200, 100, 50, 255]);
 }
 
 #[test]
