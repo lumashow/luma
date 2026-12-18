@@ -155,9 +155,7 @@ fn until_next<'a>(spans: impl Iterator<Item = &'a mut [u32; 2]>, last: u32) {
 
 /// The geometry of the one patched channel that has an `attribute` function.
 pub fn driver<'a>(channels: &[Channel<'a, '_>], attribute: &str) -> Result<&'a str, Refused> {
-    let mut found = channels
-        .iter()
-        .filter(|c| !c.slots.is_empty() && c.has(attribute));
+    let mut found = channels.iter().filter(|c| c.drives(attribute));
     match (found.next(), found.next()) {
         (Some(c), None) => Ok(c.geometry),
         (None, _) => refuse(format!("no {attribute} channel")),
@@ -166,8 +164,8 @@ pub fn driver<'a>(channels: &[Channel<'a, '_>], attribute: &str) -> Result<&'a s
 }
 
 impl Channel<'_, '_> {
-    pub fn has(&self, attribute: &str) -> bool {
-        self.functions.iter().any(|f| f.attribute == attribute)
+    pub fn drives(&self, attribute: &str) -> bool {
+        !self.slots.is_empty() && self.functions.iter().any(|f| f.attribute == attribute)
     }
 
     /// Whether two functions start on one value, so that neither says which
@@ -281,7 +279,7 @@ impl Channel<'_, '_> {
     /// A channel that also dims is none: holding it open would hold it at full.
     fn shutter(&self) -> Option<Vec<Range>> {
         if self.slots.len() > DRIVEN_BYTES
-            || self.has("Dimmer")
+            || self.drives("Dimmer")
             || self.overlaps()
             || self.functions.iter().any(Function::conditional)
         {
@@ -378,7 +376,7 @@ fn level(attribute: &str) -> Option<Attr> {
 
 /// What Luma drives `c` as, with its ranges, or `None` for a channel to hold.
 fn drive(c: &Channel, rig: &Rig) -> Result<Option<(Attr, Vec<Range>)>, Refused> {
-    Ok(match (c.has("Pan"), c.has("Tilt")) {
+    Ok(match (c.drives("Pan"), c.drives("Tilt")) {
         (true, true) => return refuse("one channel is both Pan and Tilt"),
         (true, false) => Some((Attr::Pan, c.position("Pan", rig.axis(0)?)?)),
         (false, true) => Some((Attr::Tilt, c.position("Tilt", rig.axis(1)?)?)),

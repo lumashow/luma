@@ -902,3 +902,17 @@ fn a_static_beam_does_not_need_dummy_pan_and_tilt() {
     )
     .is_err());
 }
+
+#[test]
+fn a_manual_yoke_does_not_turn_a_par_into_a_moving_head() {
+    let parts = r#"<Beam Name="Beam"/><Axis Name="Head"/>"#;
+    let channels = |offset| dimmer("1") + &tilt(offset, [0., 1.]);
+    let head = fixed(parts, &channels("")).unwrap();
+    assert!(head.built.joints.is_empty());
+    assert_eq!(head.control.modes[0].footprint, 1);
+    assert!(head.notes.contains(&Note::Virtual {
+        attribute: "Tilt".into(),
+        geometry: "Head".into()
+    }));
+    assert!(fixed(parts, &channels("2")).is_err());
+}

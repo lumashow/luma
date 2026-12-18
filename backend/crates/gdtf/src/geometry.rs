@@ -157,9 +157,6 @@ impl Rig {
     pub fn fixed(tree: &Tree) -> Result<Self, Refused> {
         let mut lenses = Vec::new();
         for (i, part) in tree.parts.iter().enumerate() {
-            if part.node.has_tag_name("Axis") {
-                return refuse("fixed mode has an Axis");
-            }
             if part.node.has_tag_name("Beam") {
                 if part.parent != Some(0) || part.world.z_axis.truncate().dot(DVec3::Z) < ALIGNED {
                     return refuse("fixed beams must face down and be attached to the root");

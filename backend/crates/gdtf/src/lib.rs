@@ -241,7 +241,8 @@ fn moving_head(fixture: Node, mode: Node) -> Result<MovingHead, Refused> {
     let mut notes = Vec::new();
     let tree = geometry::Tree::read(fixture, text(mode, "Geometry"))?;
     let channels = dmx::channels(mode)?;
-    let rig = if channels.iter().any(|c| c.has("Pan") || c.has("Tilt")) {
+    // A fixed light can have a yoke or a virtual tilt for a hand-adjusted bracket.
+    let rig = if channels.iter().any(|c| c.drives("Pan") || c.drives("Tilt")) {
         geometry::Rig::find(
             &tree,
             dmx::driver(&channels, "Pan")?,
