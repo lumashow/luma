@@ -1,13 +1,18 @@
+use std::io::Cursor;
+use std::path::PathBuf;
+
 use crate::database::local::fixtures as fixtures_db;
 use crate::database::local::venue_access::{Read, VenueAccess, VenueResource, Write};
 use crate::database::local::venue_graph::rig_changed;
 use crate::dispatch::AppServices;
 use crate::error::CommandError;
+use crate::fixtures::imported;
 use crate::models::fixtures::{FixtureDefinition, FixtureEntry, PatchedFixture};
 use crate::models::patch::{AutoPatchReport, UniverseCell};
 use crate::services::fixture_create;
 use crate::services::fixtures as fixture_service;
 use crate::services::patch as patch_service;
+use crate::sync::venue_files::{self, FileHash};
 
 pub async fn get_patched_fixtures(
     services: &AppServices,
@@ -26,7 +31,46 @@ pub async fn initialize_fixtures(services: &AppServices) -> Result<usize, Comman
     Ok(fixture_service::initialize_fixtures(&services.resources_root, &services.fixtures).await?)
 }
 
+/// Copy the GDTF file at `path` into the venue and say which fixtures it adds,
+/// one per mode. A file with no mode Luma can drive is refused, so that nothing
+/// unusable is stored.
+pub async fn import_gdtf(
+    services: &AppServices,
+    venue_id: String,
+    path: String,
+) -> Result<Vec<FixtureEntry>, CommandError> {
+    let path = PathBuf::from(path);
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let (bytes, hash, modes) = tokio::task::spawn_blocking(move || {
+        let refused = |why: String| CommandError::Invalid(format!("{}: {why}", path.display()));
+        let size = std::fs::metadata(&path).map_err(|error| refused(error.to_string()))?;
+        if size.len() > venue_files::MAX_FILE_BYTES {
+            return Err(refused("the file is too large".into()));
+        }
+        let bytes = std::fs::read(&path).map_err(|error| refused(error.to_string()))?;
+        let hash = FileHash::of(&bytes);
+        let modes = imported::lower(&bytes, &hash).map_err(refused)?;
+        if modes.values().all(Result::is_err) {
+            let why = modes.into_values().find_map(Result::err);
+            return Err(refused(why.unwrap_or_else(|| "it has no modes".into())));
+        }
+        Ok((bytes, hash, modes))
+    })
+    .await
+    .map_err(|error| CommandError::Internal(error.to_string()))??;
+    let entries = imported::entries_of(&venue_id, &hash, &modes);
+    services
+        .venue_files()
+        .import(&venue_id, &name, imported::MEDIA_TYPE, Cursor::new(bytes))
+        .await?;
+    Ok(entries)
+}
+
 /// Search the bundled definitions, building the index if this is the first ask.
+/// With a venue, the fixtures it imported are found too.
 ///
 /// "Not initialized yet" was an error every caller had to know to pre-empt with
 /// a call it could not have known to make — and the index is derived from a
@@ -38,11 +82,21 @@ pub async fn search_fixtures(
     query: String,
     offset: usize,
     limit: usize,
+    venue_id: Option<String>,
 ) -> Result<Vec<FixtureEntry>, CommandError> {
     if !services.fixtures.is_indexed() {
         fixture_service::initialize_fixtures(&services.resources_root, &services.fixtures).await?;
     }
+    let imported = match venue_id {
+        Some(venue_id) => {
+            let venue = VenueResource::Venue(&venue_id);
+            let mut access = VenueAccess::<Read>::read(&services.db.0, venue).await?;
+            imported::entries(&mut access).await?
+        }
+        None => Vec::new(),
+    };
     Ok(fixture_service::search_fixtures(
+        &imported,
         query,
         offset,
         limit,
@@ -54,7 +108,18 @@ pub async fn get_fixture_definition(
     services: &AppServices,
     path: String,
 ) -> Result<FixtureDefinition, CommandError> {
-    let definition = crate::fixtures::definition(&services.resources_root, &path)?;
+    // An imported fixture is its venue's: fetching its file asks whether this
+    // account may have it, and downloads it when it is not here yet.
+    if let Some(named) = imported::parse(&path) {
+        services
+            .venue_files()
+            .fetch(named.venue_id, &named.hash)
+            .await?;
+    }
+    let root = services.resources_root.clone();
+    let definition = tokio::task::spawn_blocking(move || crate::fixtures::definition(&root, &path))
+        .await
+        .map_err(|error| CommandError::Internal(error.to_string()))??;
     Ok((*definition).clone())
 }
 
@@ -213,5 +278,154 @@ pub(super) fn require_changed(rows_affected: u64) -> Result<(), CommandError> {
         Ok(())
     } else {
         Err(CommandError::NotFound("Venue resource not found".into()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{json, Value};
+
+    use crate::database::local::auth;
+    use crate::dispatch::{dispatch, AppServices};
+    use crate::error::CommandError;
+    use crate::fixtures::imported;
+
+    async fn venue(services: &AppServices, name: &str) -> String {
+        let args = json!({ "name": name, "description": null });
+        let venue = dispatch(services, "create_venue", &args).await.unwrap();
+        venue["id"].as_str().unwrap().to_string()
+    }
+
+    async fn search(services: &AppServices, venue: &str) -> Vec<Value> {
+        let args = json!({ "query": "probe", "offset": 0, "limit": 10, "venueId": venue });
+        let found = dispatch(services, "search_fixtures", &args).await.unwrap();
+        found.as_array().unwrap().clone()
+    }
+
+    async fn patch(
+        services: &AppServices,
+        venue: &str,
+        path: &str,
+        mode: &str,
+    ) -> Result<Value, CommandError> {
+        let args = json!({
+            "venueId": venue, "hostNodeId": null, "hostSocket": "floor",
+            "fixturePath": path, "modeName": mode, "count": 2,
+            "layout": { "kind": "even" }, "labelPrefix": null,
+        });
+        dispatch(services, "distribute", &args).await
+    }
+
+    async fn patched(services: &AppServices, venue: &str) -> Vec<Value> {
+        let args = json!({ "venueId": venue });
+        let rows = dispatch(services, "get_patched_fixtures", &args).await;
+        rows.unwrap().as_array().unwrap().clone()
+    }
+
+    #[tokio::test]
+    async fn an_imported_fixture_is_found_and_patched_in_its_venue_alone() {
+        let directory = tempfile::tempdir().unwrap();
+        let resources = crate::resources::source_resources_root().expect("the shipped bundle");
+        let services = crate::test_support::signed_in(directory.path(), resources).await;
+        let (room, attic) = (
+            venue(&services, "Room").await,
+            venue(&services, "Attic").await,
+        );
+        let file = imported::test_file("Probe", &[("Small", 1), ("Big/2", 3), ("Empty", 0)]);
+        let source = directory.path().join("probe.gdtf");
+        std::fs::write(&source, &file).unwrap();
+
+        let args = json!({ "venueId": room, "path": source });
+        let added = dispatch(&services, "import_gdtf", &args).await.unwrap();
+        assert_eq!(json!(search(&services, &room).await), added);
+        let models: Vec<&str> = added
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry["model"].as_str().unwrap())
+            .collect();
+        assert_eq!(models, ["Probe (Big/2)", "Probe (Small)"]);
+        assert!(search(&services, &attic).await.is_empty());
+
+        let kept = services.venue_files().list(&room).await.unwrap();
+        let crate::sync::venue_files::Availability::Local(kept) = &kept[0].availability else {
+            panic!("{kept:?}");
+        };
+        assert_eq!(std::fs::read(kept).unwrap(), file);
+
+        let path = added[0]["path"].as_str().unwrap();
+        let definition = dispatch(
+            &services,
+            "get_fixture_definition",
+            &json!({ "path": path }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(definition["model"], "Probe", "{definition}");
+
+        patch(&services, &room, path, "Big/2").await.unwrap();
+        let rows = patched(&services, &room).await;
+        assert_eq!(rows.len(), 2);
+        for row in &rows {
+            assert_eq!(row["fixturePath"], path);
+            assert_eq!(row["numChannels"], 3);
+        }
+
+        let error = patch(&services, &attic, path, "Big/2").await.unwrap_err();
+        assert!(
+            error.to_string().contains("not a fixture this venue"),
+            "{error}"
+        );
+        assert!(patched(&services, &attic).await.is_empty());
+
+        // A row another member's device wrote, naming a file of another venue.
+        sqlx::query(
+            "INSERT INTO fixtures (id, uid, venue_id, universe, address, num_channels,
+                 manufacturer, model, mode_name, fixture_path)
+             VALUES ('theirs', ?, ?, 1, 1, 3, 'Synthetic', 'Probe', 'Big/2', ?)",
+        )
+        .bind(crate::test_support::TEST_OWNER)
+        .bind(&attic)
+        .bind(path)
+        .execute(&services.db.0)
+        .await
+        .unwrap();
+        assert_eq!(patched(&services, &attic).await[0]["fixturePath"], "");
+
+        // Another account on this device, with the definition already read.
+        auth::arm_write_admission_for_identity_switch(&services.db.0, Some("someone-else"))
+            .await
+            .unwrap();
+        let asked = dispatch(
+            &services,
+            "get_fixture_definition",
+            &json!({ "path": path }),
+        )
+        .await;
+        assert!(asked.is_err(), "{asked:?}");
+        let args = json!({ "query": "", "offset": 0, "limit": 1, "venueId": room });
+        assert!(dispatch(&services, "search_fixtures", &args).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_file_luma_cannot_drive_is_not_kept() {
+        let directory = tempfile::tempdir().unwrap();
+        let resources = crate::resources::source_resources_root().expect("the shipped bundle");
+        let services = crate::test_support::signed_in(directory.path(), resources).await;
+        let room = venue(&services, "Room").await;
+        let source = directory.path().join("probe.gdtf");
+        for file in [
+            b"not a zip".to_vec(),
+            imported::test_file("Probe", &[("Empty", 0)]),
+        ] {
+            std::fs::write(&source, file).unwrap();
+            let args = json!({ "venueId": room, "path": source });
+            let refused = dispatch(&services, "import_gdtf", &args).await;
+            assert!(
+                matches!(refused, Err(CommandError::Invalid(_))),
+                "{refused:?}"
+            );
+        }
+        assert!(services.venue_files().list(&room).await.unwrap().is_empty());
     }
 }

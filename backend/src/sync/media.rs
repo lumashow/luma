@@ -19,6 +19,7 @@ use super::files::{self, FileSyncStats};
 use super::legacy_audio;
 use super::progress::Progress;
 use super::venue_files::VenueFiles;
+use crate::fixtures::imported;
 
 /// Media is bulk, not interactive.
 const INTERVAL: Duration = Duration::from_secs(60);
@@ -93,6 +94,10 @@ impl Media {
         // import of songs can take hours.
         self.venue_files
             .upload_pending(&uid, &token, &mut stats, &self.progress)
+            .await?;
+        // Imported fixtures are drawn and driven by code that cannot wait.
+        self.venue_files
+            .download_missing(imported::MEDIA_TYPE, &uid, &mut stats)
             .await?;
         files::upload_pending_audio(&self.pool, remote, &uid, &token, &mut stats, &self.progress)
             .await?;

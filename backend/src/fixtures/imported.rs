@@ -1,0 +1,254 @@
+//! Fixtures a venue imported as GDTF files. A patch row names one mode of one
+//! of its venue's files (`gdtf:<venue>/<sha256>/<mode>`), and the file is a
+//! venue file ([`crate::sync::venue_files`]): it never changes, so neither
+//! does what a path names.
+//!
+//! Like a library fixture, one is read from disk when first asked for and
+//! kept. A device that does not have the file yet has no definition for it
+//! until [`crate::sync::media`] or whoever asks for it has fetched it.
+//!
+//! What is kept is named by venue, and nothing here says who may see it: a
+//! path comes from a patch row or a listing, both read through
+//! [`VenueAccess`](crate::database::local::venue_access::VenueAccess), and a
+//! row may only name a file of its own venue ([`belongs_to`]).
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, PoisonError};
+
+use once_cell::sync::Lazy;
+
+use crate::database::local::venue_access::AuthorizedVenue;
+use crate::models::fixtures::{FixtureDefinition, FixtureEntry};
+use crate::sync::venue_files::{is_path_segment, FileHash};
+
+pub const PREFIX: &str = "gdtf:";
+
+/// What a venue file holding a GDTF is imported as.
+pub const MEDIA_TYPE: &str = "application/x-gdtf";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Named<'a> {
+    pub venue_id: &'a str,
+    pub hash: FileHash,
+    pub mode: &'a str,
+}
+
+/// The file and mode `fixture_path` names, if it is an imported fixture's.
+#[must_use]
+pub fn parse(fixture_path: &str) -> Option<Named<'_>> {
+    let (venue_id, rest) = fixture_path.strip_prefix(PREFIX)?.split_once('/')?;
+    // A mode's name is the maker's and may hold anything, `/` included.
+    let (hash, mode) = rest.split_once('/')?;
+    Some(Named {
+        venue_id: Some(venue_id).filter(|id| is_path_segment(id))?,
+        hash: hash.parse().ok()?,
+        mode,
+    })
+}
+
+#[must_use]
+pub fn fixture_path(venue_id: &str, hash: &FileHash, mode: &str) -> String {
+    format!("{PREFIX}{venue_id}/{hash}/{mode}")
+}
+
+/// Whether a patch row of `venue_id` may name `fixture_path`: anything but
+/// another venue's file.
+#[must_use]
+pub fn belongs_to(fixture_path: &str, venue_id: &str) -> bool {
+    !fixture_path.starts_with(PREFIX)
+        || parse(fixture_path).is_some_and(|named| named.venue_id == venue_id)
+}
+
+/// Refuse a new patch row that names a file the venue does not have.
+///
+/// # Errors
+/// `fixture_path` is an imported fixture's, and its file is not this venue's.
+pub(crate) async fn admit(
+    access: &mut impl AuthorizedVenue,
+    fixture_path: &str,
+) -> Result<(), String> {
+    if !fixture_path.starts_with(PREFIX) {
+        return Ok(());
+    }
+    let venue_id = access.venue_id().to_owned();
+    let held = match parse(fixture_path).filter(|named| named.venue_id == venue_id) {
+        Some(named) => sqlx::query_scalar("SELECT 1 FROM venue_files WHERE id = ?")
+            .bind(format!("{venue_id}:{}", named.hash))
+            .fetch_optional(access.connection())
+            .await
+            .map_err(|error| format!("Failed to check the fixture's file: {error}"))?,
+        None => None::<i64>,
+    };
+    held.map(drop)
+        .ok_or_else(|| format!("{fixture_path}: not a fixture this venue imported"))
+}
+
+/// The venue-file folders of the libraries this process has opened. A file is
+/// named by its venue and its bytes, so any folder that has one has the same.
+static FOLDERS: Lazy<Mutex<BTreeSet<PathBuf>>> = Lazy::new(Default::default);
+
+pub(crate) fn read_from(folder: PathBuf) {
+    FOLDERS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(folder);
+}
+
+/// Every mode of a file, by name: its definition, or why Luma cannot drive it.
+pub type Modes = BTreeMap<String, Result<Arc<FixtureDefinition>, String>>;
+
+/// The modes of a file's `bytes`.
+///
+/// # Errors
+/// The bytes are not a GDTF file.
+pub fn lower(bytes: &[u8], hash: &FileHash) -> Result<Modes, String> {
+    let file = luma_gdtf::read(bytes).map_err(|error| error.to_string())?;
+    Ok(file
+        .modes
+        .iter()
+        .map(|mode| {
+            let definition = super::gdtf::definition(&file, hash.as_str(), &mode.name);
+            (mode.name.clone(), definition.map(Arc::new))
+        })
+        .collect())
+}
+
+/// The modes of a venue's file, read from this device once per process.
+/// Reads a disk and parses: not for the UI thread the first time.
+///
+/// # Errors
+/// The file is not on this device, or is not a GDTF file.
+fn modes(venue_id: &str, hash: &FileHash) -> Result<Arc<Modes>, String> {
+    type Read = HashMap<(String, FileHash), Arc<Modes>>;
+    static READ: Lazy<Mutex<Read>> = Lazy::new(Default::default);
+    let read = || READ.lock().unwrap_or_else(PoisonError::into_inner);
+    let key = (venue_id.to_owned(), hash.clone());
+    if let Some(known) = read().get(&key) {
+        return Ok(known.clone());
+    }
+    let path = file_on_device(venue_id, hash)
+        .ok_or("this fixture's file has not been downloaded to this device")?;
+    let bytes = std::fs::read(path).map_err(|error| error.to_string())?;
+    let modes = Arc::new(lower(&bytes, hash)?);
+    read().insert(key, modes.clone());
+    Ok(modes)
+}
+
+fn file_on_device(venue_id: &str, hash: &FileHash) -> Option<PathBuf> {
+    FOLDERS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .iter()
+        .map(|folder| folder.join(venue_id).join(hash.as_str()))
+        .find(|path| path.is_file())
+}
+
+/// Whether `fixture_path` is an imported fixture whose file is still to come.
+#[must_use]
+pub fn awaiting_file(fixture_path: &str) -> bool {
+    parse(fixture_path).is_some_and(|named| file_on_device(named.venue_id, &named.hash).is_none())
+}
+
+/// The definition `fixture_path` names, or `None` for a path that is not an
+/// imported fixture's.
+pub(super) fn definition(fixture_path: &str) -> Option<Result<Arc<FixtureDefinition>, String>> {
+    if !fixture_path.starts_with(PREFIX) {
+        return None;
+    }
+    let found = || {
+        let named = parse(fixture_path).ok_or("not a path of an imported fixture")?;
+        modes(named.venue_id, &named.hash)?
+            .get(named.mode)
+            .cloned()
+            .unwrap_or_else(|| Err("the file has no such mode".into()))
+    };
+    Some(found().map_err(|error: String| format!("{fixture_path}: {error}")))
+}
+
+/// What search lists for one file: a fixture for each mode Luma can drive,
+/// because GDTF gives every mode a build of its own.
+#[must_use]
+pub fn entries_of(venue_id: &str, hash: &FileHash, modes: &Modes) -> Vec<FixtureEntry> {
+    modes
+        .iter()
+        .filter_map(|(mode, definition)| {
+            let definition = definition.as_ref().ok()?;
+            Some(FixtureEntry {
+                manufacturer: definition.manufacturer.clone(),
+                model: format!("{} ({mode})", definition.model),
+                path: fixture_path(venue_id, hash, mode),
+                library: None,
+            })
+        })
+        .collect()
+}
+
+/// The venue's imported fixtures whose files are on this device.
+///
+/// # Errors
+/// The venue's files cannot be listed.
+pub async fn entries(access: &mut impl AuthorizedVenue) -> Result<Vec<FixtureEntry>, String> {
+    let venue_id = access.venue_id().to_owned();
+    let hashes: Vec<String> = sqlx::query_scalar(
+        "SELECT sha256 FROM venue_files WHERE venue_id = ? AND media_type = ? ORDER BY name, sha256",
+    )
+    .bind(&venue_id)
+    .bind(MEDIA_TYPE)
+    .fetch_all(access.connection())
+    .await
+    .map_err(|error| format!("Failed to list the venue's fixtures: {error}"))?;
+    tokio::task::spawn_blocking(move || {
+        hashes
+            .iter()
+            .filter_map(|hash| hash.parse::<FileHash>().ok())
+            .filter_map(|hash| match modes(&venue_id, &hash) {
+                Ok(modes) => Some(entries_of(&venue_id, &hash, &modes)),
+                Err(error) => {
+                    log::warn!("[fixtures] imported file {hash}: {error}");
+                    None
+                }
+            })
+            .flatten()
+            .collect()
+    })
+    .await
+    .map_err(|error| error.to_string())
+}
+
+/// A GDTF file of an invented par: one mode per `(name, channels)`, each that
+/// many slots with a dimmer on the first. A mode of no channels names a
+/// geometry the file lacks, so Luma cannot drive it.
+#[cfg(test)]
+pub(crate) fn test_file(model: &str, modes: &[(&str, usize)]) -> Vec<u8> {
+    use std::io::{Cursor, Write};
+
+    let modes: String = modes
+        .iter()
+        .map(|(name, channels)| {
+            let geometry = if *channels == 0 { "Missing" } else { "Base" };
+            let channels = (1..=*channels)
+                .map(|slot| {
+                    let attribute = match slot {
+                        1 => "Dimmer".into(),
+                        _ => format!("Control{slot}"),
+                    };
+                    format!(
+                        r#"<DMXChannel Offset="{slot}" Geometry="Beam"><LogicalChannel Attribute="{attribute}"><ChannelFunction Attribute="{attribute}" Default="0/1"/></LogicalChannel></DMXChannel>"#
+                    )
+                })
+                .collect::<String>();
+            format!(
+                r#"<DMXMode Name="{name}" Geometry="{geometry}"><DMXChannels>{channels}</DMXChannels></DMXMode>"#
+            )
+        })
+        .collect();
+    let xml = format!(
+        r#"<GDTF DataVersion="1.2"><FixtureType Name="{model}" Manufacturer="Synthetic"><Geometries><Geometry Name="Base"><Beam Name="Beam" BeamAngle="20"/></Geometry></Geometries><DMXModes>{modes}</DMXModes></FixtureType></GDTF>"#
+    );
+    let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    zip.start_file("description.xml", zip::write::SimpleFileOptions::default())
+        .unwrap();
+    zip.write_all(xml.as_bytes()).unwrap();
+    zip.finish().unwrap().into_inner()
+}

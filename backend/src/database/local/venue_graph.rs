@@ -30,6 +30,7 @@ use uuid::Uuid;
 
 use crate::database::local::deletes;
 use crate::database::local::venue_access::{AuthorizedVenue, VenueAccess, Write};
+use crate::fixtures::imported::belongs_to;
 use crate::models::venue_graph::{
     NodePlacement, VenueConstraint, VenueGraphRows, VenueMembership, VenueNode,
 };
@@ -88,9 +89,11 @@ impl From<NodeRow> for VenueNode {
         };
         VenueNode {
             id: row.id,
-            venue_id: row.venue_id,
             kind: row.kind,
-            catalog_ref: row.catalog_ref,
+            catalog_ref: row
+                .catalog_ref
+                .filter(|path| belongs_to(path, &row.venue_id)),
+            venue_id: row.venue_id,
             label: row.label,
             placement,
         }

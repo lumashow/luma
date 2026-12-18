@@ -38,6 +38,7 @@ use crate::database::local::auth;
 use crate::database::local::venue_access::{
     AuthorizedVenue, Read, Refusal, VenueAccess, VenueResource, Write,
 };
+use crate::database::local::venue_graph;
 use crate::error::CommandError;
 use crate::storage::StorageRoot;
 
@@ -65,6 +66,11 @@ const LAST_RETRY: Duration = Duration::from_secs(60 * 60);
 pub struct FileHash(String);
 
 impl FileHash {
+    #[must_use]
+    pub fn of(bytes: &[u8]) -> Self {
+        Self(hex(Sha256::new_with_prefix(bytes)))
+    }
+
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
@@ -188,6 +194,7 @@ pub struct VenueFiles {
 
 impl VenueFiles {
     pub(crate) fn new(pool: SqlitePool, state_pool: SqlitePool, storage: &StorageRoot) -> Self {
+        crate::fixtures::imported::read_from(storage.venue_files_dir());
         Self {
             pool,
             state_pool,
@@ -331,7 +338,10 @@ impl VenueFiles {
         if self.visible(venue_id, hash).await?.1 != principal {
             return Err(SyncError::AuthRequired.into());
         }
-        self.place(venue_id, hash, temp).await
+        let path = self.place(venue_id, hash, temp).await?;
+        // Groups and poses may have been worked out without it.
+        venue_graph::rig_changed();
+        Ok(path)
     }
 
     /// Take a file out of the venue. Whoever calls this knows nothing refers
@@ -477,6 +487,53 @@ impl VenueFiles {
         }
         file.sync_all().await?;
         Ok(temp)
+    }
+
+    /// Fetch the files of one kind that `uid`'s venues have and this device
+    /// does not, for what is read without anyone to wait on a download.
+    pub(super) async fn download_missing(
+        &self,
+        media_type: &str,
+        uid: &str,
+        stats: &mut FileSyncStats,
+    ) -> Result<(), SyncError> {
+        let rows: Vec<Row> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT {COLUMNS} FROM venue_files file
+             WHERE media_type = ? AND storage_path IS NOT NULL
+               AND EXISTS (SELECT 1 FROM auth_venue_access access
+                           WHERE access.venue_id = file.venue_id AND access.principal = ?)"
+        )))
+        .bind(media_type)
+        .bind(uid)
+        .fetch_all(&self.pool)
+        .await?;
+        for row in rows {
+            let key = row_id_of(&row.venue_id, &row.sha256);
+            let file = match self.described(row).await {
+                Ok(file) if file.availability == Availability::Remote => file,
+                Ok(_) => continue,
+                Err(error) => {
+                    stats.errors.push(format!("venue file {key}: {error}"));
+                    continue;
+                }
+            };
+            if !self.retries().due(&key, Instant::now()) {
+                continue;
+            }
+            match self.fetch(&file.venue_id, &file.hash).await {
+                Ok(_) => {
+                    self.retries().0.remove(&key);
+                    stats.venue_files_downloaded += 1;
+                }
+                Err(error) => {
+                    self.retries().failed(key.clone(), Instant::now());
+                    stats
+                        .errors
+                        .push(format!("download venue file {key}: {error}"));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Upload the files this device holds and Storage does not. One file's
@@ -656,7 +713,11 @@ async fn blocking<T: Send + 'static>(
 }
 
 fn row_id(venue_id: &str, hash: &FileHash) -> String {
-    format!("{venue_id}:{hash}")
+    row_id_of(venue_id, &hash.0)
+}
+
+fn row_id_of(venue_id: &str, sha256: &str) -> String {
+    format!("{venue_id}:{sha256}")
 }
 
 fn object(venue_id: &str, hash: &FileHash) -> String {
@@ -789,7 +850,7 @@ fn hex(digest: Sha256) -> String {
 }
 
 /// A venue's id arrives by sync and is a folder's name here.
-fn is_path_segment(text: &str) -> bool {
+pub(crate) fn is_path_segment(text: &str) -> bool {
     (1..=128).contains(&text.len())
         && text
             .bytes()
@@ -1003,6 +1064,46 @@ mod tests {
         assert_eq!(alice.upload().await.venue_files_uploaded, 1);
         assert_eq!(storage.count("POST"), 0);
         assert!(alice.storage_path(&file.hash).await.is_some());
+    }
+
+    /// A second device: the row has arrived, the bytes are in Storage.
+    #[tokio::test]
+    async fn an_imported_fixture_resolves_once_its_file_is_downloaded() {
+        use crate::fixtures::imported;
+
+        let storage = FakeStorage::start(None).await;
+        let bob = device("bob", &storage).await;
+        let bytes = imported::test_file("Second device", &[("Only", 1)]);
+        let digest = hash(&bytes);
+        bob.run(&format!(
+            "INSERT INTO venue_files
+                 (id, uid, venue_id, sha256, byte_size, name, media_type, storage_path)
+             VALUES ('room:{digest}', 'alice', 'room', '{digest}', {}, 'probe.gdtf',
+                     '{}', '{BUCKET}/room/{digest}')",
+            bytes.len(),
+            imported::MEDIA_TYPE,
+        ))
+        .await;
+        storage.put(&format!("{BUCKET}/room/{digest}"), &bytes);
+        auth::install_test_session(&bob.files.state_pool, "bob").await;
+
+        let path = imported::fixture_path("room", &digest, "Only");
+        let resources = Path::new("");
+        assert!(imported::awaiting_file(&path));
+        assert!(crate::fixtures::definition(resources, &path).is_err());
+
+        let mut stats = FileSyncStats::default();
+        for uid in ["carol", "bob"] {
+            bob.files
+                .download_missing(imported::MEDIA_TYPE, uid, &mut stats)
+                .await
+                .unwrap();
+        }
+        assert_eq!(stats.errors, Vec::<String>::new());
+        assert_eq!(stats.venue_files_downloaded, 1);
+        assert!(!imported::awaiting_file(&path));
+        let definition = crate::fixtures::definition(resources, &path).unwrap();
+        assert_eq!(definition.model, "Second device");
     }
 
     /// Anyone in a venue can write a row with a hash they have seen, and this

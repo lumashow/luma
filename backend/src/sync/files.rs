@@ -16,6 +16,7 @@ pub struct FileSyncStats {
     pub art_uploaded: usize,
     pub figures_uploaded: usize,
     pub venue_files_uploaded: usize,
+    pub venue_files_downloaded: usize,
     pub stems_downloaded: usize,
     pub art_downloaded: usize,
     pub errors: Vec<String>,
