@@ -303,17 +303,19 @@ impl Channel<'_, '_> {
                         }));
                     }
                 }
-                "Shutter1Strobe" if f.measured() => {
+                "Shutter1Strobe" => {
                     ranges.extend(self.coarse(f.dmx).map(|dmx| Range {
                         state: Some(State::Strobe),
-                        unit: Some("Hz".into()),
-                        phys: Some(f.phys),
+                        unit: f.measured().then(|| "Hz".into()),
+                        phys: f.measured().then_some(f.phys),
                         ..range(dmx)
                     }));
                 }
                 _ => {}
             }
         }
+        // The first strobe range is the one asked: one with a rate goes first.
+        ranges.sort_by_key(|r| r.state == Some(State::Strobe) && r.phys.is_none());
         ranges
             .iter()
             .any(|r| r.state == Some(State::Open))
@@ -361,6 +363,7 @@ fn level(attribute: &str) -> Option<Attr> {
         "ColorAdd_R" => Attr::Red,
         "ColorAdd_G" => Attr::Green,
         "ColorAdd_B" => Attr::Blue,
+        "ColorAdd_C" => Attr::Cyan,
         "ColorAdd_W" => Attr::White,
         "ColorAdd_WW" => Attr::WarmWhite,
         "ColorAdd_CW" => Attr::CoolWhite,
@@ -446,9 +449,7 @@ pub fn control(
             let used = match attr {
                 Attr::Pan => f.attribute == "Pan",
                 Attr::Tilt => f.attribute == "Tilt",
-                Attr::Shutter => {
-                    f.attribute == "Shutter1" || f.attribute == "Shutter1Strobe" && f.measured()
-                }
+                Attr::Shutter => matches!(f.attribute, "Shutter1" | "Shutter1Strobe"),
                 _ => true,
             };
             (!used).then(|| Note::Unused {

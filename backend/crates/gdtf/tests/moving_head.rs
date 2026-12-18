@@ -519,12 +519,30 @@ fn a_shutter_opens_where_its_file_says_it_does() {
         |n| matches!(n, Note::Unused { function } if function.ends_with("Shutter1StrobePulse 3"))
     ));
 
-    // A strobe whose rate nobody measured is not one to ask a rate of.
-    let read = with(&shutter.replace(r#"PhysicalFrom="1" PhysicalTo="20""#, ""));
+    // A strobe whose rate nobody measured strobes, and states no rate.
+    let unmeasured = shutter.replace(r#"PhysicalFrom="1" PhysicalTo="20""#, "");
+    let read = with(&unmeasured);
+    let mode = resolved(&read);
+    let strobe = param(&mode, Attr::Shutter).state(State::Strobe).unwrap();
     assert_eq!(
-        param(&resolved(&read), Attr::Shutter).state(State::Strobe),
-        None
+        (strobe.dmx, &strobe.unit, strobe.phys),
+        ([40, 199], &None, None)
     );
+    assert!(!read
+        .notes
+        .iter()
+        .any(|n| matches!(n, Note::Unused { function } if function.ends_with("Shutter1Strobe 2"))));
+
+    // Where the file also has a measured strobe, that is the one asked.
+    let both = shutter.replace(
+        r#"<ChannelFunction Attribute="Shutter1Strobe""#,
+        r#"<ChannelFunction Attribute="Shutter1Strobe" DMXFrom="30/1"/>
+        <ChannelFunction Attribute="Shutter1Strobe""#,
+    );
+    let read = with(&both);
+    let mode = resolved(&read);
+    let p = param(&mode, Attr::Shutter);
+    assert_eq!(p.state(State::Strobe).map(|r| r.dmx), Some([40, 199]));
 
     // With no range said to be open there is nothing to open it with.
     let read = with(&shutter.replace(r#"PhysicalFrom="1" PhysicalTo="1""#, ""));
