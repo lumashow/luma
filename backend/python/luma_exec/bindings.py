@@ -691,13 +691,13 @@ class LumaNamespace(LumaRecord):
         object.__setattr__(self, "store", store)
         object.__setattr__(self, "library", library)
 
-    # -- the track library, and the way to another page --------------------
+    # -- the track library, and the user's screen ----------------------------
 
     def _library(self) -> Any:
         library = object.__getattribute__(self, "library")
         if library is None:
             raise LumaUnavailableError(
-                "no venue is open on this page, so there are no tracks or pages to go to"
+                "no venue is open, so there is no track library and no page to show"
             )
         return library
 
@@ -706,7 +706,7 @@ class LumaNamespace(LumaRecord):
 
         `text` is words that must each appear in the title or artist. Each
         track prints its length, tempo, whether this venue has a score for it
-        and whether it is analysed. Pass one to `go`.
+        and whether it is analysed. Pass one to `luma.views.arrange.open`.
         """
         return self._library().tracks(text)
 
@@ -714,33 +714,19 @@ class LumaNamespace(LumaRecord):
         """Add an audio file to the library from a path on this computer.
 
         Returns the track once it is in the library; its analysis runs on
-        behind it, and `go` waits for that. A path that is not there,
-        is not audio or is longer than ten minutes raises `LumaHostCallError`
-        with the reason; tell the user that reason.
+        behind it, and `luma.views.arrange.open` waits for that. A path that
+        is not there, is not audio or is longer than ten minutes raises
+        `LumaHostCallError` with the reason; tell the user that reason.
         """
         return self._library().import_track(path)
 
-    def go(self, page: Any, brief: str | None = None, *, wait: float = 60) -> bool:
-        """Take the user to a page of the app.
+    @property
+    def views(self) -> Any:
+        """The user's screen: `show(page)`, `arrange.open(track)`, `arrange.tabs`.
+        Moves what the user sees, nothing else."""
+        from .library import Views
 
-        `page` is "tracks" (Arrange's track list), "rig", "live", or a track:
-        one from `tracks()` or `import_track()`, or a title, whose score on
-        this venue opens in its tab on Arrange, made if there is none.
-
-        This turn keeps working on the page its message came from. `brief`
-        is the work to do on the new page: it is sent from there as the
-        user's next message when this reply ends. Write it as the request
-        the user made, in their words, with anything they said that the work
-        depends on. With no brief the user is only moved. A brief to the page
-        the user is already on is refused: do that work now.
-
-        A track still being analysed is waited for, up to `wait` seconds,
-        before a brief goes to it. Returns False, having moved nothing, when
-        it is not ready by then: tell the user you are waiting and call it
-        again. `wait=0` goes without waiting. Returns True once the user is
-        there.
-        """
-        return self._library().go(page, brief, wait=wait)
+        return Views(self._library)
 
     @property
     def revision(self) -> str:
@@ -808,13 +794,14 @@ class LumaNamespace(LumaRecord):
             'Discover: luma.catalog("venue") or luma.catalog("features"); depth=None expands a full subtree.',
             "API: inspect.signature(verb), inspect.getdoc(verb). With a track open, luma.track.nodes() lists node definitions.",
         ])
-        if manifest.get("agent_kind") == "perform_set" and selected in ("luma", "luma.perform"):
+        if scope.get("venue_id") and selected in ("luma", "luma.perform"):
             out.append("Perform: describe() shows the pages and patterns; add(), update(), place(), move() change them; live() shows what plays.")
         if scope.get("venue_id") and selected in ("luma", "luma.venue"):
             out.append("Venue: describe()/nodes()/extent() measure live geometry; groups() lists exact selections; render() shows it.")
             out.append("Build: place(), cursor.add(), distribute(); catalog() lists pieces; fixture_library(query) finds lights.")
         if scope.get("venue_id") and selected == "luma":
-            out.append('Pages: luma.tracks() lists the library; luma.import_track(path) adds a file; luma.go(track | "tracks" | "rig" | "live", brief="...") takes the user there and sends the brief from there after this reply.')
+            out.append("Tracks: luma.tracks() lists the library; luma.import_track(path) adds a file.")
+            out.append('Screen: luma.views.arrange.open(track) shows its score and makes it luma.track from the next cell; luma.views.arrange.tabs; luma.views.show("tracks" | "rig" | "live"). Show what you change before you change it.')
         return "\n".join(out)
 
     def __repr__(self) -> str:

@@ -1,7 +1,7 @@
 //! A message on its way out that cannot go yet: the conversation is still
-//! opening, the track it is about has never been analysed, so the agent could
-//! not hear it, or it was handed over during a turn that has not ended. It is
-//! held by the panel, shown over the composer, and goes by itself.
+//! opening, or the track it is about has never been analysed, so the agent
+//! could not hear it. It is held by the panel, shown over the composer, and
+//! goes by itself.
 
 use luma_core::Luma;
 use luma_lib::agent::{AgentKind, Attachment, Comment, TurnContext};
@@ -18,35 +18,28 @@ use crate::{PanelKey, panel};
 pub enum Wait {
     Opening,
     Analysis,
-    Turn,
 }
 
 impl Wait {
     /// `opening` outranks: until the conversation is there, nothing can send.
-    /// A running turn is redirected at once, since it is already at work —
-    /// unless the message was handed over by that turn, and waits for its end.
+    /// A running turn is redirected at once, since it is already at work.
     #[must_use]
-    pub fn of(opening: bool, after_turn: bool, unheard: bool, streaming: bool) -> Option<Self> {
+    pub fn of(opening: bool, unheard: bool, streaming: bool) -> Option<Self> {
         if opening {
             Some(Self::Opening)
-        } else if streaming {
-            after_turn.then_some(Self::Turn)
         } else {
-            unheard.then_some(Self::Analysis)
+            (unheard && !streaming).then_some(Self::Analysis)
         }
     }
 }
 
-#[derive(Debug, Default, PartialEq)]
+#[derive(Debug, PartialEq)]
 pub struct Message {
     pub text: String,
     pub comments: Vec<Comment>,
     pub attachments: Vec<Attachment>,
-    /// What the writer was looking at as they sent it. `None` for a request
-    /// the agent handed over, which is sent from the page it opened.
-    pub context: Option<TurnContext>,
-    /// Sent once the running turn has ended, never steered into it.
-    pub after_turn: bool,
+    /// What the writer was looking at as they sent it.
+    pub context: TurnContext,
 }
 
 #[derive(Debug, Default)]
@@ -57,22 +50,23 @@ impl Outbox {
     /// chat together, in the order they were written, with what was on screen
     /// at the last.
     pub fn hold(&mut self, message: Message) {
-        let held = self.0.get_or_insert_default();
+        let Some(held) = self.0.as_mut() else {
+            self.0 = Some(message);
+            return;
+        };
         if !held.text.is_empty() && !message.text.is_empty() {
             held.text.push_str("\n\n");
         }
         held.text.push_str(&message.text);
         held.comments.extend(message.comments);
         held.attachments.extend(message.attachments);
-        held.context = message.context.or(held.context.take());
-        held.after_turn |= message.after_turn;
+        held.context = message.context;
     }
 
     pub(crate) fn wait(&self, s: &Luma, opening: bool, streaming: bool) -> Option<Wait> {
         let message = self.0.as_ref();
         Wait::of(
             opening,
-            message.is_some_and(|message| message.after_turn),
             message.is_some_and(|message| unheard(s, message)),
             streaming,
         )
@@ -85,11 +79,7 @@ impl Outbox {
 
 /// Whether the track `message` is about is being analysed for the first time.
 fn unheard(s: &Luma, message: &Message) -> bool {
-    let scope = match &message.context {
-        Some(context) => context.scope.clone(),
-        None => s.workspace.active().map(crate::scope),
-    };
-    scope.is_some_and(|scope| {
+    message.context.scope.as_ref().is_some_and(|scope| {
         scope.agent_kind == AgentKind::TrackCopilot && s.tracks.unheard(&scope.subject_id)
     })
 }
@@ -105,7 +95,6 @@ pub(crate) fn card(
     let when = match wait? {
         Wait::Opening => "Sends in a moment",
         Wait::Analysis => "Sends after analysis",
-        Wait::Turn => "Sends when this reply ends",
     };
     let said = match (message.text.as_str(), message.comments.len()) {
         ("", 0) => message
@@ -172,40 +161,38 @@ pub(crate) fn card(
 mod tests {
     use super::*;
 
+    fn at(comment: &str) -> TurnContext {
+        TurnContext {
+            scope: None,
+            page: None,
+            editor: None,
+            perform: None,
+            comments: vec![Comment {
+                text: comment.into(),
+                cursor: None,
+                clips: Vec::new(),
+                clips_omitted: 0,
+            }],
+            tabs: Vec::new(),
+        }
+    }
+
     fn said(text: &str) -> Message {
         Message {
             text: text.into(),
             comments: Vec::new(),
             attachments: Vec::new(),
-            context: None,
-            after_turn: false,
+            context: at(""),
         }
     }
 
     #[test]
     fn a_first_message_waits_for_the_track_and_a_redirect_does_not() {
-        assert_eq!(Wait::of(false, false, true, false), Some(Wait::Analysis));
-        assert_eq!(Wait::of(false, false, true, true), None);
-        assert_eq!(Wait::of(false, false, false, false), None);
-        assert_eq!(Wait::of(true, false, true, false), Some(Wait::Opening));
-    }
-
-    #[test]
-    fn a_handed_over_request_waits_for_the_turn_that_handed_it() {
-        assert_eq!(Wait::of(false, true, false, true), Some(Wait::Turn));
-        assert_eq!(Wait::of(false, true, false, false), None);
-        assert_eq!(Wait::of(true, true, false, true), Some(Wait::Opening));
-    }
-
-    #[test]
-    fn a_message_joining_a_handed_over_request_waits_with_it() {
-        let mut outbox = Outbox::default();
-        outbox.hold(Message {
-            after_turn: true,
-            ..said("Build the show.")
-        });
-        outbox.hold(said("Keep it blue."));
-        assert!(outbox.take().unwrap().after_turn);
+        assert_eq!(Wait::of(false, true, false), Some(Wait::Analysis));
+        assert_eq!(Wait::of(false, true, true), None);
+        assert_eq!(Wait::of(false, false, false), None);
+        assert_eq!(Wait::of(true, true, false), Some(Wait::Opening));
+        assert_eq!(Wait::of(true, false, true), Some(Wait::Opening));
     }
 
     #[test]
@@ -217,27 +204,10 @@ mod tests {
         assert_eq!(outbox.take(), None);
     }
 
-    /// A handed-over request names no place, so it leaves alone the one a
-    /// held message was written at.
     #[test]
     fn a_held_message_keeps_what_was_on_screen_as_it_was_last_written() {
-        let at = |comment: &str| {
-            Some(TurnContext {
-                scope: None,
-                page: None,
-                moved_from: None,
-                editor: None,
-                perform: None,
-                comments: vec![Comment {
-                    text: comment.into(),
-                    cursor: None,
-                    clips: Vec::new(),
-                    clips_omitted: 0,
-                }],
-            })
-        };
         let mut outbox = Outbox::default();
-        for context in [at("intro"), at("drop"), None] {
+        for context in [at("intro"), at("drop")] {
             outbox.hold(Message {
                 context,
                 ..said("Make this blue.")

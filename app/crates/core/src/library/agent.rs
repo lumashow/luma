@@ -24,10 +24,9 @@ impl Library {
         (service, self.runtime().handle().clone())
     }
 
-    /// Each request a chat hands to another place's chat: the window shows
-    /// the place and that chat takes the request.
-    pub fn agent_handoffs(&self) -> tokio::sync::broadcast::Receiver<luma_lib::events::Handoff> {
-        self.handoffs.subscribe()
+    /// Each page the agent shows the person (`luma.views`).
+    pub fn agent_shows(&self) -> tokio::sync::broadcast::Receiver<luma_lib::events::Show> {
+        self.shows.subscribe()
     }
 
     /// Each problem report a chat drafted: the window shows it, and only the

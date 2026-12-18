@@ -1184,10 +1184,10 @@ mod tests {
         prompt.context = Some(super::super::TurnContext {
             scope: None,
             page: None,
-            moved_from: None,
             editor: None,
             perform: None,
             comments: Vec::new(),
+            tabs: Vec::new(),
         });
         let mut transcript = Transcript::default();
         for event in [

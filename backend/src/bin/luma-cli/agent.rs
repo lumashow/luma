@@ -107,10 +107,10 @@ pub async fn run(mut args: super::Args) -> Result<(), String> {
         context: scope.map(|scope| luma_lib::agent::TurnContext {
             scope: Some(scope),
             page: None,
-            moved_from: None,
             editor: None,
             perform: None,
             comments: Vec::new(),
+            tabs: Vec::new(),
         }),
         ..prompt.into()
     };

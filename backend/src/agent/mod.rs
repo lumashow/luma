@@ -39,6 +39,7 @@ mod turn;
 pub use attachment::Attachment;
 pub use context::labels as turn_context_labels;
 pub use context::of_message as turn_context_of;
+pub use context::page_moved;
 pub use context::said;
 pub use context::{
     BarBeat, ClipSpan, Comment, CursorSpan, EditorClip, EditorCursor, EditorState, HandEdit,
@@ -372,8 +373,8 @@ impl ThreadScope {
     }
 }
 
-/// A page of the app: where the person was when they wrote, and where
-/// `luma.go` takes them.
+/// A page of the app: where the person was when they wrote, and what
+/// `luma.views` shows them.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum Page {
@@ -412,11 +413,6 @@ pub struct TurnContext {
     /// messages carried it.
     #[serde(default)]
     pub page: Option<Page>,
-    /// The page the person's message before this one was sent from, when it
-    /// was another: they moved since they last wrote. The turn that records
-    /// the message writes it; what a host sends here is replaced.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub moved_from: Option<Page>,
     /// Absent from rows written before
     /// messages carried it.
     #[serde(default)]
@@ -425,6 +421,10 @@ pub struct TurnContext {
     pub perform: Option<PerformView>,
     #[serde(default)]
     pub comments: Vec<Comment>,
+    /// Arrange's tabs on the venue in scope, in the order they are shown:
+    /// [`Page::Songs`] for the track list's, a score for a track's.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tabs: Vec<Page>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]

@@ -21,27 +21,22 @@ pub enum Event {
     /// The server refused the stored session for good. Nothing retried can
     /// change that; only a new sign-in replaces it.
     SessionRevoked,
-    /// The agent takes the person to a page, and maybe sends a request from
-    /// there.
-    AgentHandoff(Handoff),
+    /// The agent shows the person a page (`luma.views`).
+    AgentShows(Show),
     /// An agent wrote a problem report for the person to read, change and send
     /// or drop. A host with no window ignores it, and nothing is sent.
     ProblemDrafted(String),
 }
 
-/// `luma.go`: the host shows `page` and, with a brief, sends it from there as
-/// the person's next message once the turn that went there has ended. A turn
-/// works on the page its message was sent from, so work on another page
-/// starts with a message from that page, without the person asking twice.
-///
-/// What the page needs is already saved when this is sent (a track's score
-/// exists), so a host with no window loses nothing by ignoring it.
+/// `luma.views`: the host shows `page` on `venue_id`. It moves the person's
+/// screen and nothing else; what the page needs is already saved when this
+/// is sent (a track's score exists), so a host with no window loses nothing
+/// by ignoring it.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
-pub struct Handoff {
+pub struct Show {
     pub venue_id: String,
     pub page: Page,
-    pub brief: Option<String>,
 }
 
 /// Where a command's push notifications go. The desktop adapter forwards to

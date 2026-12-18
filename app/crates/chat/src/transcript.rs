@@ -12,7 +12,9 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use luma_core::Luma;
-use luma_lib::agent::{AgentChatMessage, AgentChatPart, Role, ToolPart, Transcript};
+use luma_lib::agent::{
+    AgentChatMessage, AgentChatPart, Page, Role, ToolPart, Transcript, TurnContext,
+};
 use luma_lib::database::local::feedback::Verdict;
 use luma_md::render::{MD_LINE_HEIGHT, MD_TEXT_SIZE, render_block};
 use luma_md::{Block, BlockTree, IncrementalParser, RenderOptions, Syntax};
@@ -99,28 +101,40 @@ pub fn rows_for(
     let mut rows = Vec::new();
     for (ix, message) in transcript.messages.iter().enumerate() {
         if let Some(turn) = entries.get(ix) {
-            push_message_rows(&mut rows, ix, message, turn, live == Some(ix), compact);
+            let moved = luma_lib::agent::page_moved(&transcript.messages, ix);
+            push_message_rows(
+                &mut rows,
+                ix,
+                message,
+                moved.as_ref(),
+                turn,
+                live == Some(ix),
+                compact,
+            );
         }
     }
     rows
 }
 
 /// What a streamed event re-derives: only the message it touched, so the cost
-/// of a token does not grow with the transcript.
+/// of a token does not grow with the transcript. `moved` is the page a user
+/// message says it was sent from ([`luma_lib::agent::page_moved`]).
 pub fn push_message_rows(
     rows: &mut Vec<RowKey>,
     ix: usize,
     message: &AgentChatMessage,
+    moved: Option<&Page>,
     turn: &Entry,
     streaming: bool,
     compact: Compact,
 ) {
     match message.role {
         Role::User => {
-            let (said, attached) = prompt_text(message);
+            let (said, attached) = prompt_text(message, None);
             let files = message.attachments().fold(FNV_OFFSET, |hash, attachment| {
                 fnv1a(hash, attachment.name().as_bytes())
             });
+            let files = fnv1a(files, format!("{moved:?}").as_bytes());
             rows.push(RowKey {
                 turn: ix,
                 kind: RowKind::Prompt,
@@ -486,16 +500,27 @@ fn session_text(message: &AgentChatMessage) -> String {
 }
 
 /// Both come from one read of the message, since every streamed event asks for
-/// every user turn.
-fn prompt_text(message: &AgentChatMessage) -> (String, String) {
+/// every user turn. `place` names the page it was sent from, when it moved.
+fn prompt_text(message: &AgentChatMessage, place: Option<String>) -> (String, String) {
     let context = luma_lib::agent::turn_context_of(message);
     (
         luma_lib::agent::said(&message.text(), context.as_ref()),
-        context
-            .as_ref()
-            .map(|context| luma_lib::agent::turn_context_labels(context).join("  ·  "))
-            .unwrap_or_default(),
+        attached(place, context.as_ref()),
     )
+}
+
+/// The note under a message: where it was sent from, when that moved, then
+/// what was on screen.
+pub(crate) fn attached(place: Option<String>, context: Option<&TurnContext>) -> String {
+    place
+        .into_iter()
+        .chain(
+            context
+                .into_iter()
+                .flat_map(luma_lib::agent::turn_context_labels),
+        )
+        .collect::<Vec<_>>()
+        .join("  ·  ")
 }
 
 /// Derived from the parsed tree rather than from the source so the node says
@@ -571,6 +596,8 @@ pub struct RowCtx<'a> {
     /// The running turn's `python` calls waiting for the host's Python setup.
     pub awaiting_setup: &'a HashSet<String>,
     pub verdict: Option<TurnVerdict>,
+    /// The page a user message was sent from, when it moved.
+    pub moved: Option<Page>,
     pub theme: &'a Theme,
 }
 
@@ -603,7 +630,8 @@ pub fn row_el(key: &RowKey, turn: &Entry, message: &AgentChatMessage, ctx: &RowC
     let theme = ctx.theme;
     let (body, plain) = match key.kind {
         RowKind::Prompt => {
-            let (said, attached) = prompt_text(message);
+            let place = ctx.moved.as_ref().map(|page| crate::place(ctx.s, page));
+            let (said, attached) = prompt_text(message, place);
             let fold = PromptFold::of(&said, ctx.open_prompts.contains(&message.id)).map(|fold| {
                 let (panel, id) = (ctx.key.clone(), message.id.clone());
                 fold.toggle(move |s: &mut Luma| crate::panel::toggle_prompt(s, &panel, &id))

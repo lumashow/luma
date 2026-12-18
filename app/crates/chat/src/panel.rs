@@ -5,7 +5,9 @@ use std::time::Instant;
 use luma_core::Luma;
 use luma_lib::agent::engine::catalog::{Selection, Service};
 use luma_lib::agent::subagent::SubagentSnapshot;
-use luma_lib::agent::{Comment, Role, Transcript, TurnContext, TurnEvent, TurnOutcome, UserPrompt};
+use luma_lib::agent::{
+    Comment, Page, Role, Transcript, TurnContext, TurnEvent, TurnOutcome, UserPrompt,
+};
 use luma_lib::database::local::feedback::{Feedback, Target as FeedbackTarget, Verdict};
 use luma_lib::models::agent_threads::AgentThreadDetail;
 use luma_ui::icons::IconName;
@@ -240,10 +242,12 @@ impl Panel {
         if let (Some(message), Some(entry)) =
             (self.transcript.messages.get(ix), self.entries.get(ix))
         {
+            let moved = luma_lib::agent::page_moved(&self.transcript.messages, ix);
             transcript::push_message_rows(
                 &mut rows,
                 ix,
                 message,
+                moved.as_ref(),
                 entry,
                 self.live == Some(ix),
                 self.compact_view(),
@@ -824,28 +828,13 @@ pub(crate) fn send(s: &mut Luma, key: &PanelKey, tx: &mut Tx) {
         text: p.composer.prompt(),
         comments: p.comments.all(),
         attachments: p.composer.files.take(),
-        context: Some(context),
-        after_turn: false,
+        context,
     };
     if message.text.is_empty() && message.comments.is_empty() && message.attachments.is_empty() {
         return;
     }
     p.composer.clear();
     p.comments.clear();
-    post(s, key, message, tx);
-}
-
-/// A request the agent handed to another page. It is sent from there, after
-/// the turn that handed it over: steered into that turn, it would land before
-/// the reply that says where the work continues.
-pub(crate) fn hand_over(s: &mut Luma, key: &PanelKey, brief: String, tx: &mut Tx) {
-    let message = Message {
-        text: brief,
-        comments: Vec::new(),
-        attachments: Vec::new(),
-        context: None,
-        after_turn: true,
-    };
     post(s, key, message, tx);
 }
 
@@ -860,8 +849,7 @@ pub(crate) fn send_comment(
         text: String::new(),
         comments: vec![comment],
         attachments: Vec::new(),
-        context: Some(crate::turn_context(s, Some(target))),
-        after_turn: false,
+        context: crate::turn_context(s, Some(target)),
     };
     post(s, key, message, tx);
 }
@@ -891,10 +879,7 @@ fn deliver(s: &mut Luma, key: &PanelKey, tx: &mut Tx) {
     let Some(message) = panel_mut(s, key).and_then(|p| p.outbox.take()) else {
         return;
     };
-    let context = message
-        .context
-        .clone()
-        .unwrap_or_else(|| crate::turn_context(s, s.workspace.active()));
+    let context = message.context.clone();
     let prompt = UserPrompt {
         text: message.text.clone(),
         context: Some(TurnContext {
@@ -1323,6 +1308,7 @@ fn item(s: &Luma, p: &Panel, i: usize) -> El {
                     agent: &p.agent,
                     awaiting_setup: &awaiting,
                     verdict,
+                    moved: luma_lib::agent::page_moved(&p.transcript.messages, row_key.turn),
                     theme: &p.theme,
                 },
             )
@@ -1339,7 +1325,9 @@ fn item(s: &Luma, p: &Panel, i: usize) -> El {
                 .child(transcript::prompt_body(
                     &said,
                     &id,
-                    pending.attached(),
+                    pending.attached(
+                        pending_moved(p, i - p.rows.len()).map(|page| crate::place(s, &page)),
+                    ),
                     crate::attachments::sent(
                         s,
                         crate::attachments::SentCtx {
@@ -1364,6 +1352,36 @@ fn item(s: &Luma, p: &Panel, i: usize) -> El {
             .agent_node(NodeRole::Text, said);
     }
     el().h(send_room(p))
+}
+
+/// The page the `ix`th pending message is sent from, when it is another than
+/// the last message's before it.
+fn pending_moved(p: &Panel, ix: usize) -> Option<Page> {
+    let page_of = |pending: &crate::send_motion::Pending| {
+        pending
+            .prompt
+            .context
+            .as_ref()
+            .and_then(|context| context.page.clone())
+    };
+    let page = page_of(p.send_motion.pending.get(ix)?)?;
+    let before = p
+        .send_motion
+        .pending
+        .iter()
+        .take(ix)
+        .rev()
+        .find_map(page_of)
+        .or_else(|| {
+            p.transcript
+                .messages
+                .iter()
+                .rev()
+                .filter(|message| message.role == Role::User)
+                .filter_map(luma_lib::agent::turn_context_of)
+                .find_map(|context| context.page)
+        });
+    (before.as_ref() != Some(&page)).then_some(page)
 }
 
 fn send_room(p: &Panel) -> f32 {

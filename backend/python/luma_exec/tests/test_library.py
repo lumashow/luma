@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Focused stdlib tests for `luma.tracks`, `import_track` and `go`: what each
-asks the host, and when a brief is sent to another page.
+"""Focused stdlib tests for `luma.tracks`, `import_track` and `luma.views`:
+what each asks the host, and what it tells the agent.
 
 Run directly with either the bundled environment or an ordinary Python::
 
@@ -45,6 +45,7 @@ class Host:
         self.rows = {track["id"]: dict(track) for track in tracks}
         self.analysis = list(analysis)
         self.calls = []
+        self.tabs = [{"page": {"kind": "songs"}, "track": None}]
 
     def __call__(self, method, payload):
         self.calls.append((method, payload))
@@ -62,26 +63,27 @@ class Host:
             track = row("new", Path(payload["path"]).stem, analysis=QUEUED)
             self.rows["new"] = track
             return {"track": track}
-        if method == "library.go":
+        if method == "library.show":
             to = payload["to"]
             if to["kind"] != "track":
-                return {"page": {"kind": to["kind"]}, "track": None, "created": False,
-                        "handed": bool(payload["brief"])}
+                return {"page": {"kind": to["kind"]}, "track": None, "created": False}
             track = self.rows[to["id"]]
             created = track["score"] is None
             track["score"] = track["score"] or {"id": "made", "name": None, "clips": 0}
-            return {"page": {"kind": "score", "trackId": track["id"],
-                             "scoreId": track["score"]["id"]},
-                    "track": track, "created": created, "handed": bool(payload["brief"])}
+            page = {"kind": "score", "trackId": track["id"], "scoreId": track["score"]["id"]}
+            self.tabs.append({"page": page, "track": track})
+            return {"page": page, "track": track, "created": created}
+        if method == "library.tabs":
+            return {"tabs": list(self.tabs)}
         raise AssertionError(method)
 
     def made(self, method):
         return [payload for name, payload in self.calls if name == method]
 
-    def went(self):
-        """Where each `library.go` went: a page's kind, or a track's id."""
-        return [(payload["to"].get("id", payload["to"]["kind"]), payload["brief"])
-                for payload in self.made("library.go")]
+    def shown(self):
+        """What each `library.show` showed: a page's kind, or a track's id."""
+        return [payload["to"].get("id", payload["to"]["kind"])
+                for payload in self.made("library.show")]
 
 
 def namespace(host, *, kind="venue_rig", venue="room"):
@@ -134,86 +136,67 @@ class TracksTests(unittest.TestCase):
         self.assertEqual(len(second.tracks()), 1)
 
 
-class GoToTrackTests(unittest.TestCase):
-    def test_an_analysed_track_is_gone_to_with_the_brief_at_once(self):
+class OpenTrackTests(unittest.TestCase):
+    def test_an_analysed_track_is_shown_at_once_and_edited_from_the_next_cell(self):
         host = Host([row("a", "Night Drive")])
         luma = namespace(host)
 
-        went, said = quiet(luma.go, luma.tracks()[0], brief="Make a show for this track.")
+        track, said = quiet(luma.views.arrange.open, luma.tracks()[0])
 
-        self.assertTrue(went)
+        self.assertEqual(track.id, "a")
         self.assertEqual(host.made("library.track"), [])
-        self.assertEqual(host.went(), [("a", "Make a show for this track.")])
-        self.assertIn("when this reply ends", said)
+        self.assertEqual(host.shown(), ["a"])
+        self.assertIn("next cell", said)
 
     def test_a_track_named_by_title_is_found(self):
         host = Host([row("a", "Night Drive"), row("b", "Low Tide")])
         luma = namespace(host)
 
-        quiet(luma.go, "low tide", brief="go")
-        self.assertEqual(host.went(), [("b", "go")])
+        quiet(luma.views.arrange.open, "low tide")
+        self.assertEqual(host.shown(), ["b"])
 
         with self.assertRaises(LookupError):
-            luma.go("no such track", brief="go")
+            luma.views.arrange.open("no such track")
         host.rows["c"] = row("c", "Low Tide (live)")
         with self.assertRaises(LookupError) as ambiguous:
-            luma.go("tide", brief="go")
+            luma.views.arrange.open("tide")
         self.assertIn("Low Tide (live)", str(ambiguous.exception))
 
-    def test_a_brief_goes_to_an_imported_track_only_once_it_is_analysed(self):
+    def test_an_imported_track_is_shown_first_then_waited_for(self):
         host = Host([], analysis=[STEMS, STEMS, READY])
         luma = namespace(host)
 
         track = luma.import_track("/music/My Track.wav")
         self.assertEqual((track.title, track.analysing), ("My Track", True))
-        went, said = quiet(luma.go, track, brief="Make a show for my track.")
+        opened, said = quiet(luma.views.arrange.open, track)
 
-        self.assertTrue(went)
+        self.assertEqual(host.calls[-4][0], "library.show", "the user looks while it waits")
         self.assertEqual(len(host.made("library.track")), 3)
-        self.assertEqual(host.calls[-1][0], "library.go")
-        self.assertEqual(host.went(), [("new", "Make a show for my track.")])
+        self.assertFalse(opened.analysing)
         self.assertIn("made its score on this venue", said)
 
-    def test_a_track_not_analysed_in_time_moves_nothing_and_says_it_is_waiting(self):
+    def test_a_track_not_analysed_in_time_says_so(self):
         host = Host([row("a", "Night Drive", analysis=STEMS)], analysis=[STEMS])
         luma = namespace(host)
 
-        went, said = quiet(luma.go, "Night Drive", brief="Make a show.", wait=50)
+        opened, said = quiet(luma.views.arrange.open, "Night Drive", wait=50)
 
-        self.assertFalse(went)
-        self.assertEqual(host.went(), [])
+        self.assertEqual(host.shown(), ["a"])
+        self.assertTrue(opened.analysing)
         # The budget is the host's waits added up: 20 + 20 + 10.
         self.assertEqual([call["wait_s"] for call in host.made("library.track")], [20, 20, 10])
         self.assertIn("Separating stems", said)
         self.assertIn("waiting", said)
 
-        # Asked again once it is through, the same call goes there.
-        host.analysis = [READY]
-        went, _ = quiet(luma.go, "Night Drive", brief="Make a show.")
-        self.assertTrue(went)
-        self.assertEqual(len(host.went()), 1)
-
-    def test_a_track_nothing_will_analyse_is_gone_to_without_waiting(self):
+    def test_a_track_nothing_will_analyse_is_shown_without_waiting(self):
         host = Host([row("a", "Night Drive", analysis={"state": "missing"})])
         luma = namespace(host)
 
-        went, said = quiet(luma.go, "Night Drive", brief="Make a show.")
+        _, said = quiet(luma.views.arrange.open, "Night Drive")
 
-        self.assertTrue(went)
         self.assertEqual(host.made("library.track"), [])
-        self.assertEqual(len(host.went()), 1)
+        self.assertEqual(host.shown(), ["a"])
         self.assertIn("no analysis", said)
-
-    def test_a_timeline_opened_with_no_request_does_not_wait_for_analysis(self):
-        host = Host([row("a", "Night Drive", analysis=STEMS)])
-        luma = namespace(host)
-
-        went, said = quiet(luma.go, "Night Drive")
-
-        self.assertTrue(went)
-        self.assertEqual(host.made("library.track"), [])
-        self.assertEqual(host.went(), [("a", None)])
-        self.assertNotIn("brief", said)
 
     def test_a_file_luma_cannot_read_raises_the_hosts_reason(self):
         luma = namespace(Host([]))
@@ -222,25 +205,39 @@ class GoToTrackTests(unittest.TestCase):
         self.assertIn("Not an audio file", str(refused.exception))
 
 
-class GoToPageTests(unittest.TestCase):
-    def test_a_page_named_by_word_is_gone_to_and_not_looked_up_as_a_track(self):
+class ViewsTests(unittest.TestCase):
+    def test_a_page_named_by_word_is_shown_and_not_looked_up_as_a_track(self):
         host = Host([row("a", "Live")])
         luma = namespace(host)
 
         for page in ("tracks", "Rig", " live "):
-            went, _ = quiet(luma.go, page)
-            self.assertTrue(went)
-        _, said = quiet(luma.go, "live", brief="Store four static looks as pads.")
-
-        self.assertEqual(host.went(), [("tracks", None), ("rig", None), ("live", None),
-                                       ("live", "Store four static looks as pads.")])
+            quiet(luma.views.show, page)
+        self.assertEqual(host.shown(), ["tracks", "rig", "live"])
         self.assertEqual(host.made("library.tracks"), [])
-        self.assertIn("Live", said)
-        self.assertIn("when this reply ends", said)
+        with self.assertRaises(ValueError):
+            luma.views.show("Live set")
 
         # A track that shares a page's name is reached as a track.
-        quiet(luma.go, luma.tracks()[0])
-        self.assertEqual(host.went()[-1], ("a", None))
+        quiet(luma.views.arrange.open, luma.tracks()[0])
+        self.assertEqual(host.shown()[-1], "a")
+
+    def test_the_tabs_print_their_tracks_and_open_again(self):
+        host = Host([row("a", "Night Drive"), row("b", "Low Tide")])
+        luma = namespace(host)
+        quiet(luma.views.arrange.open, "Night Drive")
+
+        tabs = luma.views.arrange.tabs
+
+        self.assertEqual([tab.track and tab.track.id for tab in tabs], [None, "a"])
+        listing = repr(tabs)
+        self.assertIn("the track list", listing)
+        self.assertIn("Night Drive", listing)
+        quiet(luma.views.arrange.open, tabs[1])
+        self.assertEqual(host.shown(), ["a", "a"])
+
+    def test_without_a_venue_there_is_nothing_to_show(self):
+        with self.assertRaises(LumaUnavailableError):
+            namespace(Host([]), venue=None).views.show("rig")
 
 
 if __name__ == "__main__":

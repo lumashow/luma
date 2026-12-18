@@ -80,6 +80,8 @@ pub struct AppServices {
     pub(crate) media: Option<crate::sync::media::Media>,
     /// Anonymous usage data. Records nothing unless this host armed it.
     pub(crate) usage: crate::usage::Usage,
+    /// The score each conversation's turn opened for the person.
+    pub(crate) shown: crate::agent_execution::library_host::Shown,
     /// What sends it, until the host starts it after its first frame.
     usage_pump: std::sync::Mutex<Option<crate::usage::Pump>>,
 }
@@ -115,6 +117,7 @@ impl AppServices {
                 tasks: self.analysis_tasks.clone(),
                 usage: self.usage.clone(),
             },
+            shown: self.shown.clone(),
         }
     }
 
@@ -189,6 +192,7 @@ impl AppServices {
             sync: None,
             media: None,
             usage: crate::usage::Usage::off(),
+            shown: Default::default(),
             usage_pump: std::sync::Mutex::new(None),
         }
     }

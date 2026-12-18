@@ -82,16 +82,16 @@ pub fn start(s: &mut Luma) {
     s.watch(replica, |s, tables, tx| {
         s.emit(Event::ReplicaChanged(tables), tx)
     });
-    let handoffs = s.library.agent_handoffs();
-    s.watch(handoffs, |s, handoff, tx| {
+    let shows = s.library.agent_shows();
+    s.watch(shows, |s, show, tx| {
         // A turn on a venue the window has since left moves nobody.
-        if s.venues.current() != Some(handoff.venue_id.as_str()) {
+        if s.venues.current() != Some(show.venue_id.as_str()) {
             return;
         }
-        let leaves_live = handoff.page != Page::Live;
+        let leaves_live = show.page != Page::Live;
         let follow = move |s: &mut Luma, tx: &mut Tx| {
             s.shell.settings_open = false;
-            luma_chat::go(s, handoff.clone(), tx);
+            luma_chat::show(s, show.clone(), tx);
         };
         if leaves_live {
             leaving_live(s, tx, follow);

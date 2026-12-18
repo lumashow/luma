@@ -140,19 +140,43 @@ pub(crate) fn turn_context(s: &Luma, target: Option<&Target>) -> TurnContext {
         return TurnContext {
             scope: tracks.map(ThreadScope::venue),
             page: tracks.map(|_| Page::Songs),
-            moved_from: None,
             editor: None,
             perform: None,
             comments: Vec::new(),
+            tabs: tracks.map(|venue| tabs(s, venue)).unwrap_or_default(),
         };
     };
     TurnContext {
         scope: Some(scope(target)),
         page: Some(page(target)),
-        moved_from: None,
         editor: s.agent.editor.and_then(|read| read(s, target)),
         perform: s.agent.perform.and_then(|read| read(s, target)),
         comments: Vec::new(),
+        tabs: tabs(s, target.venue()),
+    }
+}
+
+/// Arrange's tabs on `venue`, in the order they are shown.
+fn tabs(s: &Luma, venue: &str) -> Vec<Page> {
+    s.workspace
+        .tabs()
+        .filter_map(|tab| match tab {
+            None => Some(Page::Songs),
+            Some(target) => (target.venue() == venue).then(|| page(target)),
+        })
+        .collect()
+}
+
+/// Where a message was sent from, as its note says.
+pub(crate) fn place(s: &Luma, page: &Page) -> String {
+    match page {
+        Page::Songs => "From the track list".into(),
+        Page::Rig => "From Rig".into(),
+        Page::Live => "From Live".into(),
+        Page::Score { track_id, .. } => match s.tracks.get(track_id) {
+            Some(row) => format!("From {}", luma_core::tracks::name(row)),
+            None => "From a track".into(),
+        },
     }
 }
 
@@ -199,11 +223,11 @@ pub(crate) fn ensure_panel(s: &mut Luma, thread: Option<&str>) {
     }
 }
 
-/// Follow `luma.go`: show the page, and send the brief from there as the
-/// conversation's next message once the turn that went there has ended.
-pub fn go(s: &mut Luma, handoff: luma_lib::events::Handoff, tx: &mut Tx) {
-    let venue = handoff.venue_id;
-    let target = match handoff.page {
+/// Follow `luma.views`: show the page. The conversation's status moves with
+/// it, to where the agent now works.
+pub fn show(s: &mut Luma, show: luma_lib::events::Show, tx: &mut Tx) {
+    let venue = show.venue_id;
+    let target = match show.page {
         Page::Songs => None,
         Page::Score { track_id, score_id } => Some(Target::Score {
             venue,
@@ -213,6 +237,8 @@ pub fn go(s: &mut Luma, handoff: luma_lib::events::Handoff, tx: &mut Tx) {
         Page::Rig => Some(Target::Venue { venue }),
         Page::Live => Some(Target::Perform { venue }),
     };
+    chat_mut(s).about.clone_from(&target);
+    sync_statuses(s);
     match target {
         Some(target) => s.emit(
             Event::Open {
@@ -225,12 +251,6 @@ pub fn go(s: &mut Luma, handoff: luma_lib::events::Handoff, tx: &mut Tx) {
             s.act(Action::ShowTrackList, tx);
         }
     }
-    let Some(brief) = handoff.brief else {
-        return;
-    };
-    s.shell.agent_hidden = false;
-    ensure_panel(s, None);
-    panel::hand_over(s, &PanelKey::Main, brief, tx);
 }
 
 pub(crate) fn open_reader(s: &mut Luma, thread: &str) {

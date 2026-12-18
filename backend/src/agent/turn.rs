@@ -17,12 +17,13 @@
 //!
 //! A turn is about what its prompt's [`super::TurnContext`] names, not about
 //! the thread: one conversation follows the person across the app, and a
-//! steer sent from another page moves the turn there.
+//! steer sent from another page moves the turn there. Moving between pages
+//! without writing changes nothing.
 //!
-//! The editor is told its document moved by comparing a stamp across the
-//! turn: the score's `updated_at`, or the Perform set's rows' (see
-//! [`Document::stamp`]), which is exactly what a save touches and nothing else
-//! does.
+//! The app is told what it shows moved by comparing a stamp of the turn's
+//! venue across the turn: its scores' `updated_at`, the Perform set's rows'
+//! and the rig's (see [`Document::stamp`]), which is exactly what a save
+//! touches and nothing else does.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
@@ -88,7 +89,6 @@ pub(super) async fn run(
         claim: None,
         actual_model: None,
         document: None,
-        page: None,
     };
     let outcome = match turn.drive(prompt).await {
         Ok(()) => TurnOutcome::Completed,
@@ -135,9 +135,6 @@ struct Turn {
     /// What this thread edits that a tab shows, and the stamp this turn last
     /// saw on it. A moved stamp is what tells the tab to re-read.
     document: Option<(Document, String)>,
-    /// The page the person last wrote from, so the next message can say they
-    /// moved.
-    page: Option<super::Page>,
 }
 
 #[derive(Clone, PartialEq)]
@@ -162,39 +159,37 @@ impl Document {
         })
     }
 
-    /// What moves when — and only when — something is saved: the score row's
-    /// `updated_at` (`save_score` touches it only on a change), the Perform
-    /// set's rows, or the venue's room, graph, patch, groups and lasers.
-    async fn stamp(&self, pool: &sqlx::SqlitePool) -> Result<String, AgentError> {
+    fn venue_id(&self) -> &str {
         match self {
-            Self::Score { score_id, venue_id } => {
-                let score: String =
-                    sqlx::query_scalar("SELECT updated_at FROM scores WHERE id = ?")
-                        .bind(score_id)
-                        .fetch_optional(pool)
-                        .await
-                        .map_err(|error| AgentError::Storage(error.to_string()))?
-                        .unwrap_or_default();
-                let venue = venue_stamp(pool, venue_id).await?;
-                Ok(format!("{score}\n{venue}"))
+            Self::Score { venue_id, .. } | Self::PerformSet(venue_id) | Self::Venue(venue_id) => {
+                venue_id
             }
-            Self::PerformSet(venue_id) => {
-                let perform: String = sqlx::query_scalar(
-                    "SELECT (SELECT count(*) || ' ' || coalesce(max(updated_at), '')
-                             FROM perform_patterns WHERE venue_id = ?1)
-                         || ' ' || coalesce(
-                             (SELECT updated_at FROM perform_layouts WHERE venue_id = ?1), '')",
-                )
-                .bind(venue_id)
-                .fetch_optional(pool)
-                .await
-                .map_err(|error| AgentError::Storage(error.to_string()))?
-                .unwrap_or_default();
-                let venue = venue_stamp(pool, venue_id).await?;
-                Ok(format!("{perform}\n{venue}"))
-            }
-            Self::Venue(venue_id) => venue_stamp(pool, venue_id).await,
         }
+    }
+
+    /// What moves when — and only when — something on the document's venue
+    /// is saved. A turn can change any of it from any page (a score it
+    /// opened, the Perform set, the rig), and the person may be looking at
+    /// any of it: its scores' `updated_at` (`save_score` touches it only on
+    /// a change), the Perform set's rows, and the venue's room, graph,
+    /// patch, groups and lasers.
+    async fn stamp(&self, pool: &sqlx::SqlitePool) -> Result<String, AgentError> {
+        let venue_id = self.venue_id();
+        let saved: String = sqlx::query_scalar(
+            "SELECT (SELECT count(*) || ' ' || coalesce(max(updated_at), '')
+                     FROM scores WHERE venue_id = ?1)
+                 || ' ' || (SELECT count(*) || ' ' || coalesce(max(updated_at), '')
+                     FROM perform_patterns WHERE venue_id = ?1)
+                 || ' ' || coalesce(
+                     (SELECT updated_at FROM perform_layouts WHERE venue_id = ?1), '')",
+        )
+        .bind(venue_id)
+        .fetch_optional(pool)
+        .await
+        .map_err(|error| AgentError::Storage(error.to_string()))?
+        .unwrap_or_default();
+        let venue = venue_stamp(pool, venue_id).await?;
+        Ok(format!("{saved}\n{venue}"))
     }
 }
 
@@ -360,16 +355,12 @@ impl Turn {
         self.spend.thread_id.clone_from(&self.thread_id);
         self.transcript = Transcript::from_rows(&detail.messages).map_err(AgentError::Invalid)?;
         self.head = self.transcript.head_message_id();
-        self.page = context::last_page(&self.transcript.messages);
         let resume_head = self.head.clone();
         // Resuming continues the open assistant row, when there is one, and
         // attributes its tools to the prompt that row answers.
         let mut resume_row = None;
         let prompt = match prompt {
-            Some(prompt) => {
-                let prompt = self.placed(prompt);
-                Some(self.with_hand_edits(prompt).await)
-            }
+            Some(prompt) => Some(self.with_hand_edits(prompt).await),
             None => None,
         };
         let turn_message_id = match &prompt {
@@ -543,7 +534,7 @@ impl Turn {
             // answers it.
             let next = match self.unsent.pop_front() {
                 Some(prompt) => Some(prompt),
-                None => self.steer.try_recv().ok().map(|prompt| self.placed(prompt)),
+                None => self.steer.try_recv().ok(),
             };
             match next {
                 Some(prompt) => {
@@ -893,7 +884,6 @@ impl Turn {
             // The earliest point a steer can reach an API model: the step's
             // results are in, and the next request is not yet made.
             while let Ok(prompt) = self.steer.try_recv() {
-                let prompt = self.placed(prompt);
                 let user_id = uuid::Uuid::new_v4().to_string();
                 self.steer_into(
                     setup,
@@ -973,16 +963,6 @@ impl Turn {
     /// thread's last reply, when it was sent from the track editor. Only a
     /// prompt that starts a reply gets this: a steer lands while the agent's
     /// own edits are still unremembered.
-    /// Note in `prompt`'s context whether the person moved since they last
-    /// wrote, in the order the turn takes its prompts.
-    fn placed(&mut self, mut prompt: UserPrompt) -> UserPrompt {
-        if let Some(context) = prompt.context.as_mut() {
-            context::note_move(context, self.page.as_ref());
-            self.page.clone_from(&context.page);
-        }
-        prompt
-    }
-
     async fn with_hand_edits(&self, mut prompt: UserPrompt) -> UserPrompt {
         let Some(context) = prompt.context.as_mut() else {
             return prompt;
@@ -1344,8 +1324,7 @@ impl Turn {
                                 steering = false;
                                 continue;
                             };
-                            let prompt = self.placed(prompt);
-                            let id = uuid::Uuid::new_v4().to_string();
+                                                        let id = uuid::Uuid::new_v4().to_string();
                             let tools_open = !active.is_empty();
                             let steerer = &steerer;
                             let write_id = id.clone();

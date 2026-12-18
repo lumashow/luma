@@ -800,10 +800,10 @@ fn prompt_at(text: &str, playhead: f64) -> UserPrompt {
         context: Some(TurnContext {
             scope: Some(ThreadScope::track("track-1", "venue-1", "score-1")),
             page: None,
-            moved_from: None,
             editor: Some(EditorState::capture(playhead, None, [], None)),
             perform: None,
             comments: Vec::new(),
+            tabs: Vec::new(),
         }),
         attachments: Vec::new(),
     }
@@ -1289,10 +1289,10 @@ fn a_history_row_reads_a_comment_without_its_place() {
     let context = TurnContext {
         scope: None,
         page: None,
-        moved_from: None,
         editor: None,
         perform: None,
         comments: vec![comment],
+        tabs: Vec::new(),
     };
     let mut message = history_message("a", 0, "user", "");
     message.parts = serde_json::json!([
@@ -1411,10 +1411,10 @@ fn about(scope: Option<ThreadScope>) -> Option<TurnContext> {
     Some(TurnContext {
         scope,
         page: None,
-        moved_from: None,
         editor: None,
         perform: None,
         comments: Vec::new(),
+        tabs: Vec::new(),
     })
 }
 
@@ -1527,97 +1527,6 @@ async fn a_steer_from_another_page_moves_the_turn_there() {
     assert_eq!(*seen.lock().unwrap(), [Some(score), Some(room)]);
 }
 
-fn from_page(text: &str, page: Page) -> UserPrompt {
-    let scope = match &page {
-        Page::Score { track_id, score_id } => {
-            Some(ThreadScope::track(track_id, "venue-1", score_id))
-        }
-        Page::Rig => Some(ThreadScope::venue("venue-1")),
-        Page::Live => Some(ThreadScope::perform("venue-1")),
-        Page::Songs => None,
-    };
-    UserPrompt {
-        text: text.into(),
-        context: Some(TurnContext {
-            page: Some(page),
-            // What a host claims here is not what the row says.
-            moved_from: Some(Page::Songs),
-            ..about(scope).unwrap()
-        }),
-        attachments: Vec::new(),
-    }
-}
-
-#[tokio::test]
-async fn each_message_says_when_the_user_moved_since_the_last() {
-    let fixture = fixture().await;
-    let mut steps = vec![reply_step("One"), reply_step("Two")];
-    steps.extend(tool_then_reply());
-    let scripted = Arc::new(ScriptedModel::new(steps));
-    let service = AgentService::new(fixture.services.clone())
-        .with_model(Arc::clone(&scripted) as Arc<dyn super::model::ModelClient>)
-        .with_tools(ToolRegistry::new(vec![Arc::new(EchoTool)]));
-    let thread = service.new_thread().await.unwrap().thread;
-    let score = Page::Score {
-        track_id: "track-1".into(),
-        score_id: "score-1".into(),
-    };
-
-    for prompt in [
-        from_page("one", score.clone()),
-        from_page("two", score.clone()),
-    ] {
-        drain(&mut service.turn(&thread.id, prompt)).await;
-    }
-    let mut stream = service.turn(&thread.id, from_page("three", Page::Rig));
-    stream.steer(from_page("four", Page::Live));
-    let events = drain(&mut stream).await;
-    assert_eq!(
-        events.last(),
-        Some(&TurnEvent::TurnEnded {
-            outcome: TurnOutcome::Completed
-        }),
-        "{events:#?}"
-    );
-
-    let reopened = service.open_thread(&thread.id).await.unwrap();
-    let moves: Vec<_> = reopened
-        .messages
-        .iter()
-        .filter_map(|row| row.parts.as_array())
-        .filter_map(|parts| parts.iter().find(|part| part["type"] == context::PART_TYPE))
-        .map(|part| serde_json::from_value::<TurnContext>(part["data"].clone()).unwrap())
-        .map(|context| context.moved_from)
-        .collect();
-    assert_eq!(
-        moves,
-        [None, None, Some(score), Some(Page::Rig)],
-        "the first message and one from the same page say nothing"
-    );
-
-    let last = scripted.requests().pop().expect("requests");
-    let said: String = last
-        .messages
-        .iter()
-        .flat_map(|message| &message.content)
-        .filter_map(|block| match block {
-            super::model::ContentBlock::Text(text) => Some(text.as_str()),
-            _ => None,
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
-    assert!(
-        said.contains(
-            "Page: Rig\nThe user moved here since their last message, from Arrange, score score-1."
-        ),
-        "{said}"
-    );
-    assert!(
-        said.contains("Page: Live\nThe user moved here since their last message, from Rig."),
-        "{said}"
-    );
-}
-
 #[tokio::test]
 async fn new_chat_starts_another_conversation_and_history_lists_them_all() {
     let fixture = fixture().await;
@@ -1694,10 +1603,10 @@ async fn a_perform_turn_that_changes_the_set_says_so() {
         context: Some(TurnContext {
             scope: Some(perform.clone()),
             page: None,
-            moved_from: None,
             editor: None,
             perform: None,
             comments: Vec::new(),
+            tabs: Vec::new(),
         }),
         attachments: Vec::new(),
     };
@@ -1706,6 +1615,31 @@ async fn a_perform_turn_that_changes_the_set_says_so() {
     assert!(!changed(&talked), "{talked:#?}");
     let stored = drain(&mut service.turn(&thread.id, prompt("Add a wash"))).await;
     assert!(changed(&stored), "{stored:#?}");
+}
+
+/// Every page reaches the whole venue, so a change made from the rig to the
+/// Perform set reaches Live.
+#[tokio::test]
+async fn a_rig_turn_that_changes_the_set_says_so() {
+    let fixture = fixture().await;
+    let service = AgentService::new(fixture.services.clone());
+    let thread = service.new_thread().await.unwrap().thread;
+    let service = service
+        .with_model(Arc::new(ScriptedModel::new(vec![
+            call_step("store-1", "store_pattern", "{}"),
+            reply_step("A wash is on the grid."),
+        ])))
+        .with_tools(ToolRegistry::new(vec![Arc::new(StorePattern)]));
+    let prompt = UserPrompt {
+        text: "Add a wash to Live".into(),
+        context: Some(TurnContext {
+            page: Some(Page::Rig),
+            ..about(Some(ThreadScope::venue("venue-1"))).unwrap()
+        }),
+        attachments: Vec::new(),
+    };
+    let stored = drain(&mut service.turn(&thread.id, prompt)).await;
+    assert!(stored.contains(&TurnEvent::DocumentChanged), "{stored:#?}");
 }
 
 struct BuildVenue(String);
@@ -1755,10 +1689,10 @@ async fn a_venue_turn_that_changes_the_room_says_so() {
         context: Some(TurnContext {
             scope: Some(venue.clone()),
             page: None,
-            moved_from: None,
             editor: None,
             perform: None,
             comments: Vec::new(),
+            tabs: Vec::new(),
         }),
         attachments: Vec::new(),
     };
@@ -1826,10 +1760,10 @@ async fn a_track_turn_that_saves_clips_says_so_after_the_tool_call() {
         context: Some(TurnContext {
             scope: Some(track.clone()),
             page: None,
-            moved_from: None,
             editor: None,
             perform: None,
             comments: Vec::new(),
+            tabs: Vec::new(),
         }),
         attachments: Vec::new(),
     };

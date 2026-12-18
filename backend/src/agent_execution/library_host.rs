@@ -1,16 +1,16 @@
-//! `luma.tracks()`, `luma.import_track()` and `luma.go()`: the library, and
-//! how the agent takes the person to another page.
+//! `luma.tracks()`, `luma.import_track()` and `luma.views`: the library, and
+//! the person's screen.
 //!
-//! A turn works on the page its message was sent from: the rig, the Perform
-//! set or one track's score. Asked for work on another page, the agent neither
-//! does it here nor sends the person away to ask again. It finds or imports
-//! the track, and goes there with an [`Event::AgentHandoff`]: the host shows
-//! that page and sends the request from there once this turn has ended.
+//! `luma.views` shows the person a page ([`Event::AgentShows`]). Opening a
+//! track there is also how the turn picks the score it edits: from its next
+//! cell on, `luma.track` is the score it has put in front of the person
+//! ([`Shown`]), so what the agent changes is what they are looking at.
 //!
 //! The only writes here are a track added to the library and a score made for
 //! it.
 
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -20,12 +20,12 @@ use tokio::runtime::Handle;
 
 use crate::agent::Page;
 use crate::agent_execution::cell_host::{call_limit, decode, supervise};
+use crate::agent_execution::track_host::TrackScope;
 use crate::agent_execution::worker_process::{HostCallContext, HostCallError, HostCallHandler};
 use crate::database::local::scores as scores_db;
 use crate::database::local::tracks as tracks_db;
 use crate::database::local::venue_access::{AuthorizedVenue, Read, VenueAccess, VenueResource};
-use crate::events::{Event, Events, Handoff};
-use crate::models::agent_threads::{AgentThread, ThreadRoute};
+use crate::events::{Event, Events, Show};
 use crate::models::background::step_doing;
 use crate::models::tracks::TrackBrowserRow;
 use crate::preprocessing::worker_environment::WorkerEnvironment;
@@ -52,46 +52,36 @@ pub struct ImportHandles {
     pub(crate) usage: Usage,
 }
 
-/// Where the calling turn is. Only a turn a person is in may move them.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum Here {
-    On(Page),
-    /// A subagent's thread. It works for the turn that delegated to it, and
-    /// nobody is looking at it.
-    Delegated,
+/// The score each thread's turn has opened for the person, which that turn
+/// edits from its next cell on. Only a thread's latest turn is kept, so this
+/// holds one entry a conversation.
+#[derive(Clone, Default)]
+pub struct Shown(Arc<Mutex<HashMap<String, (String, TrackScope)>>>);
+
+impl Shown {
+    fn record(&self, thread: &str, turn: &str, score: TrackScope) {
+        let mut shown = self.0.lock().expect("shown scores");
+        shown.insert(thread.to_owned(), (turn.to_owned(), score));
+    }
+
+    /// The score `turn` of `thread` opened, if it opened one.
+    pub(crate) fn get(&self, thread: &str, turn: &str) -> Option<TrackScope> {
+        let shown = self.0.lock().expect("shown scores");
+        shown
+            .get(thread)
+            .filter(|(opened_by, _)| opened_by == turn)
+            .map(|(_, score)| score.clone())
+    }
 }
 
-impl Here {
-    /// The venue a thread's turn is in and the page it is on, or `None` for
-    /// a thread with no venue, which has no library to offer. `sent_from` is
-    /// the page the turn's prompt names; without one the route says.
-    pub(crate) fn of(
-        thread: &AgentThread,
-        sent_from: Option<Page>,
-    ) -> Result<Option<(String, Self)>, String> {
-        let (venue_id, page) = match thread.route()? {
-            ThreadRoute::Unbound => return Ok(None),
-            ThreadRoute::Venue { venue_id } => (venue_id, Page::Rig),
-            ThreadRoute::Perform { venue_id } => (venue_id, Page::Live),
-            ThreadRoute::Track {
-                venue_id,
-                track_id,
-                score_id,
-            } => (
-                venue_id,
-                Page::Score {
-                    track_id: track_id.to_owned(),
-                    score_id: score_id.to_owned(),
-                },
-            ),
-        };
-        let here = if thread.parent_thread_id.is_some() {
-            Self::Delegated
-        } else {
-            Self::On(sent_from.unwrap_or(page))
-        };
-        Ok(Some((venue_id.to_owned(), here)))
-    }
+/// The turn a [`LibraryHost`] serves: where it records the score it shows,
+/// and Arrange's tabs as the person's message found them.
+#[derive(Clone)]
+pub(crate) struct Turn {
+    pub(crate) shown: Shown,
+    pub(crate) thread: String,
+    pub(crate) message: String,
+    pub(crate) tabs: Vec<Page>,
 }
 
 /// How far a track's analysis is. Bars, stems and features are what a track's
@@ -145,8 +135,8 @@ struct Track {
     artist: Option<String>,
     duration_s: Option<f64>,
     bpm: Option<f64>,
-    /// The score `go` would open: the newest one on this venue the
-    /// reader may edit. `None` when it would make one.
+    /// The score `luma.views.arrange.open` would open: the newest one on
+    /// this venue the reader may edit. `None` when it would make one.
     score: Option<TrackScore>,
     analysis: Analysis,
 }
@@ -172,10 +162,8 @@ struct ImportTrack {
 }
 
 #[derive(Deserialize)]
-struct Go {
+struct ShowRequest {
     to: Destination,
-    #[serde(default)]
-    brief: Option<String>,
 }
 
 /// A page as Python names it: a track by its id, since its score may not exist
@@ -197,7 +185,9 @@ pub struct LibraryHost {
     import: ImportHandles,
     principal: String,
     venue_id: String,
-    here: Here,
+    /// `None` for a subagent's turn, which nobody is looking at, or a cell
+    /// outside a turn: neither may move the person.
+    turn: Option<Turn>,
     attribution: TurnAttribution,
 }
 
@@ -210,7 +200,7 @@ impl LibraryHost {
         import: ImportHandles,
         principal: String,
         venue_id: String,
-        here: Here,
+        turn: Option<Turn>,
         attribution: TurnAttribution,
     ) -> Self {
         Self {
@@ -220,7 +210,7 @@ impl LibraryHost {
             import,
             principal,
             venue_id,
-            here,
+            turn,
             attribution,
         }
     }
@@ -230,7 +220,8 @@ impl LibraryHost {
             "library.tracks" => Ok(json!({ "tracks": self.tracks().await? })),
             "library.track" => self.track(decode(payload)?).await,
             "library.import" => self.import(decode(payload)?).await,
-            "library.go" => self.go(decode(payload)?).await,
+            "library.show" => self.show(decode(payload)?).await,
+            "library.tabs" => self.tabs().await,
             _ => Err(HostCallError::new(
                 "unknown_method",
                 format!("unknown library host method {method:?}"),
@@ -408,14 +399,52 @@ impl LibraryHost {
         Ok(json!({ "track": self.described(&track.id).await? }))
     }
 
-    /// Take the person to a page, making a track's score on this venue when
-    /// it has none the reader may edit, and send `brief` from there.
-    async fn go(&self, request: Go) -> Result<Value, HostCallError> {
-        if self.here == Here::Delegated {
-            return Err(refused(
-                "a subagent cannot take the person somewhere else: report what you found, and the turn that delegated to you decides",
-            ));
+    /// Arrange's tabs: those open when the person sent their message, then
+    /// the track this turn opened if it is not among them, each with its
+    /// track. The tab on screen is the one this turn showed last, else the
+    /// one the message was sent from; that is not known here.
+    async fn tabs(&self) -> Result<Value, HostCallError> {
+        let Some(turn) = &self.turn else {
+            return Ok(json!({ "tabs": [] }));
+        };
+        let mut pages = turn.tabs.clone();
+        if let Some(shown) = turn.shown.get(&turn.thread, &turn.message) {
+            let page = Page::Score {
+                track_id: shown.track_id,
+                score_id: shown.score_id,
+            };
+            if !pages.contains(&page) {
+                pages.push(page);
+            }
         }
+        let mut tracks: HashMap<String, Track> = self
+            .tracks()
+            .await?
+            .into_iter()
+            .map(|track| (track.id.clone(), track))
+            .collect();
+        let tabs: Vec<Value> = pages
+            .into_iter()
+            .map(|page| {
+                let track = match &page {
+                    Page::Score { track_id, .. } => tracks.remove(track_id),
+                    _ => None,
+                };
+                json!({ "page": page, "track": track })
+            })
+            .collect();
+        Ok(json!({ "tabs": tabs }))
+    }
+
+    /// Show the person a page, making a track's score on this venue when it
+    /// has none the reader may edit. A track's score becomes the one this
+    /// turn edits.
+    async fn show(&self, request: ShowRequest) -> Result<Value, HostCallError> {
+        let Some(turn) = &self.turn else {
+            return Err(refused(
+                "only the conversation the person is in can change what they see: a subagent reports what it found, and the turn that delegated to it decides",
+            ));
+        };
         let (page, track, created) = match request.to {
             Destination::Tracks => (Page::Songs, None, false),
             Destination::Rig => (Page::Rig, None, false),
@@ -444,34 +473,33 @@ impl LibraryHost {
                 (page, Some(track), created)
             }
         };
-        let brief = request
-            .brief
-            .map(|brief| brief.trim().to_owned())
-            .filter(|brief| !brief.is_empty());
-        if brief.is_some() && self.here == Here::On(page.clone()) {
-            return Err(refused(format!(
-                "the user is already on {}: do the work in this reply",
-                page.describe()
-            )));
+        if let Page::Score { track_id, score_id } = &page {
+            turn.shown.record(
+                &turn.thread,
+                &turn.message,
+                TrackScope {
+                    score_id: score_id.clone(),
+                    track_id: track_id.clone(),
+                    venue_id: self.venue_id.clone(),
+                },
+            );
         }
         let answer = json!({
             "page": page,
             "track": track,
             "created": created,
-            "handed": brief.is_some(),
         });
-        self.import.events.emit(Event::AgentHandoff(Handoff {
+        self.import.events.emit(Event::AgentShows(Show {
             venue_id: self.venue_id.clone(),
             page,
-            brief,
         }));
         Ok(answer)
     }
 }
 
 /// The calls that write. Each runs to its answer once begun, so a Stop lands
-/// before an import or a hand-off or after it, never halfway through.
-const WRITES: [&str; 2] = ["library.import", "library.go"];
+/// before an import or a page shown or after it, never halfway through.
+const WRITES: [&str; 2] = ["library.import", "library.show"];
 
 impl HostCallHandler for LibraryHost {
     fn handle(

@@ -12,7 +12,7 @@ use crate::database::local::scores::rows;
 use crate::database::local::venue_access::{AuthorizedVenue, Read, VenueAccess, VenueResource};
 
 /// A turn on a venue or its Perform set has no track, and a way to one.
-const NO_TRACK_HERE: &str = "no track is open on this page: luma.tracks() lists the library, and luma.go(track, brief=...) opens a track's score on this venue and sends the request from there";
+const NO_TRACK_HERE: &str = "no track is open in this reply: luma.tracks() lists the library, and luma.views.arrange.open(track) shows a track's score to the user and makes it luma.track from your next cell on";
 
 /// A track can exist without a score selected (notably in graph-agent scope).
 const NO_TIMELINE: &str = "no authored lighting timeline is in scope for this agent thread";

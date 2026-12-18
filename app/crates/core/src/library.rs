@@ -29,7 +29,7 @@ use std::time::Duration;
 use luma_lib::boot::{Boot, Booted, Identity};
 use luma_lib::dispatch::{SharedServices, handlers};
 use luma_lib::error::CommandError;
-use luma_lib::events::{Event, EventSink, Events, Handoff};
+use luma_lib::events::{Event, EventSink, Events, Show};
 use luma_lib::models::tracks::TrackImportProgress;
 use luma_lib::storage::StorageRoot;
 
@@ -60,7 +60,7 @@ struct LibraryEvents {
     import_progress: tokio::sync::broadcast::Sender<TrackImportProgress>,
     session_revoked: tokio::sync::broadcast::Sender<()>,
     replica_changed: tokio::sync::broadcast::Sender<Vec<String>>,
-    handoffs: tokio::sync::broadcast::Sender<Handoff>,
+    shows: tokio::sync::broadcast::Sender<Show>,
     problem_drafts: tokio::sync::broadcast::Sender<String>,
 }
 
@@ -77,8 +77,8 @@ impl EventSink for LibraryEvents {
             Event::SessionRevoked => {
                 let _ = self.session_revoked.send(());
             }
-            Event::AgentHandoff(handoff) => {
-                let _ = self.handoffs.send(handoff);
+            Event::AgentShows(show) => {
+                let _ = self.shows.send(show);
             }
             Event::ProblemDrafted(note) => {
                 let _ = self.problem_drafts.send(note);
@@ -172,7 +172,7 @@ pub struct Library {
     cloud: bool,
     session_revoked: tokio::sync::broadcast::Sender<()>,
     replica_changed: tokio::sync::broadcast::Sender<Vec<String>>,
-    handoffs: tokio::sync::broadcast::Sender<Handoff>,
+    shows: tokio::sync::broadcast::Sender<Show>,
     problem_drafts: tokio::sync::broadcast::Sender<String>,
     /// Sent on drop; the reactor going with it is what makes the stop take.
     sync_shutdown: tokio::sync::watch::Sender<bool>,
@@ -226,13 +226,13 @@ impl Library {
         let (progress_tx, _) = tokio::sync::broadcast::channel(8192);
         let (session_revoked, _) = tokio::sync::broadcast::channel(4);
         let (replica_changed, _) = tokio::sync::broadcast::channel(64);
-        let (handoffs, _) = tokio::sync::broadcast::channel(4);
+        let (shows, _) = tokio::sync::broadcast::channel(4);
         let (problem_drafts, _) = tokio::sync::broadcast::channel(4);
         let events = Events::new(LibraryEvents {
             import_progress: progress_tx.clone(),
             session_revoked: session_revoked.clone(),
             replica_changed: replica_changed.clone(),
-            handoffs: handoffs.clone(),
+            shows: shows.clone(),
             problem_drafts: problem_drafts.clone(),
         });
         let cloud = crate::runtime::Runtime::with(|runtime| runtime.cloud);
@@ -344,7 +344,7 @@ impl Library {
             cloud,
             session_revoked,
             replica_changed,
-            handoffs,
+            shows,
             problem_drafts,
             sync_shutdown,
             session_writes,

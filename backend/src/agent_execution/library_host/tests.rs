@@ -3,29 +3,29 @@ use std::sync::{Arc, Mutex};
 
 use serde_json::{json, Value};
 
-use super::{Analysis, Here, ImportHandles, ImportRequest, Importer, LibraryHost};
+use super::{Analysis, ImportHandles, ImportRequest, Importer, LibraryHost, Shown, Turn};
 use crate::agent::Page;
+use crate::agent_execution::track_host::TrackScope;
 use crate::dispatch::{dispatch, AppServices};
-use crate::events::{Event, EventSink, Events, Handoff};
-use crate::models::agent_threads::AgentThread;
+use crate::events::{Event, EventSink, Events, Show};
 use crate::preprocessing::WorkerEnvironment;
 use crate::sync::triggers::TurnAttribution;
 use crate::test_support::TEST_OWNER;
 
 /// What a host would have been asked to show.
 #[derive(Clone, Default)]
-struct Handoffs(Arc<Mutex<Vec<Handoff>>>);
+struct Shows(Arc<Mutex<Vec<Show>>>);
 
-impl EventSink for Handoffs {
+impl EventSink for Shows {
     fn emit(&self, event: Event) {
-        if let Event::AgentHandoff(handoff) = event {
-            self.0.lock().unwrap().push(handoff);
+        if let Event::AgentShows(show) = event {
+            self.0.lock().unwrap().push(show);
         }
     }
 }
 
-impl Handoffs {
-    fn taken(&self) -> Vec<Handoff> {
+impl Shows {
+    fn taken(&self) -> Vec<Show> {
         std::mem::take(&mut *self.0.lock().unwrap())
     }
 }
@@ -34,7 +34,8 @@ struct Library {
     directory: tempfile::TempDir,
     services: AppServices,
     venue: String,
-    handoffs: Handoffs,
+    shows: Shows,
+    shown: Shown,
 }
 
 impl Library {
@@ -56,26 +57,38 @@ impl Library {
             directory,
             services,
             venue,
-            handoffs: Handoffs::default(),
+            shows: Shows::default(),
+            shown: Shown::default(),
         }
     }
 
-    /// The host a chat at `here` gets. Its workers have no Python to run, so
-    /// an import's analysis ends at once instead of starting the real one.
-    fn host(&self, here: Here) -> LibraryHost {
+    /// The host turn `turn` of the person's conversation gets.
+    fn host(&self) -> LibraryHost {
+        self.host_in(Some(Turn {
+            shown: self.shown.clone(),
+            thread: "thread".into(),
+            message: "turn".into(),
+            tabs: vec![Page::Songs],
+        }))
+    }
+
+    /// The host a cell in `turn` gets: `None` for a subagent's. Its workers
+    /// have no Python to run, so an import's analysis ends at once instead of
+    /// starting the real one.
+    fn host_in(&self, turn: Option<Turn>) -> LibraryHost {
         LibraryHost::new(
             tokio::runtime::Handle::current(),
             self.services.db.0.clone(),
             self.services.storage.clone(),
             ImportHandles {
                 workers: WorkerEnvironment::new(self.directory.path().join("no-python"), None),
-                events: Events::new(self.handoffs.clone()),
+                events: Events::new(self.shows.clone()),
                 tasks: self.services.analysis_tasks.clone(),
                 usage: self.services.usage.clone(),
             },
             TEST_OWNER.to_owned(),
             self.venue.clone(),
-            here,
+            turn,
             TurnAttribution::turn(Some("test-model"), "thread", Some("turn")),
         )
     }
@@ -112,7 +125,7 @@ fn to_track(id: &str) -> Value {
     json!({ "kind": "track", "id": id })
 }
 
-/// The score a `library.go` to a track went to.
+/// The score a `library.show` of a track showed.
 fn score_of(answer: &Value) -> String {
     answer["page"]["scoreId"].as_str().unwrap().to_owned()
 }
@@ -136,7 +149,7 @@ fn score_page(track: &str, score: &str) -> Page {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_file_from_a_path_is_imported_then_opened_on_this_venue() {
     let library = Library::new().await;
-    let host = library.host(Here::On(Page::Rig));
+    let host = library.host();
     let audio = library.directory.path().join("My Track.wav");
     crate::test_support::write_wav(&audio, 1);
 
@@ -152,23 +165,19 @@ async fn a_file_from_a_path_is_imported_then_opened_on_this_venue() {
         listed(&tracks, &id)["score"].is_null(),
         "a track new to the venue has no score yet: {tracks}"
     );
-    assert!(library.handoffs.taken().is_empty());
+    assert!(library.shows.taken().is_empty());
 
     let opened = host
-        .call(
-            "library.go",
-            json!({ "to": to_track(&id), "brief": "  Make a light show for this track.  " }),
-        )
+        .call("library.show", json!({ "to": to_track(&id) }))
         .await
         .unwrap();
     let score = score_of(&opened);
     assert_eq!(opened["created"], true);
     assert_eq!(
-        library.handoffs.taken(),
-        [Handoff {
+        library.shows.taken(),
+        [Show {
             venue_id: library.venue.clone(),
             page: score_page(&id, &score),
-            brief: Some("Make a light show for this track.".into()),
         }]
     );
 
@@ -177,20 +186,12 @@ async fn a_file_from_a_path_is_imported_then_opened_on_this_venue() {
     let tracks = host.call("library.tracks", json!({})).await.unwrap();
     assert_eq!(listed(&tracks, &id)["score"]["id"], score.as_str());
     let again = host
-        .call("library.go", json!({ "to": to_track(&id) }))
+        .call("library.show", json!({ "to": to_track(&id) }))
         .await
         .unwrap();
     assert_eq!(score_of(&again), score);
     assert_eq!(again["created"], false);
-    assert_eq!(
-        library.handoffs.taken(),
-        [Handoff {
-            venue_id: library.venue.clone(),
-            page: score_page(&id, &score),
-            brief: None,
-        }],
-        "without a brief the page is shown and nothing is asked there"
-    );
+    assert_eq!(library.shows.taken().len(), 1);
     library.settle().await;
 }
 
@@ -198,7 +199,7 @@ async fn a_file_from_a_path_is_imported_then_opened_on_this_venue() {
 #[tokio::test]
 async fn an_imported_track_is_queued_by_the_time_the_import_answers() {
     let library = Library::new().await;
-    let host = library.host(Here::On(Page::Rig));
+    let host = library.host();
     let audio = library.directory.path().join("track.wav");
     crate::test_support::write_wav(&audio, 1);
 
@@ -229,7 +230,7 @@ async fn an_imported_track_is_queued_by_the_time_the_import_answers() {
 #[tokio::test]
 async fn a_path_that_is_not_a_track_is_refused_with_the_reason() {
     let library = Library::new().await;
-    let host = library.host(Here::On(Page::Rig));
+    let host = library.host();
     let missing = library.directory.path().join("gone.wav");
 
     let error = host
@@ -251,39 +252,42 @@ async fn a_path_that_is_not_a_track_is_refused_with_the_reason() {
 }
 
 #[tokio::test]
-async fn a_turn_on_a_track_goes_to_another_track_but_sends_no_brief_to_its_own() {
+async fn a_track_shown_is_the_score_its_turn_edits() {
     let library = Library::new().await;
     library.track("one", "One").await;
     library.track("two", "Two").await;
-    let rig = library.host(Here::On(Page::Rig));
-    let own = score_of(
-        &rig.call("library.go", json!({ "to": to_track("one") }))
+    let host = library.host();
+    assert_eq!(library.shown.get("thread", "turn"), None);
+
+    let one = score_of(
+        &host
+            .call("library.show", json!({ "to": to_track("one") }))
             .await
             .unwrap(),
     );
-    library.handoffs.taken();
-
-    let chat = library.host(Here::On(score_page("one", &own)));
-    let error = chat
-        .call(
-            "library.go",
-            json!({ "to": to_track("one"), "brief": "more" }),
-        )
+    let two = score_of(
+        &host
+            .call("library.show", json!({ "to": to_track("two") }))
+            .await
+            .unwrap(),
+    );
+    host.call("library.show", json!({ "to": { "kind": "rig" } }))
         .await
-        .unwrap_err();
-    assert_eq!(error.code, "refused");
-    assert!(library.handoffs.taken().is_empty());
-
-    chat.call(
-        "library.go",
-        json!({ "to": to_track("two"), "brief": "more" }),
-    )
-    .await
-    .unwrap();
-    let handed = library.handoffs.taken();
-    assert!(
-        matches!(&handed[..], [Handoff { page: Page::Score { track_id, .. }, .. }] if track_id == "two"),
-        "{handed:?}"
+        .unwrap();
+    assert_ne!(one, two);
+    assert_eq!(
+        library.shown.get("thread", "turn"),
+        Some(TrackScope {
+            score_id: two,
+            track_id: "two".into(),
+            venue_id: library.venue.clone(),
+        }),
+        "the last track shown is the one edited; another page leaves it"
+    );
+    assert_eq!(
+        library.shown.get("thread", "next turn"),
+        None,
+        "the next message is sent from where the person is"
     );
 }
 
@@ -299,10 +303,10 @@ async fn a_score_someone_else_wrote_is_left_alone() {
     .execute(&library.services.db.0)
     .await
     .unwrap();
-    let host = library.host(Here::On(Page::Rig));
+    let host = library.host();
 
     let opened = host
-        .call("library.go", json!({ "to": to_track("one") }))
+        .call("library.show", json!({ "to": to_track("one") }))
         .await
         .unwrap();
 
@@ -311,151 +315,62 @@ async fn a_score_someone_else_wrote_is_left_alone() {
 }
 
 #[tokio::test]
-async fn every_page_can_be_gone_to_and_sent_a_request() {
+async fn every_page_can_be_shown() {
     let library = Library::new().await;
-    for (kind, page) in [("tracks", Page::Songs), ("rig", Page::Rig)] {
-        let went = library
-            .host(Here::On(Page::Live))
-            .call("library.go", json!({ "to": { "kind": kind } }))
+    for (kind, page) in [
+        ("tracks", Page::Songs),
+        ("rig", Page::Rig),
+        ("live", Page::Live),
+    ] {
+        library
+            .host()
+            .call("library.show", json!({ "to": { "kind": kind } }))
             .await
             .unwrap();
-        assert_eq!(went["handed"], false);
         assert_eq!(
-            library.handoffs.taken(),
-            [Handoff {
+            library.shows.taken(),
+            [Show {
                 venue_id: library.venue.clone(),
                 page,
-                brief: None,
             }]
         );
     }
-
-    let handed = library
-        .host(Here::On(Page::Rig))
-        .call(
-            "library.go",
-            json!({ "to": { "kind": "live" }, "brief": "Store four static looks as pads." }),
-        )
-        .await
-        .unwrap();
-    assert_eq!(handed["handed"], true);
-    assert_eq!(
-        library.handoffs.taken(),
-        [Handoff {
-            venue_id: library.venue.clone(),
-            page: Page::Live,
-            brief: Some("Store four static looks as pads.".into()),
-        }]
-    );
-
-    let error = library
-        .host(Here::On(Page::Live))
-        .call(
-            "library.go",
-            json!({ "to": { "kind": "live" }, "brief": "again" }),
-        )
-        .await
-        .unwrap_err();
-    assert_eq!(error.code, "refused");
-    assert!(library.handoffs.taken().is_empty());
 }
 
 #[tokio::test]
 async fn a_subagent_reads_the_library_and_moves_nobody() {
     let library = Library::new().await;
     library.track("one", "One").await;
-    let host = library.host(Here::Delegated);
+    let host = library.host_in(None);
 
     let tracks = host.call("library.tracks", json!({})).await.unwrap();
     assert_eq!(listed(&tracks, "one")["title"], "One");
 
     for to in [to_track("one"), json!({ "kind": "live" })] {
         let error = host
-            .call("library.go", json!({ "to": to, "brief": "go" }))
+            .call("library.show", json!({ "to": to }))
             .await
             .unwrap_err();
         assert_eq!(error.code, "refused", "{to}");
     }
-    assert!(library.handoffs.taken().is_empty());
+    assert!(library.shows.taken().is_empty());
     let scores: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM scores")
         .fetch_one(&library.services.db.0)
         .await
         .unwrap();
-    assert_eq!(scores, 0, "a refused hand-off made a score");
+    assert_eq!(scores, 0, "a refused show made a score");
 }
 
 #[tokio::test]
 async fn an_unknown_track_is_not_found() {
     let library = Library::new().await;
     let error = library
-        .host(Here::On(Page::Rig))
-        .call(
-            "library.go",
-            json!({ "to": to_track("nope"), "brief": "go" }),
-        )
+        .host()
+        .call("library.show", json!({ "to": to_track("nope") }))
         .await
         .unwrap_err();
     assert_eq!(error.code, "not_found");
-    assert!(library.handoffs.taken().is_empty());
-}
-
-fn thread(kind: &str, subject: Option<(&str, &str)>, score: Option<&str>) -> AgentThread {
-    AgentThread {
-        id: "thread".into(),
-        owner_user_id: "owner".into(),
-        agent_kind: kind.into(),
-        subject_kind: subject.map(|(kind, _)| kind.into()),
-        subject_id: subject.map(|(_, id)| id.into()),
-        venue_id: subject.map(|_| "venue".into()),
-        score_id: score.map(Into::into),
-        forked_from_thread_id: None,
-        forked_at_message_id: None,
-        parent_thread_id: None,
-        parent_call_id: None,
-        title: None,
-        actor: None,
-        engine: "api".into(),
-        model: None,
-        provider: None,
-        effort: None,
-        created_at: String::new(),
-        updated_at: String::new(),
-    }
-}
-
-#[test]
-fn every_turn_with_a_venue_can_reach_the_library() {
-    let venue = Some(("venue", "venue"));
-    let at = |thread: &AgentThread| Here::of(thread, None).unwrap().map(|(_, here)| here);
-
-    assert_eq!(
-        at(&thread("venue_rig", venue, None)),
-        Some(Here::On(Page::Rig))
-    );
-    assert_eq!(
-        at(&thread("perform_set", venue, None)),
-        Some(Here::On(Page::Live))
-    );
-    assert_eq!(
-        at(&thread(
-            "track_copilot",
-            Some(("track", "track")),
-            Some("score")
-        )),
-        Some(Here::On(score_page("track", "score")))
-    );
-    assert_eq!(at(&thread("unbound", None, None)), None);
-    // The track list sends with its venue in scope, and is the page it is on.
-    assert_eq!(
-        Here::of(&thread("venue_rig", venue, None), Some(Page::Songs))
-            .unwrap()
-            .map(|(_, here)| here),
-        Some(Here::On(Page::Songs))
-    );
-
-    let mut child = thread("venue_rig", venue, None);
-    child.parent_thread_id = Some("parent".into());
-    assert_eq!(at(&child), Some(Here::Delegated));
+    assert!(library.shows.taken().is_empty());
 }
 
 /// What a finished analysis leaves, as far as whether it is there.
@@ -493,7 +408,7 @@ async fn only_a_track_never_analysed_before_waits_for_its_analysis() {
     analysed(&library, "again").await;
     let activity = library.services.analysis_tasks.activity().clone();
     let _batch = activity.batch(&["new".to_string(), "again".to_string()]);
-    let host = library.host(Here::On(Page::Rig));
+    let host = library.host();
 
     let tracks = host.call("library.tracks", json!({})).await.unwrap();
     assert_eq!(listed(&tracks, "new")["analysis"]["state"], "analysing");
@@ -522,4 +437,52 @@ fn a_track_is_ready_once_nothing_it_needs_is_to_come() {
     // Its analysis failed a while ago or never ran, and none is queued.
     assert_eq!(Analysis::of(None, false, &[]), Analysis::Missing);
     assert!(Analysis::of(None, false, &[]).settled());
+}
+
+#[tokio::test]
+async fn the_tabs_are_those_the_message_was_sent_with_then_the_one_opened() {
+    let library = Library::new().await;
+    library.track("one", "One").await;
+    library.track("two", "Two").await;
+    let one = score_of(
+        &library
+            .host()
+            .call("library.show", json!({ "to": to_track("one") }))
+            .await
+            .unwrap(),
+    );
+    let host = library.host_in(Some(Turn {
+        shown: library.shown.clone(),
+        thread: "thread".into(),
+        message: "later".into(),
+        tabs: vec![Page::Songs, score_page("one", &one)],
+    }));
+    let ids = |answer: &Value| -> Vec<Value> {
+        answer["tabs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|tab| tab["track"]["id"].clone())
+            .collect()
+    };
+
+    let before = host.call("library.tabs", json!({})).await.unwrap();
+    assert_eq!(ids(&before), [Value::Null, json!("one")]);
+    assert_eq!(before["tabs"][1]["track"]["title"], "One");
+
+    host.call("library.show", json!({ "to": to_track("one") }))
+        .await
+        .unwrap();
+    let again = host.call("library.tabs", json!({})).await.unwrap();
+    assert_eq!(
+        ids(&again),
+        [Value::Null, json!("one")],
+        "an open tab is not opened twice"
+    );
+
+    host.call("library.show", json!({ "to": to_track("two") }))
+        .await
+        .unwrap();
+    let after = host.call("library.tabs", json!({})).await.unwrap();
+    assert_eq!(ids(&after), [Value::Null, json!("one"), json!("two")]);
 }
