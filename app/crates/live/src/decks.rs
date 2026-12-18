@@ -43,6 +43,7 @@ const LIGHT_MENU: &str = "live/light-model";
 const LIGHT_AUTO: &str = "live/light-model-auto";
 const STYLE_SLIDER: f32 = 120.;
 const STYLE_ROW: f32 = 28.;
+const LIGHT_MENU_WIDTH: f32 = 240.;
 
 /// The followed source and what changes it: the source dialog (where it is
 /// changed or disconnected), the latency the decks' lights are shifted by,
@@ -129,28 +130,33 @@ fn light_model(
     };
     let chosen = models.chosen.as_deref();
     if state.light_menu {
-        let mut rows = col().gap(2.);
+        let mut rows = float::popover_card().min_w(LIGHT_MENU_WIDTH);
         for name in &models.models {
             let picked = chosen == Some(name.as_str());
             let label = format!("Light model {name}");
             let (name, choose) = (name.clone(), target.clone());
             rows = rows.child(
                 float::menu_row(RowState::of(picked, false), format!("{LIGHT_MENU}-{name}"))
-                    .child(float::check(picked))
+                    .justify_between()
                     .child(float::row_label(name.clone()))
+                    .child(float::check(picked))
                     .on_press(move |s: &mut Luma| backend::choose_light_model(s, &choose, &name))
                     .agent_node(Role::Button, label),
             );
         }
         if !models.sliders.is_empty() {
             if !models.models.is_empty() {
-                rows = rows.child(el().h(1.).w_full().fill(glass::hairline(0.08)));
+                rows = rows.child(float::divider().my(luma_ui::rpx(2.)));
             }
-            rows = rows.child(light_style(state, &models.sliders, target));
+            rows = rows.children(light_style(state, &models.sliders, target));
         }
         if models.models.is_empty() && models.sliders.is_empty() {
             // The worker has not said what it offers yet.
-            rows = rows.child(el().px(10.).py(6.).child(luma_ui::caption("Starting…")));
+            rows = rows.child(
+                el().px(luma_ui::rpx(float::ROW_INSET))
+                    .py(luma_ui::rpx(6.))
+                    .child(luma_ui::caption("Starting…")),
+            );
         }
         let close = target.clone();
         float::mount(float::anchored_below(
@@ -179,17 +185,8 @@ fn light_model(
 /// Automatic, or a slider for each thing the model can be asked for, and how
 /// far to go from what it would do. Moving any of them takes over from the
 /// model, and a playing deck follows from its next bar.
-fn light_style(state: &Perform, sliders: &[LightSlider], target: &Target) -> El {
+fn light_style(state: &Perform, sliders: &[LightSlider], target: &Target) -> Vec<El> {
     let style = state.light_style();
-    let auto = target.clone();
-    let mut rows = col().gap(2.).child(
-        float::menu_row(RowState::of(style.is_none(), false), LIGHT_AUTO)
-            .child(float::check(style.is_none()))
-            .child(float::row_label("Automatic style"))
-            .on_press(move |s: &mut Luma| backend::style_light(s, &auto, None))
-            .agent_node(Role::Toggle, "Automatic style")
-            .agent_focused(style.is_none()),
-    );
     let values: Vec<f32> = match style.and_then(|style| style.sliders.clone()) {
         Some(values) if values.len() == sliders.len() => values,
         _ => sliders.iter().map(LightSlider::middle).collect(),
@@ -201,10 +198,22 @@ fn light_style(state: &Perform, sliders: &[LightSlider], target: &Target) -> El 
         radius: if amount > 0. { amount } else { 1. },
         ..style.cloned().unwrap_or_default()
     };
+    let automatic = style.is_none();
+    // Off hands the light to the sliders as they stand.
+    let (toggled, auto) = (automatic.then(|| styled.clone()), target.clone());
+    let mut rows = vec![
+        float::menu_row(RowState::Rest, LIGHT_AUTO)
+            .justify_between()
+            .child(float::row_label("Automatic style"))
+            .child(float::switch(if automatic { 1. } else { 0. }))
+            .on_press(move |s: &mut Luma| backend::style_light(s, &auto, toggled.clone()))
+            .agent_node(Role::Toggle, "Automatic style")
+            .agent_focused(automatic),
+    ];
     let row = |name: &str, slider: El| {
         float::inline_field_row(name, slider)
-            .h(STYLE_ROW)
-            .px(8.)
+            .h(luma_ui::rpx(STYLE_ROW))
+            .px(luma_ui::rpx(float::ROW_INSET))
             .key(format!("{LIGHT_MENU}-{name}-row"))
     };
     for (at, (slider, value)) in sliders.iter().zip(values).enumerate() {
@@ -228,7 +237,7 @@ fn light_style(state: &Perform, sliders: &[LightSlider], target: &Target) -> El 
                 backend::style_light(s, &target, Some(style));
             },
         );
-        rows = rows.child(row(&name, scrub.agent_node(Role::Slider, name.clone())));
+        rows.push(row(&name, scrub.agent_node(Role::Slider, name.clone())));
     }
     let target = target.clone();
     let scrub = float::scrub_in(
@@ -247,7 +256,8 @@ fn light_style(state: &Perform, sliders: &[LightSlider], target: &Target) -> El 
             backend::style_light(s, &target, Some(style));
         },
     );
-    rows.child(row("Amount", scrub.agent_node(Role::Slider, "Amount")))
+    rows.push(row("Amount", scrub.agent_node(Role::Slider, "Amount")));
+    rows
 }
 
 fn source_name(source: &PerformSource) -> &'static str {
