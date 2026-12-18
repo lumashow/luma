@@ -24,7 +24,7 @@ fn fixture(addresses: &[(u32, u32)]) -> Fixture {
     Fixture {
         gdtf: "Maker@Spot & co.gdtf".into(),
         mode: "Wide <16\u{a0}bit>".into(),
-        fixture_id: "101".into(),
+        fixture_id: "A101".into(),
         addresses: addresses
             .iter()
             .map(|&(dmx_break, absolute)| Address {
@@ -91,7 +91,19 @@ fn what_is_written_reads_back() {
     let given = fixture(&[(0, 1), (1, 613)]);
     assert_eq!(spot.gdtf_spec.as_deref(), Some(given.gdtf.as_str()));
     assert_eq!(spot.gdtf_mode.as_deref(), Some(given.mode.as_str()));
-    assert_eq!(spot.fixture_id.as_deref(), Some("101"));
+    assert_eq!(spot.fixture_id.as_deref(), Some("A101"));
+    let xml = mvr.file("GeneralSceneDescription.xml").unwrap();
+    let doc = roxmltree::Document::parse(std::str::from_utf8(&xml).unwrap()).unwrap();
+    let child = |parent: &str, field: &str| {
+        let node = doc.descendants().find(|n| n.has_tag_name(parent)).unwrap();
+        node.children()
+            .find(|n| n.has_tag_name(field))
+            .unwrap()
+            .text()
+    };
+    assert_eq!(child("Fixture", "FixtureIDNumeric"), Some("101"));
+    assert_eq!(child("SceneObject", "FixtureID"), None);
+    assert_eq!(child("SceneObject", "FixtureIDNumeric"), Some("0"));
     assert_eq!(spot.addresses, given.addresses);
     assert!(spare.addresses.is_empty());
     assert_eq!(deck.geometry[0].source, Source::File("deck.glb".into()));
@@ -129,6 +141,9 @@ fn refuses_what_would_lose_or_garble_something() {
     let mut bad = group(2);
     bad.uuid = "GROUP".into();
     assert!(refused(vec![bad], &files()).contains("UUID"));
+    let mut nil = group(2);
+    nil.uuid = "00000000-0000-0000-0000-000000000000".into();
+    assert!(refused(vec![nil], &files()).contains("UUID"));
     let mut same = group(10);
     same.uuid = same.uuid.to_uppercase();
     assert!(refused(vec![group(10), same], &files()).contains("two objects"));
@@ -140,7 +155,15 @@ fn refuses_what_would_lose_or_garble_something() {
     bell.name = "\u{7}".into();
     assert!(refused(vec![bell], &files()).contains("XML"));
 
-    for name in ["a/b.glb", "..\\b.glb", ".glb", "mesh.3ds", "mesh", "a?.glb"] {
+    for name in [
+        "a/b.glb",
+        "..\\b.glb",
+        ".glb",
+        "mesh.3ds",
+        "mesh",
+        "a?.glb",
+        " deck.glb",
+    ] {
         let files = BTreeMap::from([(name.to_owned(), vec![])]);
         assert!(refused(vec![], &files).contains("file name"), "{name}");
     }

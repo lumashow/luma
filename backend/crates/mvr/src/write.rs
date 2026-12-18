@@ -90,7 +90,8 @@ fn check_files(files: &BTreeMap<String, Vec<u8>>) -> Result<(), Error> {
     let mut names = HashSet::from([SCENE.to_lowercase()]);
     for (name, data) in files {
         // Files sit at the root, under names FAT32 and NTFS can hold.
-        let plain = name.len() <= 255
+        let plain = name.trim() == name
+            && name.len() <= 255
             && !name.contains(|c: char| c.is_control() || "<>:\"/\\|?*".contains(c))
             && name
                 .rsplit_once('.')
@@ -155,7 +156,7 @@ fn write_node(
             for name in geometry {
                 let _ = write!(xml, "<Geometry3D fileName=\"{}\"/>", file(name, ".glb")?);
             }
-            xml.push_str("</Geometries>");
+            xml.push_str("</Geometries><FixtureID/><FixtureIDNumeric>0</FixtureIDNumeric>");
         }
         Content::Fixture(fixture) => {
             if fixture.mode.trim().is_empty() || fixture.fixture_id.trim().is_empty() {
@@ -181,13 +182,16 @@ fn write_node(
                 }
                 let _ = write!(xml, "<Address break=\"{dmx_break}\">{absolute}</Address>");
             }
-            // The numeric ID is required too; 0 when the ID is not a number.
+            // Preserve the full ID and expose the numeric part of IDs like A101 or 101A.
+            let number = fixture
+                .fixture_id
+                .trim_matches(|c: char| !c.is_ascii_digit());
             let _ = write!(
                 xml,
                 "</Addresses><FixtureID>{}</FixtureID><FixtureIDNumeric>{}</FixtureIDNumeric>\
                  <UnitNumber>0</UnitNumber>",
                 escape(&fixture.fixture_id)?,
-                fixture.fixture_id.parse::<u32>().unwrap_or(0),
+                number.parse::<u32>().unwrap_or(0),
             );
         }
     }
@@ -198,7 +202,10 @@ fn write_node(
 /// `8-4-4-4-12` hex digits, which is what other readers parse.
 fn guid(uuid: &str) -> Result<&str, Error> {
     let groups = uuid.split('-').map(str::len);
-    if groups.eq([8, 4, 4, 4, 12]) && uuid.chars().all(|c| c == '-' || c.is_ascii_hexdigit()) {
+    if uuid != "00000000-0000-0000-0000-000000000000"
+        && groups.eq([8, 4, 4, 4, 12])
+        && uuid.chars().all(|c| c == '-' || c.is_ascii_hexdigit())
+    {
         Ok(uuid)
     } else {
         error(format!("not a UUID: {uuid:?}"))
