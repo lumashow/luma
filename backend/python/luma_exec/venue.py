@@ -1752,17 +1752,16 @@ class Venue:
     def import_gdtf(self, path: str | Path) -> GdtfImport:
         """Import a `.gdtf` file you made or were given into this venue.
 
-        Look in `fixture_library(model)` first: a light it already has needs no
-        file. The answer is one fixture per mode Luma can drive, to `place` or
-        `distribute`, and `.limitations`. The file stays with the venue, so
-        keep the maker's name and model true to what it is.
+        Check `fixture_library(model)` first. Import returns one fixture per
+        usable mode and a list of `.limitations`. Each revision stays in this
+        venue. To place the exact revision, use the fixture returned here.
+
+        Compare a model you made with its reference from two sides.
 
             head = v.import_gdtf("par.gdtf")[0]
-            par = v.distribute(head, on=beam, count=1, face=(0, 0, -1))
-
-        Acceptance does not show that a model you made is right. Look at it
-        with `render(highlight=par, focus=par)`, then from a second side
-        (`shot.camera.orbit(right=90)`).
+            par = v.distribute(head, on=beam, count=1, face=(0, 0, -1)).fixtures
+            shot = v.render(highlight=par, focus=par)
+            v.render(highlight=par, camera=shot.camera.orbit(right=90))
         """
         response = self._verb(
             "venue.import_gdtf", {"path": str(Path(path).expanduser().resolve())}

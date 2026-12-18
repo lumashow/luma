@@ -1044,14 +1044,15 @@ print(added)
 found = v.fixture_library("synthetic probe")[0]
 beam = v.place("truss", at=(0.0, 2.0), length=4, direction=(1, 0, 0), trim=4.0)
 row = v.distribute(found.path, 2, on=beam, face=(0, 0, -1))
-shot = v.render(focus=[f.id for f in row.fixtures], highlight=[f.id for f in row.fixtures])
+shot = v.render(highlight=row.fixtures, focus=row.fixtures)
+side = v.render(highlight=row.fixtures, camera=shot.camera.orbit(right=90))
 try:
     v.import_gdtf("missing.gdtf")
     refused = False
 except Exception as error:
     refused = "missing.gdtf" in str(error)
 (found.path == added[0].path, [m.name for m in found.modes],
- [(f.mode, f.num_channels) for f in v.fixtures], shot.width > 0, refused)
+ [(f.mode, f.num_channels) for f in v.fixtures], shot.width > 0 and side.width > 0, refused)
 "#,
         )
         .await;
@@ -1077,6 +1078,7 @@ except Exception as error:
     let uploads = |table| crate::sync::triggers::installed::attributions(&f.pool, table);
     let file = uploads("venue_files").await;
     let patched = uploads("fixtures").await;
+    assert_eq!(patched.len(), 2);
     assert_eq!(file.len(), 1);
     let turn = file[0].1.as_ref().expect("an attributed upload");
     assert_eq!(turn["thread"], thread);
