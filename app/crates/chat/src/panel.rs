@@ -5,9 +5,7 @@ use std::time::Instant;
 use luma_core::Luma;
 use luma_lib::agent::engine::catalog::{Selection, Service};
 use luma_lib::agent::subagent::SubagentSnapshot;
-use luma_lib::agent::{
-    Comment, Role, ThreadScope, Transcript, TurnContext, TurnEvent, TurnOutcome, UserPrompt,
-};
+use luma_lib::agent::{Comment, Role, Transcript, TurnContext, TurnEvent, TurnOutcome, UserPrompt};
 use luma_lib::database::local::feedback::{Feedback, Target as FeedbackTarget, Verdict};
 use luma_lib::models::agent_threads::AgentThreadDetail;
 use luma_ui::icons::IconName;
@@ -16,7 +14,7 @@ use rune::{Cursor, Cx, El, GrowthSpec, ScrollSpec, Tx, col, el, memo, row, text}
 
 use crate::comments::Waiting;
 use crate::composer::Composer;
-use crate::outbox::{Message, Outbox, Wait};
+use crate::outbox::{Message, Outbox};
 use crate::send_motion::SendMotion;
 use crate::theme::{self, Theme};
 use crate::transcript::{self, Entry, RowKey, RowKind};
@@ -44,8 +42,6 @@ enum Fix {
 pub struct Panel {
     pub(crate) key: PanelKey,
     pub(crate) agent: Agent,
-    /// `None` only for a reader, which never sends.
-    subject: Option<ThreadScope>,
     conversation: Conversation,
     reads: u64,
     pub(crate) transcript: Transcript,
@@ -90,25 +86,18 @@ pub struct Panel {
     /// a chip opened, a verdict given, a figure loaded.
     pub(crate) ui_version: Cell<u64>,
     adrift: bool,
-    /// A panel that leaves the screen (another mode's chat shown) comes back
-    /// where it was.
+    /// A panel that leaves the screen (a page without the chat shown) comes
+    /// back where it was.
     scrolled_to: std::rc::Rc<Cell<Option<f32>>>,
     pub(crate) theme: Theme,
 }
 
 impl Panel {
-    pub(crate) fn new(
-        key: PanelKey,
-        agent: Agent,
-        subject: Option<ThreadScope>,
-        read_only: bool,
-        compact: bool,
-    ) -> Self {
+    pub(crate) fn new(key: PanelKey, agent: Agent, read_only: bool, compact: bool) -> Self {
         Self {
             model_picker: model_picker::ModelPicker::new(agent.clone()),
             key,
             agent,
-            subject,
             conversation: Conversation::Idle,
             reads: 0,
             transcript: Transcript::default(),
@@ -482,11 +471,11 @@ pub(crate) fn load(s: &mut Luma, key: &PanelKey) {
     let Some(p) = panel_mut(s, key) else {
         return;
     };
-    let Some(scope) = p.subject.clone() else {
+    if p.read_only {
         return;
-    };
+    }
     let read = p.begin_read();
-    let pending = p.agent.resolve_thread(scope);
+    let pending = p.agent.resolve_thread();
     let key = key.clone();
     s.spawn(pending, move |s, detail, tx| {
         receive(s, &key, read, detail, tx)
@@ -513,11 +502,11 @@ pub(crate) fn new_thread(s: &mut Luma, key: &PanelKey) {
     let Some(p) = panel_mut(s, key) else {
         return;
     };
-    let Some(scope) = p.subject.clone() else {
+    if p.read_only {
         return;
-    };
+    }
     let read = p.begin_read();
-    let pending = p.agent.new_thread(scope);
+    let pending = p.agent.new_thread();
     let key = key.clone();
     s.spawn(pending, move |s, detail, tx| {
         receive(s, &key, read, detail, tx)
@@ -547,10 +536,7 @@ fn receive(
             return;
         }
     };
-    let transcript = match ThreadScope::try_from(&detail.thread)
-        .map_err(|error| error.to_string())
-        .and_then(|_| Transcript::from_rows(&detail.messages))
-    {
+    let transcript = match Transcript::from_rows(&detail.messages) {
         Ok(transcript) => transcript,
         Err(error) => {
             if let Some(p) = panel_mut(s, key) {
@@ -827,7 +813,7 @@ fn resume(s: &mut Luma, key: &PanelKey) {
 }
 
 pub(crate) fn send(s: &mut Luma, key: &PanelKey, tx: &mut Tx) {
-    let context = crate::turn_context(s, key);
+    let context = crate::turn_context(s, s.workspace.active());
     let Some(p) = panel_mut(s, key) else {
         return;
     };
@@ -839,6 +825,7 @@ pub(crate) fn send(s: &mut Luma, key: &PanelKey, tx: &mut Tx) {
         comments: p.comments.all(),
         attachments: p.composer.files.take(),
         context: Some(context),
+        after_turn: false,
     };
     if message.text.is_empty() && message.comments.is_empty() && message.attachments.is_empty() {
         return;
@@ -848,23 +835,33 @@ pub(crate) fn send(s: &mut Luma, key: &PanelKey, tx: &mut Tx) {
     post(s, key, message, tx);
 }
 
-/// A request another chat handed to this one.
+/// A request the agent handed to another page. It is sent from there, after
+/// the turn that handed it over: steered into that turn, it would land before
+/// the reply that says where the work continues.
 pub(crate) fn hand_over(s: &mut Luma, key: &PanelKey, brief: String, tx: &mut Tx) {
     let message = Message {
         text: brief,
         comments: Vec::new(),
         attachments: Vec::new(),
         context: None,
+        after_turn: true,
     };
     post(s, key, message, tx);
 }
 
-pub(crate) fn send_comment(s: &mut Luma, key: &PanelKey, comment: Comment, tx: &mut Tx) {
+pub(crate) fn send_comment(
+    s: &mut Luma,
+    key: &PanelKey,
+    target: &luma_core::workspace::Target,
+    comment: Comment,
+    tx: &mut Tx,
+) {
     let message = Message {
         text: String::new(),
         comments: vec![comment],
         attachments: Vec::new(),
-        context: Some(crate::turn_context(s, key)),
+        context: Some(crate::turn_context(s, Some(target))),
+        after_turn: false,
     };
     post(s, key, message, tx);
 }
@@ -878,8 +875,7 @@ fn post(s: &mut Luma, key: &PanelKey, message: Message, tx: &mut Tx) {
 
 /// Send what is held if nothing is left to wait for.
 pub(crate) fn flush(s: &mut Luma, key: &PanelKey, tx: &mut Tx) {
-    let unheard = crate::outbox::unheard(s, key);
-    if panel(s, key).is_some_and(|p| Wait::of(p.opening(), unheard, p.is_streaming()).is_none()) {
+    if panel(s, key).is_some_and(|p| p.outbox.wait(s, p.opening(), p.is_streaming()).is_none()) {
         deliver(s, key, tx);
     }
 }
@@ -898,7 +894,7 @@ fn deliver(s: &mut Luma, key: &PanelKey, tx: &mut Tx) {
     let context = message
         .context
         .clone()
-        .unwrap_or_else(|| crate::turn_context(s, key));
+        .unwrap_or_else(|| crate::turn_context(s, s.workspace.active()));
     let prompt = UserPrompt {
         text: message.text.clone(),
         context: Some(TurnContext {
@@ -930,6 +926,12 @@ fn submit(s: &mut Luma, key: &PanelKey, prompt: UserPrompt, tx: &mut Tx) -> bool
         return false;
     }
     p.model_picker.close();
+    if let Some(context) = &prompt.context {
+        crate::sent_about(s, context);
+    }
+    let Some(p) = panel_mut(s, key) else {
+        return false;
+    };
     // Detached first: a following viewport would jump to the new end, and
     // the prompt glides there instead.
     tx.release_stick_bottom(transcript_key(key));
@@ -982,15 +984,18 @@ pub(crate) fn on_turn_event(s: &mut Luma, key: &PanelKey, event: &TurnEvent) {
     }
 }
 
-pub(crate) fn on_turn_ended(s: &mut Luma, key: &PanelKey) {
+pub(crate) fn on_turn_ended(s: &mut Luma, key: &PanelKey, tx: &mut Tx) {
     let Some(p) = panel_mut(s, key) else {
         return;
     };
     p.settle();
+    let read_only = p.read_only;
+    // A request handed over during the turn goes now.
+    flush(s, key, tx);
     // A reader follows a turn it did not start, so it may have attached late
     // or to a delegation its parent dropped. The rows are the thread's record;
     // end on them.
-    if p.read_only {
+    if read_only {
         reload(s, key);
     }
     reselect(s, key);
@@ -1090,30 +1095,13 @@ fn footer_key(key: &PanelKey) -> String {
     format!("{}/footer", key.scope())
 }
 
-const NO_CHAT: &str = "Open a score to talk about it.";
-
+/// The one conversation, on whichever page shows it.
 pub(crate) fn agent_panel(s: &Luma, cx: &mut Cx<Luma>) -> El {
-    let Some(key) = crate::front_key(s) else {
-        return col()
-            .key("chat/none")
-            .w_full()
-            .h_full()
-            .center()
-            .px(24.0)
-            .child(
-                text(NO_CHAT)
-                    .font(luma_ui::fonts::sans(13.0, luma_ui::fonts::REGULAR))
-                    .color(luma_ui::glass::ink(0.42)),
-            )
-            .agent_node(NodeRole::Text, NO_CHAT);
-    };
-    let PanelKey::Body(target) = key.clone() else {
-        unreachable!("the front panel is a body's");
-    };
+    let key = PanelKey::Main;
     let mounted = el()
         .key(format!("{}/mount", key.scope()))
         .on_mount(move |s: &mut Luma, _| {
-            crate::ensure_panel(s, &target, None);
+            crate::ensure_panel(s, None);
             crate::sync_statuses(s);
         });
     let body = match panel(s, &key) {
@@ -1590,7 +1578,7 @@ fn footer_view(s: &Luma, p: &Panel, centered: bool, cx: &mut Cx<Luma>) -> El {
     if let Some(list) = crate::comments::list(&p.comments, key, theme) {
         column = column.child(list);
     }
-    let wait = Wait::of(p.opening(), crate::outbox::unheard(s, key), false);
+    let wait = p.outbox.wait(s, p.opening(), streaming);
     if let Some(held) = crate::outbox::card(&p.outbox, wait, key, theme) {
         column = column.child(held);
     }

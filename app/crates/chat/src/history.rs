@@ -9,7 +9,7 @@ use luma_ui::node::{AgentNode as _, Role};
 use luma_ui::text_input::{self, TextInput};
 use rune::{Cx, El, ScrollSpec, Tx, col, el, row, text};
 
-use crate::{chat, chat_mut, front_key, panel};
+use crate::{PanelKey, chat, chat_mut, panel};
 
 const CARD_SIZE: MorphSize = MorphSize::new(680.0, 460.0);
 const THREAD_ROW_HEIGHT: f32 = 46.0;
@@ -90,12 +90,8 @@ fn state_mut(s: &mut Luma) -> Option<&mut ChatHistory> {
     chat_mut(s).history.as_mut()
 }
 
-/// The history button lives on a body's chat, so a body is in front whenever
-/// this runs.
+/// Every conversation, whatever page each was begun on.
 pub(crate) fn show(s: &mut Luma, tx: &mut Tx) {
-    if front_key(s).is_none() {
-        return;
-    }
     let generation = chat(s)
         .history
         .as_ref()
@@ -127,13 +123,10 @@ pub(crate) fn refresh(s: &mut Luma) {
 }
 
 fn read(s: &mut Luma, generation: u64) {
-    let Some(key) = front_key(s) else {
+    let Some(p) = panel(s, &PanelKey::Main) else {
         return;
     };
-    let (Some(p), crate::PanelKey::Body(target)) = (panel(s, &key), &key) else {
-        return;
-    };
-    let pending = p.agent.history(crate::scope(target));
+    let pending = p.agent.history();
     s.spawn(pending, move |s, listed, _| {
         let Some(state) = state_mut(s) else {
             return;
@@ -181,9 +174,7 @@ fn open_current(s: &mut Luma, tx: &mut Tx) {
 }
 
 fn open(s: &mut Luma, thread: &str, tx: &mut Tx) {
-    if let Some(key) = front_key(s) {
-        crate::panel::open_thread(s, &key, thread);
-    }
+    crate::ensure_panel(s, Some(thread));
     s.dismiss_overlay(tx);
 }
 

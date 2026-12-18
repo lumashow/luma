@@ -16,7 +16,7 @@ pub mod transcript;
 pub mod usage;
 pub mod working;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::time::Duration;
 
 use luma_core::agent_links::ChatStatus;
@@ -31,30 +31,23 @@ pub use panel::Panel;
 use running::{RunningEvent, RunningTurns};
 
 pub const AREA: Area = Area::new("chat")
-    .install(|s| {
-        s.insert_area(Chat::default());
-        s.agent.thread = Some(|s, target| {
-            panel(s, &PanelKey::Body(target.clone()))
-                .and_then(Panel::thread_id)
-                .map(str::to_string)
-        });
-    })
+    .install(|s| s.insert_area(Chat::default()))
     .on_action(on_action)
     .on_event(on_event);
 
+/// One conversation follows the person across the app; the reader shows a
+/// subagent's thread beside it.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum PanelKey {
-    Body(Target),
+    Main,
     Reader,
 }
 
 impl PanelKey {
-    pub(crate) fn scope(&self) -> String {
+    pub(crate) fn scope(&self) -> &'static str {
         match self {
-            PanelKey::Body(Target::Score { score, .. }) => format!("chat/score/{score}"),
-            PanelKey::Body(Target::Venue { venue }) => format!("chat/venue/{venue}"),
-            PanelKey::Body(Target::Perform { venue }) => format!("chat/perform/{venue}"),
-            PanelKey::Reader => "chat/reader".to_string(),
+            PanelKey::Main => "chat/main",
+            PanelKey::Reader => "chat/reader",
         }
     }
 }
@@ -64,7 +57,11 @@ pub struct Chat {
     pub(crate) panels: HashMap<PanelKey, Panel>,
     pub(crate) compact: bool,
     pub(crate) escape_stops_turn: bool,
-    unseen: HashSet<Target>,
+    /// The page the conversation's latest turn was sent from, where its
+    /// status shows.
+    about: Option<Target>,
+    /// That turn ended while its page was not in front.
+    unseen: bool,
     pub(crate) history: Option<history::ChatHistory>,
     pub(crate) subagents: Option<subagents::Dialog>,
     ticking: bool,
@@ -79,7 +76,8 @@ impl Default for Chat {
             panels: HashMap::new(),
             compact: true,
             escape_stops_turn: true,
-            unseen: HashSet::new(),
+            about: None,
+            unseen: false,
             history: None,
             subagents: None,
             ticking: false,
@@ -104,10 +102,6 @@ pub(crate) fn panel_mut<'a>(s: &'a mut Luma, key: &PanelKey) -> Option<&'a mut P
     chat_mut(s).panels.get_mut(key)
 }
 
-pub(crate) fn front_key(s: &Luma) -> Option<PanelKey> {
-    s.workspace.active().cloned().map(PanelKey::Body)
-}
-
 pub fn scope(target: &Target) -> ThreadScope {
     match target {
         Target::Score {
@@ -120,8 +114,25 @@ pub fn scope(target: &Target) -> ThreadScope {
     }
 }
 
-pub(crate) fn turn_context(s: &Luma, key: &PanelKey) -> TurnContext {
-    let PanelKey::Body(target) = key else {
+/// The page a turn is about, read back from what it was sent with.
+fn target(scope: &ThreadScope) -> Option<Target> {
+    use luma_lib::agent::AgentKind;
+    let venue = scope.venue_id.clone()?;
+    Some(match scope.agent_kind {
+        AgentKind::TrackCopilot => Target::Score {
+            venue,
+            track: scope.subject_id.clone(),
+            score: scope.score_id.clone()?,
+        },
+        AgentKind::VenueRig => Target::Venue { venue },
+        AgentKind::PerformSet => Target::Perform { venue },
+    })
+}
+
+/// What `target` shows, for a turn sent from it; `None` sends from no
+/// subject, as the song list does.
+pub(crate) fn turn_context(s: &Luma, target: Option<&Target>) -> TurnContext {
+    let Some(target) = target else {
         return TurnContext {
             scope: None,
             editor: None,
@@ -149,8 +160,9 @@ pub fn subagents_dialog(s: &Luma, cx: &mut Cx<Luma>) -> El {
     subagents::view(s, cx)
 }
 
-pub(crate) fn ensure_panel(s: &mut Luma, target: &Target, thread: Option<&str>) {
-    let key = PanelKey::Body(target.clone());
+/// The conversation, opened on the last one used unless `thread` is named.
+pub(crate) fn ensure_panel(s: &mut Luma, thread: Option<&str>) {
+    let key = PanelKey::Main;
     if chat(s).panels.contains_key(&key) {
         if let Some(thread) = thread {
             panel::open_thread(s, &key, thread);
@@ -160,7 +172,7 @@ pub(crate) fn ensure_panel(s: &mut Luma, target: &Target, thread: Option<&str>) 
     let (service, runtime) = s.library.agent_service();
     let agent = Agent::new(service, runtime);
     let compact = chat(s).compact;
-    let panel = Panel::new(key.clone(), agent, Some(scope(target)), false, compact);
+    let panel = Panel::new(key.clone(), agent, false, compact);
     chat_mut(s).panels.insert(key.clone(), panel);
     match thread {
         Some(thread) => panel::open_thread(s, &key, thread),
@@ -168,8 +180,9 @@ pub(crate) fn ensure_panel(s: &mut Luma, target: &Target, thread: Option<&str>) 
     }
 }
 
-/// Follow a hand-off: show the place a chat sent a request to, and give that
-/// place's chat the request as its next message.
+/// Follow a hand-off: show the place the agent sent a request to, and send the
+/// request from there as the conversation's next message, once the turn that
+/// handed it over has ended.
 pub fn hand_over(s: &mut Luma, handoff: luma_lib::events::Handoff, tx: &mut Tx) {
     use luma_lib::events::HandoffPlace;
     let venue = handoff.venue_id;
@@ -192,8 +205,8 @@ pub fn hand_over(s: &mut Luma, handoff: luma_lib::events::Handoff, tx: &mut Tx) 
         return;
     };
     s.shell.agent_hidden = false;
-    ensure_panel(s, &target, None);
-    panel::hand_over(s, &PanelKey::Body(target), brief, tx);
+    ensure_panel(s, None);
+    panel::hand_over(s, &PanelKey::Main, brief, tx);
 }
 
 pub(crate) fn open_reader(s: &mut Luma, thread: &str) {
@@ -201,10 +214,9 @@ pub(crate) fn open_reader(s: &mut Luma, thread: &str) {
     let agent = Agent::new(service, runtime);
     let key = PanelKey::Reader;
     let compact = chat(s).compact;
-    chat_mut(s).panels.insert(
-        key.clone(),
-        Panel::new(key.clone(), agent, None, true, compact),
-    );
+    chat_mut(s)
+        .panels
+        .insert(key.clone(), Panel::new(key.clone(), agent, true, compact));
     panel::open_thread(s, &key, thread);
 }
 
@@ -274,14 +286,13 @@ fn hear(s: &mut Luma, heard: Vec<RunningEvent>, tx: &mut Tx) {
                 }
             }
             RunningEvent::Ended { .. } => {
-                let front = s.workspace.active().cloned();
+                // Before the panels hear it: a request held for the turn's end
+                // starts the next one.
+                if following.contains(&PanelKey::Main) {
+                    chat_mut(s).unseen = true;
+                }
                 for key in &following {
-                    panel::on_turn_ended(s, key);
-                    if let PanelKey::Body(target) = key {
-                        if Some(target) != front.as_ref() {
-                            chat_mut(s).unseen.insert(target.clone());
-                        }
-                    }
+                    panel::on_turn_ended(s, key, tx);
                 }
             }
         }
@@ -289,28 +300,31 @@ fn hear(s: &mut Luma, heard: Vec<RunningEvent>, tx: &mut Tx) {
     sync_statuses(s);
 }
 
+/// The conversation's status, on the page its latest turn was sent from:
+/// working while it runs, finished until that page is next in front.
 pub(crate) fn sync_statuses(s: &mut Luma) {
     let front = s.workspace.active().cloned();
-    if let Some(front) = &front {
-        chat_mut(s).unseen.remove(front);
+    let chat = chat_mut(s);
+    if front.is_some() && front == chat.about {
+        chat.unseen = false;
     }
-    let chat = chat(s);
-    let statuses = chat
+    let streaming = chat
         .panels
-        .iter()
-        .filter_map(|(key, panel)| {
-            let PanelKey::Body(target) = key else {
-                return None;
-            };
-            let status = if panel.is_streaming() {
-                Some(ChatStatus::Working)
-            } else {
-                chat.unseen.contains(target).then_some(ChatStatus::Finished)
-            }?;
-            Some((target.clone(), status))
-        })
-        .collect();
-    s.agent.statuses = statuses;
+        .get(&PanelKey::Main)
+        .is_some_and(Panel::is_streaming);
+    let status = if streaming {
+        Some(ChatStatus::Working)
+    } else {
+        chat.unseen.then_some(ChatStatus::Finished)
+    };
+    s.agent.statuses = chat.about.clone().zip(status).into_iter().collect();
+}
+
+/// A turn was sent with `context`: its status shows on the page it names.
+pub(crate) fn sent_about(s: &mut Luma, context: &TurnContext) {
+    let chat = chat_mut(s);
+    chat.about = context.scope.as_ref().and_then(target);
+    chat.unseen = false;
 }
 
 fn tick(s: &mut Luma) {
@@ -350,26 +364,27 @@ fn on_event(s: &mut Luma, event: &Event, tx: &mut Tx) {
     }
     match event {
         Event::Closed(target) => {
-            let key = PanelKey::Body(target.clone());
-            chat_mut(s).panels.remove(&key);
-            chat_mut(s).unseen.remove(target);
+            let chat = chat_mut(s);
+            if chat.about.as_ref() == Some(target) {
+                chat.about = None;
+                chat.unseen = false;
+            }
             sync_statuses(s);
         }
         Event::SuggestToAgent(prompt) => {
-            let Some(key) = front_key(s) else {
-                return;
-            };
             s.shell.agent_hidden = false;
-            panel::suggest(s, &key, prompt, tx);
+            ensure_panel(s, None);
+            panel::suggest(s, &PanelKey::Main, prompt, tx);
         }
         Event::Comment {
             target,
             comment,
             send,
         } => {
-            let key = PanelKey::Body(target.clone());
+            ensure_panel(s, None);
+            let key = PanelKey::Main;
             if *send {
-                panel::send_comment(s, &key, comment.clone(), tx);
+                panel::send_comment(s, &key, target, comment.clone(), tx);
             } else if let Some(panel) = panel_mut(s, &key) {
                 panel.comments.add(comment.clone());
             }
@@ -387,28 +402,16 @@ fn on_event(s: &mut Luma, event: &Event, tx: &mut Tx) {
                 }
             }
         }
-        Event::AnalysisMoved(tracks) => {
-            let waiting: Vec<PanelKey> = chat(s)
-                .panels
-                .keys()
-                .filter(|key| {
-                    matches!(key, PanelKey::Body(Target::Score { track, .. }) if tracks.contains(track))
-                })
-                .cloned()
-                .collect();
-            for key in waiting {
-                panel::flush(s, &key, tx);
-            }
-        }
+        Event::AnalysisMoved(_) => panel::flush(s, &PanelKey::Main, tx),
         Event::ReplicaChanged(tables) => {
             if chat(s).history.is_some() && tables.iter().any(|table| table != "drafts") {
                 history::refresh(s);
             }
         }
         Event::Open {
-            target,
             thread: Some(thread),
-        } => ensure_panel(s, target, Some(thread)),
+            ..
+        } => ensure_panel(s, Some(thread)),
         Event::SignedOut => {
             chat_mut(s).history = None;
             chat_mut(s).subagents = None;

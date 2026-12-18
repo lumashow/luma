@@ -28,7 +28,7 @@ use luma_ui::node::{AgentNode as _, Role as NodeRole};
 use rune::{Color, Cursor, Cx, El, ScrollSpec, Tx, col, el, row, text};
 
 use crate::theme::{self, Theme};
-use crate::{PanelKey, chat, chat_mut, close_reader, front_key, open_reader, panel};
+use crate::{PanelKey, chat, chat_mut, close_reader, open_reader, panel};
 
 pub const AVATAR: f32 = 16.0;
 
@@ -199,9 +199,7 @@ fn focused_child(tx: &Tx) -> Option<&str> {
 /// Live snapshot state, never persisted: a child delegated in an earlier
 /// session is reached from its transcript chip instead.
 fn rows(s: &Luma) -> &[SubagentSnapshot] {
-    front_key(s)
-        .and_then(|key| panel(s, &key))
-        .map_or(&[], |p| p.subagents.as_slice())
+    panel(s, &PanelKey::Main).map_or(&[], |p| p.subagents.as_slice())
 }
 
 fn snapshot_of<'a>(s: &'a Luma, child: &str) -> Option<&'a SubagentSnapshot> {
