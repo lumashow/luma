@@ -190,7 +190,7 @@ pub fn plan(mvr: &Mvr) -> Result<Plan<'_>, String> {
 }
 
 /// The stage from the file's world.
-fn stage_from_mvr() -> DAffine3 {
+pub(crate) fn stage_from_mvr() -> DAffine3 {
     DAffine3::from_cols(
         DVec3::NEG_X / 1000.0,
         DVec3::Z / 1000.0,
@@ -338,4 +338,4 @@ fn patch(
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

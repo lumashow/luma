@@ -1,0 +1,309 @@
+//! A venue's native rig as a new MVR scene: what stands in the room where the
+//! solved venue has it, with its patch. It places things so that
+//! [`crate::mvr_import::plan`] puts them back where they were.
+//!
+//! Every object is directly in the layer, placed in the venue's frame: some
+//! readers ignore the matrix of a group or parent when placing a fixture.
+//!
+//! Written: fixtures imported from GDTF, with the file's own bytes, and pieces
+//! that are one GLB, which is a venue file (`glb:<sha256>`) or a catalog mesh.
+//! Anything else in the room is [`Omitted`], and a file without it is made
+//! only for a caller that asks for one.
+//!
+//! The scene holds placements and patch, so what Luma keeps beside those is
+//! not listed: groups, what hangs from what, the room and its surroundings,
+//! and Luma's own materials on catalog meshes. A fixture's rest aim is part of its pose.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+
+use glam::{DAffine3, DMat3, DMat4, DVec3};
+use luma_mvr::{Address, Content, Fixture, Layer, Matrix, Mvr, SceneNode};
+use luma_scene::catalog::{piece, Geometry};
+use luma_scene::venue::{NodePose, Warning};
+use sha2::{Digest, Sha256};
+use sqlx::SqlitePool;
+use uuid::Uuid;
+
+use crate::database::local::venue_access::{Read, VenueAccess, VenueResource};
+use crate::database::local::{fixtures as fixtures_db, venues as venues_db};
+use crate::fixtures::imported::{self, Modes};
+use crate::models::fixtures::PatchedFixture;
+use crate::mvr_import::stage_from_mvr;
+use crate::sync::venue_files::{FileHash, VenueFiles};
+use crate::venue_graph;
+
+#[derive(Debug)]
+pub struct Export {
+    pub mvr: Mvr,
+    /// Empty unless the caller allowed omissions.
+    pub omitted: Vec<Omitted>,
+}
+
+/// Something in the venue that the file does not have.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Omitted {
+    /// The venue node's id, or a derived array member's.
+    pub node: String,
+    pub name: String,
+    pub why: Why,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Why {
+    /// A library or built-in fixture: there is no GDTF to describe it.
+    NoGdtf,
+    /// Its shape is not one GLB: generated truss, an assembly of models, or a
+    /// catalog ref this build does not know.
+    NoModel,
+    /// The solved venue gives it no place.
+    NotInRoom,
+    /// Its file or its patch cannot be read.
+    Unreadable(String),
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ExportError {
+    #[error("{} items in this venue cannot be written to an MVR", .0.len())]
+    Omits(Vec<Omitted>),
+    #[error("{0}")]
+    Failed(String),
+}
+
+impl From<String> for ExportError {
+    fn from(error: String) -> Self {
+        Self::Failed(error)
+    }
+}
+
+/// The venue as an MVR. The same venue gives the same bytes. Files this device
+/// lacks are downloaded.
+///
+/// # Errors
+/// [`ExportError::Omits`] when something cannot be written and
+/// `allow_omissions` is false; otherwise the venue cannot be read or the
+/// archive is past what a reader takes.
+pub async fn export(
+    pool: &SqlitePool,
+    files: &VenueFiles,
+    resources_root: &Path,
+    venue_id: &str,
+    allow_omissions: bool,
+) -> Result<Export, ExportError> {
+    let mut access = VenueAccess::<Read>::read(pool, VenueResource::Venue(venue_id))
+        .await
+        .map_err(|error| error.to_string())?;
+    let venue = venues_db::get_venue(&mut access).await?;
+    let solved = venue_graph::resolved(&mut access, resources_root).await?;
+    let mut patch = fixtures_db::get_patched_fixtures(&mut access).await?;
+    drop(access);
+
+    let mut assets = Assets {
+        files,
+        venue_id,
+        meshes: crate::resources::meshes_root(Some(resources_root)),
+        archive: BTreeMap::new(),
+        modes: HashMap::new(),
+    };
+    let mut nodes = Vec::new();
+    let mut omitted = Vec::new();
+    let mut omit = |node: &str, name: String, why| {
+        omitted.push(Omitted {
+            node: node.to_owned(),
+            name,
+            why,
+        });
+    };
+
+    // Fixture IDs count through the patch in address order, omitted or not.
+    patch.sort_by(|a, b| (a.universe, a.address, &a.id).cmp(&(b.universe, b.address, &b.id)));
+    for (number, row) in (1..).zip(&patch) {
+        let name = row.label.clone().unwrap_or_else(|| row.model.clone());
+        let written = match solved.pose(&row.id) {
+            Some(pose) => assets.fixture(row, pose, number).await,
+            None => Err(Why::NotInRoom),
+        };
+        match written {
+            Ok((matrix, content)) => nodes.push(SceneNode {
+                uuid: uuid(&row.id),
+                name,
+                matrix,
+                content,
+            }),
+            Err(why) => omit(&row.id, name, why),
+        }
+    }
+
+    for pose in solved.poses().filter(|pose| pose.is_set_piece()) {
+        let catalog_ref = pose.catalog_ref.as_deref().unwrap_or_default();
+        let name = pose.label.clone().unwrap_or_else(|| {
+            piece(catalog_ref).map_or_else(|| catalog_ref.to_owned(), |p| p.display_name.to_owned())
+        });
+        match assets.model(catalog_ref).await {
+            Ok(file) => nodes.push(SceneNode {
+                uuid: uuid(&pose.node),
+                name,
+                matrix: matrix(pose.world, DVec3::ZERO),
+                content: Content::SceneObject(vec![file]),
+            }),
+            Err(why) => omit(&pose.node, name, why),
+        }
+    }
+
+    // Rows the solve could not place have no pose to be found by above.
+    let patched: HashSet<&str> = patch.iter().map(|row| row.id.as_str()).collect();
+    for warned in solved.warnings() {
+        if matches!(
+            warned.warning,
+            Warning::Unreachable | Warning::UnknownKind(_)
+        ) && !patched.contains(warned.node.as_str())
+        {
+            omit(&warned.node, warned.node.clone(), Why::NotInRoom);
+        }
+    }
+
+    if !allow_omissions && !omitted.is_empty() {
+        return Err(ExportError::Omits(omitted));
+    }
+    let layer = Layer {
+        uuid: uuid(venue_id),
+        name: venue.name,
+        children: nodes,
+    };
+    let archive = assets.archive;
+    let mvr = tokio::task::spawn_blocking(move || Mvr::new(&layer, &archive))
+        .await
+        .map_err(|error| error.to_string())?
+        .map_err(|error| error.to_string())?;
+    Ok(Export { mvr, omitted })
+}
+
+/// The files of the archive being made.
+struct Assets<'a> {
+    files: &'a VenueFiles,
+    venue_id: &'a str,
+    meshes: PathBuf,
+    archive: BTreeMap<String, Vec<u8>>,
+    /// Each GDTF of the venue, read once.
+    modes: HashMap<FileHash, Result<Modes, String>>,
+}
+
+impl Assets<'_> {
+    async fn fixture(
+        &mut self,
+        row: &PatchedFixture,
+        pose: &NodePose,
+        number: u32,
+    ) -> Result<(Matrix, Content), Why> {
+        let named = imported::parse(&row.fixture_path).ok_or(Why::NoGdtf)?;
+        let gdtf = format!("{}.gdtf", named.hash);
+        if !self.modes.contains_key(&named.hash) {
+            let read = self.gdtf(&gdtf, &named.hash).await;
+            self.modes.insert(named.hash.clone(), read);
+        }
+        let modes = self.modes[&named.hash]
+            .as_ref()
+            .map_err(|why| Why::Unreadable(why.clone()))?;
+        let definition = modes
+            .get(named.mode)
+            .ok_or_else(|| Why::Unreadable("the file has no such mode".into()))?
+            .as_ref()
+            .map_err(|why| Why::Unreadable(why.clone()))?;
+        let base_plate = definition
+            .library
+            .as_ref()
+            .and_then(|library| library.import.as_ref())
+            .map_or(DVec3::ZERO, |import| import.drawn.base_plate.as_dvec3());
+        let absolute = u32::try_from((row.universe - 1) * 512 + row.address)
+            .ok()
+            .filter(|absolute| *absolute > 0)
+            .ok_or_else(|| Why::Unreadable("its address is not a DMX address".into()))?;
+        Ok((
+            matrix(pose.world, base_plate),
+            Content::Fixture(Fixture {
+                gdtf,
+                mode: named.mode.to_owned(),
+                fixture_id: number.to_string(),
+                addresses: vec![Address {
+                    dmx_break: 0,
+                    absolute,
+                }],
+            }),
+        ))
+    }
+
+    /// Puts the venue's GDTF in the archive as `name`, and reads its modes.
+    async fn gdtf(&mut self, name: &str, hash: &FileHash) -> Result<Modes, String> {
+        let bytes = read(self.venue_file(hash).await?).await?;
+        let modes = imported::lower(&bytes, hash)?;
+        self.archive.insert(name.to_owned(), bytes);
+        Ok(modes)
+    }
+
+    /// The archive's name for the one GLB `catalog_ref` draws.
+    async fn model(&mut self, catalog_ref: &str) -> Result<String, Why> {
+        let (name, path) = if let Some(hash) = luma_scene::catalog::model_hash(catalog_ref) {
+            let hash: FileHash = hash.parse().map_err(|_| Why::NoModel)?;
+            let path = self.venue_file(&hash).await.map_err(Why::Unreadable)?;
+            (format!("{hash}.glb"), path)
+        } else {
+            let Some(Geometry::Mesh { path }) = piece(catalog_ref).map(|p| p.geometry) else {
+                return Err(Why::NoModel);
+            };
+            let name = path.rsplit('/').next().unwrap_or(path);
+            (name.to_owned(), self.meshes.join(path))
+        };
+        if !self.archive.contains_key(&name) {
+            let bytes = read(path).await.map_err(Why::Unreadable)?;
+            self.archive.insert(name.clone(), bytes);
+        }
+        Ok(name)
+    }
+
+    /// Where the venue's file is on this device.
+    async fn venue_file(&self, hash: &FileHash) -> Result<PathBuf, String> {
+        self.files
+            .fetch(self.venue_id, hash)
+            .await
+            .map_err(|error| error.to_string())
+    }
+}
+
+async fn read(path: PathBuf) -> Result<Vec<u8>, String> {
+    tokio::fs::read(path)
+        .await
+        .map_err(|error| error.to_string())
+}
+
+/// The MVR placement of what stands at `world` on the stage, with its MVR
+/// origin at `origin` in its own frame. MVR's object is half a turn about the
+/// vertical from a Luma fixture's housing or GLB piece.
+fn matrix(world: DMat4, origin: DVec3) -> Matrix {
+    let half_turn = DMat3::from_diagonal(DVec3::new(-1.0, 1.0, -1.0));
+    let axes = stage_from_mvr();
+    let placed =
+        DAffine3::from_mat4(world) * DAffine3::from_mat3_translation(half_turn, origin) * axes;
+    let m = axes.inverse() * placed;
+    let columns = [
+        m.matrix3.x_axis,
+        m.matrix3.y_axis,
+        m.matrix3.z_axis,
+        m.translation,
+    ];
+    Matrix(columns.map(|c| c.to_array()))
+}
+
+/// A node's id is a UUID, except an array member's (`<array>#<index>`), which
+/// is hashed into one.
+fn uuid(id: &str) -> String {
+    Uuid::try_parse(id)
+        .unwrap_or_else(|_| {
+            let mut bytes = [0; 16];
+            bytes.copy_from_slice(&Sha256::digest(id)[..16]);
+            Uuid::from_bytes(bytes)
+        })
+        .to_string()
+}
+
+#[cfg(test)]
+mod tests;

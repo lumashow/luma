@@ -1,0 +1,287 @@
+use std::f64::consts::FRAC_PI_2;
+use std::io::Cursor;
+
+use glam::DQuat;
+use luma_scene::patch::Footprint;
+use luma_scene::venue::{Edge, LocalTransform, FLOOR_SOCKET, RIG_SOCKET};
+
+use super::*;
+use crate::database::local::venue_access::Write;
+use crate::database::local::venue_graph as graph_db;
+use crate::dispatch::{handlers::venues::create_venue, AppServices};
+use crate::mvr_import::{plan, tests::head};
+use crate::services::fixture_create::{self, ModelNumbering, Naming, NewFixture};
+use crate::test_support::signed_in;
+
+const SPEAKER: &str = "stage_lab/speaker_dbr15.glb";
+/// Stands for a venue's GLB: export copies the bytes and does not decode them.
+const BOXES: &[u8] = b"a venue's own GLB";
+
+fn resources() -> PathBuf {
+    crate::resources::source_resources_root().expect("the checkout's resources")
+}
+
+async fn write<'a>(services: &'a AppServices, venue: &'a str) -> VenueAccess<'a, Write> {
+    VenueAccess::<Write>::write(&services.db.0, VenueResource::Venue(venue))
+        .await
+        .unwrap()
+}
+
+async fn root(access: &mut VenueAccess<'_, Write>) -> String {
+    graph_db::root_id(access).await.unwrap().unwrap()
+}
+
+async fn set(access: &mut VenueAccess<'_, Write>, node: &str, params: &[(&str, f64)]) {
+    let params = params
+        .iter()
+        .map(|(k, v)| ((*k).into(), Some(*v)))
+        .collect();
+    graph_db::set_params(access, node, &params).await.unwrap();
+}
+
+/// A transform with every axis turned, so a swapped or mirrored one shows.
+fn askew(at: [f64; 3]) -> LocalTransform {
+    let turn = DQuat::from_euler(glam::EulerRot::XYZ, 0.3, -0.8, 1.9);
+    LocalTransform::new(DVec3::from(at), turn).unwrap()
+}
+
+async fn import(services: &AppServices, venue: &str, media_type: &str, bytes: &[u8]) -> FileHash {
+    services
+        .venue_files()
+        .import(venue, "file", media_type, Cursor::new(bytes.to_vec()))
+        .await
+        .unwrap()
+        .hash
+}
+
+async fn patch(
+    services: &AppServices,
+    venue: &str,
+    path: &str,
+    footprint: Footprint,
+    placement: impl FnOnce(String) -> Edge,
+) -> String {
+    let mut access = write(services, venue).await;
+    let placement = placement(root(&mut access).await);
+    let row = fixture_create::create(
+        &mut access,
+        &mut ModelNumbering::default(),
+        NewFixture {
+            manufacturer: "Synthetic",
+            model: "Probe",
+            mode_name: "Standard",
+            fixture_path: path,
+            footprint: Some(footprint),
+            pinned: true,
+            name: Naming::Minted(None),
+            placement,
+        },
+    )
+    .await
+    .unwrap();
+    access.commit().await.unwrap();
+    row.id
+}
+
+async fn stand(
+    services: &AppServices,
+    venue: &str,
+    kind: &str,
+    catalog_ref: &str,
+    placement: impl FnOnce(String) -> Edge,
+) -> String {
+    let id = Uuid::new_v4().to_string();
+    let mut access = write(services, venue).await;
+    let placement = placement(root(&mut access).await);
+    graph_db::insert_node_with_id(
+        &mut access,
+        &id,
+        kind,
+        Some(catalog_ref),
+        None,
+        Some(&placement),
+    )
+    .await
+    .unwrap();
+    access.commit().await.unwrap();
+    id
+}
+
+async fn export_of(
+    services: &AppServices,
+    venue: &str,
+    allow: bool,
+) -> Result<Export, ExportError> {
+    export(
+        &services.db.0,
+        services.venue_files(),
+        &resources(),
+        venue,
+        allow,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn a_rig_reads_back_where_it_stood_with_its_patch_and_files() {
+    let directory = tempfile::tempdir().unwrap();
+    let services = signed_in(directory.path(), resources()).await;
+    let venue = create_venue(&services, "Room".into(), None)
+        .await
+        .unwrap()
+        .id;
+
+    let gdtf = head();
+    let hash = import(&services, &venue, imported::MEDIA_TYPE, &gdtf).await;
+    let path = imported::fixture_path(&venue, &hash, "Standard");
+    let hung = patch(
+        &services,
+        &venue,
+        &path,
+        Footprint::new(2, 17, 5).unwrap(),
+        |root| Edge::mated(root, "clamp", RIG_SOCKET, 0.7),
+    )
+    .await;
+    let boxes = import(&services, &venue, "model/gltf-binary", BOXES).await;
+    let model = stand(
+        &services,
+        &venue,
+        "piece",
+        &format!("glb:{boxes}"),
+        |root| Edge::free(root, askew([4.0, 0.5, -1.0])),
+    )
+    .await;
+    let free = patch(
+        &services,
+        &venue,
+        &path,
+        Footprint::new(1, 100, 5).unwrap(),
+        |_| Edge::free(model.clone(), askew([-2.0, 1.5, 3.0])),
+    )
+    .await;
+    let speakers = stand(&services, &venue, "array", SPEAKER, |root| {
+        Edge::mated(root, "mount", FLOOR_SOCKET, FRAC_PI_2)
+    })
+    .await;
+    let mut access = write(&services, &venue).await;
+    set(
+        &mut access,
+        &hung,
+        &[("u", -1.0), ("v", 3.0), ("trim", 6.5), ("tilt", 0.4)],
+    )
+    .await;
+    set(
+        &mut access,
+        &speakers,
+        &[("count", 2.0), ("span", 4.0), ("u", 1.0), ("v", -2.0)],
+    )
+    .await;
+    let solved = venue_graph::resolved(&mut access, &resources())
+        .await
+        .unwrap();
+    access.commit().await.unwrap();
+
+    let Export { mvr, omitted } = export_of(&services, &venue, false).await.unwrap();
+    assert_eq!(omitted, []);
+    let again = export_of(&services, &venue, false).await.unwrap().mvr;
+    assert_eq!(mvr.bytes(), again.bytes());
+
+    let plan = plan(&mvr).unwrap();
+    assert_eq!(plan.nodes.len(), 6);
+    assert_eq!(
+        solved.pose(&free).unwrap().parent.as_ref(),
+        Some(&model),
+        "a fixture under a turned parent"
+    );
+    assert!(
+        plan.nodes[1..].iter().all(|n| n.object.parent == Some(0)),
+        "everything is placed from the layer alone"
+    );
+    let node = |id: &str| {
+        let uuid = uuid(id);
+        plan.nodes.iter().find(|n| n.object.uuid == uuid).unwrap()
+    };
+
+    for (id, universe, address) in [(&hung, 2, 17), (&free, 1, 100)] {
+        let read = node(id);
+        assert_eq!(read.warnings, []);
+        let world = solved.pose(id).unwrap().world;
+        assert!(
+            read.local.matrix().abs_diff_eq(world, 1e-9),
+            "{id}: {} is not {world}",
+            read.local.matrix()
+        );
+        let fixture = read.fixture.as_ref().unwrap();
+        assert_eq!(fixture.patch, Footprint::new(universe, address, 5));
+        assert_eq!(
+            fixture.definition,
+            Some(format!("{hash}/Standard")),
+            "the mode and the file's bytes"
+        );
+    }
+    assert_eq!(mvr.file(&format!("{hash}.gdtf")).unwrap(), gdtf);
+
+    // A model's vertex, Y-up in metres, is at `(x, -z, y)` in MVR's
+    // millimetres, and has to land where Luma drew it.
+    for (id, file, bytes) in [
+        (model.clone(), format!("{boxes}.glb"), BOXES.to_vec()),
+        (
+            format!("{speakers}#1"),
+            "speaker_dbr15.glb".into(),
+            std::fs::read(crate::resources::meshes_root(Some(&resources())).join(SPEAKER)).unwrap(),
+        ),
+    ] {
+        let read = node(&id);
+        assert_eq!(mvr.file(&file).unwrap(), bytes);
+        let world = solved.pose(&id).unwrap().world;
+        for vertex in [DVec3::ZERO, DVec3::X, DVec3::Y, DVec3::Z] {
+            let in_mvr = DVec3::new(vertex.x, -vertex.z, vertex.y) * 1000.0;
+            let drawn = read
+                .local
+                .matrix()
+                .transform_point3(read.from_mvr.transform_point3(in_mvr));
+            assert!(
+                drawn.abs_diff_eq(world.transform_point3(vertex), 1e-9),
+                "{id}: {vertex} is drawn at {drawn}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn what_cannot_be_written_is_refused_until_the_caller_accepts_it() {
+    let directory = tempfile::tempdir().unwrap();
+    let services = signed_in(directory.path(), resources()).await;
+    let venue = create_venue(&services, "Room".into(), None)
+        .await
+        .unwrap()
+        .id;
+    let floor = |root| Edge::free(root, askew([1.0, 0.0, 1.0]));
+    let library = patch(
+        &services,
+        &venue,
+        "lib:chauvet/slimpar-64",
+        Footprint::new(1, 1, 4).unwrap(),
+        floor,
+    )
+    .await;
+    let truss = stand(&services, &venue, "run", "truss/straight", floor).await;
+    let absent = FileHash::of(b"never imported");
+    let lost = stand(&services, &venue, "piece", &format!("glb:{absent}"), floor).await;
+    let kept = stand(&services, &venue, "piece", SPEAKER, floor).await;
+
+    let Err(ExportError::Omits(refused)) = export_of(&services, &venue, false).await else {
+        panic!("a lossy export needs to be asked for");
+    };
+    let why = |id: &str| &refused.iter().find(|o| o.node == id).unwrap().why;
+    assert_eq!(refused.len(), 3);
+    assert_eq!(why(&library), &Why::NoGdtf);
+    assert_eq!(why(&truss), &Why::NoModel);
+    assert!(matches!(why(&lost), Why::Unreadable(_)));
+
+    let accepted = export_of(&services, &venue, true).await.unwrap();
+    assert_eq!(accepted.omitted, refused);
+    let written: Vec<_> = accepted.mvr.objects().iter().map(|o| &o.uuid).collect();
+    assert_eq!(written.len(), 2, "the layer and the speaker");
+    assert_eq!(written[1], &kept);
+}
