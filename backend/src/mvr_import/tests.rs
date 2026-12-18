@@ -316,28 +316,34 @@ fn a_moved_node_writes_the_matrix_that_puts_it_there() {
 
 #[test]
 fn a_flat_piece_can_turn_but_its_children_cannot_move_out_of_its_plane() {
-    let flat = matrix("{1,0,0}{0,1,0}{0,0,0}", [0.; 3]);
-    let mvr = scene(&format!(
-        r#"<GroupObject uuid="flat">{flat}<ChildList><SceneObject uuid="child">{}</SceneObject></ChildList></GroupObject>"#,
-        matrix(STRAIGHT, [0.; 3]),
-    ));
-    let before = plan(&mvr).unwrap();
-    let turn = LocalTransform::new(DVec3::ZERO, DQuat::from_rotation_x(0.5)).unwrap();
-    let i = index(&before, "flat");
-    let matrix = before.matrix(i, turn).unwrap();
-    let edited = mvr.with_matrices(&[("flat", matrix)]).unwrap();
-    let after = plan(&edited).unwrap();
-    assert!(after.nodes[i]
-        .local
-        .matrix()
-        .abs_diff_eq(turn.matrix(), 1e-9));
-    let child = index(&after, "child");
-    let away = LocalTransform::new(DVec3::Y, DQuat::IDENTITY).unwrap();
-    assert_eq!(after.matrix(child, away), None);
-    assert_eq!(
-        after.matrix(child, after.nodes[child].local),
-        Some(after.nodes[child].object.matrix)
-    );
+    for axes in [
+        "{0,0,0}{0,1,0}{0,0,1}",
+        "{1,0,0}{0,0,0}{0,0,1}",
+        "{1,0,0}{0,1,0}{0,0,0}",
+    ] {
+        let flat = matrix(axes, [0.; 3]);
+        let mvr = scene(&format!(
+            r#"<GroupObject uuid="flat">{flat}<ChildList><SceneObject uuid="child">{}</SceneObject></ChildList></GroupObject>"#,
+            matrix(STRAIGHT, [0.; 3]),
+        ));
+        let before = plan(&mvr).unwrap();
+        let turn = LocalTransform::new(DVec3::ZERO, DQuat::from_rotation_x(0.5)).unwrap();
+        let i = index(&before, "flat");
+        let matrix = before.matrix(i, turn).unwrap();
+        let edited = mvr.with_matrices(&[("flat", matrix)]).unwrap();
+        let after = plan(&edited).unwrap();
+        assert!(after.nodes[i]
+            .local
+            .matrix()
+            .abs_diff_eq(turn.matrix(), 1e-9));
+        let child = index(&after, "child");
+        let away = LocalTransform::new(DVec3::Y, DQuat::IDENTITY).unwrap();
+        assert_eq!(after.matrix(child, away), None);
+        assert_eq!(
+            after.matrix(child, after.nodes[child].local),
+            Some(after.nodes[child].object.matrix)
+        );
+    }
 }
 
 #[test]
