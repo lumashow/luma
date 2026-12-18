@@ -6,7 +6,7 @@ use std::time::Duration;
 use luma_core::{LibraryError, Luma};
 use luma_lib::fixtures::gdtf::Note;
 use luma_lib::fixtures::imported;
-use luma_lib::models::fixtures::{FixtureDefinition, FixtureEntry};
+use luma_lib::models::fixtures::{FixtureDefinition, FixtureEntry, SkippedMode};
 use luma_scene::catalog::{PaletteGroup, pieces};
 use luma_scene::venue::NodeKind;
 use luma_ui::dialog::{self, ScrimDismiss};
@@ -96,7 +96,7 @@ fn open_chooser(s: &mut Luma, offer: Offer) {
     let page = page_mut(s);
     page.library.set_query(String::new());
     page.library.field.set_text("");
-    if matches!(page.library.import, Import::Failed(_)) {
+    if matches!(page.library.import, Import::Refused(_)) {
         page.library.import = Import::Idle;
     }
     fetch_fixture_page(s);
@@ -234,22 +234,49 @@ fn pick_gdtf(s: &mut Luma, tx: &mut Tx) {
 fn import_gdtf(s: &mut Luma, venue: String, path: PathBuf) {
     page_mut(s).library.import = Import::Running;
     let pending = s.library.import_gdtf(&venue, &path);
-    s.spawn(pending, move |s, added, _| match added {
-        Ok(added) => {
-            page_mut(s).library.import = Import::Idle;
-            // The list on screen belongs to whichever venue is open now.
-            if open_venue(s).as_ref() != Some(&venue) {
-                return;
+    s.spawn(pending, move |s, imported, _| {
+        page_mut(s).library.import = Import::Idle;
+        // The chooser on screen belongs to whichever venue is open now.
+        let here = open_venue(s).as_ref() == Some(&venue) && choosing_mut(s).is_some();
+        let refused = match imported {
+            Ok(imported) => {
+                if here {
+                    describe(s, &imported.added);
+                    page_mut(s).library.show(imported.added);
+                    offer(s, Offer::Fixtures);
+                }
+                skipped(&path, &imported.skipped)
             }
-            describe(s, &added);
-            page_mut(s).library.show(added);
-            offer(s, Offer::Fixtures);
-        }
-        Err(error) => {
-            log::warn!("{error}");
-            page_mut(s).library.import = Import::Failed(refusal(&path, &error));
+            Err(error) => {
+                log::warn!("{error}");
+                Some(refusal(&path, &error))
+            }
+        };
+        match refused {
+            Some(why) if here => page_mut(s).library.import = Import::Refused(why),
+            Some(why) => s.report(why),
+            None => {}
         }
     });
+}
+
+fn file_name(path: &Path) -> std::borrow::Cow<'_, str> {
+    path.file_name().unwrap_or_default().to_string_lossy()
+}
+
+/// Which modes of an imported file are not among its fixtures, and why.
+fn skipped(path: &Path, modes: &[SkippedMode]) -> Option<String> {
+    let count = match modes.len() {
+        0 => return None,
+        1 => "1 mode".to_owned(),
+        many => format!("{many} modes"),
+    };
+    let each: Vec<String> = modes
+        .iter()
+        .map(|mode| format!("{} ({})", mode.name, mode.reason))
+        .collect();
+    let (file, each) = (file_name(path), each.join(", "));
+    Some(format!("{count} in {file} not imported: {each}"))
 }
 
 /// Why a file was refused, naming it without the folders it is in.
@@ -260,8 +287,7 @@ fn refusal(path: &Path, error: &LibraryError) -> String {
     let why = why
         .strip_prefix(&format!("{}: ", path.display()))
         .unwrap_or(&why);
-    let name = path.file_name().unwrap_or_default().to_string_lossy();
-    format!("Could not import {name}: {why}")
+    format!("Could not import {}: {why}", file_name(path))
 }
 
 /// A library fixture arrives without its mode or its measurements — the
@@ -705,10 +731,11 @@ pub(super) fn chooser(
             button.on_press_tx(pick_gdtf)
         }
     });
-    let failed = match &page.library.import {
-        Import::Failed(why) if offer_now == Offer::Fixtures => Some(
+    let refused = match &page.library.import {
+        Import::Refused(why) if offer_now == Offer::Fixtures => Some(
             text(why.clone())
                 .wrap()
+                .max_lines(4)
                 .font(luma_ui::fonts::sans(11.5, luma_ui::fonts::REGULAR))
                 .color(ladder::status_warn())
                 .px(12.0)
@@ -740,7 +767,7 @@ pub(super) fn chooser(
                         .min_w(0.0)
                         .min_h(0.0)
                         .border_l(1.0, luma_ui::glass::hairline(0.06))
-                        .children(failed)
+                        .children(refused)
                         .child(
                             float::viewport()
                                 .key("stage-chooser-scroll")
@@ -802,6 +829,21 @@ pub(super) fn chooser(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_partly_usable_file_names_each_mode_left_out_and_why() {
+        let path = Path::new("/somewhere/probe.gdtf");
+        let mode = |name: &str, reason: &str| SkippedMode {
+            name: name.into(),
+            reason: reason.into(),
+        };
+        assert_eq!(skipped(path, &[]), None);
+        let said = skipped(path, &[mode("A", "no Beam"), mode("B", "no DMXChannels")]).unwrap();
+        for part in ["2 modes", "probe.gdtf", "A (no Beam)", "B (no DMXChannels)"] {
+            assert!(said.contains(part), "{said}");
+        }
+        assert!(!said.contains("somewhere"), "{said}");
+    }
 
     #[test]
     fn limits_name_what_is_not_controlled_once_and_bound_the_list() {

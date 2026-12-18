@@ -107,7 +107,7 @@ use crate::models::background::BackgroundWork;
 use crate::models::beat_grid::{BeatGrid, GridAdjustment};
 use crate::models::composable_patterns::{ComposablePreview, ComposablePreviewRequest};
 use crate::models::distribute::{DistributeLayout, DistributeReport};
-use crate::models::fixtures::{FixtureDefinition, FixtureEntry, PatchedFixture};
+use crate::models::fixtures::{FixtureDefinition, FixtureEntry, GdtfImport, PatchedFixture};
 use crate::models::folders::Folder;
 use crate::models::groups::{FixtureGroup, GroupTreeNode};
 use crate::models::patch::{AutoPatchReport, DeviceKind, DmxRoute, NetworkInterface, OutputDevice, OutputHealth, UniverseCell};
@@ -171,7 +171,7 @@ commands! {
     fixtures::get_patched_fixtures(venue_id: String) -> Vec<PatchedFixture>;
     fixtures::initialize_fixtures() -> usize;
     fixtures::search_fixtures(query: String, offset: usize, limit: usize, venue_id: Option<String>) -> Vec<FixtureEntry>;
-    fixtures::import_gdtf(venue_id: String, path: String) -> Vec<FixtureEntry>;
+    fixtures::import_gdtf(venue_id: String, path: String) -> GdtfImport;
     fixtures::get_fixture_definition(path: String) -> FixtureDefinition;
     fixtures::set_fixture_address(
         venue_id: String,

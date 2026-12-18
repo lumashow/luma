@@ -44,7 +44,8 @@ pub(crate) enum Import {
     #[default]
     Idle,
     Running,
-    Failed(String),
+    /// It was refused, or some of its modes were.
+    Refused(String),
 }
 
 /// What the chooser's footer says about the library: how current it is and

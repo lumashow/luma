@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use luma_lib::dispatch::handlers;
 use luma_lib::models::distribute::{DistributeLayout, DistributeReport};
-use luma_lib::models::fixtures::{FixtureDefinition, FixtureEntry, PatchedFixture};
+use luma_lib::models::fixtures::{FixtureDefinition, FixtureEntry, GdtfImport, PatchedFixture};
 use luma_lib::models::venue_graph::{PlacementReport, Reach, ResolvedVenue, VenueGraphRows};
 use luma_scene::environment::{VenueEnvironment, VenueHaze};
 
@@ -107,12 +107,12 @@ impl Library {
     }
 
     /// Keeps the GDTF file at `path` in the venue: the fixtures it adds, one
-    /// per mode Luma can drive.
+    /// per mode Luma can drive, and the modes it cannot.
     pub fn import_gdtf(
         &self,
         venue_id: &str,
         path: &Path,
-    ) -> impl Future<Output = Result<Vec<FixtureEntry>, LibraryError>> + use<> {
+    ) -> impl Future<Output = Result<GdtfImport, LibraryError>> + use<> {
         let venue_id = venue_id.to_owned();
         let path = path.to_string_lossy().into_owned();
         self.call("import_gdtf", |services| async move {
