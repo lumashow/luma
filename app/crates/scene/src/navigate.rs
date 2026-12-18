@@ -22,8 +22,8 @@ use crate::framing::{Framing, Viewfinder};
 pub const PICK_RADIUS_PX: f32 = 12.0;
 
 /// A pick further than this multiple of the current pivot distance does not
-/// size the zoom step, and floor that far is no pivot. See
-/// [`Camera::zoom_toward`] and [`Camera::pivot`].
+/// size the zoom step, and floor that far, and further than the rig is wide,
+/// is no pivot. See [`Camera::zoom_toward`] and [`Camera::pivot`].
 pub const JUMP_LIMIT: f32 = 2.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -181,14 +181,16 @@ impl Camera {
     /// it is hundreds of metres off, and a small drag about it throws the rig
     /// out of view. There, and where nothing was hit, the pivot is on the ray
     /// at the current distance.
+    ///
+    /// The distance counts as no less than the radius of `framing`, the rig:
+    /// zoomed in on a lamp it is a metre, and the floor the rig stands on is
+    /// still within reach.
     #[must_use]
-    pub fn pivot(&self, ray: Ray, hit: Option<SurfaceHit>) -> Vec3 {
+    pub fn pivot(&self, ray: Ray, hit: Option<SurfaceHit>, framing: &Framing) -> Vec3 {
         let eye = self.position();
+        let reach = JUMP_LIMIT * self.radius.max(framing.radius());
         match hit {
-            Some(hit)
-                if hit.surface == Surface::Rig
-                    || hit.point.distance(eye) <= JUMP_LIMIT * self.radius =>
-            {
+            Some(hit) if hit.surface == Surface::Rig || hit.point.distance(eye) <= reach => {
                 hit.point
             }
             _ => eye + ray.dir * self.radius,
@@ -550,12 +552,16 @@ mod tests {
         };
         // The control: about the floor itself the eye leaves the rig behind.
         assert!(orbited(floor.point) > 2.0 * start.radius);
-        assert!(orbited(start.pivot(ray, Some(floor))) < 1.2 * start.radius);
-        assert_eq!(start.pivot(ray, Some(floor)), start.pivot(ray, None));
+        assert!(orbited(start.pivot(ray, Some(floor), &framing)) < 1.2 * start.radius);
+        assert_eq!(
+            start.pivot(ray, Some(floor), &framing),
+            start.pivot(ray, None, &framing)
+        );
     }
 
     #[test]
     fn a_picked_rig_is_the_pivot_at_any_distance() {
+        let framing = Framing::default();
         let camera = at(Vec3::new(0.0, -5.0, 3.0), Vec3::new(0.0, -4.0, 3.0));
         let ray = camera.pixel_ray(VIEWPORT / 2.0, VIEWPORT);
         let hit = |distance, surface| SurfaceHit {
@@ -564,9 +570,9 @@ mod tests {
             surface,
         };
         let truss = hit(30.0, Surface::Rig);
-        assert_eq!(camera.pivot(ray, Some(truss)), truss.point);
+        assert_eq!(camera.pivot(ray, Some(truss), &framing), truss.point);
         let deck = hit(1.5, Surface::Floor);
-        assert_eq!(camera.pivot(ray, Some(deck)), deck.point);
+        assert_eq!(camera.pivot(ray, Some(deck), &framing), deck.point);
     }
 
     #[test]

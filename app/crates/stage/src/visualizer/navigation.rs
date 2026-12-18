@@ -202,7 +202,7 @@ impl Visualizer {
     pub(super) fn pivot_at(&mut self, at: Vec2) -> Vec3 {
         let pivot = self
             .camera
-            .pivot(self.pointer_ray(at), self.surface_under(at));
+            .pivot(self.pointer_ray(at), self.surface_under(at), &self.framing);
         self.pivot_dot = Some((pivot, Instant::now()));
         pivot
     }
@@ -514,6 +514,35 @@ mod tests {
         state.frame_view();
         assert!(fits(&state, &rig), "asking again did not step out");
         assert!(state.selection_to_frame().is_some());
+    }
+
+    #[test]
+    fn a_pan_holds_the_floor_with_the_view_zoomed_in_on_a_lamp() {
+        let lamp = Vec3::new(1., -3., 4.8);
+        let near = Camera::looking_from(lamp + Vec3::new(0., -1., 0.3), lamp, FOV_Y_DEG);
+        let mut state = visualizer(None, empty_pick(near));
+        state.camera = near;
+        state.size = Vec2::new(1200., 800.);
+        state.framing = Framing::of(
+            [],
+            [Aabb::new(Vec3::new(-6., -3., 0.), Vec3::new(6., 3., 5.))],
+        );
+        let (from, to) = (Vec2::new(600., 700.), Vec2::new(680., 600.));
+        let floor = navigate::ground_hit(near.pixel_ray(from, state.size), 0.)
+            .unwrap()
+            .point;
+        assert!(floor.distance(near.position()) > 4. * near.radius);
+
+        state.begin_drag(Drag::Pan { depth: 0. }, from);
+        state.dragged(to - from);
+
+        let ndc = state.camera.project(floor, state.size.x / state.size.y);
+        let now = Vec2::new(ndc.x + 1., 1. - ndc.y) / 2. * state.size;
+        // The pick is the nearest floor in an area about the pointer.
+        assert!(
+            now.distance(to) < navigate::PICK_RADIUS_PX,
+            "the floor went to {now}, the pointer to {to}"
+        );
     }
 
     #[test]
