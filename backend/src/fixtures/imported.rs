@@ -12,7 +12,7 @@
 //! [`VenueAccess`](crate::database::local::venue_access::VenueAccess), and a
 //! row may only name a file of its own venue ([`belongs_to`]).
 
-use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -138,11 +138,11 @@ pub fn lower(bytes: &[u8], hash: &FileHash) -> Result<Modes, String> {
 /// More files than a venue has kinds of fixture: listing a venue reads each,
 /// and must not push out what it is about to read.
 const KEPT_FILES: usize = 256;
-/// Of decoded meshes and pixels. The rest of a definition is small beside them.
+/// Decoded models and the estimated cost of the modes that use them.
 const KEPT_BYTES: usize = 512 << 20;
 
 /// The files asked for last, the latest at the back, with what each takes up.
-/// The latest stays whatever it takes: it is in use.
+/// An oversized file may be used by the caller but is never cached.
 #[derive(Default)]
 struct Kept(VecDeque<(FileKey, Arc<Modes>, usize)>);
 
@@ -159,26 +159,17 @@ impl Kept {
     }
 
     fn insert(&mut self, key: FileKey, modes: Arc<Modes>, bytes: usize) {
+        if bytes > KEPT_BYTES {
+            return;
+        }
         self.0.retain(|(kept, ..)| *kept != key);
         self.0.push_back((key, modes, bytes));
         while self.0.len() > KEPT_FILES
-            || (self.0.len() > 1 && self.0.iter().map(|file| file.2).sum::<usize>() > KEPT_BYTES)
+            || self.0.iter().map(|file| file.2).sum::<usize>() > KEPT_BYTES
         {
             self.0.pop_front();
         }
     }
-}
-
-/// What the models of a file's modes take up, one that modes share once.
-pub(super) fn decoded_bytes<'a>(modes: impl IntoIterator<Item = &'a FixtureDefinition>) -> usize {
-    let mut counted = HashSet::new();
-    modes
-        .into_iter()
-        .filter_map(|mode| mode.library.as_ref()?.import.as_ref())
-        .flat_map(|import| &import.drawn.models)
-        .filter(|model| counted.insert(Arc::as_ptr(&model.glb)))
-        .map(|model| model.glb.bytes())
-        .sum()
 }
 
 /// The modes of a venue's file, read from this device unless [`Kept`].
@@ -197,7 +188,12 @@ fn modes(venue_id: &str, hash: &FileHash) -> Result<Arc<Modes>, String> {
         .ok_or("this fixture's file has not been downloaded to this device")?;
     let bytes = read_file(&path).map_err(|error| error.to_string())?;
     let modes = Arc::new(lower(&bytes, hash)?);
-    let bytes = decoded_bytes(modes.values().flatten().map(Arc::as_ref));
+    let mut counted = BTreeSet::new();
+    let bytes = modes
+        .values()
+        .flatten()
+        .map(|mode| super::gdtf::held(mode, &mut counted))
+        .sum();
     kept().insert(key, modes.clone(), bytes);
     Ok(modes)
 }
@@ -342,8 +338,11 @@ mod tests {
         insert(&mut kept, 1, KEPT_BYTES);
         assert_eq!(kept.0.len(), 1);
         insert(&mut kept, 2, KEPT_BYTES + 1);
-        assert!(kept.get(&key(1)).is_none());
-        assert!(kept.get(&key(2)).is_some(), "the latest stays");
+        assert!(
+            kept.get(&key(1)).is_some(),
+            "uncacheable files do not evict existing ones"
+        );
+        assert!(kept.get(&key(2)).is_none());
         // Read twice at once: counted once.
         insert(&mut kept, 3, KEPT_BYTES / 2 + 1);
         insert(&mut kept, 3, KEPT_BYTES / 2 + 1);

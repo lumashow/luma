@@ -9,7 +9,6 @@ use luma_scene::environment::{VenueEnvironment, VenueHaze};
 use serde_json::{json, Value};
 
 use super::*;
-use crate::fixtures::imported;
 
 /// One triangle whose corners reach a different length along each glTF axis,
 /// so a swapped, flipped or unscaled axis moves one of them.
@@ -304,9 +303,13 @@ fn a_file_is_weighed_by_its_meshes_and_pixels_once_for_all_its_modes() {
     let weigh = |material: &Value| {
         let mut file = moving_file(SIZED, &[("models/gltf/base.glb", glb(material, 1))]);
         let modes = ["Standard", "Extended"].map(|m| definition(&mut file, "models", m).unwrap());
-        let whole = imported::decoded_bytes(&modes);
-        assert_eq!(whole, imported::decoded_bytes(&modes[..1]));
-        whole
+        let mut counted = BTreeSet::new();
+        let first = held(&modes[0], &mut counted);
+        let second = held(&modes[1], &mut counted);
+        let separate = held(&modes[1], &mut BTreeSet::new());
+        assert!(second > 0, "the second mode has its own channels");
+        assert!(separate - second >= TRIANGLE.len() * size_of::<luma_scene::mesh::Vertex>());
+        first + second
     };
     let plain = grey(0.1);
     let mut textured = plain.clone();
