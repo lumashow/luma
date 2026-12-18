@@ -127,6 +127,20 @@ pub fn anchored_left<S: 'static>(
     )
 }
 
+/// Hang `content` to the left of the trigger and level with it, for a card
+/// that says more about what the pointer is on. It leaves a column of
+/// triggers in view, and comes and goes with the pointer, so nothing
+/// dismisses it: mount it only while the pointer is on its trigger.
+pub fn hover_card(id: impl Into<String>, trigger: &str, content: El) -> El {
+    hang::<()>(
+        id.into(),
+        trigger,
+        (Side::Left, Align::Center, rpx(MENU_GAP)),
+        Dismiss::Never,
+        frosted_card(content),
+    )
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Corner {
     TopLeft,

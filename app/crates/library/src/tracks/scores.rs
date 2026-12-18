@@ -35,6 +35,7 @@ pub(crate) struct ScoreRow {
     /// Most are unnamed, which is why the owner and not this is the row's leading word.
     name: Option<String>,
     clips: i64,
+    completeness: Option<f32>,
     /// The authored timestamp when there is one: the score row's `updated_at`
     /// moves for reasons that are not authorship.
     age: String,
@@ -64,6 +65,7 @@ pub(crate) fn rows(summaries: &[ScoreSummary], user: &str) -> Rc<[ScoreRow]> {
                 editable: score.editable,
                 name: score.name.clone(),
                 clips: score.annotation_count,
+                completeness: score.completeness,
                 age: relative_age(
                     score
                         .last_authored_at
@@ -191,6 +193,13 @@ impl Scores {
             menu: None,
             rename: None,
         }
+    }
+
+    pub(crate) fn completeness(&self, score_id: &str) -> Option<f32> {
+        self.rows
+            .iter()
+            .find(|row| row.id == score_id)
+            .and_then(|row| row.completeness)
     }
 
     pub(crate) fn items(&self, venue: &str) -> Vec<Item> {
@@ -866,6 +875,13 @@ fn score_row(
             .font(fonts::sans(11., fonts::REGULAR))
             .color(glass::ink(glass::TEXT_TERTIARY)),
     )
+    .children(row.completeness.map(|completeness| {
+        super::completeness::gauge(
+            super::completeness::Gauge::Score(row.id.clone()),
+            completeness,
+            &format!("#{}", row.ordinal),
+        )
+    }))
     .children(status.map(|status| super::status_dot(status, &format!("#{}", row.ordinal))))
     .child(float::check(open))
     .agent_node(Role::Row, label)

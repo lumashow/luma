@@ -7,6 +7,7 @@ pub mod boot;
 mod compositor;
 pub mod controls;
 pub use compositor::build_score_scene;
+pub mod completeness;
 pub mod config;
 pub mod database;
 pub mod dispatch;

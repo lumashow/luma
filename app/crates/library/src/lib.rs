@@ -1,6 +1,7 @@
 use std::rc::Rc;
 
 use luma_core::keymap::Action;
+use luma_core::workspace::Target;
 use luma_core::{Area, Event, Luma};
 use luma_ui::text_input::TextInput;
 use rune::Tx;
@@ -83,6 +84,15 @@ fn on_event(s: &mut Luma, event: &Event, tx: &mut Tx) {
     match event {
         Event::OpenVenue(venue) => tracks::open_venue(s, venue.clone(), tx),
         Event::DocumentsChanged => tracks::scores::refresh_score_listing(s),
+        // The list is re-read each time it is brought forward, so a score
+        // edited in front of it needs nothing. It is already forward in two
+        // cases: a tab has just closed onto it, and that tab's last write
+        // lands after it has.
+        Event::Closed(Target::Score { .. }) | Event::ScoreSaved
+            if tracks::front_track(s).is_none() =>
+        {
+            tracks::scores::refresh_score_listing(s);
+        }
         Event::ReplicaChanged(tables) => {
             // A download of `drafts` alone is a subagent's scratch copy.
             if tables.iter().any(|table| table != "drafts") {

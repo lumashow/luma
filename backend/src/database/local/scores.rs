@@ -1,5 +1,8 @@
+use std::collections::HashMap;
+
 use sqlx::SqlitePool;
 
+use crate::database::local::completeness::{self, Scores};
 use crate::database::local::venue_access::{AuthorizedVenue, VenueAccess, Write};
 use crate::models::scores::{Score, ScoreSummary};
 
@@ -131,11 +134,25 @@ pub async fn list_accessible_scores_for_track(
          ",
         newest_first!()
     );
-    sqlx::query_as::<_, ScoreSummary>(ACCESSIBLE)
-        .bind(track_id)
-        .fetch_all(pool)
+    let mut connection = pool
+        .acquire()
         .await
-        .map_err(|error| format!("Failed to list accessible scores for track: {error}"))
+        .map_err(|error| format!("Failed to open the accessible score read: {error}"))?;
+    let mut scores = sqlx::query_as::<_, ScoreSummary>(ACCESSIBLE)
+        .bind(track_id)
+        .fetch_all(&mut *connection)
+        .await
+        .map_err(|error| format!("Failed to list accessible scores for track: {error}"))?;
+    let estimates: HashMap<String, f32> =
+        completeness::estimate(&mut connection, Scores::OfTrack(track_id))
+            .await?
+            .into_iter()
+            .map(|(score_id, _, completeness)| (score_id, completeness))
+            .collect();
+    for score in &mut scores {
+        score.completeness = estimates.get(&score.id).copied();
+    }
+    Ok(scores)
 }
 
 /// What [`find_own_scores`] narrows by. Every field narrows further; none set
