@@ -326,6 +326,14 @@ impl Rig {
                 .and_then(|local| plan.matrix(index, local))
                 .ok_or_else(|| format!("{} cannot be placed in the file", object.name))?;
             if matrix != object.matrix {
+                // Its matrix is from that part, and the plan has it from the
+                // parent itself.
+                if object.child_position.is_some() {
+                    return Err(format!(
+                        "{} is mounted on a part of its parent that Luma does not place",
+                        object.name
+                    ));
+                }
                 moves.push((object.uuid.as_str(), matrix));
             }
         }

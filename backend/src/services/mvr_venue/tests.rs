@@ -21,15 +21,20 @@ fn fixture(uuid: &str, x: f64, address: u32, children: &str) -> String {
     )
 }
 
-/// Two patched lights, one of them with an object hung from it, a light on
-/// channels already taken, one with no address, and a group with a set piece.
+/// Two patched lights, one with an object hung from it and one with an object
+/// mounted on its head, a light on channels already taken, one with no address,
+/// and a group with a set piece.
 pub(crate) fn rig() -> Vec<u8> {
     let cube = format!(
         r#"<ChildList><SceneObject uuid="flag" name="flag">{}</SceneObject></ChildList>"#,
         at(0.0, 0.0, -500.0)
     );
+    let hood = format!(
+        r#"<ChildList><SceneObject uuid="hood" name="hood">{}<ChildPosition>Head</ChildPosition></SceneObject></ChildList>"#,
+        at(0.0, 0.0, -200.0)
+    );
     let objects = [
-        fixture("left", -1000.0, 1, ""),
+        fixture("left", -1000.0, 1, &hood),
         fixture("right", 1000.0, 513, &cube),
         fixture("shared", 0.0, 3, ""),
         fixture("spare", 2000.0, 0, ""),
@@ -208,6 +213,24 @@ async fn a_moved_light_is_exported_where_it_stands_and_nothing_else_moves() {
     };
     assert_eq!(patch(&mvr), patch(&original));
     assert_eq!(held(&services, &venue.id).await.1.len(), before.len());
+}
+
+/// The matrix of an object on a part of its parent is from that part, so one
+/// worked out from the parent would put it somewhere else.
+#[tokio::test]
+async fn an_object_on_a_part_of_a_light_is_exported_only_where_the_file_has_it() {
+    let directory = tempfile::tempdir().unwrap();
+    let services = library(directory.path()).await;
+    let venue = imported_rig(&services).await.venue;
+
+    for moved in ["left", "hood"] {
+        nudge(&services, &venue.id, moved, DVec3::Y).await;
+        let refused = exported(&services, &venue.id).await.unwrap_err();
+        assert!(refused.to_string().contains("hood is mounted"), "{refused}");
+
+        nudge(&services, &venue.id, moved, DVec3::NEG_Y).await;
+        assert!(exported(&services, &venue.id).await.unwrap() == rig());
+    }
 }
 
 #[tokio::test]
