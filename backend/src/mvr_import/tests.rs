@@ -355,6 +355,224 @@ fn storing_a_rotated_rig_does_not_mark_it_as_edited() {
     assert_eq!(plan.matrix(i, read), Some(mvr.objects()[i].matrix));
 }
 
+/// A GLB written for this test: one triangle whose texture is another file.
+fn triangle() -> Vec<u8> {
+    let positions = [[0.0_f32, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+    let binary: Vec<u8> = positions
+        .as_flattened()
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    let mut json = serde_json::json!({
+        "asset": {"version": "2.0"},
+        "scene": 0,
+        "scenes": [{"nodes": [0]}],
+        "nodes": [{"mesh": 0}],
+        "meshes": [{"primitives": [{"attributes": {"POSITION": 0}, "material": 0}]}],
+        "materials": [{"pbrMetallicRoughness": {"baseColorTexture": {"index": 0}}}],
+        "textures": [{"source": 0}],
+        "images": [{"uri": "paint.png"}],
+        "accessors": [{"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3",
+            "min": [0, 0, 0], "max": [1, 1, 0]}],
+        "bufferViews": [{"buffer": 0, "byteLength": binary.len()}],
+        "buffers": [{"byteLength": binary.len()}],
+    })
+    .to_string()
+    .into_bytes();
+    json.resize(json.len().next_multiple_of(4), b' ');
+    let length = 12 + 8 + json.len() + 8 + binary.len();
+    let mut glb = b"glTF".to_vec();
+    glb.extend(
+        [2, length as u32, json.len() as u32]
+            .map(u32::to_le_bytes)
+            .concat(),
+    );
+    glb.extend(b"JSON");
+    glb.extend(json);
+    glb.extend((binary.len() as u32).to_le_bytes());
+    glb.extend(b"BIN\0");
+    glb.extend(binary);
+    glb
+}
+
+fn drawn(symdefs: &str, objects: &str, files: &[(&str, &[u8])]) -> Mvr {
+    let xml = format!(
+        r#"<GeneralSceneDescription verMajor="1" verMinor="6"><Scene><AUXData>{symdefs}</AUXData>
+<Layers><Layer uuid="layer"><ChildList>{objects}</ChildList></Layer></Layers></Scene></GeneralSceneDescription>"#
+    );
+    let mut entries = vec![("GeneralSceneDescription.xml", xml.as_bytes())];
+    entries.extend_from_slice(files);
+    Mvr::read(archive(&entries)).unwrap()
+}
+
+fn model(name: &str, matrix: &str) -> String {
+    format!(r#"<Geometry3D fileName="{name}">{matrix}</Geometry3D>"#)
+}
+
+fn symbol(symdef: &str, matrix: &str) -> String {
+    format!(r#"<Symbol uuid="use" symdef="{symdef}">{matrix}</Symbol>"#)
+}
+
+fn symdef(uuid: &str, children: &str) -> String {
+    format!(r#"<Symdef uuid="{uuid}"><ChildList>{children}</ChildList></Symdef>"#)
+}
+
+fn object(uuid: &str, matrix: &str, geometry: &str) -> String {
+    format!(
+        r#"<SceneObject uuid="{uuid}">{matrix}<Geometries>{geometry}</Geometries></SceneObject>"#
+    )
+}
+
+#[test]
+fn models_stand_where_the_file_has_them() {
+    let symdefs = [
+        // Named in another case than it is used by.
+        symdef(
+            "OUTER",
+            &[
+                model("leg", &matrix("{-1,0,0}{0,1,0}{0,0,1}", [100.0, 0.0, 0.0])),
+                symbol("inner", &matrix(STRAIGHT, [0.0, 0.0, 1000.0])),
+            ]
+            .concat(),
+        ),
+        symdef(
+            "inner",
+            &model("box.glb", &matrix(QUARTER_ABOUT_X, [0.0; 3])),
+        ),
+    ]
+    .concat();
+    let geometry = [
+        model("box.glb", &matrix(STRAIGHT, [0.0, 0.0, 300.0])),
+        symbol("outer", &matrix("{2,0,0}{0,1,0}{0,0,1}", [0.0, 500.0, 0.0])),
+        model("gone.3ds", ""),
+        symbol("nowhere", ""),
+    ]
+    .concat();
+    let group = format!(
+        r#"<GroupObject uuid="group">{}<ChildList>{}</ChildList></GroupObject>"#,
+        matrix(QUARTER_ABOUT_Z, [0.0, 2000.0, 5000.0]),
+        object("set", &matrix(STRAIGHT, [1000.0, 0.0, 0.0]), &geometry),
+    );
+    let glb = triangle();
+    let mut paint = std::io::Cursor::new(Vec::new());
+    image::RgbaImage::from_pixel(1, 1, image::Rgba([200, 100, 50, 255]))
+        .write_to(&mut paint, image::ImageFormat::Png)
+        .unwrap();
+    let paint = paint.into_inner();
+    let mvr = drawn(
+        &symdefs,
+        &group,
+        &[
+            ("box.glb", &glb),
+            ("leg.3ds", b"leg"),
+            ("paint.png", &paint),
+            ("notes/photo.jpg", b"unused"),
+            ("unused.glb", b"unused"),
+        ],
+    );
+    let plan = plan(&mvr).unwrap();
+    let meshes = meshes::meshes(&mvr, &plan).unwrap();
+
+    let names: Vec<_> = meshes.files.iter().map(|f| f.name.as_str()).collect();
+    assert_eq!(names, ["box.glb", "leg.3ds"]);
+    assert_eq!(meshes.files[1].data, b"leg");
+    assert_eq!(
+        meshes.missing.iter().collect::<Vec<_>>(),
+        ["gone.3ds", "nowhere"]
+    );
+
+    // One point of a model, Y-up in metres: (100, -300, 200) mm in MVR.
+    let point = DVec3::new(0.1, 0.2, 0.3);
+    let got: Vec<_> = meshes
+        .instances
+        .iter()
+        .map(|i| {
+            let uuid = plan.nodes[i.node].object.uuid.as_str();
+            let at = (pose(&plan, uuid) * i.transform).transform_point3(point);
+            (i.file, at)
+        })
+        .collect();
+    assert_eq!(got.len(), 3);
+    for ((file, at), (want_file, want)) in got.into_iter().zip([
+        (0, [-0.3, 5.5, 3.1]),
+        (1, [0.2, 5.2, 3.0]),
+        (0, [0.3, 5.7, 3.2]),
+    ]) {
+        assert_eq!(file, want_file);
+        near(at, want);
+    }
+
+    assert_eq!(meshes.textures.len(), 1);
+    let import = meshes.glb(0).unwrap();
+    assert_eq!(&*import.glb.images[0].rgba, [200, 100, 50, 255]);
+}
+
+#[test]
+fn only_glbs_need_images_and_placements_must_fit_the_renderer() {
+    let rig = |at: &str| {
+        drawn(
+            "",
+            &object("truss", "", &model("leg.3ds", at)),
+            &[("site.jpg", b"unused")],
+        )
+    };
+    let mvr = rig("");
+    assert!(meshes::meshes(&mvr, &plan(&mvr).unwrap())
+        .unwrap()
+        .textures
+        .is_empty());
+    let far = rig(&matrix(STRAIGHT, [1e60, 0.0, 0.0]));
+    assert!(meshes::meshes(&far, &plan(&far).unwrap()).is_err());
+}
+
+#[test]
+fn a_fixtures_model_does_not_move_with_its_definition() {
+    let at = matrix(QUARTER_ABOUT_X, [1000.0, 2000.0, 5000.0]);
+    let with_model = |uuid: &str, spec: &str| {
+        fixture(uuid, &at, "Standard", 1)
+            .replace("Probe<", &format!("{spec}<"))
+            .replace(
+                "</Fixture>",
+                &format!("<Geometries>{}</Geometries></Fixture>", model("a.glb", "")),
+            )
+    };
+    let mvr = drawn(
+        "",
+        &[
+            with_model("known", "Probe"),
+            with_model("unknown", "Absent"),
+        ]
+        .concat(),
+        &[("Probe.gdtf", &head()), ("a.glb", b"a")],
+    );
+    let plan = plan(&mvr).unwrap();
+    let meshes = meshes::meshes(&mvr, &plan).unwrap();
+    for i in &meshes.instances {
+        let uuid = plan.nodes[i.node].object.uuid.as_str();
+        // (100, -300, 200) mm, a quarter turn about X, then moved.
+        near(
+            (pose(&plan, uuid) * i.transform).transform_point3(DVec3::new(0.1, 0.2, 0.3)),
+            [-1.1, 4.7, 1.8],
+        );
+    }
+    assert_eq!((meshes.instances.len(), meshes.files.len()), (2, 1));
+}
+
+#[test]
+fn symbols_cannot_place_without_end() {
+    let twice = |of: &str| symbol(of, "").repeat(2);
+    let refused = |symdefs: String| {
+        let mvr = drawn(&symdefs, &object("a", "", &symbol("0", "")), &[]);
+        meshes::meshes(&mvr, &plan(&mvr).unwrap()).err().unwrap()
+    };
+    assert!(refused(symdef("0", &twice("0"))).contains("nested"));
+    // No cycle, and nothing at the bottom: a million visits all the same.
+    let doubling: String = (0..20)
+        .map(|i| symdef(&i.to_string(), &twice(&(i + 1).to_string())))
+        .collect();
+    assert!(refused(doubling + &symdef("20", "")).contains("too much"));
+}
+
 #[test]
 fn only_the_lowest_break_is_patched_and_only_where_luma_can_send() {
     let last = u32::from(MAX_UNIVERSE) * 512;
