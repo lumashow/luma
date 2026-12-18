@@ -39,6 +39,37 @@ pub struct Import {
     pub notes: Vec<Note>,
 }
 
+/// The modes of a file share both the decoded meshes and the cost of reading
+/// them. Only decode a model when a supported mode actually refers to it.
+pub struct File {
+    fixture: FixtureType,
+    budget: Budget,
+    decoded: HashMap<String, Option<Decoded>>,
+}
+
+struct Decoded {
+    name: Arc<str>,
+    glb: Arc<Glb>,
+    local: Mat4,
+    omitted: BTreeSet<Omission>,
+    draws: usize,
+    indices: usize,
+}
+
+impl File {
+    pub fn read(bytes: &[u8]) -> Result<Self, String> {
+        Ok(Self {
+            fixture: luma_gdtf::read(bytes).map_err(|e| e.to_string())?,
+            budget: Budget::default(),
+            decoded: HashMap::new(),
+        })
+    }
+
+    pub fn mode_names(&self) -> impl Iterator<Item = &str> {
+        self.fixture.modes.iter().map(|m| m.name.as_str())
+    }
+}
+
 /// `mode` of `file`, with the id `<key>/<mode>`.
 ///
 /// `key` names the file's bytes, such as their hash, and holds no `/`. The
@@ -46,7 +77,8 @@ pub struct Import {
 ///
 /// # Errors
 /// The file has no such mode or two of them, or Luma cannot drive it.
-pub fn definition(file: &FixtureType, key: &str, mode: &str) -> Result<FixtureDefinition, String> {
+pub fn definition(source: &mut File, key: &str, mode: &str) -> Result<FixtureDefinition, String> {
+    let file = &source.fixture;
     let mut named = file.modes.iter().filter(|m| m.name == mode);
     let found = match (named.next(), named.next()) {
         (Some(found), None) => found,
@@ -62,14 +94,14 @@ pub fn definition(file: &FixtureType, key: &str, mode: &str) -> Result<FixtureDe
     let mut notes = head.notes;
     let drawn = Arc::new(Imported {
         base_plate: head.base_plate,
-        models: models(&file.models, &mut notes),
+        models: models(source, &mut notes),
     });
     #[allow(clippy::cast_possible_truncation)]
     let [beam, lumens] = [head.beam.beam_angle, head.beam.lumens].map(|v| v as f32);
     let profile = Profile {
         id: format!("{key}/{mode}"),
-        manufacturer: file.manufacturer.clone(),
-        model: file.name.clone(),
+        manufacturer: source.fixture.manufacturer.clone(),
+        model: source.fixture.name.clone(),
         category: Some(
             if !head.built.joints.is_empty() {
                 "moving_head"
@@ -95,10 +127,14 @@ pub fn definition(file: &FixtureType, key: &str, mode: &str) -> Result<FixtureDe
 /// Puts each [`Note::Undrawn`] geometry's model on its node and drops the
 /// note. A geometry whose model is not embedded, cannot be read or is past the
 /// bounds keeps it, and draws its lens alone.
-fn models(files: &[luma_gdtf::Model], notes: &mut Vec<Note>) -> Vec<Model> {
-    let mut budget = Budget::default();
+fn models(source: &mut File, notes: &mut Vec<Note>) -> Vec<Model> {
+    let File {
+        fixture,
+        budget,
+        decoded,
+    } = source;
     let (mut draws, mut indices) = (MAX_DRAWS, MAX_DRAWN_INDICES);
-    let mut read = HashMap::new();
+    let mut reported = BTreeSet::new();
     let mut placed = Vec::new();
     let mut kept = Vec::new();
     for note in std::mem::take(notes) {
@@ -106,37 +142,33 @@ fn models(files: &[luma_gdtf::Model], notes: &mut Vec<Note>) -> Vec<Model> {
             kept.push(note);
             continue;
         };
-        let decoded = read.entry(model.clone()).or_insert_with(|| {
-            let file = files.iter().find(|f| f.name == *model)?;
-            let (glb, local, omitted) = decode(file, &mut budget)
+        let mesh = decoded.entry(model.clone()).or_insert_with(|| {
+            let file = fixture.models.iter().find(|f| f.name == *model)?;
+            decode(file, budget)
                 .map_err(|why| log::warn!("model {model:?} is not drawn: {why}"))
-                .ok()?;
-            kept.extend(omitted.iter().map(|what| Note::Omitted {
+                .ok()
+        });
+        let Some(mesh) = mesh
+            .as_ref()
+            .filter(|m| m.draws <= draws && m.indices <= indices)
+        else {
+            kept.push(note);
+            continue;
+        };
+        draws -= mesh.draws;
+        indices -= mesh.indices;
+        if !mesh.omitted.is_empty() && reported.insert(model.clone()) {
+            kept.extend(mesh.omitted.iter().map(|what| Note::Omitted {
                 model: model.clone(),
                 what: what.to_string(),
             }));
-            Some((Arc::<str>::from(model.as_str()), Arc::new(glb), local))
-        });
-        let fits = decoded.as_ref().filter(|(_, glb, _)| {
-            let parts = glb.nodes.iter().flat_map(|n| &n.primitives);
-            let (count, total) = parts.fold((0, 0), |(count, total), &p| {
-                (count + 1, total + glb.primitives[p].indices.len())
-            });
-            let fits = count <= draws && total <= indices;
-            if fits {
-                (draws, indices) = (draws - count, indices - total);
-            }
-            fits
-        });
-        match fits {
-            Some((name, glb, local)) => placed.push(Model {
-                node: *node,
-                local: *local,
-                name: name.clone(),
-                glb: glb.clone(),
-            }),
-            None => kept.push(note),
         }
+        placed.push(Model {
+            node: *node,
+            local: mesh.local,
+            name: mesh.name.clone(),
+            glb: mesh.glb.clone(),
+        });
     }
     *notes = kept;
     placed
@@ -144,10 +176,7 @@ fn models(files: &[luma_gdtf::Model], notes: &mut Vec<Note>) -> Vec<Model> {
 
 /// A model's mesh, what takes it into its geometry's frame, and what of the
 /// file it leaves out.
-fn decode(
-    file: &luma_gdtf::Model,
-    budget: &mut Budget,
-) -> Result<(Glb, Mat4, BTreeSet<Omission>), String> {
+fn decode(file: &luma_gdtf::Model, budget: &mut Budget) -> Result<Decoded, String> {
     let import::Import { glb, omitted } =
         import::from_slice_within(&file.glb, budget).map_err(|why| format!("{why:#}"))?;
     let (lo, hi) = glb.bounds();
@@ -165,7 +194,18 @@ fn decode(
         return Err("it reaches too far from its geometry".into());
     }
     let upright = Mat4::from_cols(Vec4::X, Vec4::Z, Vec4::NEG_Y, Vec4::W);
-    Ok((glb, Mat4::from_scale(scale) * upright, omitted))
+    let parts = glb.nodes.iter().flat_map(|n| &n.primitives);
+    let (draws, indices) = parts.fold((0, 0), |(count, total), &p| {
+        (count + 1, total + glb.primitives[p].indices.len())
+    });
+    Ok(Decoded {
+        name: Arc::from(file.name.as_str()),
+        glb: Arc::new(glb),
+        local: Mat4::from_scale(scale) * upright,
+        omitted,
+        draws,
+        indices,
+    })
 }
 
 #[cfg(test)]

@@ -71,6 +71,10 @@ fn grey(shade: f32) -> Value {
 /// The head of [`super`], with a model on its base, yoke and head. `models` is
 /// the XML of the three, and `glbs` what the archive holds.
 fn moving(models: &str, glbs: &[(&str, Vec<u8>)]) -> FixtureDefinition {
+    definition(&mut moving_file(models, glbs), "models", "Standard").unwrap()
+}
+
+fn moving_file(models: &str, glbs: &[(&str, Vec<u8>)]) -> File {
     let at = |p: DVec3| {
         format!(
             "{{1,0,0,{}}}{{0,1,0,{}}}{{0,0,1,{}}}{{0,0,0,1}}",
@@ -85,7 +89,7 @@ fn moving(models: &str, glbs: &[(&str, Vec<u8>)]) -> FixtureDefinition {
         at(YOKE),
         at(HEAD),
         at(LENS),
-        mode("Standard", CHANNELS)
+        mode("Standard", CHANNELS) + &mode("Extended", CHANNELS)
     );
     let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
     zip.start_file("description.xml", SimpleFileOptions::default())
@@ -95,8 +99,7 @@ fn moving(models: &str, glbs: &[(&str, Vec<u8>)]) -> FixtureDefinition {
         zip.start_file(*path, SimpleFileOptions::default()).unwrap();
         zip.write_all(bytes).unwrap();
     }
-    let file = luma_gdtf::read(&zip.finish().unwrap().into_inner()).unwrap();
-    definition(&file, "models", "Standard").unwrap()
+    File::read(&zip.finish().unwrap().into_inner()).unwrap()
 }
 
 const AT: [f32; 3] = [1.0, 2.0, 3.0];
@@ -271,13 +274,18 @@ fn a_model_that_cannot_be_drawn_keeps_its_note_and_the_lens() {
 }
 
 #[test]
-fn what_a_drawn_model_loses_is_named() {
+fn modes_share_the_mesh_and_each_reports_its_omissions() {
     let mut glass = grey(0.1);
     glass["alphaMode"] = json!("BLEND");
-    let def = moving(SIZED, &[("models/gltf/base.glb", glb(&glass, 1))]);
-    let notes = &def.library.as_ref().unwrap().import.as_ref().unwrap().notes;
-    assert!(notes.contains(&Note::Omitted {
-        model: "Base".into(),
-        what: "transparency".into(),
-    }));
+    let mut file = moving_file(SIZED, &[("models/gltf/base.glb", glb(&glass, 1))]);
+    let [a, b] = ["Standard", "Extended"].map(|mode| {
+        let def = definition(&mut file, "models", mode).unwrap();
+        let import = def.library.as_ref().unwrap().import.as_ref().unwrap();
+        assert!(import.notes.contains(&Note::Omitted {
+            model: "Base".into(),
+            what: "transparency".into(),
+        }));
+        import.drawn.models[0].glb.clone()
+    });
+    assert!(Arc::ptr_eq(&a, &b));
 }

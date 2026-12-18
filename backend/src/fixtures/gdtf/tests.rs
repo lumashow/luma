@@ -36,7 +36,7 @@ fn mode(name: &str, channels: &str) -> String {
     )
 }
 
-fn file(modes: &str) -> FixtureType {
+fn file(modes: &str) -> File {
     let at = |p: DVec3| {
         format!(
             "{{1,0,0,{}}}{{0,1,0,{}}}{{0,0,1,{}}}{{0,0,0,1}}",
@@ -56,11 +56,11 @@ fn file(modes: &str) -> FixtureType {
     zip.start_file("description.xml", SimpleFileOptions::default())
         .unwrap();
     zip.write_all(xml.as_bytes()).unwrap();
-    luma_gdtf::read(&zip.finish().unwrap().into_inner()).unwrap()
+    File::read(&zip.finish().unwrap().into_inner()).unwrap()
 }
 
 fn read(channels: &str) -> FixtureDefinition {
-    definition(&file(&mode("Standard", channels)), "file", "Standard").unwrap()
+    definition(&mut file(&mode("Standard", channels)), "file", "Standard").unwrap()
 }
 
 /// `def` patched at `address` of universe 1, under its own id.
@@ -353,8 +353,8 @@ fn each_mode_is_its_own_fixture() {
     let short = CHANNELS
         .replace("\"1,3\"", "\"1\"")
         .replace("\"2,4\"", "\"2\"");
-    let file = file(&(mode("Standard", CHANNELS) + &mode("Short", &short)));
-    let read = |name: &str| definition(&file, "file", name).unwrap();
+    let mut file = file(&(mode("Standard", CHANNELS) + &mode("Short", &short)));
+    let mut read = |name: &str| definition(&mut file, "file", name).unwrap();
     let (standard, coarse) = (read("Standard"), read("Short"));
     let id = |d: &FixtureDefinition| d.library.as_ref().unwrap().id.clone();
     assert_ne!(id(&standard), id(&coarse));
@@ -365,7 +365,7 @@ fn each_mode_is_its_own_fixture() {
     }
     assert_ne!(
         id(&standard),
-        id(&definition(&file, "another", "Standard").unwrap())
+        id(&definition(&mut file, "another", "Standard").unwrap())
     );
 
     let aimed = white(1.0, [10.0, 0.0]);
@@ -429,8 +429,8 @@ fn a_mode_that_cannot_be_driven_is_an_error_that_says_why() {
             ),
         )
         + &mode("Still", &CHANNELS.replace("\"Tilt\"", "\"Focus1\""));
-    let file = file(&modes);
-    assert!(definition(&file, "file", "Good").is_ok());
+    let mut file = file(&modes);
+    assert!(definition(&mut file, "file", "Good").is_ok());
     for (mode, why) in [
         ("Missing", "no mode"),
         ("Twice", "two modes"),
@@ -438,7 +438,7 @@ fn a_mode_that_cannot_be_driven_is_an_error_that_says_why() {
         ("Switched", "depends on another channel"),
         ("Still", "no Tilt channel"),
     ] {
-        let error = definition(&file, "file", mode).expect_err(mode);
+        let error = definition(&mut file, "file", mode).expect_err(mode);
         assert!(
             error.contains(why) && error.contains(mode),
             "{mode}: {error}"
@@ -477,8 +477,8 @@ fn two_fixed_rgb_beams_follow_their_own_cells_and_the_shared_master() {
     zip.start_file("description.xml", SimpleFileOptions::default())
         .unwrap();
     zip.write_all(xml.as_bytes()).unwrap();
-    let file = luma_gdtf::read(&zip.finish().unwrap().into_inner()).unwrap();
-    let def = definition(&file, "pair", "RGB").unwrap();
+    let mut file = File::read(&zip.finish().unwrap().into_inner()).unwrap();
+    let def = definition(&mut file, "pair", "RGB").unwrap();
     assert_eq!(def.modes[0].heads.len(), 2);
     assert_eq!(
         def.physical
