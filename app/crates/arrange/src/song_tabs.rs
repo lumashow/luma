@@ -1,7 +1,7 @@
 //! The workspace's Arrange tabs across the title bar, one per open song, with
 //! the agent's working and needs-review lights in the slot a hover turns into
-//! a close button. The song list is the tab pinned before them, so everything
-//! on that side of the title bar is a tab.
+//! a close button. The song list is a tab like a browser's new tab: a song
+//! picked in it takes its place, and the plus after the tabs opens it again.
 
 use std::cell::LazyCell;
 
@@ -10,23 +10,32 @@ use luma_core::workspace::{Mode, Target};
 use luma_core::{Action, Event, Luma};
 use luma_ui::icons::IconName;
 use luma_ui::menu::ContextMenu;
+use luma_ui::node::{AgentNode as _, Role};
 use luma_ui::{float, fonts, glass, ladder};
-use rune::{Cx, El, Transition, Tx, el};
+use rune::{Cx, El, ElementShader, ShaderSpec, Transition, Tx, el};
 use rune_kit::Kit;
-use rune_kit::shell::{TabItem, TabItemStatus, TabOrientation, TabOverflow, TabReorder, TabStrip};
+use rune_kit::shell::{
+    TabBreak, TabItem, TabItemStatus, TabOrientation, TabOverflow, TabReorder, TabStrip,
+};
 
 const KEY: &str = "song-tabs";
-/// The pinned tab's id; a song's is its track id.
+/// The song list's tab's id; a song's is its track id.
 const SONGS: &str = "songs";
-const HEIGHT: f32 = 28.0;
+/// From the band's bottom edge, where the front tab meets the page, to just
+/// under the window's lights.
+const HEIGHT: f32 = 34.0;
+/// The front tab's top corners, and the flares that carry it into the page.
+const FLARE: f32 = 8.0;
 const COVER: f32 = 16.0;
 
 thread_local! {
+    static FUSED: LazyCell<ShaderSpec> = LazyCell::new(|| ShaderSpec::new(include_str!("fused_tab.wgsl")));
     /// The strip draws in the kit's tokens; these are the band's own.
     static KIT: LazyCell<Kit> = LazyCell::new(|| {
         let mut k = Kit::neutral(true);
         k.c.hover = glass::wash(glass::WASH_SUBTLE);
-        k.c.pressed = glass::wash(glass::WASH_REST);
+        // The front tab is the page's colour; `fused` flares it into the page.
+        k.c.pressed = glass::page_ground();
         k.c.text_base = glass::ink(0.95);
         k.c.text_faint = glass::ink(glass::TEXT_SECONDARY);
         k.c.icon_base = glass::ink(0.95);
@@ -47,7 +56,11 @@ fn track(target: &Target) -> &str {
 }
 
 fn tab(s: &Luma, id: &str) -> Option<Target> {
-    s.workspace.tabs().find(|tab| track(tab) == id).cloned()
+    s.workspace
+        .tabs()
+        .flatten()
+        .find(|tab| track(tab) == id)
+        .cloned()
 }
 
 fn select(s: &mut Luma, id: &str, tx: &mut Tx) {
@@ -66,33 +79,35 @@ fn select(s: &mut Luma, id: &str, tx: &mut Tx) {
 }
 
 fn close(s: &mut Luma, id: &str, tx: &mut Tx) {
-    let closed = tab(s, id).and_then(|target| s.workspace.close_tab(&target));
-    if let Some(closed) = closed {
+    let Some(at) = ids(s).iter().position(|tab| tab == id) else {
+        return;
+    };
+    if let Some(closed) = s.workspace.close(at) {
         crate::document::commit(s, closed.target.clone(), tx);
         s.emit(Event::Closed(closed.target), tx);
     }
 }
 
-/// The strip's ids in order, the Songs tab first.
+/// The strip's ids in order.
 fn ids(s: &Luma) -> Vec<String> {
-    std::iter::once(SONGS.to_owned())
-        .chain(s.workspace.tabs().map(|target| track(target).to_owned()))
+    s.workspace
+        .tabs()
+        .map(|target| target.map_or(SONGS, track).to_owned())
         .collect()
 }
 
-/// A browser's tab keys, live while the strip is up. Closing the window over
-/// an open song closes its tab instead; over the song list it is the window's.
+/// A browser's tab keys, live while the strip is up. Closing the window
+/// closes the front tab instead, unless it is the song list alone.
 pub(crate) fn on_action(s: &mut Luma, action: Action, tx: &mut Tx) -> bool {
     if s.workspace.mode() != Mode::Arrange || s.venues.current().is_none() {
         return false;
     }
     let ids = ids(s);
-    let front = s
-        .workspace
-        .of_mode(Mode::Arrange)
-        .and_then(|slot| ids.iter().position(|id| id == track(&slot.target)))
-        .unwrap_or(0);
-    if action == Action::CloseWindow && front > 0 {
+    let front = s.workspace.front();
+    if action == Action::CloseWindow {
+        if ids.len() == 1 && ids[0] == SONGS {
+            return false;
+        }
         close(s, &ids[front], tx);
         return true;
     }
@@ -125,6 +140,41 @@ fn destination(action: Action, front: usize, count: usize) -> Option<usize> {
     (to < count).then_some(to)
 }
 
+/// A tab over the ground the front tab stands on: the page's own, flaring
+/// into the page under the band as a browser's front tab does. Every tab
+/// has one, so the ground fades across when another comes to the front.
+/// A dragged tab leaves it behind, so it goes while the drag lasts.
+fn fused(tab: El, front: bool) -> El {
+    let shader = FUSED.with(|spec| ElementShader::new(&**spec).uniform_f32(FLARE));
+    let ground = el()
+        .key("ground")
+        .pin(Some(-FLARE), Some(0.0), Some(-FLARE), Some(0.0))
+        .fill(glass::page_ground())
+        .shader(shader)
+        .opacity(if front { 1.0 } else { 0.0 })
+        .a11y_hidden();
+    el().child(ground).child(tab)
+}
+
+/// The plus after the tabs; its help follows a rebind of New tab.
+fn new_tab(s: &Luma) -> El {
+    let help = match luma_core::keymap::Shortcut::of(Action::NewTab)
+        .and_then(|row| row.keys(s.shell.shortcuts.value()).into_iter().next())
+        .and_then(luma_ui::shortcut::Keystroke::parse)
+    {
+        Some(key) => format!("New tab · {}", luma_ui::shortcut::binding_text(&[key])),
+        None => "New tab".to_owned(),
+    };
+    luma_ui::icon_button(IconName::Plus, luma_ui::Enabled::Yes)
+        .key("song-tabs/new")
+        .on_press_tx(|s: &mut Luma, tx: &mut Tx| {
+            s.act(Action::NewTab, tx);
+        })
+        .el()
+        .help(help)
+        .agent_node(Role::Button, "New tab")
+}
+
 /// A song tab's right-click menu, by the tab it was opened on.
 pub(crate) struct Menu {
     at: (f32, f32),
@@ -142,7 +192,7 @@ fn close_all(s: &mut Luma, ids: &[String], tx: &mut Tx) {
 }
 
 fn menu_float(s: &Luma, menu: &Menu) -> Option<El> {
-    let ids: Vec<String> = ids(s).split_off(1);
+    let ids = ids(s);
     let at = ids.iter().position(|id| *id == menu.id)?;
     let (left, right) = (ids[..at].to_vec(), ids[at + 1..].to_vec());
     let others: Vec<String> = left.iter().chain(&right).cloned().collect();
@@ -168,14 +218,11 @@ fn menu_float(s: &Luma, menu: &Menu) -> Option<El> {
     Some(items.render(|s, _| crate::arrange(s).tab_menu = None))
 }
 
-/// The strip counts the pinned Songs tab; nothing moves it, or past it.
 fn reorder(s: &mut Luma, moved: TabReorder, _: &mut Tx) {
-    if moved.from > 0 {
-        s.workspace.move_tab(moved.from - 1, moved.to.max(1) - 1);
-    }
+    s.workspace.move_tab(moved.from, moved.to);
 }
 
-/// Back to the venue's song list, the front song picked out in it.
+/// To the song list's tab, the front song picked out in it.
 fn home(s: &mut Luma, tx: &mut Tx) {
     if let Some(slot) = s.workspace.of_mode(Mode::Arrange) {
         let track = track(&slot.target).to_owned();
@@ -194,7 +241,7 @@ fn working(k: &Kit) -> El {
     el().size(7.0, 7.0).radius(3.5).fill(k.c.warning.fg)
 }
 
-/// The Songs tab and the venue's open songs while its Arrange is up.
+/// The venue's tabs while its Arrange is up.
 pub fn strip(s: &Luma, cx: &mut Cx<Luma>) -> Option<El> {
     if s.workspace.mode() != Mode::Arrange || s.venues.current().is_none() {
         return None;
@@ -203,20 +250,30 @@ pub fn strip(s: &Luma, cx: &mut Cx<Luma>) -> Option<El> {
         Some(slot) => track(&slot.target),
         None => SONGS,
     };
-    let home = TabItem::new(SONGS, "Songs")
-        .icon(IconName::List.svg())
-        .pinned(true)
-        .closable(false)
-        .help("Songs");
-    let songs = s.workspace.tabs().map(|target| {
+    let count = s.workspace.tabs().count();
+    let alone = count == 1;
+    let dragging = crate::arrange_ref(s).tab_drag.dragging().is_some();
+    let front = s.workspace.front();
+    let tabs = s.workspace.tabs().enumerate().map(|(at, target)| {
+        let ground = move |tab, _| fused(tab, at == front && !dragging);
+        let Some(target) = target else {
+            return TabItem::new(SONGS, "Songs")
+                .icon(IconName::List.svg())
+                .closable(!alone)
+                .help("Songs")
+                .decorate(ground);
+        };
         let id = track(target).to_owned();
         let item = |title| {
             TabItem::new(track(target), title)
                 .status(status(s.chat_status(target)))
-                .decorate(move |tab, _| {
-                    tab.on_secondary_press(move |s: &mut Luma, at, _| {
-                        open_menu(s, id.clone(), (at.x, at.y))
-                    })
+                .decorate(move |tab, density| {
+                    ground(
+                        tab.on_secondary_press(move |s: &mut Luma, at, _| {
+                            open_menu(s, id.clone(), (at.x, at.y))
+                        }),
+                        density,
+                    )
                 })
         };
         match s.songs.get(track(target)) {
@@ -231,7 +288,14 @@ pub fn strip(s: &Luma, cx: &mut Cx<Luma>) -> Option<El> {
     let drag = &crate::arrange_ref(s).tab_drag;
     let strip = KIT.with(|k| {
         TabStrip::new(KEY, TabOrientation::Horizontal)
-            .tabs(std::iter::once(home).chain(songs))
+            .tabs(tabs)
+            // Room at either end for the front tab's flares, which the
+            // strip's scroll would cut off.
+            .breaks(
+                [0, count]
+                    .map(|before| TabBreak::new(format!("flare-{before}"), before, el().w(FLARE), FLARE)),
+            )
+            .trailing_action(new_tab(s))
             .active(Some(active))
             .overflow(TabOverflow::ShrinkThenScroll {
                 min_width: 28.0,
@@ -270,6 +334,7 @@ pub fn strip(s: &Luma, cx: &mut Cx<Luma>) -> Option<El> {
             .grow(1.0)
             .shrink()
             .min_w(0.0)
+            .self_end()
             .animated_changes()
             .motion(rune_motion::motion::REFLOW)
             .transition(Transition::none()),

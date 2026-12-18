@@ -469,6 +469,17 @@ pub(crate) fn open_song_list(s: &mut Luma, tx: &mut Tx) -> bool {
     true
 }
 
+/// A browser's new tab: the song list, in its own tab.
+pub(crate) fn new_tab(s: &mut Luma) -> bool {
+    if page(s).is_none() {
+        return false;
+    }
+    s.workspace.show_songs();
+    s.workspace.set_mode(Mode::Arrange);
+    scores::reload_venue_tracks(s);
+    true
+}
+
 pub(crate) fn reveal_song(s: &mut Luma, track_id: &str, tx: &mut Tx) {
     if page(s).is_none() {
         return;

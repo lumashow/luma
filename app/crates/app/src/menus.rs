@@ -56,6 +56,7 @@ fn items(overrides: &Overrides) -> Vec<MenuItem<Luma>> {
         MenuItem::separator(),
         key("Settings…", "app.settings"),
         MenuItem::separator(),
+        file(key("New Tab", "tabs.new")),
         file(act("Add Songs…", "add-songs", Action::AddSongs)),
         file(act("New Score", "new-score", Action::NewScore)),
         view(key("Rig", "mode.rig")),

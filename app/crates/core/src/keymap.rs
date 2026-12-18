@@ -133,6 +133,7 @@ actions!(
     ShareVenue,
     CopyShareCode,
     ImportTracks,
+    NewTab,
     NextTab,
     PreviousTab,
     ShowTab1,
@@ -275,6 +276,7 @@ pub const SHORTCUTS: &[Shortcut] = &[
     row!("venues.share", "Share a venue", "Venues", ["secondary-i"], Venues, ShareVenue),
     row!("venues.copy_code", "Copy the share code", "Venues", ["secondary-c"], VenuesUntyped, CopyShareCode),
     row!("add_tracks.import", "Import", "Add tracks", ["secondary-enter"], AddTracks, ImportTracks),
+    row!("tabs.new", "New tab", "Tabs", ["secondary-t"], Shell, NewTab),
     row!("tabs.next", "Next tab", "Tabs", ["ctrl-tab", "secondary-shift-]"], Shell, NextTab),
     row!("tabs.previous", "Previous tab", "Tabs", ["ctrl-shift-tab", "secondary-shift-["], Shell, PreviousTab),
 ];

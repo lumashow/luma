@@ -75,6 +75,7 @@ fn on_action(s: &mut Luma, action: Action, tx: &mut Tx) -> bool {
         }
         Action::NewScore => tracks::scores::new_score(s, tx),
         Action::ShowSongList => tracks::open_song_list(s, tx),
+        Action::NewTab => tracks::new_tab(s),
         Action::ImportTracks => add_tracks::chord(s, tx),
         _ => false,
     }
