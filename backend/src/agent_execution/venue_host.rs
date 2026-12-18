@@ -151,12 +151,21 @@ impl VenueHost {
             (None, None) => Lens::View(view),
         };
         drop(access);
-        if let Some(files) = &self.files {
-            geometry.load_models(files).await;
-        } else if let Some(track) = &self.lighting {
-            // A reference to another score can only read its room.
-            let files = VenueFiles::local(self.pool.clone(), &track.storage);
-            geometry.load_models(&files).await;
+        // Leave time in the host call for the picture even if Storage stalls.
+        let models = async {
+            if let Some(files) = &self.files {
+                geometry.load_models(files).await;
+            } else if let Some(track) = &self.lighting {
+                // A reference to another score can only read its room.
+                let files = VenueFiles::local(self.pool.clone(), &track.storage);
+                geometry.load_models(&files).await;
+            }
+        };
+        if tokio::time::timeout(std::time::Duration::from_secs(10), models)
+            .await
+            .is_err()
+        {
+            log::warn!("[stage] model loading timed out, rendering the available pieces");
         }
 
         self.shoot(
