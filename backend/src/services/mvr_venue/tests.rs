@@ -23,7 +23,7 @@ fn fixture(uuid: &str, x: f64, address: u32, children: &str) -> String {
 
 /// Two patched lights, one of them with an object hung from it, a light on
 /// channels already taken, one with no address, and a group with a set piece.
-fn rig() -> Vec<u8> {
+pub(crate) fn rig() -> Vec<u8> {
     let cube = format!(
         r#"<ChildList><SceneObject uuid="flag" name="flag">{}</SceneObject></ChildList>"#,
         at(0.0, 0.0, -500.0)
@@ -90,7 +90,7 @@ fn named<'a>(rows: &'a VenueGraphRows, name: &str) -> &'a VenueNode {
 }
 
 /// Where each object of an archive stands in the file's world.
-fn world(mvr: &[u8]) -> HashMap<String, DVec3> {
+pub(crate) fn world(mvr: &[u8]) -> HashMap<String, DVec3> {
     let mvr = Mvr::read(mvr.to_vec()).unwrap();
     let mut placed: Vec<DAffine3> = Vec::new();
     let mut world = HashMap::new();

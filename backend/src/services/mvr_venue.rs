@@ -346,4 +346,4 @@ fn addressed(patch: &[PatchedFixture]) -> HashMap<&str, impl PartialEq + '_> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
