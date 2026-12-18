@@ -161,6 +161,17 @@ pub struct Glb {
 }
 
 impl Glb {
+    /// What its vertices, indices and decoded pixels take up in memory.
+    #[must_use]
+    pub fn bytes(&self) -> usize {
+        let meshes = self
+            .primitives
+            .iter()
+            .map(|p| size_of_val(&*p.vertices) + size_of_val(&*p.indices));
+        let images = self.images.iter().map(|image| image.rgba.len());
+        meshes.chain(images).sum()
+    }
+
     /// World matrices for every node, parents before children.
     #[must_use]
     pub fn world_matrices(&self, root: Mat4, overrides: &HashMap<usize, Mat4>) -> Vec<Mat4> {

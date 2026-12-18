@@ -4,15 +4,15 @@
 //! does what a path names.
 //!
 //! Like a library fixture, one is read from disk when first asked for and
-//! kept. A device that does not have the file yet has no definition for it
-//! until [`crate::sync::media`] or whoever asks for it has fetched it.
+//! kept, within bounds ([`Kept`]). A device that does not have the file yet has
+//! no definition for it until [`crate::sync::media`] has downloaded it.
 //!
 //! What is kept is named by venue, and nothing here says who may see it: a
 //! path comes from a patch row or a listing, both read through
 //! [`VenueAccess`](crate::database::local::venue_access::VenueAccess), and a
 //! row may only name a file of its own venue ([`belongs_to`]).
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -114,24 +114,70 @@ pub fn lower(bytes: &[u8], hash: &FileHash) -> Result<Modes, String> {
         .collect())
 }
 
-/// The modes of a venue's file, read from this device once per process.
+/// More files than a venue has kinds of fixture: listing a venue reads each,
+/// and must not push out what it is about to read.
+const KEPT_FILES: usize = 256;
+/// Of decoded meshes and pixels. The rest of a definition is small beside them.
+const KEPT_BYTES: usize = 512 << 20;
+
+/// The files asked for last, the latest at the back, with what each takes up.
+/// The latest stays whatever it takes: it is in use.
+#[derive(Default)]
+struct Kept(VecDeque<(FileKey, Arc<Modes>, usize)>);
+
+/// A file's venue and hash.
+type FileKey = (String, FileHash);
+
+impl Kept {
+    fn get(&mut self, key: &FileKey) -> Option<Arc<Modes>> {
+        let at = self.0.iter().position(|(kept, ..)| kept == key)?;
+        let file = self.0.remove(at)?;
+        let modes = file.1.clone();
+        self.0.push_back(file);
+        Some(modes)
+    }
+
+    fn insert(&mut self, key: FileKey, modes: Arc<Modes>, bytes: usize) {
+        self.0.retain(|(kept, ..)| *kept != key);
+        self.0.push_back((key, modes, bytes));
+        while self.0.len() > KEPT_FILES
+            || (self.0.len() > 1 && self.0.iter().map(|file| file.2).sum::<usize>() > KEPT_BYTES)
+        {
+            self.0.pop_front();
+        }
+    }
+}
+
+/// What the models of a file's modes take up, one that modes share once.
+pub(super) fn decoded_bytes<'a>(modes: impl IntoIterator<Item = &'a FixtureDefinition>) -> usize {
+    let mut counted = HashSet::new();
+    modes
+        .into_iter()
+        .filter_map(|mode| mode.library.as_ref()?.import.as_ref())
+        .flat_map(|import| &import.drawn.models)
+        .filter(|model| counted.insert(Arc::as_ptr(&model.glb)))
+        .map(|model| model.glb.bytes())
+        .sum()
+}
+
+/// The modes of a venue's file, read from this device unless [`Kept`].
 /// Reads a disk and parses: not for the UI thread the first time.
 ///
 /// # Errors
 /// The file is not on this device, or is not a GDTF file.
 fn modes(venue_id: &str, hash: &FileHash) -> Result<Arc<Modes>, String> {
-    type Read = HashMap<(String, FileHash), Arc<Modes>>;
-    static READ: Lazy<Mutex<Read>> = Lazy::new(Default::default);
-    let read = || READ.lock().unwrap_or_else(PoisonError::into_inner);
+    static KEPT: Lazy<Mutex<Kept>> = Lazy::new(Default::default);
+    let kept = || KEPT.lock().unwrap_or_else(PoisonError::into_inner);
     let key = (venue_id.to_owned(), hash.clone());
-    if let Some(known) = read().get(&key) {
-        return Ok(known.clone());
+    if let Some(known) = kept().get(&key) {
+        return Ok(known);
     }
     let path = file_on_device(venue_id, hash)
         .ok_or("this fixture's file has not been downloaded to this device")?;
     let bytes = std::fs::read(path).map_err(|error| error.to_string())?;
     let modes = Arc::new(lower(&bytes, hash)?);
-    read().insert(key, modes.clone());
+    let bytes = decoded_bytes(modes.values().flatten().map(Arc::as_ref));
+    kept().insert(key, modes.clone(), bytes);
     Ok(modes)
 }
 
@@ -251,4 +297,35 @@ pub(crate) fn test_file(model: &str, modes: &[(&str, usize)]) -> Vec<u8> {
         .unwrap();
     zip.write_all(xml.as_bytes()).unwrap();
     zip.finish().unwrap().into_inner()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kept_files_are_the_last_asked_for_within_both_bounds() {
+        let key = |n: usize| ("room".to_owned(), FileHash::of(&n.to_le_bytes()));
+        let insert = |kept: &mut Kept, n, bytes| kept.insert(key(n), Arc::default(), bytes);
+
+        let mut kept = Kept::default();
+        for n in 0..KEPT_FILES {
+            insert(&mut kept, n, 1);
+        }
+        assert!(kept.get(&key(0)).is_some());
+        insert(&mut kept, KEPT_FILES, 1);
+        assert_eq!(kept.0.len(), KEPT_FILES);
+        assert!(kept.get(&key(0)).is_some(), "asked for since");
+        assert!(kept.get(&key(1)).is_none());
+
+        insert(&mut kept, 1, KEPT_BYTES);
+        assert_eq!(kept.0.len(), 1);
+        insert(&mut kept, 2, KEPT_BYTES + 1);
+        assert!(kept.get(&key(1)).is_none());
+        assert!(kept.get(&key(2)).is_some(), "the latest stays");
+        // Read twice at once: counted once.
+        insert(&mut kept, 3, KEPT_BYTES / 2 + 1);
+        insert(&mut kept, 3, KEPT_BYTES / 2 + 1);
+        assert_eq!(kept.0.len(), 1);
+    }
 }
