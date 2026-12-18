@@ -22,6 +22,7 @@ fn sharpy() -> Arc<luma_fixture::Built> {
 fn definition(built: Option<Arc<luma_fixture::Built>>) -> Definition {
     Definition {
         built,
+        imported: None,
         kind: "Moving Head".into(),
         modes: vec![Mode {
             name: "Standard".into(),

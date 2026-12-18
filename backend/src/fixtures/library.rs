@@ -391,8 +391,8 @@ pub(super) fn lower_profile(profile: Profile, built: Built) -> Result<FixtureDef
         light.insert(resolved.name.clone(), Arc::new(mode_light));
         modes.push(lowered);
     }
-    // An import draws its lens and not its housing, so its bounds are not its
-    // size.
+    // An import's build holds its lenses and not its housing, so its bounds are
+    // not its size.
     let dimensions = profile.import.is_none().then(|| {
         let (lo, hi) = built.bounds().unwrap_or_default();
         let size = (hi - lo) * 1000.0;

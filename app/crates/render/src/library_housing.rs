@@ -5,10 +5,11 @@
 
 use glam::{Mat4, Vec3};
 use luma_fixture::{Built, MaterialSlot};
+use luma_scene::definition::Imported;
 use luma_scene::mesh::{LedFace, Material, MeshData, Vertex};
 
 use crate::assets::Library;
-use crate::frame::{Bank, Draw, EditorObject, MaterialTextures};
+use crate::frame::{Bank, Draw, EditorObject, MaterialTextures, glb_draw};
 
 /// Every mesh of `built` under `worlds` (housing-space node frames) at
 /// `base`. `light(k, material)` lights the emitters of cell `k`.
@@ -77,6 +78,34 @@ pub(crate) fn draws(
         }
     }
     out
+}
+
+/// The models of an imported fixture, on the same node frames as [`draws`].
+pub(crate) fn model_draws<'a>(
+    imported: &'a Imported,
+    base: Mat4,
+    worlds: &'a [Mat4],
+    bank: &'a mut Bank,
+    editor_object: Option<&'a EditorObject>,
+) -> impl Iterator<Item = Draw> + 'a {
+    imported.models.iter().flat_map(move |model| {
+        let root = base * worlds[model.node] * model.local;
+        let nodes = model.glb.world_matrices(root, &Default::default());
+        let mut out = Vec::new();
+        for (node, world) in model.glb.nodes.iter().zip(nodes) {
+            out.extend(node.primitives.iter().map(|&p| {
+                glb_draw(
+                    bank,
+                    &model.asset,
+                    &model.glb,
+                    p,
+                    world,
+                    editor_object.cloned(),
+                )
+            }));
+        }
+        out
+    })
 }
 
 /// Emission at which a die's own glow fully hides its reflections.

@@ -8,8 +8,9 @@
 //! readable mode has that Luma does not act on is in [`MovingHead::notes`], so
 //! a caller can show it; no channel is given a meaning its file does not state.
 //!
-//! Nothing here keeps the file. GDTF has far more in it than this reads, so a
-//! caller that will export the fixture again stores the original bytes.
+//! Nothing here keeps the file but its GLB models' bytes, which the caller
+//! decodes. GDTF has far more in it than this reads, so a caller that will
+//! export the fixture again stores the original bytes.
 //!
 //! # Space
 //!
@@ -62,6 +63,9 @@ const MAX_MODES: usize = 256;
 /// Bytes of a name that is copied into everything under it or built again for
 /// every mode. Published ones are well under a hundred.
 const MAX_NAME: usize = 256;
+/// The most unpacked from a file's models, all together.
+const MAX_MODEL_BYTES: u64 = 64 << 20;
+const MAX_MODELS: usize = 256;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct FixtureType {
@@ -70,6 +74,19 @@ pub struct FixtureType {
     /// `FixtureTypeID`, as written.
     pub id: String,
     pub modes: Vec<Mode>,
+    /// The models that come as a GLB. A geometry names one in its
+    /// [`Note::Undrawn`].
+    pub models: Vec<Model>,
+}
+
+/// An embedded GLB, not decoded.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Model {
+    pub name: String,
+    pub glb: Vec<u8>,
+    /// `Length`, `Width` and `Height`: the metres the mesh is scaled to along
+    /// its geometry's GDTF `X`, `Y` and `Z` ("Model Collect"). 0 is unstated.
+    pub size: Vec3,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -93,14 +110,15 @@ impl std::error::Error for Refused {}
 #[derive(Debug, Clone, PartialEq)]
 pub struct MovingHead {
     /// One node per geometry of the mode under the housing root. Only the lens
-    /// is drawn: the models are [`Note::Undrawn`].
+    /// is in its meshes: the models are [`Note::Undrawn`] until the caller
+    /// draws them.
     pub built: Built,
     /// This mode alone, under its GDTF name.
     pub control: Control,
     pub beam: Beam,
     /// The middle of the base plate in housing space: where the fixture is
     /// mounted, and what an MVR matrix places. The build's bounds do not reach
-    /// it, because the base is not drawn.
+    /// it: the base is not in its meshes.
     pub base_plate: Vec3,
     pub notes: Vec<Note>,
 }
@@ -144,8 +162,15 @@ pub enum Note {
         master: String,
         follower: String,
     },
-    /// A geometry whose model (`Model`'s name) is not read.
-    Undrawn { geometry: String, model: String },
+    /// A geometry whose model (`Model`'s name) is not drawn. `node` is its
+    /// place in [`Built::nodes`].
+    Undrawn {
+        node: usize,
+        geometry: String,
+        model: String,
+    },
+    /// Something in a drawn model that is not shown as its author made it.
+    Omitted { model: String, what: String },
 }
 
 #[derive(Debug)]
@@ -182,8 +207,8 @@ impl std::error::Error for Error {
 }
 
 /// Reads the fixture type in a `.gdtf` file's bytes. The file is untrusted:
-/// only `description.xml` is unpacked, and its size, its nodes and what is
-/// built from it are bounded.
+/// only `description.xml` and the GLB models it names are unpacked, and their
+/// sizes, the XML's nodes and what is built from it are bounded.
 pub fn read(gdtf: &[u8]) -> Result<FixtureType, Error> {
     let mut archive = zip::ZipArchive::new(Cursor::new(gdtf)).map_err(Error::Archive)?;
     let description = archive.by_name("description.xml").map_err(Error::Archive)?;
@@ -203,7 +228,40 @@ pub fn read(gdtf: &[u8]) -> Result<FixtureType, Error> {
         ..ParsingOptions::default()
     };
     let document = Document::parse_with_options(&text, options).map_err(Error::Xml)?;
-    fixture_type(document.root_element())
+    let mut file = fixture_type(document.root_element())?;
+    file.models = models(&mut archive, document.root_element());
+    Ok(file)
+}
+
+/// A model that is missing, of another format or past the bounds is left out,
+/// and its geometries stay [`Note::Undrawn`].
+fn models(archive: &mut zip::ZipArchive<Cursor<&[u8]>>, gdtf: Node) -> Vec<Model> {
+    let mut left = MAX_MODEL_BYTES;
+    child(gdtf, "FixtureType")
+        .and_then(|fixture| child(fixture, "Models"))
+        .into_iter()
+        .flat_map(|all| children(all, "Model").take(MAX_MODELS))
+        .filter_map(|model| {
+            let file = Some(text(model, "File")).filter(|f| !f.is_empty())?;
+            let entry = archive.by_name(&format!("models/gltf/{file}.glb")).ok()?;
+            if entry.size() > left {
+                return None;
+            }
+            // The stated size is the file's to misstate, so what is read is
+            // bounded too, and paid for even when it fails.
+            let mut glb = Vec::new();
+            let read = entry.take(left).read_to_end(&mut glb);
+            left -= glb.len() as u64;
+            read.ok()?;
+            #[allow(clippy::cast_possible_truncation)]
+            let size = |name| value::float(model, name, 0.0).ok().map(|v| v as f32);
+            Some(Model {
+                name: text(model, "Name").into(),
+                glb,
+                size: Vec3::new(size("Length")?, size("Width")?, size("Height")?),
+            })
+        })
+        .collect()
 }
 
 fn fixture_type(gdtf: Node) -> Result<FixtureType, Error> {
@@ -234,6 +292,7 @@ fn fixture_type(gdtf: Node) -> Result<FixtureType, Error> {
                 head: moving_head(fixture, mode),
             })
             .collect(),
+        models: Vec::new(),
     })
 }
 

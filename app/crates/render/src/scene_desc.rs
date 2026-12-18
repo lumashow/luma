@@ -1326,6 +1326,7 @@ mod tests {
             "lib:luma/mover".to_string(),
             Definition {
                 built: None,
+                imported: None,
                 kind: "Moving Head".into(),
                 modes: Vec::new(),
                 physical: None,

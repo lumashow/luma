@@ -41,6 +41,7 @@ const HYT_LIT_SHARE: f32 = 0.6 * 0.6;
 fn definition(built: Arc<luma_fixture::Built>) -> Definition {
     Definition {
         built: Some(built),
+        imported: None,
         kind: "Strobe".into(),
         modes: vec![Mode {
             name: "Standard".into(),

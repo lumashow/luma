@@ -473,6 +473,7 @@ fn channels_luma_does_not_drive_are_held_and_named() {
             follower: "Beam_Dimmer.Dimmer.Dimmer 1".into(),
         },
         Note::Undrawn {
+            node: 1,
             geometry: "Base".into(),
             model: "Box".into(),
         },
@@ -915,4 +916,32 @@ fn a_manual_yoke_does_not_turn_a_par_into_a_moving_head() {
         geometry: "Head".into()
     }));
     assert!(fixed(parts, &channels("2")).is_err());
+}
+
+/// Only the GLBs a `Model` names are unpacked, and only so much of them: a
+/// file that packs to nothing can unpack to anything.
+#[test]
+fn embedded_models_are_read_to_a_bound() {
+    let xml = Head::default()
+        .xml(&Head::default().mode("Standard"))
+        .replace(
+            "<Geometries>",
+            r#"<Models><Model Name="Bomb" File="bomb"/><Model Name="Box" File="box" Length="0.1" Width="0.2" Height="0.3"/><Model Name="Flat" File="flat"/></Models><Geometries>"#,
+        );
+    let bomb = vec![0; (64 << 20) + 1];
+    let file = read(&archive(&[
+        ("description.xml", xml.as_bytes()),
+        ("models/gltf/bomb.glb", &bomb),
+        ("models/gltf/box.glb", b"glb"),
+        ("models/3ds/flat.3ds", b"3ds"),
+    ]))
+    .unwrap();
+    let [only] = &file.models[..] else {
+        panic!(
+            "{:?}",
+            file.models.iter().map(|m| &m.name).collect::<Vec<_>>()
+        );
+    };
+    assert_eq!((only.name.as_str(), &only.glb[..]), ("Box", &b"glb"[..]));
+    assert_eq!(only.size, Vec3::new(0.1, 0.2, 0.3));
 }

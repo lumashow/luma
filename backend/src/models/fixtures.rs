@@ -462,6 +462,11 @@ impl From<&FixtureDefinition> for luma_scene::definition::Definition {
     fn from(def: &FixtureDefinition) -> Self {
         Self {
             built: def.library.as_ref().map(|l| l.built.clone()),
+            imported: def
+                .library
+                .as_ref()
+                .and_then(|l| l.import.as_ref())
+                .map(|i| i.drawn.clone()),
             kind: def.type_.clone(),
             modes: def
                 .modes
