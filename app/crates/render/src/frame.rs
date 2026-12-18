@@ -447,16 +447,7 @@ pub(crate) fn piece_draws(
     editor_object: Option<EditorObject>,
 ) -> anyhow::Result<Vec<Draw>> {
     Ok(match geometry {
-        Geometry::MeshPath(path) => {
-            let glb = lib.get(path)?;
-            let worlds = glb.world_matrices(root, &HashMap::new());
-            glb.nodes
-                .iter()
-                .zip(&worlds)
-                .flat_map(|(node, world)| node.primitives.iter().map(move |&p| (p, *world)))
-                .map(|(p, world)| glb_draw(bank, path, glb, p, world, editor_object.clone()))
-                .collect()
-        }
+        Geometry::MeshPath(path) => glb_draws(bank, path, lib.get(path)?, root, editor_object),
         Geometry::Procedural(procedural) => {
             let key = procedural.mesh_key();
             // Baked once per process, not once per frame: the bank is rebuilt
@@ -471,6 +462,10 @@ pub(crate) fn piece_draws(
                 editor_object,
             }]
         }
+        Geometry::Model(model) => model.glb.as_ref().map_or_else(Vec::new, |glb| {
+            let asset = format!("{}{}", luma_scene::catalog::MODEL_PREFIX, model.hash);
+            glb_draws(bank, &asset, glb, root, editor_object)
+        }),
         // Each part is the mesh case again, at the layout's transform. Every
         // draw carries the same `editor_object`, which is the whole of what
         // makes a booth one thing to click, select and drag.
@@ -488,6 +483,24 @@ pub(crate) fn piece_draws(
             draws
         }
     })
+}
+
+/// A whole file at `root`, its node hierarchy applied. `asset` is what its
+/// meshes and images are keyed by.
+fn glb_draws(
+    bank: &mut Bank,
+    asset: &str,
+    glb: &Glb,
+    root: Mat4,
+    editor_object: Option<EditorObject>,
+) -> Vec<Draw> {
+    let worlds = glb.world_matrices(root, &HashMap::new());
+    glb.nodes
+        .iter()
+        .zip(&worlds)
+        .flat_map(|(node, world)| node.primitives.iter().map(move |&p| (p, *world)))
+        .map(|(p, world)| glb_draw(bank, asset, glb, p, world, editor_object.clone()))
+        .collect()
 }
 
 /// One implementation shared by the frame

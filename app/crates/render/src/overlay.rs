@@ -258,6 +258,12 @@ pub(crate) fn build(
                 };
                 (bounds.min.as_vec3(), bounds.max.as_vec3())
             }
+            Geometry::Model(model) => {
+                let Some(glb) = &model.glb else {
+                    continue;
+                };
+                glb.bounds()
+            }
         };
         let extent = hi - lo;
         if extent.min_element() <= 0.0 {
@@ -648,6 +654,10 @@ fn footprint_centre(geometry: &Geometry, lib: &mut Library) -> Vec3 {
                 Err(_) => return Vec3::ZERO,
             }
         }
+        Geometry::Model(model) => match &model.glb {
+            Some(glb) => glb.bounds(),
+            None => return Vec3::ZERO,
+        },
         Geometry::Procedural(_) => return Vec3::ZERO,
     };
     Vec3::new(lo.x.midpoint(hi.x), lo.y, lo.z.midpoint(hi.z))

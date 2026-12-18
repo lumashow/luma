@@ -1249,6 +1249,20 @@ pub fn clamp_standoff(def: &Definition, mesh: impl Fn(ModelKind) -> Option<DAabb
     bbox.max.y / extent * f64::from(dims[1])
 }
 
+/// The catalog ref of a piece that is a venue file, a GLB, named by the
+/// SHA-256 of its bytes: `glb:<hash>`. It has no catalog entry, sockets or
+/// measured box here, because its bytes are the venue's and not the app's.
+pub const MODEL_PREFIX: &str = "glb:";
+
+/// The hash a [`MODEL_PREFIX`] ref names, or `None` for any other ref. The ref
+/// is a synced row's, so only a well-formed hash counts.
+#[must_use]
+pub fn model_hash(catalog_ref: &str) -> Option<&str> {
+    catalog_ref.strip_prefix(MODEL_PREFIX).filter(|hash| {
+        hash.len() == 64 && hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    })
+}
+
 impl NodeSockets for VenueSockets {
     /// `None` for a fixture (its housing is the definition's business, not
     /// the solver's) and for a `catalog_ref` the catalog has dropped — the
@@ -1274,7 +1288,7 @@ impl NodeSockets for VenueSockets {
             || node
                 .catalog_ref
                 .as_deref()
-                .is_some_and(|id| piece(id).is_some())
+                .is_some_and(|id| piece(id).is_some() || model_hash(id).is_some())
     }
 
     fn sockets(&self, node: &Node) -> Vec<ResolvedSocket> {
