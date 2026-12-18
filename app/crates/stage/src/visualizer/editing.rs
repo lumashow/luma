@@ -2,7 +2,7 @@ use super::*;
 
 pub(crate) enum ReleaseAct {
     Place(Vec2),
-    CommitPose(Vec<String>),
+    CommitPose(Vec<String>, GizmoHandle),
 }
 
 pub(super) enum EditorDrag {
@@ -312,7 +312,9 @@ impl Visualizer {
             // A finished gizmo drag in a venue being built owes the graph its
             // poses: the drag previewed by writing the scene, and the scene is
             // not where a node's position lives.
-            EditorDrag::Gizmo { originals, .. } => {
+            EditorDrag::Gizmo {
+                originals, handle, ..
+            } => {
                 let nodes: Vec<String> = originals
                     .iter()
                     .filter(|_| self.build.is_some())
@@ -320,7 +322,7 @@ impl Visualizer {
                         EditorObject::StagePiece(id) | EditorObject::Fixture(id) => id.clone(),
                     })
                     .collect();
-                return (!nodes.is_empty()).then_some(ReleaseAct::CommitPose(nodes));
+                return (!nodes.is_empty()).then_some(ReleaseAct::CommitPose(nodes, handle));
             }
             _ => return None,
         }

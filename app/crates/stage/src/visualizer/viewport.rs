@@ -788,8 +788,8 @@ fn pointer(s: &mut Luma, drag: &mut rune::Drag, tx: &mut Tx) {
                 }
                 match place {
                     Some(ReleaseAct::Place(at)) => crate::stage::click_room(s, at, tx),
-                    Some(ReleaseAct::CommitPose(pieces)) => {
-                        crate::stage::commit_pose(s, pieces, tx)
+                    Some(ReleaseAct::CommitPose(pieces, handle)) => {
+                        crate::stage::commit_pose(s, pieces, handle)
                     }
                     None => {}
                 }

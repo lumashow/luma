@@ -287,7 +287,7 @@ fn send_param_scrub(s: &mut Luma, tx: &mut Tx) {
 /// [`luma_scene::venue::invert_placement`] the drop path uses — and writes
 /// `(u, v, yaw, trim)` through the ordinary verb. The re-solve then hands back
 /// the pose that was previewed, read out of the graph.
-pub(crate) fn commit_pose(s: &mut Luma, pieces: Vec<String>, _tx: &mut Tx) {
+pub(crate) fn commit_pose(s: &mut Luma, pieces: Vec<String>, handle: luma_scene::GizmoHandle) {
     let Some(build) = build_state(s) else {
         return;
     };
@@ -310,7 +310,7 @@ pub(crate) fn commit_pose(s: &mut Luma, pieces: Vec<String>, _tx: &mut Tx) {
         .into_iter()
         .filter_map(|id| {
             let drawn = crate::area(s).visualizer.as_ref()?.piece_pose_three(id)?;
-            Some((id.clone(), build.moved_transform(id, drawn)?))
+            Some((id.clone(), build.moved_transform(id, drawn, handle)?))
         })
         .collect();
     let jobs: Vec<_> = seated
