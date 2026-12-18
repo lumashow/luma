@@ -1,0 +1,12 @@
+[package]
+name = "luma-mvr"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Reads an MVR scene and moves objects in it, leaving the rest of the file as it was"
+
+[dependencies]
+# 0.21.3 parses iteratively, so a deeply nested file cannot overflow the stack.
+roxmltree = "0.21.3"
+# Stored and deflated entries are the two an MVR may use.
+zip = { version = "8.6", default-features = false, features = ["deflate-flate2-zlib-rs"] }
