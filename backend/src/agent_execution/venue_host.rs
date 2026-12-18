@@ -151,6 +151,13 @@ impl VenueHost {
             (None, None) => Lens::View(view),
         };
         drop(access);
+        if let Some(files) = &self.files {
+            geometry.load_models(files).await;
+        } else if let Some(track) = &self.lighting {
+            // A reference to another score can only read its room.
+            let files = VenueFiles::local(self.pool.clone(), &track.storage);
+            geometry.load_models(&files).await;
+        }
 
         self.shoot(
             geometry,
