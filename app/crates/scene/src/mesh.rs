@@ -11,6 +11,7 @@ use std::sync::Arc;
 use glam::{Mat4, Vec2, Vec3, Vec4};
 
 pub mod import;
+pub mod three_ds;
 
 /// Interleaved position + normal + texture coordinates + tangent basis.
 #[repr(C)]
