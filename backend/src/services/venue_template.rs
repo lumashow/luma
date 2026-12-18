@@ -189,12 +189,9 @@ mod tests {
             lines.push(format!(
                 "node {} on {:?} {:?}",
                 node(&row.id),
-                row.placement.as_ref().map(|placement| (
-                    node(&placement.parent),
-                    &placement.my_socket,
-                    &placement.their_socket,
-                    placement.roll
-                )),
+                row.placement
+                    .as_ref()
+                    .map(|placement| (node(&placement.parent), &placement.attachment)),
                 rows.params.get(&row.id),
             ));
         }

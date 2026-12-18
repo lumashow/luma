@@ -19,12 +19,13 @@
 use std::collections::BTreeMap;
 
 use luma_scene::patch::Footprint;
+use luma_scene::venue::Edge;
 
 use crate::database::local::fixtures as fixtures_db;
 use crate::database::local::venue_access::{VenueAccess, Write};
 use crate::database::local::venue_graph as venue_graph_db;
 use crate::models::fixtures::PatchedFixture;
-use crate::models::venue_graph::{NodePlacement, VenueNode};
+use crate::models::venue_graph::VenueNode;
 use crate::services::patch::PatchError;
 
 /// A counter rather than a function of the row list, because a batch writes
@@ -84,7 +85,7 @@ pub struct NewFixture<'a> {
     pub pinned: bool,
     pub name: Naming<'a>,
     /// Where it hangs, already admitted against the graph by the caller.
-    pub placement: NodePlacement,
+    pub placement: Edge,
 }
 
 /// An enum rather than an explicit label beside an optional prefix, because

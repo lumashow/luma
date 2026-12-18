@@ -1,7 +1,8 @@
-//! A venue is a **tree of relations**: every node stores `(parent, my_socket,
-//! their_socket, roll, params)` and no world pose. Poses exist only as the
+//! A venue is a **tree of relations**: every node stores its parent, how it is
+//! attached to it ([`Attachment`]: a socket mate, or a transform in the
+//! parent's frame) and its params, and no world pose. Poses exist only as the
 //! output of [`resolve`], which is called on load and after every edit. Moving
-//! a truss moves what is bolted to it because there is nothing else it could
+//! a truss moves what is attached to it because there is nothing else it could
 //! do.
 //!
 //! # Frame
@@ -24,7 +25,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use glam::{DMat4, DVec3};
+use glam::{DMat3, DMat4, DQuat, DVec3};
+use serde::{Deserialize, Serialize};
 
 use crate::coords;
 use crate::sockets::{ResolvedSocket, RollFreedom, SocketKind, SocketMode, SocketType};
@@ -127,6 +129,9 @@ pub const WALL_SHADES: std::ops::RangeInclusive<f32> = 0.02..=0.85;
 /// lives on the edge, not on the node.
 pub const ANGLE_PARAMS: [&str; 2] = ["pan", "tilt"];
 
+/// The parameters that say where on a host surface a socket-mounted node sits.
+pub const SEAT_PARAMS: [&str; 3] = ["u", "v", "trim"];
+
 /// A node's parameters, by key. The vocabulary is `u`, `v`, `trim` on a
 /// placement; `span`, `angle`, `faces` on a generated piece; `count`, `span` on
 /// an array.
@@ -190,17 +195,23 @@ pub struct Node {
 }
 
 impl Node {
-    /// Parameters the resolver and this node's geometry actually consume.
-    /// Joint yaw belongs to the edge and is validated by the editing operation.
+    /// Parameters the resolver and this node's geometry actually consume when
+    /// it hangs by `edge`. `yaw` is the mate's turn and lives on the edge; a
+    /// node placed by a transform has neither it nor a place on a surface.
     #[must_use]
-    pub fn parameter_names(&self) -> Vec<&'static str> {
+    pub fn parameter_names(&self, edge: Option<&Edge>) -> Vec<&'static str> {
         use crate::catalog::{self, Geometry};
 
         // The room is not placed on anything: all it has is its size.
         if self.kind == NodeKind::Venue {
             return ROOM_PARAMS.into_iter().chain([WALL_SHADE_PARAM]).collect();
         }
-        let mut names = vec!["u", "v", "trim"];
+        let mated = edge.is_some_and(|edge| edge.mate().is_some());
+        let mut names = if mated {
+            SEAT_PARAMS.to_vec()
+        } else {
+            Vec::new()
+        };
         match self.kind {
             NodeKind::Fixture => names.extend(ANGLE_PARAMS),
             NodeKind::Array => names.extend(["count", "span"]),
@@ -216,6 +227,9 @@ impl Node {
                 names.push(family.param());
             }
         }
+        if mated {
+            names.push("yaw");
+        }
         names
     }
 }
@@ -223,9 +237,32 @@ impl Node {
 /// Where a node hangs — the placement columns of its `venue_nodes` row, kept
 /// rather than discarded the moment the drag ends. Every node but the root has
 /// exactly one.
-#[derive(Clone, Debug, PartialEq)]
+///
+/// As JSON it is the row's columns: `parent` with either `mySocket`,
+/// `theirSocket` and `roll`, or `transform`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "EdgeColumns", into = "EdgeColumns")]
 pub struct Edge {
     pub parent: String,
+    pub attachment: Attachment,
+}
+
+/// How a node is held to its parent. Either way it is one relation to the
+/// parent's frame, so the node follows the parent and stores no world pose.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Attachment {
+    /// Bolted by a socket. Where on the host it sits is the node's `u`, `v`
+    /// and `trim`.
+    Socket(Mate),
+    /// Held at exactly this transform from the parent, through no socket on
+    /// either side: what an imported rig states, and how a piece with no
+    /// sockets hangs. The node's `u`, `v` and `trim` mean nothing here.
+    Free(LocalTransform),
+}
+
+/// A socket joint: which of the parent's sockets, by which of the node's own.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Mate {
     pub my_socket: String,
     pub their_socket: String,
     /// The mate's turn about the shared normal, radians. On a surface
@@ -233,6 +270,260 @@ pub struct Edge {
     /// `roll` because a socket's freedom is a roll, and one number should not
     /// have two homes. Clamped by the host socket's [`RollFreedom`] at solve.
     pub roll: f64,
+}
+
+impl Edge {
+    pub fn mated(
+        parent: impl Into<String>,
+        my_socket: impl Into<String>,
+        their_socket: impl Into<String>,
+        roll: f64,
+    ) -> Self {
+        Self {
+            parent: parent.into(),
+            attachment: Attachment::Socket(Mate {
+                my_socket: my_socket.into(),
+                their_socket: their_socket.into(),
+                roll,
+            }),
+        }
+    }
+
+    pub fn free(parent: impl Into<String>, transform: LocalTransform) -> Self {
+        Self {
+            parent: parent.into(),
+            attachment: Attachment::Free(transform),
+        }
+    }
+
+    /// The socket joint, or `None` for a node placed by a transform.
+    #[must_use]
+    pub fn mate(&self) -> Option<&Mate> {
+        match &self.attachment {
+            Attachment::Socket(mate) => Some(mate),
+            Attachment::Free(_) => None,
+        }
+    }
+
+    pub fn mate_mut(&mut self) -> Option<&mut Mate> {
+        match &mut self.attachment {
+            Attachment::Socket(mate) => Some(mate),
+            Attachment::Free(_) => None,
+        }
+    }
+
+    /// Whether the node is bolted to `socket` of `parent`.
+    #[must_use]
+    pub fn is_on(&self, parent: &str, socket: &str) -> bool {
+        self.parent == parent && self.mate().is_some_and(|mate| mate.their_socket == socket)
+    }
+}
+
+/// The placement as `venue_nodes` and JSON spell it: every column optional,
+/// with [`Edge`] the only two ways of filling them in.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EdgeColumns {
+    pub parent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub my_socket: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub their_socket: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub roll: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transform: Option<LocalTransform>,
+}
+
+/// The columns name no parent, or are not exactly one kind of attachment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MixedPlacement;
+
+impl std::fmt::Display for MixedPlacement {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a placement is a parent with either a socket pair and a roll, or a transform")
+    }
+}
+
+impl std::error::Error for MixedPlacement {}
+
+impl TryFrom<EdgeColumns> for Edge {
+    type Error = MixedPlacement;
+
+    fn try_from(columns: EdgeColumns) -> Result<Self, MixedPlacement> {
+        match columns {
+            EdgeColumns {
+                parent: Some(parent),
+                my_socket: Some(my_socket),
+                their_socket: Some(their_socket),
+                roll: Some(roll),
+                transform: None,
+            } => Ok(Edge::mated(parent, my_socket, their_socket, roll)),
+            EdgeColumns {
+                parent: Some(parent),
+                my_socket: None,
+                their_socket: None,
+                roll: None,
+                transform: Some(transform),
+            } => Ok(Edge::free(parent, transform)),
+            _ => Err(MixedPlacement),
+        }
+    }
+}
+
+impl From<Edge> for EdgeColumns {
+    fn from(edge: Edge) -> Self {
+        let columns = EdgeColumns {
+            parent: Some(edge.parent),
+            ..EdgeColumns::default()
+        };
+        match edge.attachment {
+            Attachment::Socket(mate) => EdgeColumns {
+                my_socket: Some(mate.my_socket),
+                their_socket: Some(mate.their_socket),
+                roll: Some(mate.roll),
+                ..columns
+            },
+            Attachment::Free(transform) => EdgeColumns {
+                transform: Some(transform),
+                ..columns
+            },
+        }
+    }
+}
+
+/// A rigid transform in the parent's frame: metres and a unit quaternion, in
+/// this layer's Y-up space. Always finite and never a scale or a mirror, so a
+/// subtree under one is still made of rigid poses; how big a piece is belongs
+/// to its geometry.
+///
+/// Stored and sent as `[x, y, z, qx, qy, qz, qw]`, one value: two devices
+/// moving the same node end on one of the two places, never on one's position
+/// with the other's turn.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "[f64; 7]", into = "[f64; 7]")]
+pub struct LocalTransform {
+    translation: DVec3,
+    rotation: DQuat,
+}
+
+/// How far from its parent a node can be placed along one axis, in metres:
+/// past this an `f64` pose no longer holds a micrometre.
+pub const MAX_OFFSET_M: f64 = 1e6;
+
+/// How far a quaternion's squared length or a basis may be off unit and still
+/// be the rotation it was meant as: the digits a file format rounds away.
+const RIGID_TOLERANCE: f64 = 1e-3;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TransformError {
+    /// NaN, infinite, or more than [`MAX_OFFSET_M`] away.
+    OutOfRange,
+    /// Not a rotation: a quaternion of another length, or a matrix that
+    /// scales, shears or mirrors.
+    NotRigid,
+}
+
+impl std::fmt::Display for TransformError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            TransformError::OutOfRange => write!(
+                f,
+                "a placement is finite and within {MAX_OFFSET_M} m of its parent"
+            ),
+            TransformError::NotRigid => {
+                f.write_str("a placement turns and moves: it cannot scale, shear or mirror")
+            }
+        }
+    }
+}
+
+impl std::error::Error for TransformError {}
+
+impl LocalTransform {
+    pub const IDENTITY: LocalTransform = LocalTransform {
+        translation: DVec3::ZERO,
+        rotation: DQuat::IDENTITY,
+    };
+
+    pub fn new(translation: DVec3, rotation: DQuat) -> Result<Self, TransformError> {
+        let length = rotation.length_squared();
+        if !translation.is_finite()
+            || translation.abs().max_element() > MAX_OFFSET_M
+            || !length.is_finite()
+        {
+            return Err(TransformError::OutOfRange);
+        }
+        let off = (length - 1.0).abs();
+        if off > RIGID_TOLERANCE {
+            return Err(TransformError::NotRigid);
+        }
+        Ok(Self {
+            translation,
+            // One that is already unit is left alone, so reading and writing
+            // a stored transform does not walk it away from itself.
+            rotation: if off > 1e-12 {
+                rotation.normalize()
+            } else {
+                rotation
+            },
+        })
+    }
+
+    pub fn from_matrix(matrix: DMat4) -> Result<Self, TransformError> {
+        if !matrix.is_finite() {
+            return Err(TransformError::OutOfRange);
+        }
+        let basis = DMat3::from_mat4(matrix);
+        if !(basis.transpose() * basis).abs_diff_eq(DMat3::IDENTITY, RIGID_TOLERANCE)
+            || basis.determinant() < 0.0
+            || !matrix.row(3).abs_diff_eq(glam::DVec4::W, RIGID_TOLERANCE)
+        {
+            return Err(TransformError::NotRigid);
+        }
+        Self::new(
+            matrix.w_axis.truncate(),
+            DQuat::from_mat3(&basis).normalize(),
+        )
+    }
+
+    /// Where `world` is from `parent`: the transform that keeps a node where
+    /// it stands when it is attached to another parent. A light's `world` is
+    /// its [`NodePose::mount`].
+    pub fn between(parent: DMat4, world: DMat4) -> Result<Self, TransformError> {
+        Self::from_matrix(parent.inverse() * world)
+    }
+
+    #[must_use]
+    pub fn translation(&self) -> DVec3 {
+        self.translation
+    }
+
+    #[must_use]
+    pub fn rotation(&self) -> DQuat {
+        self.rotation
+    }
+
+    #[must_use]
+    pub fn matrix(&self) -> DMat4 {
+        DMat4::from_rotation_translation(self.rotation, self.translation)
+    }
+}
+
+impl TryFrom<[f64; 7]> for LocalTransform {
+    type Error = TransformError;
+
+    fn try_from([x, y, z, qx, qy, qz, qw]: [f64; 7]) -> Result<Self, TransformError> {
+        Self::new(DVec3::new(x, y, z), DQuat::from_xyzw(qx, qy, qz, qw))
+    }
+}
+
+impl From<LocalTransform> for [f64; 7] {
+    fn from(transform: LocalTransform) -> Self {
+        let [x, y, z] = transform.translation.to_array();
+        let [qx, qy, qz, qw] = transform.rotation.to_array();
+        [x, y, z, qx, qy, qz, qw]
+    }
 }
 
 /// One row of `venue_constraints` — a far end. A **check**, never an edge: it
@@ -297,6 +588,9 @@ pub enum EdgeError {
     /// The parent is an array. Its members are derived at solve time and have
     /// no rows, so there is no copy an edge could name.
     ParentIsArray(String),
+    /// The parent is a light. Nothing hangs from one: it has no socket that
+    /// hosts, and deleting a light takes its patch row and nothing else.
+    ParentIsFixture(String),
     /// The child's catalog entry has no socket by that name.
     MissingSocket { node: String, socket: String },
     /// The parent's catalog entry has no socket by that name.
@@ -316,6 +610,9 @@ impl std::fmt::Display for EdgeError {
                 f,
                 "`{id}` is an array: its members are derived, so nothing can be bolted to it"
             ),
+            EdgeError::ParentIsFixture(id) => {
+                write!(f, "`{id}` is a light, and nothing hangs from a light")
+            }
             EdgeError::Cycle { child, parent } => {
                 write!(f, "`{parent}` is inside `{child}`, so attaching would loop")
             }
@@ -456,14 +753,16 @@ impl VenueGraph {
         let (Some(node), Some(edge)) = (self.node(member), self.edge(member)) else {
             return Vec::new();
         };
+        let Some(mate) = edge.mate() else {
+            return Vec::new();
+        };
         let across = node.params.get("v", 0.0);
         let mut row: Vec<&Node> = self
             .nodes()
             .filter(|sibling| sibling.kind == NodeKind::Fixture)
             .filter(|sibling| {
-                self.edge(&sibling.id).is_some_and(|joint| {
-                    joint.parent == edge.parent && joint.their_socket == edge.their_socket
-                })
+                self.edge(&sibling.id)
+                    .is_some_and(|joint| joint.is_on(&edge.parent, &mate.their_socket))
             })
             .filter(|sibling| (sibling.params.get("v", 0.0) - across).abs() < ROW_LINE_M)
             .filter(|sibling| same_model(sibling))
@@ -644,18 +943,26 @@ impl VenueGraph {
             cursor = self.edges.get(id).map(|e| e.parent.as_str());
         }
 
+        let mate = match &edge.attachment {
+            Attachment::Socket(mate) => mate,
+            Attachment::Free(_) if parent_node.kind == NodeKind::Fixture => {
+                return Err(EdgeError::ParentIsFixture(edge.parent.clone()));
+            }
+            Attachment::Free(_) => return Ok(()),
+        };
+
         // Invariant 3: a resolvable, polarity-compatible socket pair.
-        let held = find_socket(&sockets.sockets(child_node), &edge.my_socket).ok_or_else(|| {
+        let held = find_socket(&sockets.sockets(child_node), &mate.my_socket).ok_or_else(|| {
             EdgeError::MissingSocket {
                 node: child.to_string(),
-                socket: edge.my_socket.clone(),
+                socket: mate.my_socket.clone(),
             }
         })?;
         let host = self
-            .socket_on(parent_node, &edge.their_socket, sockets)
+            .socket_on(parent_node, &mate.their_socket, sockets)
             .ok_or_else(|| EdgeError::MissingHostSocket {
                 node: edge.parent.clone(),
-                socket: edge.their_socket.clone(),
+                socket: mate.their_socket.clone(),
             })?;
         if !held.socket_type.mates(host.socket_type) {
             return Err(EdgeError::Polarity {
@@ -860,6 +1167,13 @@ pub struct NodePose {
 }
 
 impl NodePose {
+    /// A light's mount frame: where its clamp holds it, before its rest aim
+    /// turns the head. Anything else is its own [`Self::world`].
+    #[must_use]
+    pub fn mount(&self) -> DMat4 {
+        self.world * head_turn(self.kind, &self.params).inverse()
+    }
+
     /// The stored convention: position in metres and the Euler triple, both in
     /// data space (Z-up) — what `scene_desc` carries, what `Mount::from_stored`
     /// reads, and what the pose columns this graph replaced held.
@@ -1126,23 +1440,30 @@ pub fn resolve<S: NodeSockets + ?Sized>(graph: &VenueGraph, sockets: &S) -> Reso
             (step.node, step.edge, step.parent, step.parent_world);
         let id = node.id.as_str();
 
-        let host = graph.socket_on(parent_node, &edge.their_socket, sockets);
-        let mine = sockets.sockets(node);
-        let held = find_socket(&mine, &edge.my_socket);
-
-        let (world, members) = match (host, held) {
-            (Some(host), Some(held)) => place(&mut out, node, edge, parent_world, &host, &held),
-            (host, _) => {
+        let seat = match &edge.attachment {
+            Attachment::Free(transform) => Ok(Seat::Free(parent_world * transform.matrix())),
+            Attachment::Socket(mate) => match (
+                graph.socket_on(parent_node, &mate.their_socket, sockets),
+                find_socket(&sockets.sockets(node), &mate.my_socket),
+            ) {
+                (Some(host), Some(held)) => Ok(Seat::Mated {
+                    parent_world,
+                    placement: surface_placement(&mut out, node, mate, &host),
+                    host,
+                    held,
+                }),
+                (None, _) => Err(mate.their_socket.clone()),
+                (Some(_), None) => Err(mate.my_socket.clone()),
+            },
+        };
+        let (world, members) = match seat {
+            Ok(seat) => place(&mut out, node, &edge.parent, &seat),
+            Err(missing) => {
                 // The relation names a socket the geometry does not have: the
                 // catalog dropped an entry, or a generator's parameters moved a
                 // face. Land the node on its parent's origin and say so — a
                 // piece in the wrong place is debuggable, one that vanished is
                 // not.
-                let missing = if host.is_none() {
-                    edge.their_socket.clone()
-                } else {
-                    edge.my_socket.clone()
-                };
                 // A node whose geometry is not the geometry it names has no
                 // socket to be missing: the `is_known` check below reports
                 // that one cause, and naming a socket as well would be the
@@ -1239,40 +1560,79 @@ fn push_pose(out: &mut ResolvedVenue, pose: NodePose) {
     out.poses.push(pose);
 }
 
-/// Returns the node's own world frame — what its children mate against — and
-/// how many members it derived (0 for anything but an array).
-fn place(
+/// An attachment with everything it names found, ready to be placed.
+enum Seat {
+    Mated {
+        parent_world: DMat4,
+        host: ResolvedSocket,
+        held: ResolvedSocket,
+        placement: SurfacePlacement,
+    },
+    /// The node's own world frame.
+    Free(DMat4),
+}
+
+impl Seat {
+    /// The pose of a `kind` seated here, `along` metres down the line an array
+    /// spreads its members on: the host surface's `u`, or the node's own `+X`
+    /// where there is no surface.
+    fn pose(&self, kind: NodeKind, along: f64) -> DMat4 {
+        match self {
+            Seat::Mated {
+                parent_world,
+                host,
+                held,
+                placement,
+            } => place_on(
+                *parent_world,
+                host,
+                held,
+                kind,
+                SurfacePlacement {
+                    u: placement.u + along,
+                    ..*placement
+                },
+            ),
+            Seat::Free(world) => *world * DMat4::from_translation(DVec3::X * along),
+        }
+    }
+}
+
+/// Where on `host` the node's parameters put it, its turn held to the joint's
+/// freedom.
+fn surface_placement(
     out: &mut ResolvedVenue,
     node: &Node,
-    edge: &Edge,
-    parent_world: DMat4,
+    mate: &Mate,
     host: &ResolvedSocket,
-    held: &ResolvedSocket,
-) -> (DMat4, u32) {
-    let applied_roll = clamp_roll(edge.roll, host.roll);
-    if (applied_roll - edge.roll).abs() > f64::EPSILON {
+) -> SurfacePlacement {
+    let applied_roll = clamp_roll(mate.roll, host.roll);
+    if (applied_roll - mate.roll).abs() > f64::EPSILON {
         out.warnings.push(NodeWarning {
             node: node.id.clone(),
             warning: Warning::RollClamped {
-                requested: edge.roll,
+                requested: mate.roll,
                 applied: applied_roll,
             },
         });
     }
-
-    let placement = SurfacePlacement {
+    SurfacePlacement {
         u: node.params.get("u", 0.0),
         v: node.params.get("v", 0.0),
         yaw: applied_roll,
         trim: node.params.get("trim", 0.0),
-    };
+    }
+}
 
-    // Every node gets its mate point, arrays included. For an array that point
+/// Returns the node's own world frame — what its children hang from — and
+/// how many members it derived (0 for anything but an array).
+fn place(out: &mut ResolvedVenue, node: &Node, parent: &str, seat: &Seat) -> (DMat4, u32) {
+    // Every node gets its seat, arrays included. For an array that point
     // is its **anchor**: the seat its `span` is centred on, which is where a
     // single member would sit. It is a pose in its own right because the
     // members are derived from it and name it as their parent, and because the
     // row the caller placed is the row the report is about.
-    let world = place_on(parent_world, host, held, node.kind, placement);
+    let world = seat.pose(node.kind, 0.0);
     push_pose(
         out,
         NodePose {
@@ -1280,11 +1640,11 @@ fn place(
             kind: node.kind,
             catalog_ref: node.catalog_ref.clone(),
             label: node.label.clone(),
-            parent: Some(edge.parent.clone()),
+            parent: Some(parent.to_string()),
             // The head's own turn rides on the pose and not on `world`: a
             // fixture's clamp does not move when its head pans, so anything
             // ever bolted to one hangs off the mount frame, not off the aim.
-            world: world * head_turn(node),
+            world: world * head_turn(node.kind, &node.params),
             array_index: None,
             params: node.params.clone(),
         },
@@ -1301,16 +1661,6 @@ fn place(
         } else {
             -span / 2.0 + span * f64::from(i) / f64::from(count - 1)
         };
-        let member = place_on(
-            parent_world,
-            host,
-            held,
-            node.kind,
-            SurfacePlacement {
-                u: placement.u + offset,
-                ..placement
-            },
-        );
         push_pose(
             out,
             NodePose {
@@ -1322,7 +1672,7 @@ fn place(
                 // derived from the generator, and the generator now has a
                 // pose to be derived from.
                 parent: Some(node.id.clone()),
-                world: member,
+                world: seat.pose(node.kind, offset),
                 array_index: Some(i),
                 params: node.params.clone(),
             },
@@ -1391,11 +1741,11 @@ pub fn place_on(
 ///
 /// The two factors are `fixture_kinematics`'s, read rather than restated: an
 /// aim the solve and the beam math spell differently is a rig whose arrows lie.
-fn head_turn(node: &Node) -> DMat4 {
-    if node.kind != NodeKind::Fixture {
+fn head_turn(kind: NodeKind, params: &Params) -> DMat4 {
+    if kind != NodeKind::Fixture {
         return DMat4::IDENTITY;
     }
-    let (pan, tilt) = (node.params.get("pan", 0.0), node.params.get("tilt", 0.0));
+    let (pan, tilt) = (params.get("pan", 0.0), params.get("tilt", 0.0));
     if pan == 0.0 && tilt == 0.0 {
         return DMat4::IDENTITY;
     }
@@ -1607,8 +1957,10 @@ fn claimed_sockets<'a>(
 ) -> BTreeSet<(&'a str, &'a str)> {
     let mut claimed = BTreeSet::new();
     for (child, edge) in &graph.edges {
-        claimed.insert((child.as_str(), edge.my_socket.as_str()));
-        claimed.insert((edge.parent.as_str(), edge.their_socket.as_str()));
+        if let Some(mate) = edge.mate() {
+            claimed.insert((child.as_str(), mate.my_socket.as_str()));
+            claimed.insert((edge.parent.as_str(), mate.their_socket.as_str()));
+        }
     }
     for (constraint, report) in graph.constraints.iter().zip(reports) {
         if report.status == ConstraintStatus::Dangling {
@@ -1940,12 +2292,7 @@ mod tests {
     }
 
     fn floor_edge(yaw: f64) -> Edge {
-        Edge {
-            parent: "venue".into(),
-            my_socket: "bottom".into(),
-            their_socket: FLOOR_SOCKET.into(),
-            roll: yaw,
-        }
+        Edge::mated("venue", "bottom", FLOOR_SOCKET, yaw)
     }
 
     #[test]
@@ -2026,12 +2373,7 @@ mod tests {
         graph
             .attach(
                 "deck2",
-                Edge {
-                    parent: "deck1".into(),
-                    my_socket: "edge_left".into(),
-                    their_socket: "edge_right".into(),
-                    roll: 0.0,
-                },
+                Edge::mated("deck1", "edge_left", "edge_right", 0.0),
                 &table(),
             )
             .unwrap();
@@ -2087,12 +2429,7 @@ mod tests {
             graph
                 .attach(
                     id,
-                    Edge {
-                        parent: "z".into(),
-                        my_socket: "edge_left".into(),
-                        their_socket: "edge_right".into(),
-                        roll: 0.0,
-                    },
+                    Edge::mated("z", "edge_left", "edge_right", 0.0),
                     &table(),
                 )
                 .unwrap();
@@ -2119,24 +2456,14 @@ mod tests {
         graph
             .attach(
                 "b",
-                Edge {
-                    parent: "a".into(),
-                    my_socket: "edge_left".into(),
-                    their_socket: "edge_right".into(),
-                    roll: 0.0,
-                },
+                Edge::mated("a", "edge_left", "edge_right", 0.0),
                 &table(),
             )
             .unwrap();
         let err = graph
             .attach(
                 "a",
-                Edge {
-                    parent: "b".into(),
-                    my_socket: "edge_left".into(),
-                    their_socket: "edge_right".into(),
-                    roll: 0.0,
-                },
+                Edge::mated("b", "edge_left", "edge_right", 0.0),
                 &table(),
             )
             .expect_err("a inside b inside a");
@@ -2156,12 +2483,7 @@ mod tests {
         assert!(matches!(
             graph.attach(
                 "a",
-                Edge {
-                    parent: "a".into(),
-                    my_socket: "edge_left".into(),
-                    their_socket: "edge_right".into(),
-                    roll: 0.0,
-                },
+                Edge::mated("a", "edge_left", "edge_right", 0.0),
                 &table(),
             ),
             Err(EdgeError::Cycle { .. })
@@ -2186,12 +2508,7 @@ mod tests {
         let err = graph
             .attach(
                 "deck1",
-                Edge {
-                    parent: "venue".into(),
-                    my_socket: "top".into(),
-                    their_socket: FLOOR_SOCKET.into(),
-                    roll: 0.0,
-                },
+                Edge::mated("venue", "top", FLOOR_SOCKET, 0.0),
                 &table(),
             )
             .expect_err("two female sockets");
@@ -2215,12 +2532,7 @@ mod tests {
         assert_eq!(
             graph.attach(
                 "t",
-                Edge {
-                    parent: "deck1".into(),
-                    my_socket: "end_a".into(),
-                    their_socket: "edge_right".into(),
-                    roll: 0.0,
-                },
+                Edge::mated("deck1", "end_a", "edge_right", 0.0),
                 &table(),
             ),
             Err(EdgeError::Polarity {
@@ -2237,12 +2549,7 @@ mod tests {
         assert_eq!(
             graph.attach(
                 "deck1",
-                Edge {
-                    parent: "venue".into(),
-                    my_socket: "nope".into(),
-                    their_socket: FLOOR_SOCKET.into(),
-                    roll: 0.0,
-                },
+                Edge::mated("venue", "nope", FLOOR_SOCKET, 0.0),
                 &table(),
             ),
             Err(EdgeError::MissingSocket {
@@ -2265,16 +2572,7 @@ mod tests {
         array.params.set("span", 4.0);
         graph.insert(array);
         graph
-            .attach(
-                "bar",
-                Edge {
-                    parent: "deck1".into(),
-                    my_socket: "clamp".into(),
-                    their_socket: "top".into(),
-                    roll: 0.0,
-                },
-                &table(),
-            )
+            .attach("bar", Edge::mated("deck1", "clamp", "top", 0.0), &table())
             .unwrap();
 
         let resolved = resolve(&graph, &table());
@@ -2319,16 +2617,7 @@ mod tests {
         array.params.set("span", 4.0);
         graph.insert(array);
         graph
-            .attach(
-                "bar",
-                Edge {
-                    parent: "deck1".into(),
-                    my_socket: "clamp".into(),
-                    their_socket: "top".into(),
-                    roll: 0.0,
-                },
-                &table(),
-            )
+            .attach("bar", Edge::mated("deck1", "clamp", "top", 0.0), &table())
             .unwrap();
         let resolved = resolve(&graph, &table());
         let origin = |id: &str| {
@@ -2359,12 +2648,7 @@ mod tests {
         graph
             .attach(
                 "wall",
-                Edge {
-                    parent: "venue".into(),
-                    my_socket: "base".into(),
-                    their_socket: FLOOR_SOCKET.into(),
-                    roll: 0.0,
-                },
+                Edge::mated("venue", "base", FLOOR_SOCKET, 0.0),
                 &table(),
             )
             .unwrap();
@@ -2373,12 +2657,7 @@ mod tests {
         let err = graph
             .attach(
                 "stick",
-                Edge {
-                    parent: "wall".into(),
-                    my_socket: "end_a".into(),
-                    their_socket: "end_b".into(),
-                    roll: 0.0,
-                },
+                Edge::mated("wall", "end_a", "end_b", 0.0),
                 &table(),
             )
             .expect_err("a stick was bolted to an array");
@@ -2400,12 +2679,7 @@ mod tests {
         graph.warn("blob1", Warning::UnknownKind("blob".into()));
         graph.insert_placed(
             node("deck1", NodeKind::Stage, "deck"),
-            Edge {
-                parent: "blob1".into(),
-                my_socket: "bottom".into(),
-                their_socket: "top".into(),
-                roll: 0.0,
-            },
+            Edge::mated("blob1", "bottom", "top", 0.0),
         );
 
         let resolved = resolve(&graph, &table());
@@ -2434,12 +2708,7 @@ mod tests {
         graph
             .attach(
                 "light",
-                Edge {
-                    parent: "venue".into(),
-                    my_socket: "clamp".into(),
-                    their_socket: FLOOR_SOCKET.into(),
-                    roll: 0.0,
-                },
+                Edge::mated("venue", "clamp", FLOOR_SOCKET, 0.0),
                 &table(),
             )
             .unwrap();
@@ -2474,12 +2743,7 @@ mod tests {
             graph
                 .attach(
                     "light",
-                    Edge {
-                        parent: "venue".into(),
-                        my_socket: "clamp".into(),
-                        their_socket: RIG_SOCKET.into(),
-                        roll: 0.0,
-                    },
+                    Edge::mated("venue", "clamp", RIG_SOCKET, 0.0),
                     &table(),
                 )
                 .unwrap();
@@ -2517,12 +2781,7 @@ mod tests {
         graph
             .attach(
                 "light",
-                Edge {
-                    parent: "venue".into(),
-                    my_socket: "clamp".into(),
-                    their_socket: RIG_SOCKET.into(),
-                    roll: 0.0,
-                },
+                Edge::mated("venue", "clamp", RIG_SOCKET, 0.0),
                 &table(),
             )
             .unwrap();
@@ -2552,16 +2811,7 @@ mod tests {
             light.params = on_floor(0.0, v, 0.0);
             graph.insert(light);
             graph
-                .attach(
-                    "light",
-                    Edge {
-                        parent: "venue".into(),
-                        my_socket: "clamp".into(),
-                        their_socket: face.into(),
-                        roll: 0.0,
-                    },
-                    &table(),
-                )
+                .attach("light", Edge::mated("venue", "clamp", face, 0.0), &table())
                 .map(|()| {
                     let (at, rot) = resolve(&graph, &table())
                         .pose("light")
@@ -2610,27 +2860,13 @@ mod tests {
         graph
             .attach(
                 "a",
-                Edge {
-                    parent: "venue".into(),
-                    my_socket: "base".into(),
-                    their_socket: FLOOR_SOCKET.into(),
-                    roll: 0.0,
-                },
+                Edge::mated("venue", "base", FLOOR_SOCKET, 0.0),
                 &table(),
             )
             .unwrap();
         graph.insert(node("b", NodeKind::Run, "truss"));
         graph
-            .attach(
-                "b",
-                Edge {
-                    parent: "a".into(),
-                    my_socket: "end_a".into(),
-                    their_socket: "end_b".into(),
-                    roll: 0.0,
-                },
-                &table(),
-            )
+            .attach("b", Edge::mated("a", "end_a", "end_b", 0.0), &table())
             .unwrap();
 
         // b's far end meets its own near end's host — trivially satisfied by
@@ -2695,12 +2931,7 @@ mod tests {
         graph
             .attach(
                 "deck_b",
-                Edge {
-                    parent: "deck_a".into(),
-                    my_socket: "edge_left".into(),
-                    their_socket: "edge_right".into(),
-                    roll: 0.0,
-                },
+                Edge::mated("deck_a", "edge_left", "edge_right", 0.0),
                 &table(),
             )
             .unwrap();
@@ -2726,27 +2957,13 @@ mod tests {
         graph
             .attach(
                 "a",
-                Edge {
-                    parent: "venue".into(),
-                    my_socket: "base".into(),
-                    their_socket: FLOOR_SOCKET.into(),
-                    roll: 0.0,
-                },
+                Edge::mated("venue", "base", FLOOR_SOCKET, 0.0),
                 &table(),
             )
             .unwrap();
         graph.insert(node("b", NodeKind::Run, "truss"));
         graph
-            .attach(
-                "b",
-                Edge {
-                    parent: "a".into(),
-                    my_socket: "end_a".into(),
-                    their_socket: "end_b".into(),
-                    roll: 0.0,
-                },
-                &table(),
-            )
+            .attach("b", Edge::mated("a", "end_a", "end_b", 0.0), &table())
             .unwrap();
         graph
     }
@@ -2774,12 +2991,7 @@ mod tests {
         // refuse it now.
         graph.insert_placed(
             node("ripped", NodeKind::Piece, "truss/ripped"),
-            Edge {
-                parent: "deck".into(),
-                my_socket: "end_a".into(),
-                their_socket: "top".into(),
-                roll: 0.0,
-            },
+            Edge::mated("deck", "end_a", "top", 0.0),
         );
 
         let resolved = resolve(&graph, &table());
@@ -2883,12 +3095,7 @@ mod tests {
         graph
             .attach(
                 "wall",
-                Edge {
-                    parent: "venue".into(),
-                    my_socket: "base".into(),
-                    their_socket: FLOOR_SOCKET.into(),
-                    roll: 0.0,
-                },
+                Edge::mated("venue", "base", FLOOR_SOCKET, 0.0),
                 &table(),
             )
             .unwrap();
@@ -2992,12 +3199,7 @@ mod tests {
         graph
             .attach(
                 "a",
-                Edge {
-                    parent: "venue".into(),
-                    my_socket: "base".into(),
-                    their_socket: FLOOR_SOCKET.into(),
-                    roll: 0.0,
-                },
+                Edge::mated("venue", "base", FLOOR_SOCKET, 0.0),
                 &table(),
             )
             .unwrap();
@@ -3017,12 +3219,7 @@ mod tests {
     #[test]
     fn a_loop_of_loaded_rows_is_warned_about() {
         let mut graph = VenueGraph::new(root());
-        let edge = |parent: &str| Edge {
-            parent: parent.into(),
-            my_socket: "bottom".into(),
-            their_socket: "top".into(),
-            roll: 0.0,
-        };
+        let edge = |parent: &str| Edge::mated(parent, "bottom", "top", 0.0);
         graph.insert_placed(node("a", NodeKind::Stage, "deck"), edge("b"));
         graph.insert_placed(node("b", NodeKind::Stage, "deck"), edge("a"));
         let resolved = resolve(&graph, &table());
@@ -3050,12 +3247,7 @@ mod tests {
         graph
             .attach(
                 "wall",
-                Edge {
-                    parent: "venue".into(),
-                    my_socket: "base".into(),
-                    their_socket: FLOOR_SOCKET.into(),
-                    roll: 0.0,
-                },
+                Edge::mated("venue", "base", FLOOR_SOCKET, 0.0),
                 &table(),
             )
             .unwrap();
@@ -3065,12 +3257,7 @@ mod tests {
         graph
             .attach(
                 "stick",
-                Edge {
-                    parent: "wall".into(),
-                    my_socket: "end_a".into(),
-                    their_socket: "end_b".into(),
-                    roll: 0.0,
-                },
+                Edge::mated("wall", "end_a", "end_b", 0.0),
                 &table(),
             )
             .expect_err("an array is not a host");
@@ -3108,23 +3295,13 @@ mod tests {
         graph
             .attach(
                 "wall",
-                Edge {
-                    parent: "venue".into(),
-                    my_socket: "base".into(),
-                    their_socket: FLOOR_SOCKET.into(),
-                    roll: 0.0,
-                },
+                Edge::mated("venue", "base", FLOOR_SOCKET, 0.0),
                 &table(),
             )
             .unwrap();
         graph.insert_placed(
             node("light", NodeKind::Fixture, "mover"),
-            Edge {
-                parent: "venue".into(),
-                my_socket: "clamp".into(),
-                their_socket: FLOOR_SOCKET.into(),
-                roll: 0.0,
-            },
+            Edge::mated("venue", "clamp", FLOOR_SOCKET, 0.0),
         );
 
         let resolved = resolve(&graph, &table());
@@ -3149,27 +3326,13 @@ mod tests {
         graph
             .attach(
                 "a",
-                Edge {
-                    parent: "venue".into(),
-                    my_socket: "base".into(),
-                    their_socket: FLOOR_SOCKET.into(),
-                    roll: 0.0,
-                },
+                Edge::mated("venue", "base", FLOOR_SOCKET, 0.0),
                 &table(),
             )
             .unwrap();
         graph.insert(node("b", NodeKind::Run, "truss"));
         graph
-            .attach(
-                "b",
-                Edge {
-                    parent: "a".into(),
-                    my_socket: "end_a".into(),
-                    their_socket: "end_b".into(),
-                    roll: 1.0,
-                },
-                &table(),
-            )
+            .attach("b", Edge::mated("a", "end_a", "end_b", 1.0), &table())
             .unwrap();
         let resolved = resolve(&graph, &table());
         // 1 rad ≈ 57° asks for more than half a quarter: the joint answers
@@ -3192,12 +3355,7 @@ mod tests {
             graph
                 .attach(
                     child,
-                    Edge {
-                        parent: parent.into(),
-                        my_socket: "edge_left".into(),
-                        their_socket: "edge_right".into(),
-                        roll: 0.0,
-                    },
+                    Edge::mated(parent, "edge_left", "edge_right", 0.0),
                     &table(),
                 )
                 .unwrap();
@@ -3221,12 +3379,7 @@ mod tests {
             graph
                 .attach(
                     child,
-                    Edge {
-                        parent: parent.into(),
-                        my_socket: "edge_left".into(),
-                        their_socket: "edge_right".into(),
-                        roll: 0.0,
-                    },
+                    Edge::mated(parent, "edge_left", "edge_right", 0.0),
                     &table(),
                 )
                 .unwrap();

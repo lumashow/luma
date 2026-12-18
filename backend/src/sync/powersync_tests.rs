@@ -91,7 +91,10 @@ fn sample(column: &str) -> Option<Option<&'static str>> {
 /// as `venue`), and the schema's CHECK says a root has no placement.
 fn root_placement(synced: &super::schema::SyncedTable, column: &str) -> bool {
     synced.name == "venue_nodes"
-        && matches!(column, "parent_id" | "my_socket" | "their_socket" | "roll")
+        && matches!(
+            column,
+            "parent_id" | "my_socket" | "their_socket" | "roll" | "transform"
+        )
 }
 
 /// Every generated put statement must parse, bind, and upsert rather than
@@ -167,6 +170,133 @@ async fn every_put_statement_upserts_against_the_real_schema() {
             .execute(&mut *connection)
             .await
             .unwrap_or_else(|error| panic!("{} delete: {error}\n{delete}", synced.name));
+    }
+}
+
+/// A node taken off its socket uploads the whole change, the cleared socket
+/// columns with the transform, and the row a device downloads is the row the
+/// other one wrote.
+#[tokio::test]
+async fn a_transform_uploads_and_downloads_as_one_placement() {
+    let (_directory, pool) = database("sender.db").await;
+    let mut sender = writer(&pool).await;
+    for statement in [
+        "INSERT INTO venue_nodes (id, uid, venue_id, kind) VALUES ('root', 'user-1', 'v', 'venue')",
+        "INSERT INTO venue_nodes
+             (id, uid, venue_id, kind, parent_id, my_socket, their_socket, roll)
+         VALUES ('deck', 'user-1', 'v', 'stage', 'root', 'bottom', 'floor', 0.5)",
+        "UPDATE venue_nodes
+         SET my_socket = NULL, their_socket = NULL, roll = NULL,
+             transform = '[0.1,2.0,-3.5,0.0,0.0,0.0,1.0]'
+         WHERE id = 'deck'",
+    ] {
+        sqlx::query(statement).execute(&mut *sender).await.unwrap();
+    }
+    let sent: Vec<(String, serde_json::Value)> = queue(&mut sender, "venue_nodes")
+        .await
+        .into_iter()
+        .filter(|(_, id, ..)| id == "deck")
+        .map(|(op, _, _, data)| (op, serde_json::from_str(&data.unwrap()).unwrap()))
+        .collect();
+    let [(put, whole), (patch, change)] = sent.as_slice() else {
+        panic!("one insert and one update: {sent:?}");
+    };
+    assert_eq!((put.as_str(), patch.as_str()), ("PUT", "PATCH"));
+    let change = change.as_object().unwrap();
+    for column in ["my_socket", "their_socket", "roll"] {
+        assert_eq!(change.get(column), Some(&serde_json::Value::Null));
+    }
+    assert_eq!(change["transform"], "[0.1,2.0,-3.5,0.0,0.0,0.0,1.0]");
+
+    // The server's row is the insert with the change over it. A device that
+    // already has the node bolted takes it whole.
+    let mut server = whole.as_object().unwrap().clone();
+    let bolted = server.clone();
+    server.extend(change.clone());
+    let (_directory, pool) = database("receiver.db").await;
+    let mut receiver = pool.acquire().await.unwrap();
+    let nodes = table("venue_nodes").unwrap();
+    for row in [&bolted, &server] {
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(statements(nodes).0));
+        for column in nodes.columns {
+            query = query.bind(match row.get(*column) {
+                None | Some(serde_json::Value::Null) => None,
+                Some(serde_json::Value::String(text)) => Some(text.clone()),
+                Some(other) => Some(other.to_string()),
+            });
+        }
+        query.execute(&mut *receiver).await.unwrap();
+    }
+    let received: (Option<String>, Option<f64>, Option<String>) =
+        sqlx::query_as("SELECT my_socket, roll, transform FROM venue_nodes WHERE id = 'deck'")
+            .fetch_one(&mut *receiver)
+            .await
+            .unwrap();
+    assert_eq!(
+        received,
+        (
+            None,
+            None,
+            Some("[0.1,2.0,-3.5,0.0,0.0,0.0,1.0]".to_owned())
+        )
+    );
+}
+
+/// An edit to any part of where a node hangs uploads all of it, so laid over
+/// another device's edit it is still this device's placement. Anything else
+/// about the node stays its own change.
+#[tokio::test]
+async fn a_placement_uploads_whole_whichever_part_of_it_changed() {
+    use serde_json::{json, Value};
+    let (_directory, pool) = database("placement.db").await;
+    let mut sender = writer(&pool).await;
+    sqlx::raw_sql(
+        "INSERT INTO venue_nodes (id, uid, venue_id, kind) VALUES ('root', 'user-1', 'v', 'venue');
+         INSERT INTO venue_nodes
+             (id, uid, venue_id, kind, parent_id, my_socket, their_socket, roll)
+         VALUES ('truss', 'user-1', 'v', 'run', 'root', 'bottom', 'top', 0.0),
+                ('deck', 'user-1', 'v', 'stage', 'root', 'bottom', 'top', 0.0);",
+    )
+    .execute(&mut *sender)
+    .await
+    .unwrap();
+    let near = "[10.0,0.0,0.0,0.0,0.0,0.0,1.0]";
+    let far = "[11.0,0.0,0.0,0.0,0.0,0.0,1.0]";
+    let mated = |parent: &str, roll: f64| {
+        json!({"parent_id": parent, "my_socket": "bottom", "their_socket": "top",
+               "roll": roll, "transform": null})
+    };
+    let free = |parent: &str, transform: &str| {
+        json!({"parent_id": parent, "my_socket": null, "their_socket": null,
+               "roll": null, "transform": transform})
+    };
+    for (edit, uploaded) in [
+        ("label = 'Deck'".to_owned(), json!({"label": "Deck"})),
+        ("roll = 0.5".to_owned(), mated("root", 0.5)),
+        ("parent_id = 'truss'".to_owned(), mated("truss", 0.5)),
+        (
+            format!("my_socket = NULL, their_socket = NULL, roll = NULL, transform = '{near}'"),
+            free("truss", near),
+        ),
+        (format!("transform = '{far}'"), free("truss", far)),
+        ("parent_id = 'root'".to_owned(), free("root", far)),
+        ("label = NULL".to_owned(), json!({"label": null})),
+        (
+            "my_socket = 'bottom', their_socket = 'top', roll = 0.0, transform = NULL".to_owned(),
+            mated("root", 0.0),
+        ),
+    ] {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE venue_nodes SET {edit} WHERE id = 'deck'"
+        )))
+        .execute(&mut *sender)
+        .await
+        .unwrap();
+        let (op, id, _, data) = queue(&mut sender, "venue_nodes").await.pop().unwrap();
+        assert_eq!((op.as_str(), id.as_str()), ("PATCH", "deck"), "{edit}");
+        let mut data: Value = serde_json::from_str(&data.unwrap()).unwrap();
+        data.as_object_mut().unwrap().remove("updated_at");
+        assert_eq!(data, uploaded, "{edit}");
     }
 }
 

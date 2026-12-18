@@ -1019,8 +1019,8 @@ mod tests {
     fn an_array_anchor_is_not_drawn_but_its_members_are() {
         use luma_scene::venue::{Edge, Node, Params, VenueGraph, FLOOR_SOCKET};
 
-        let sockets = crate::venue_graph::sockets(Path::new("resources"))
-            .expect("the catalog resolves");
+        let sockets =
+            crate::venue_graph::sockets(Path::new("resources")).expect("the catalog resolves");
         let mut graph = VenueGraph::new(Node {
             id: "venue".into(),
             kind: VenueNodeKind::Venue,
@@ -1041,12 +1041,7 @@ mod tests {
         graph
             .attach(
                 "wall",
-                Edge {
-                    parent: "venue".into(),
-                    my_socket: "mount".into(),
-                    their_socket: FLOOR_SOCKET.into(),
-                    roll: 0.0,
-                },
+                Edge::mated("venue", "mount", FLOOR_SOCKET, 0.0),
                 sockets,
             )
             .expect("speakers stand on the floor");
@@ -1089,8 +1084,8 @@ mod tests {
     fn venue(pieces: &[(&str, &str, [f64; 3])]) -> ResolvedVenue {
         use luma_scene::venue::{Edge, Node, Params, VenueGraph, FLOOR_SOCKET};
 
-        let sockets = crate::venue_graph::sockets(Path::new("resources"))
-            .expect("the catalog resolves");
+        let sockets =
+            crate::venue_graph::sockets(Path::new("resources")).expect("the catalog resolves");
         let mut graph = VenueGraph::new(Node {
             id: "venue".into(),
             kind: VenueNodeKind::Venue,
@@ -1114,17 +1109,17 @@ mod tests {
             graph
                 .attach(
                     id,
-                    Edge {
-                        parent: "venue".into(),
+                    Edge::mated(
+                        "venue",
                         // An assembly stands on its `bottom`; equipment on its `mount`.
-                        my_socket: if catalog_ref.starts_with("assembly/") {
-                            "bottom".into()
+                        if catalog_ref.starts_with("assembly/") {
+                            "bottom"
                         } else {
-                            "mount".into()
+                            "mount"
                         },
-                        their_socket: FLOOR_SOCKET.into(),
-                        roll: 0.0,
-                    },
+                        FLOOR_SOCKET,
+                        0.0,
+                    ),
                     sockets,
                 )
                 .expect("equipment sits on the floor");

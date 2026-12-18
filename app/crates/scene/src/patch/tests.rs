@@ -101,12 +101,7 @@ impl Rig {
                 label: None,
                 params: Params::default(),
             },
-            Edge {
-                parent: "venue".into(),
-                my_socket: "base".into(),
-                their_socket: crate::venue::FLOOR_SOCKET.into(),
-                roll: 0.0,
-            },
+            Edge::mated("venue", "base", crate::venue::FLOOR_SOCKET, 0.0),
         );
         self
     }
@@ -123,12 +118,7 @@ impl Rig {
                 label: None,
                 params,
             },
-            Edge {
-                parent: run.into(),
-                my_socket: "clamp".into(),
-                their_socket: "under".into(),
-                roll: 0.0,
-            },
+            Edge::mated(run, "clamp", "under", 0.0),
         );
         self.fixtures.push(Fixture {
             id: id.into(),
@@ -147,12 +137,7 @@ impl Rig {
                 label: None,
                 params: Params::default(),
             },
-            Edge {
-                parent: "venue".into(),
-                my_socket: "clamp".into(),
-                their_socket: crate::venue::FLOOR_SOCKET.into(),
-                roll: 0.0,
-            },
+            Edge::mated("venue", "clamp", crate::venue::FLOOR_SOCKET, 0.0),
         );
         self.fixtures.push(Fixture {
             id: id.into(),
@@ -225,12 +210,7 @@ impl Rig {
                 label: None,
                 params,
             },
-            Edge {
-                parent: parent.into(),
-                my_socket: "base".into(),
-                their_socket: "under".into(),
-                roll: 0.0,
-            },
+            Edge::mated(parent, "base", "under", 0.0),
         );
     }
 
