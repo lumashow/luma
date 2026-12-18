@@ -103,13 +103,13 @@ pub type Modes = BTreeMap<String, Result<Arc<FixtureDefinition>, String>>;
 /// # Errors
 /// The bytes are not a GDTF file.
 pub fn lower(bytes: &[u8], hash: &FileHash) -> Result<Modes, String> {
-    let file = luma_gdtf::read(bytes).map_err(|error| error.to_string())?;
-    Ok(file
-        .modes
-        .iter()
-        .map(|mode| {
-            let definition = super::gdtf::definition(&file, hash.as_str(), &mode.name);
-            (mode.name.clone(), definition.map(Arc::new))
+    let mut file = super::gdtf::File::read(bytes)?;
+    let names: Vec<_> = file.mode_names().map(str::to_owned).collect();
+    Ok(names
+        .into_iter()
+        .map(|name| {
+            let definition = super::gdtf::definition(&mut file, hash.as_str(), &name);
+            (name, definition.map(Arc::new))
         })
         .collect())
 }
