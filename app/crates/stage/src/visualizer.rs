@@ -20,6 +20,7 @@ mod viewport;
 
 pub(crate) use chrome::{Chrome, visualizer};
 pub(crate) use navigation::{ZOOM_IN, ZOOM_OUT};
+pub(crate) use rig::load_models;
 pub use rig::scene;
 pub(crate) use settings::{ENVIRONMENT_PANEL_WIDTH, Saves, environment_panel};
 pub(crate) use subject::Lit;
@@ -55,7 +56,7 @@ use luma_scene::{
     GizmoMode, Insets, Marquee, MaterialHandle, MeshHandle, NodeContent, NodeFlags, PivotMode,
     SceneGraph, Selection, Surface, SurfaceHit, Transform, TransformTarget, TriMesh, View,
     Viewfinder, ZoomLimits, apply_rotation, apply_translation, bvh::MeshSource, coords,
-    gizmo_scale, navigate,
+    gizmo_scale, mesh::Glb, navigate,
 };
 use luma_scene::{environment::VenueEnvironment, strobe::FixtureClock};
 use luma_ui::ladder;
@@ -98,6 +99,9 @@ pub struct Visualizer {
     /// the eye moved between two tabs.
     pub(crate) venue_id: String,
     venue_name: String,
+    /// The venue's imported models by hash, kept while it is open. `None` is
+    /// one still being read.
+    models: BTreeMap<String, Option<Arc<Glb>>>,
     /// Compared alongside [`Self::venue_id`] so moving between scores — of one
     /// track or of two — re-composites instead of tearing the stage down.
     subject: Option<Lit>,

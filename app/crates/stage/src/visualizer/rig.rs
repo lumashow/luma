@@ -1,4 +1,5 @@
 use super::*;
+use luma_lib::models::venue_graph::ResolvedVenue;
 
 /// The builder's catalog: the same supply the backend solves with, fixture
 /// bundle included. A builder that could not measure a housing would preview
@@ -63,11 +64,15 @@ impl Visualizer {
                 return;
             };
             state.composite_landed(installed);
-            if state.rig_generation == 0 {
-                state.rig_loaded(loaded, sockets);
-            }
+            let wanted = if state.rig_generation == 0 {
+                state.rig_loaded(loaded, sockets)
+            } else {
+                Default::default()
+            };
             state.render_controls.apply_settings(&settings);
-            let Some(warm) = state.warm_assets() else {
+            let warm = state.warm_assets();
+            load_models(s, venue.clone(), wanted);
+            let Some(warm) = warm else {
                 return;
             };
             let warmed = s.library.tokio().spawn_blocking(warm);
@@ -104,6 +109,7 @@ impl Visualizer {
             venue_id: venue_id.to_string(),
             // Until the library names it, the id stands in for the name.
             venue_name: venue_id.to_string(),
+            models: BTreeMap::new(),
             subject,
             lit: None,
             bass: None,
@@ -264,15 +270,19 @@ impl Visualizer {
         stage.idle = None;
     }
 
-    pub(crate) fn rig_reloaded(&mut self, loaded: Result<Rig, LibraryError>) {
+    /// Returns the models to ask [`load_models`] for.
+    pub(crate) fn rig_reloaded(
+        &mut self,
+        loaded: Result<Rig, LibraryError>,
+    ) -> BTreeMap<String, String> {
         if matches!(self.status, Status::Loading) {
-            self.rig_loaded(loaded, None);
-            return;
+            return self.rig_loaded(loaded, None);
         }
         let camera = self.camera;
-        self.rig_loaded(loaded, None);
+        let wanted = self.rig_loaded(loaded, None);
         self.camera = camera;
         self.owes_opening_pose = false;
+        wanted
     }
 
     pub(super) fn opening_pose(&self) -> Camera {
@@ -295,13 +305,13 @@ impl Visualizer {
         &mut self,
         loaded: Result<Rig, LibraryError>,
         sockets: Option<luma_scene::catalog::VenueSockets>,
-    ) {
+    ) -> BTreeMap<String, String> {
         let rig = match loaded {
             Ok(rig) => rig,
             Err(error) => {
                 log::warn!("could not load the rig: {error}");
                 self.status = Status::Empty("Could not load the rig".to_string());
-                return;
+                return BTreeMap::new();
             }
         };
         // The builder first, and whether or not there is anything to draw: an
@@ -346,12 +356,14 @@ impl Visualizer {
             .map(|size| size.map(|m| m as f32));
         self.render_controls.wall_shade =
             room.map_or(luma_scene::venue::WALL_SHADE, luma_scene::venue::wall_shade);
-        let scene = scene(
+        let mut scene = scene(
             &rig,
             &definitions,
             self.environment(),
             self.render_controls.haze,
         );
+        let wanted = self.want_models(&scene, &rig.venue);
+        draw_models(&mut scene, &self.models);
         self.framing = scene.framing(&definitions);
         self.camera = self.opening_pose();
         self.owes_opening_pose = true;
@@ -376,6 +388,54 @@ impl Visualizer {
         stage.idle = None;
         drop(stage);
         self.status = Status::Live;
+        wanted
+    }
+
+    /// The models `scene` draws that are neither held nor being read, each
+    /// hash with a ref that names it. They count as being read from here.
+    fn want_models(
+        &mut self,
+        scene: &scene_desc::Scene,
+        venue: &ResolvedVenue,
+    ) -> BTreeMap<String, String> {
+        let mut wanted = BTreeMap::new();
+        for piece in &scene.pieces {
+            let scene_desc::Geometry::Model(model) = &piece.geometry else {
+                continue;
+            };
+            if self.models.contains_key(&model.hash) {
+                continue;
+            }
+            let node = venue.nodes.iter().find(|node| node.id == piece.id);
+            if let Some(catalog_ref) = node.and_then(|node| node.catalog_ref.clone()) {
+                self.models.insert(model.hash.clone(), None);
+                wanted.insert(model.hash.clone(), catalog_ref);
+            }
+        }
+        wanted
+    }
+
+    fn models_landed(&mut self, asked: Vec<String>, mut landed: BTreeMap<String, Arc<Glb>>) {
+        for hash in asked {
+            match landed.remove(&hash) {
+                Some(model) => self.models.insert(hash, Some(model)),
+                // Forgotten, so the next read of the rig asks again.
+                None => self.models.remove(&hash),
+            };
+        }
+        // A view nobody has moved is fitted again to what is now in the room.
+        let untouched = !self.dragging_pose() && self.camera == self.opening_pose();
+        let mut stage = self.stage.borrow_mut();
+        let stage = &mut *stage;
+        let Some(scene) = stage.scene.as_mut() else {
+            return;
+        };
+        draw_models(scene, &self.models);
+        self.framing = scene.framing(&stage.definitions);
+        stage.idle = None;
+        if untouched {
+            self.camera = self.opening_pose();
+        }
     }
 
     /// GPU acquisition itself happens on that worker. A failure is returned as
@@ -406,6 +466,29 @@ impl Visualizer {
             hdr: false,
         });
         true
+    }
+}
+
+/// Read the models [`Visualizer::want_models`] named, off the UI thread, and
+/// draw them when they land: the rig is on screen meanwhile.
+pub(crate) fn load_models(s: &mut Luma, venue: String, wanted: BTreeMap<String, String>) {
+    if wanted.is_empty() {
+        return;
+    }
+    let (hashes, refs): (Vec<_>, Vec<_>) = wanted.into_iter().unzip();
+    let pending = s.library.venue_models(&venue, refs);
+    s.spawn(pending, move |s, landed, _| {
+        if let Some(state) = crate::visualizer_mut(s).filter(|it| it.venue_id == venue) {
+            state.models_landed(hashes, landed.unwrap_or_default());
+        }
+    });
+}
+
+fn draw_models(scene: &mut scene_desc::Scene, models: &BTreeMap<String, Option<Arc<Glb>>>) {
+    for piece in &mut scene.pieces {
+        if let scene_desc::Geometry::Model(model) = &mut piece.geometry {
+            model.glb = models.get(&model.hash).cloned().flatten();
+        }
     }
 }
 
@@ -497,5 +580,56 @@ mod tests {
         state.rig_reloaded(Ok(empty_rig()));
         assert_eq!(state.camera, camera);
         assert_eq!(state.framing.bounds(), Framing::of([], []).bounds());
+    }
+
+    #[test]
+    fn a_venue_model_is_read_once_and_kept_across_reloads() {
+        let hash = "a".repeat(64);
+        let catalog_ref = format!("glb:{hash}");
+        let rig = || {
+            let mut rig = empty_rig();
+            rig.venue
+                .nodes
+                .push(luma_lib::models::venue_graph::ResolvedNode {
+                    id: "set".into(),
+                    kind: "piece".into(),
+                    catalog_ref: Some(catalog_ref.clone()),
+                    label: None,
+                    parent_id: Some("venue".into()),
+                    position: [0.0; 3],
+                    rotation: [0.0; 3],
+                    facing: [0.0, 0.0, -1.0],
+                    array_index: None,
+                    set_piece: true,
+                    params: Default::default(),
+                });
+            rig
+        };
+        let wanted = BTreeMap::from([(hash.clone(), catalog_ref.clone())]);
+        let mut state = visualizer(None, empty_pick(Camera::default()));
+        state.status = Status::Live;
+        assert_eq!(state.rig_reloaded(Ok(rig())), wanted);
+        assert!(
+            state.rig_reloaded(Ok(rig())).is_empty(),
+            "already being read"
+        );
+
+        state.models_landed(vec![hash.clone()], BTreeMap::new());
+        assert_eq!(
+            state.rig_reloaded(Ok(rig())),
+            wanted,
+            "one not had is retried"
+        );
+
+        let deck = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../resources/meshes/stage_lab/stage_praticavel_2x1x1.glb");
+        let deck = Arc::new(luma_scene::mesh::load(&deck).unwrap());
+        let stand_in = state.framing.bounds();
+        state.models_landed(vec![hash.clone()], BTreeMap::from([(hash.clone(), deck)]));
+        let framed = state.framing.bounds();
+        assert_ne!(framed, stand_in, "framed by the model's own box");
+
+        assert!(state.rig_reloaded(Ok(rig())).is_empty());
+        assert_eq!(state.framing.bounds(), framed);
     }
 }
