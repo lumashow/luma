@@ -284,18 +284,15 @@ impl Compositor {
         let fog = f
             .effect_slots()
             .find(|slot| slot.mark == luma_core::stage_links::fog::MARK)
-            .map(|slot| (slot.index, slot.data));
+            .map(|slot| (slot.index, slot.data, slot.rect));
         let fog = match fog {
-            Some((index, data)) => {
-                let sim = self.fog.get_or_insert_with(crate::fog::Sim::new);
-                if luma_ui::runtime::Runtime::with(|runtime| runtime.reduced_motion) {
-                    sim.still();
-                } else {
-                    sim.advance(f.dt as f32);
-                    self.animating = true;
-                }
-                device.fog.upload(f.queue, sim);
-                Some(crate::fog::Shown::new(index, data, sim))
+            Some((index, data, rect)) => {
+                let sim = self.fog.get_or_insert_with(|| crate::fog::Sim::new(rect));
+                let still = luma_ui::runtime::Runtime::with(|runtime| runtime.reduced_motion);
+                let params = sim.advance(f.dt as f32, still);
+                self.animating |= !still;
+                device.fog.step(f.device, f.queue, f.encoder, sim, &params);
+                Some(crate::fog::Shown::new(index, data))
             }
             None => {
                 self.fog = None;
