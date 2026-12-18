@@ -52,6 +52,10 @@ fn head_offsets(
     fixture_path: &str,
     mode_name: &str,
 ) -> Result<Heads, String> {
+    // Its file has not reached this device: it gives no light here until it has.
+    if crate::fixtures::imported::awaiting_file(fixture_path) {
+        return Ok(Heads::None);
+    }
     let definition = crate::fixtures::definition(resources_root, fixture_path)
         .map_err(|error| format!("Failed to load fixture definition {fixture_path}: {error}"))?;
     if !definition.modes.iter().any(|mode| mode.name == mode_name) {
@@ -271,6 +275,14 @@ fn read_mono_pcm(path: &Path) -> Option<ResidentAudio> {
 #[cfg(test)]
 mod head_geometry_tests {
     use super::*;
+
+    #[test]
+    fn a_fixture_whose_file_is_still_to_come_gives_no_light() {
+        let hash = crate::sync::venue_files::FileHash::of(b"not downloaded");
+        let path = crate::fixtures::imported::fixture_path("room", &hash, "Only");
+        let heads = head_offsets(Path::new(""), &path, "Only").unwrap();
+        assert!(matches!(heads, Heads::None));
+    }
 
     #[test]
     fn missing_definition_is_not_a_single_invented_head_or_a_cache_hit_from_another_root() {

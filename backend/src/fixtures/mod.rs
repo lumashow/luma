@@ -1,6 +1,7 @@
 pub mod built_in;
 pub mod engine;
 pub mod gdtf;
+pub mod imported;
 pub mod layout;
 pub mod library;
 pub mod light;
@@ -18,7 +19,8 @@ use crate::models::fixtures::FixtureDefinition;
 /// process.
 ///
 /// A `builtin:` path names a fixture written in the app ([`built_in`]). A
-/// `lib:<id>` path names a fixture of the library under `resources_root`
+/// `gdtf:` path names one a venue imported ([`imported`]). A `lib:<id>` path
+/// names a fixture of the library under `resources_root`
 /// ([`crate::resources::fixture_library_root`]): its spec is read, built and
 /// lowered ([`library::load`]). Nothing else is a fixture.
 ///
@@ -46,6 +48,9 @@ pub fn definition(
 
     if let Some(built_in) = built_in::definition(fixture_path) {
         return Ok(built_in);
+    }
+    if let Some(imported) = imported::definition(fixture_path) {
+        return imported;
     }
 
     let id = library::id(fixture_path)

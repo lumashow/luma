@@ -7,6 +7,7 @@ use std::sync::Arc;
 use crate::agent_execution::workspace::PythonWorkspaceService;
 use crate::database::local::auth;
 use crate::database::local::state::StateDb;
+use crate::database::local::venue_graph::rig_generation;
 use crate::database::Db;
 use crate::error::CommandError;
 use crate::events::Events;
@@ -240,6 +241,10 @@ impl AppServices {
         }
     }
 
+    pub fn events(&self) -> &Events {
+        &self.events
+    }
+
     pub fn usage(&self) -> &crate::usage::Usage {
         &self.usage
     }
@@ -322,9 +327,15 @@ impl AppServices {
         let mut ticks = tokio::time::interval_at(tokio::time::Instant::from_std(first), frame);
         ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut had_output = false;
+        let mut rig = rig_generation();
         loop {
             tokio::select! {
                 _ = ticks.tick() => {
+                    if rig != rig_generation() {
+                        rig = rig_generation();
+                        let output = output.clone();
+                        tokio::task::spawn_blocking(move || output.find_missing_definitions());
+                    }
                     // Evaluating the score costs milliseconds a tick, and
                     // with every output off nothing would read the frame.
                     // A driver turned off blacks out by itself.

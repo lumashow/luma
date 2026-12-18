@@ -39,6 +39,35 @@ pub struct Import {
     pub notes: Vec<Note>,
 }
 
+/// Charge each shared model once. For the smaller records, reserve a KiB each
+/// for the record, its names and the corresponding entries in the light engine.
+/// This estimate must not allocate another copy of the fixture to measure it.
+pub(crate) fn held(definition: &FixtureDefinition, counted: &mut BTreeSet<*const Glb>) -> usize {
+    let source = definition.library.as_ref().expect("a lowered GDTF mode");
+    let import = source.import.as_ref().expect("an imported fixture");
+    let built = &source.built;
+    let records = 1
+        + definition.channels.len()
+        + built.nodes.len()
+        + built.cells.len()
+        + built.sources.len()
+        + import.notes.len()
+        + import.drawn.models.len();
+    let ranges = definition
+        .channels
+        .iter()
+        .filter_map(|channel| channel.lowered.as_ref())
+        .filter(|byte| byte.rank == 0)
+        .map(|byte| size_of_val(&*byte.param.ranges));
+    let models = import
+        .drawn
+        .models
+        .iter()
+        .filter(|m| counted.insert(Arc::as_ptr(&m.glb)))
+        .map(|m| m.glb.bytes());
+    records * 1024 + ranges.chain(models).sum::<usize>()
+}
+
 /// The modes of a file share both the decoded meshes and the cost of reading
 /// them. Only decode a model when a supported mode actually refers to it.
 pub struct File {

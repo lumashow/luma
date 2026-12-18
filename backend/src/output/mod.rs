@@ -15,7 +15,7 @@ pub mod hue;
 mod laser;
 mod usb;
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
@@ -230,17 +230,32 @@ impl OutputHub {
 
     pub fn update_patch(&self, fixtures: Vec<PatchedFixture>) {
         let mut render = self.render.lock().unwrap_or_else(|e| e.into_inner());
+        render
+            .fixture_definitions
+            .retain(|path, _| fixtures.iter().any(|f| f.fixture_path == *path));
         render.patched_fixtures = fixtures;
         self.plan_hue(&render.patched_fixtures);
+        drop(render);
+        self.find_missing_definitions();
+    }
 
-        let missing: Vec<String> = render
-            .patched_fixtures
-            .iter()
-            .map(|f| f.fixture_path.clone())
-            .filter(|p| !render.fixture_definitions.contains_key(p))
-            .collect();
+    /// Read the definitions the patch names that are not held yet. Asked again
+    /// when the rig moves, because an imported fixture's file may have arrived.
+    ///
+    /// The lock is not held for the reading: every frame waits on it.
+    pub fn find_missing_definitions(&self) {
+        let (root, missing) = {
+            let render = self.render.lock().unwrap_or_else(|e| e.into_inner());
+            let paths = render.patched_fixtures.iter().map(|f| &f.fixture_path);
+            let missing: BTreeSet<String> = paths
+                .filter(|path| !render.fixture_definitions.contains_key(*path))
+                .cloned()
+                .collect();
+            (render.resources_root.clone(), missing)
+        };
         for path in missing {
-            if let Ok(def) = crate::fixtures::definition(&render.resources_root, &path) {
+            if let Ok(def) = crate::fixtures::definition(&root, &path) {
+                let mut render = self.render.lock().unwrap_or_else(|e| e.into_inner());
                 render.fixture_definitions.insert(path, (*def).clone());
             }
         }
@@ -565,5 +580,112 @@ mod tests {
             arriving(true, 1, &[route(1, "a")], &[broken]),
             Arriving::Missing { dark: true, .. }
         ));
+    }
+
+    /// A hub with no transport.
+    fn hub(resources_root: PathBuf) -> OutputHub {
+        OutputHub {
+            render: Mutex::new(Render {
+                patched_fixtures: Vec::new(),
+                fixture_definitions: HashMap::new(),
+                last_universe_buffers: HashMap::new(),
+                resources_root,
+            }),
+            max_dimmer: AtomicU8::new(100),
+            shared: Arc::new(Shared {
+                frames: FrameSlot::new(),
+                routes: RwLock::default(),
+                enabled: AtomicBool::new(true),
+                artnet_interface: RwLock::default(),
+                rescan: AtomicBool::new(false),
+                shutdown: AtomicBool::new(false),
+            }),
+            drivers: Vec::new(),
+            lasers: Arc::new(laser::Shared::new(Vec::new())),
+            laser_solve: Mutex::default(),
+            laser_drivers: Vec::new(),
+            hue: Arc::new(hue::Shared::new(Vec::new())),
+            hue_wiring: Mutex::default(),
+            hue_driver: None,
+            rate: Mutex::default(),
+        }
+    }
+
+    /// The patch is read once, before the file is here, and by nobody after.
+    #[tokio::test]
+    async fn a_fixture_is_sent_once_its_file_arrives_with_no_page_open() {
+        use crate::dispatch::dispatch;
+        use crate::fixtures::imported;
+        use crate::models::universe::PrimitiveState;
+        use crate::sync::venue_files::FileHash;
+        use serde_json::json;
+
+        let directory = tempfile::tempdir().unwrap();
+        let resources = crate::resources::source_resources_root().expect("the shipped bundle");
+        let mut services =
+            crate::test_support::signed_in(directory.path(), resources.clone()).await;
+        let output = Arc::new(hub(resources));
+        services.output = Some(output.clone());
+        let services = services.into_shared();
+        let args = json!({ "name": "Room", "description": null });
+        let venue = dispatch(&services, "create_venue", &args).await.unwrap();
+        let venue = venue["id"].as_str().unwrap();
+
+        let file = imported::test_file("Late", &[("Only", 1)]);
+        sqlx::query(
+            "INSERT INTO fixtures (id, uid, venue_id, universe, address, num_channels,
+                 manufacturer, model, mode_name, fixture_path)
+             VALUES ('late', ?, ?, 1, 1, 1, 'Synthetic', 'Late', 'Only', ?)",
+        )
+        .bind(crate::test_support::TEST_OWNER)
+        .bind(venue)
+        .bind(imported::fixture_path(venue, &FileHash::of(&file), "Only"))
+        .execute(&services.db.0)
+        .await
+        .unwrap();
+        let args = json!({ "venueId": venue });
+        dispatch(&services, "get_patched_fixtures", &args)
+            .await
+            .unwrap();
+
+        let lit = PrimitiveState {
+            dimmer: 1.0,
+            color: [1.0; 3],
+            strobe: 0.0,
+            position: [0.0; 2],
+            speed: 1.0,
+            aim: None,
+        };
+        let state = UniverseState {
+            primitives: HashMap::from([("late:0".into(), lit)]),
+            lasers: Vec::new(),
+        };
+        let sent = || {
+            output.publish(&state);
+            let universes = &output.shared.frames.latest().1.universes;
+            universes.get(&1).is_some_and(|slots| slots[0] > 0)
+        };
+        assert!(!sent());
+
+        let (_shutdown, stop) = tokio::sync::watch::channel(false);
+        let looping = services.clone();
+        tokio::spawn(async move { looping.run_output(stop).await });
+        tokio::task::yield_now().await;
+        let source = std::io::Cursor::new(file);
+        services
+            .venue_files()
+            .import(venue, "late.gdtf", imported::MEDIA_TYPE, source)
+            .await
+            .unwrap();
+        // From here nothing but the loop runs, on its own ticks.
+        tokio::time::pause();
+        let frame = Duration::from_secs_f64(luma_scene::strobe::FRAME_S);
+        tokio::time::timeout(frame * 100, async {
+            while !sent() {
+                tokio::time::sleep(frame).await;
+            }
+        })
+        .await
+        .expect("the fixture stayed dark");
     }
 }

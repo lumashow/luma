@@ -98,7 +98,7 @@ impl Library {
                 }
                 built.map_err(refused("initialize_fixtures"))?;
             }
-            handlers::fixtures::search_fixtures(&services, query, offset, limit)
+            handlers::fixtures::search_fixtures(&services, query, offset, limit, None)
                 .await
                 .map_err(refused("search_fixtures"))
         })

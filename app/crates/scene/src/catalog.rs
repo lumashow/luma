@@ -1204,10 +1204,11 @@ impl Housings {
         {
             return known;
         }
-        let answer = self
-            .definitions
-            .definition(fixture_path)
-            .map_or(0.0, |def| self.measure_definition(&def));
+        // Not memoized when unknown: an imported fixture's file may still arrive.
+        let Some(definition) = self.definitions.definition(fixture_path) else {
+            return 0.0;
+        };
+        let answer = self.measure_definition(&definition);
         if let Ok(mut memo) = self.standoffs.write() {
             memo.insert(fixture_path.to_string(), answer);
         }

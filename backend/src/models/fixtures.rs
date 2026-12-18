@@ -425,7 +425,8 @@ pub struct FixtureEntry {
     pub manufacturer: String,
     pub model: String,
     /// What a patch row stores in `fixture_path`: a built-in's path
-    /// (`builtin:<name>`) or `lib:<id>`.
+    /// (`builtin:<name>`), `lib:<id>`, or a venue's imported
+    /// `gdtf:<venue>/<sha256>/<mode>`.
     pub path: String,
     /// A library fixture's index entry: its modes with their footprints and
     /// how well it has been checked. `None` for anything else.

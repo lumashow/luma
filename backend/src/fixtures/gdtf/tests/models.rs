@@ -297,3 +297,24 @@ fn modes_share_the_mesh_and_each_reports_its_omissions() {
     assert!(Arc::ptr_eq(&a.0, &b.0));
     assert_eq!(a.1, b.1);
 }
+
+#[test]
+fn a_file_is_weighed_by_its_meshes_and_pixels_once_for_all_its_modes() {
+    let weigh = |material: &Value| {
+        let mut file = moving_file(SIZED, &[("models/gltf/base.glb", glb(material, 1))]);
+        let modes = ["Standard", "Extended"].map(|m| definition(&mut file, "models", m).unwrap());
+        let mut counted = BTreeSet::new();
+        let first = held(&modes[0], &mut counted);
+        let second = held(&modes[1], &mut counted);
+        let separate = held(&modes[1], &mut BTreeSet::new());
+        assert!(second > 0, "the second mode has its own channels");
+        assert!(separate - second >= TRIANGLE.len() * size_of::<luma_scene::mesh::Vertex>());
+        first + second
+    };
+    let plain = grey(0.1);
+    let mut textured = plain.clone();
+    textured["pbrMetallicRoughness"]["baseColorTexture"] = json!({ "index": 0 });
+    assert!(weigh(&plain) >= TRIANGLE.len() * size_of::<luma_scene::mesh::Vertex>());
+    // Two pixels by two, decoded.
+    assert_eq!(weigh(&textured), weigh(&plain) + 2 * 2 * 4);
+}
