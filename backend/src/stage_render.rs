@@ -14,17 +14,19 @@
 //! [`VenueGeometry::scene`]'s inputs through the same path, so there is one
 //! answer to "where is the booth" rather than two.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{mpsc, OnceLock};
+use std::sync::{mpsc, Arc, OnceLock};
 
 use glam::Vec3;
 use luma_render::frame::Moment;
 use luma_render::scene_desc::{self, RenderSettings};
 use luma_render::{assets, build_frame_at, footage, Renderer, DEFAULT_SUBFRAMES};
+use luma_scene::catalog::model_hash;
 use luma_scene::coords;
 use luma_scene::environment::{VenueEnvironment, VenueHaze};
+use luma_scene::mesh::{import, Glb};
 use luma_scene::strobe::Slice;
 use luma_scene::venue::ResolvedVenue;
 use luma_scene::{Camera, View, Viewfinder};
@@ -38,6 +40,7 @@ use crate::models::selection::Selection;
 use crate::models::universe::{PrimitiveState, UniverseState};
 use crate::models::venue_graph::ResolvedNode;
 use crate::services::groups::{self, ResolvedFixture};
+use crate::sync::venue_files::{FileHash, VenueFiles};
 
 /// Vertical field of view every derived camera uses. Matches the desktop
 /// viewport, so `view="front"` offscreen is the pose the operator would see.
@@ -84,6 +87,11 @@ pub struct VenueGeometry {
     /// agent reasons about is not the picture the operator is looking at.
     pub haze: VenueHaze,
     pub lasers: crate::laser::LaserRig,
+    /// Whose files [`Self::load_models`] reads.
+    pub venue_id: String,
+    /// The venue's imported models, by hash, once [`Self::load_models`] has
+    /// read them.
+    pub models: BTreeMap<String, Arc<Glb>>,
 }
 
 impl VenueGeometry {
@@ -112,7 +120,7 @@ impl VenueGeometry {
         for path in fixtures
             .iter()
             .map(|fixture| fixture.fixture_path.clone())
-            .collect::<std::collections::BTreeSet<_>>()
+            .collect::<BTreeSet<_>>()
         {
             if let Ok(definition) = crate::fixtures::definition(resources_root, &path) {
                 definitions.insert(path, (*definition).clone());
@@ -128,7 +136,29 @@ impl VenueGeometry {
             environment,
             haze,
             lasers,
+            venue_id: access.venue_id().to_string(),
+            models: BTreeMap::new(),
         })
+    }
+
+    /// Read the models the venue's pieces name, downloading what this device
+    /// lacks, so [`Self::pieces`] draws them. One that cannot be had is logged
+    /// and draws nothing.
+    pub async fn load_models(&mut self, files: &VenueFiles) {
+        let hashes: BTreeSet<FileHash> = self
+            .venue
+            .poses()
+            .filter(|pose| pose.is_set_piece())
+            .filter_map(|pose| model_hash(pose.catalog_ref.as_deref()?)?.parse().ok())
+            .collect();
+        for hash in hashes {
+            match load_model(files, &self.venue_id, &hash).await {
+                Ok(model) => {
+                    self.models.insert(hash.to_string(), model);
+                }
+                Err(error) => log::warn!("[stage] model {hash} is not drawn: {error}"),
+            }
+        }
     }
 
     #[must_use]
@@ -257,8 +287,32 @@ impl VenueGeometry {
         self.venue
             .poses()
             .filter_map(|pose| piece_of(&ResolvedNode::from(pose)))
+            .map(|mut piece| {
+                if let scene_desc::Geometry::Model(model) = &mut piece.geometry {
+                    model.glb = self.models.get(&model.hash).cloned();
+                }
+                piece
+            })
             .collect()
     }
+}
+
+async fn load_model(
+    files: &VenueFiles,
+    venue_id: &str,
+    hash: &FileHash,
+) -> Result<Arc<Glb>, String> {
+    let path = files
+        .fetch(venue_id, hash)
+        .await
+        .map_err(|error| error.to_string())?;
+    tokio::task::spawn_blocking(move || {
+        let file = std::fs::File::open(path).map_err(|error| error.to_string())?;
+        let model = import::read(file).map_err(|error| format!("{error:#}"))?;
+        Ok(Arc::new(model.glb))
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 /// One solved node as the piece the renderer draws, or `None` when the pose is
@@ -929,6 +983,9 @@ pub fn laser_scans(
 }
 
 #[cfg(test)]
+mod model_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::laser::{Basis, LaserRig, Projector, Settings};
@@ -1135,6 +1192,8 @@ mod tests {
             environment: VenueEnvironment::default(),
             haze: VenueHaze::default(),
             lasers: Default::default(),
+            venue_id: "venue".into(),
+            models: BTreeMap::new(),
         }
     }
 
