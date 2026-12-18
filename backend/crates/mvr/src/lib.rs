@@ -3,12 +3,13 @@
 //!
 //! The archive a caller hands over is the one it keeps: [`Mvr::with_matrices`]
 //! rewrites the `<Matrix>` of the objects it moves, and copies the rest of the
-//! scene and every other entry, still compressed. So what this does not read
-//! survives an export. Nothing is extracted to disk.
+//! scene and the compressed data of every other entry. ZIP metadata may
+//! change. Nothing is extracted to disk.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{Cursor, Read, Write};
 use std::ops::Range;
+use std::sync::Arc;
 
 use roxmltree::{Document, Node, ParsingOptions};
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
@@ -21,6 +22,7 @@ const MAX_SCENE: u64 = 32 << 20;
 /// Uncompressed, for any other entry.
 const MAX_FILE: u64 = 256 << 20;
 const MAX_XML_NODES: u32 = 1_000_000;
+const MAX_NAMESPACES: usize = 10_000;
 /// Objects inside objects.
 const MAX_DEPTH: usize = 64;
 
@@ -85,7 +87,7 @@ impl std::str::FromStr for Matrix {
             (rest.is_empty() && rows.as_flattened().iter().copied().all(f64::is_finite))
                 .then_some(Self(rows))
         };
-        parse().ok_or_else(|| Error(format!("not a matrix: {text:?}")))
+        parse().ok_or_else(|| Error("invalid matrix".into()))
     }
 }
 
@@ -117,7 +119,7 @@ pub struct Object {
     pub fixture_id: Option<String>,
     pub addresses: Vec<Address>,
     /// The name of the hanging position it belongs to.
-    pub position: Option<String>,
+    pub position: Option<Arc<str>>,
     /// The geometry of the parent's GDTF it is mounted on. `matrix` is then
     /// relative to that geometry.
     pub child_position: Option<String>,
@@ -133,7 +135,7 @@ pub struct Object {
 pub struct Address {
     /// The DMX break, as written.
     pub dmx_break: u32,
-    /// Counted from the first channel of the first universe, which is 1.
+    /// The first channel of the first universe is 1. Zero means unpatched.
     pub absolute: u32,
 }
 
@@ -320,6 +322,11 @@ fn read_entry(
 }
 
 fn parse(scene: &str) -> Result<(Vec<Object>, Vec<Symdef>), Error> {
+    // roxmltree copies all inherited bindings for each element declaring a
+    // namespace. Bound that work before it allocates, including in vendor XML.
+    if scene.matches("xmlns").count() > MAX_NAMESPACES {
+        return error("too many XML namespace declarations");
+    }
     let options = ParsingOptions {
         nodes_limit: MAX_XML_NODES,
         ..ParsingOptions::default()
@@ -341,9 +348,10 @@ fn parse(scene: &str) -> Result<(Vec<Object>, Vec<Symdef>), Error> {
     for node in child(body, "AUXData").into_iter().flat_map(elements) {
         match node.tag_name().name() {
             "Position" => {
-                reader
-                    .positions
-                    .insert(uuid(node)?.to_ascii_lowercase(), attribute(node, "name"));
+                reader.positions.insert(
+                    uuid(node)?.to_ascii_lowercase(),
+                    node.attribute("name").unwrap_or_default().into(),
+                );
             }
             "Symdef" => symdefs.push(Symdef {
                 uuid: uuid(node)?,
@@ -361,7 +369,7 @@ fn parse(scene: &str) -> Result<(Vec<Object>, Vec<Symdef>), Error> {
 
 #[derive(Default)]
 struct Reader {
-    positions: HashMap<String, String>,
+    positions: HashMap<String, Arc<str>>,
     seen: HashSet<String>,
     objects: Vec<Object>,
 }
@@ -372,6 +380,10 @@ impl Reader {
             return error("the scene is nested too deeply");
         }
         for node in elements(list) {
+            // A new <Matrix> must inherit the object's namespace.
+            if node.tag_name().namespace() != node.default_namespace() {
+                return error("prefixed MVR objects are unsupported");
+            }
             let uuid = uuid(node)?;
             // An edit names its object by UUID.
             if !self.seen.insert(uuid.to_ascii_lowercase()) {
@@ -449,6 +461,8 @@ fn matrix(node: Node) -> Result<Matrix, Error> {
 fn read_address(node: Node) -> Result<Address, Error> {
     let value = node.text().unwrap_or_default().trim();
     let absolute = || match value.split_once('.') {
+        None if value.is_empty() => Some(0),
+        Some(("0", "0")) => Some(0),
         None => value.parse().ok(),
         Some((universe, channel)) => {
             let before = universe.parse::<u32>().ok()?.checked_sub(1)?;
@@ -462,7 +476,7 @@ fn read_address(node: Node) -> Result<Address, Error> {
             dmx_break,
             absolute,
         }),
-        _ => error(format!("not a DMX address: {value:?}")),
+        _ => error("invalid DMX address"),
     }
 }
 

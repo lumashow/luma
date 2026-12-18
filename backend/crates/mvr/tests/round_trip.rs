@@ -185,10 +185,27 @@ fn refuses_moves_it_cannot_make() {
 }
 
 #[test]
+fn unpatched_addresses_survive_an_edit() {
+    for blank in ["", "0", "0.0"] {
+        let xml = XML.replace("2.101", blank);
+        let mvr = Mvr::read(sample(&xml)).unwrap();
+        let moved = mvr.with_matrices(&[("SPOT-1", at(1., 2., 3.))]).unwrap();
+        let spot = moved.objects().iter().find(|o| o.uuid == "SPOT-1").unwrap();
+        assert_eq!(spot.addresses[1].absolute, 0);
+    }
+}
+
+#[test]
 fn refuses_hostile_and_ambiguous_files() {
     let refused = |bytes: Vec<u8>| Mvr::read(bytes).unwrap_err().to_string();
     let with = |from: &str, to: &str| refused(sample(&XML.replace(from, to)));
 
+    let bindings = r#"<a xmlns:p="urn:test"/>"#.repeat(12_000);
+    assert!(with("opaque", &bindings).contains("namespace"));
+    let prefixed = r#"<m:GeneralSceneDescription xmlns:m="urn:mvr" verMajor="1">
+        <m:Scene><m:Layers><m:Layer uuid="L"/></m:Layers></m:Scene>
+        </m:GeneralSceneDescription>"#;
+    assert!(refused(sample(prefixed)).contains("prefixed"));
     refused(b"not a zip".to_vec());
     refused(archive(&[("cube.glb", b"")]));
     assert!(with("verMajor=\"1\"", "verMajor=\"2\"").contains("1.x"));
