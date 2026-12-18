@@ -3226,6 +3226,108 @@ async fn a_venues_file_reaches_its_members_and_nobody_else() {
     b.close().await;
 }
 
+/// The other account has never seen the original path. After downloading,
+/// even an offline edit must export there and reach the owner on reconnect.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the PowerSync test containers; see deploy/test-stack/run.py"]
+async fn an_mvr_round_trips_through_another_members_device() {
+    use crate::services::{mvr_venue, stage_ops::Stage};
+    use luma_scene::venue::LocalTransform;
+
+    let containers = Containers::from_env().expect("test stack environment");
+    let directory = tempfile::tempdir().unwrap();
+    let (at_a, at_b) = (directory.path().join("a"), directory.path().join("b"));
+    let a = device(&at_a, &containers, USER).await;
+    let server = admin(&containers).await;
+    let storage = FakeStorage::start(Some(server.clone())).await;
+    let owner = venue_files(&a, &at_a, USER, &storage).await;
+    let source = mvr_venue::tests::rig();
+    let made = mvr_venue::import(&a.sql, &owner, "Rig", source.clone())
+        .await
+        .unwrap();
+    let venue = made.venue.id;
+    let format: i32 = sqlx::query_scalar("select public.data_format()")
+        .fetch_one(&server)
+        .await
+        .unwrap();
+    if format < 8 {
+        // Until free placement is enabled the entire import must be refused.
+        drained(&a.sql).await;
+        let refusals = not_saved(&a.sql).await;
+        assert!(
+            refusals.iter().any(|r| r.contains("requires sync format 8")),
+            "{refusals:?}"
+        );
+        eprintln!("Skipping the offline round trip until server format 8");
+        let saved: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM public.venues WHERE id = $1)")
+                .bind(&venue)
+                .fetch_one(&server)
+                .await
+                .unwrap();
+        assert!(!saved);
+        a.close().await;
+        return;
+    }
+
+    let code = unique("code");
+    sqlx::query("UPDATE venues SET share_code = ? WHERE id = ?")
+        .bind(&code)
+        .bind(&venue)
+        .execute(&a.sql)
+        .await
+        .unwrap();
+    wait_for_upload(&a.sql).await;
+    assert_eq!(upload_files(&owner, &containers, USER).await, 2);
+    wait_for_upload(&a.sql).await;
+    assert_eq!(rpc_join(&containers, OTHER, &code).await, venue);
+    let b = device(&at_b, &containers, OTHER).await;
+    let member = venue_files(&b, &at_b, OTHER, &storage).await;
+    settles(
+        &b.sql,
+        &count("venue_files", "venue_id", &venue),
+        "2",
+        "the archive and GDTF",
+    )
+    .await;
+    let export = mvr_venue::export(&b.sql, &member, &venue).await.unwrap();
+    assert!(export == source);
+
+    b.sync.disconnect().await;
+    drop(storage);
+    let (id, pose): (String, String) = sqlx::query_as(
+        "SELECT id, transform FROM venue_nodes WHERE venue_id = ? AND label = 'right'",
+    )
+    .bind(&venue)
+    .fetch_one(&b.sql)
+    .await
+    .unwrap();
+    let from: LocalTransform = serde_json::from_str(&pose).unwrap();
+    let to = glam::DMat4::from_translation(glam::DVec3::Y) * from.matrix();
+    let resources = crate::resources::source_resources_root().unwrap();
+    Stage::new(&b.sql, &resources, &venue)
+        .move_free(&[(id.clone(), LocalTransform::from_matrix(to).unwrap())])
+        .await
+        .unwrap();
+    let moved = mvr_venue::export(&b.sql, &member, &venue).await.unwrap();
+    let delta = mvr_venue::tests::world(&moved)["right"] - mvr_venue::tests::world(&source)["right"];
+    assert!(delta.abs_diff_eq(glam::DVec3::Z * 1000.0, 1e-6));
+
+    connect(&b, &containers, OTHER).await;
+    wait_for_upload(&b.sql).await;
+    let position = format!("SELECT transform FROM venue_nodes WHERE id = '{id}'");
+    until(
+        &a.sql,
+        &position,
+        "the owner's fixture never moved",
+        |value| value != pose,
+    )
+    .await;
+    assert!(mvr_venue::export(&a.sql, &owner, &venue).await.unwrap() == moved);
+    a.close().await;
+    b.close().await;
+}
+
 /// The sync rules ship before the client that has the table, so a device on
 /// the older build is sent its rows first and updates later.
 #[tokio::test(flavor = "multi_thread")]

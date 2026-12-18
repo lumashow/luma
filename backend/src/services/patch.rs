@@ -19,6 +19,7 @@
 //! past. That is what lets `fixtures::engine` drop its truncation branch: the
 //! condition it guarded is now unrepresentable rather than merely unlikely.
 
+use std::borrow::Cow;
 use std::path::Path;
 
 use luma_scene::patch::{allocate, Address, Allocation, Fixture, Footprint, Occupancy};
@@ -222,9 +223,9 @@ impl Patched {
                 address,
                 channels,
             })?;
-        let mut free = self.occupancy.clone();
+        let mut free = Cow::Borrowed(&self.occupancy);
         if let Some(mover) = mover {
-            free.release(mover);
+            free.to_mut().release(mover);
         }
         match free.conflict(&footprint) {
             Some(conflict) => Err(PatchError::Collision {
@@ -235,6 +236,24 @@ impl Patched {
             }),
             None => Ok(footprint),
         }
+    }
+
+    /// Admit a returning fixture where `row` has it, and hold its channels
+    /// against the next one. A row with no channels holds none.
+    pub(crate) fn readmit(&mut self, row: &PatchedFixture) -> Result<(), PatchError> {
+        if row.num_channels <= 0 {
+            return Ok(());
+        }
+        let narrow = |value: i64| u16::try_from(value).unwrap_or(u16::MAX);
+        let footprint = self.admit(
+            None,
+            narrow(row.universe),
+            narrow(row.address),
+            narrow(row.num_channels),
+        )?;
+        self.occupancy.claim(footprint, &row.id);
+        self.names.insert(row.id.clone(), display_name(row));
+        Ok(())
     }
 
     /// What a fixture is called, or its id when the patch no longer holds it —
