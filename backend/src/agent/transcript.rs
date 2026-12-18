@@ -1183,6 +1183,8 @@ mod tests {
         let mut prompt = prompt_with(attached());
         prompt.context = Some(super::super::TurnContext {
             scope: None,
+            page: None,
+            moved_from: None,
             editor: None,
             perform: None,
             comments: Vec::new(),

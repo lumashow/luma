@@ -4,8 +4,9 @@ use std::sync::{Arc, Mutex};
 use serde_json::{json, Value};
 
 use super::{Analysis, Here, ImportHandles, ImportRequest, Importer, LibraryHost};
+use crate::agent::Page;
 use crate::dispatch::{dispatch, AppServices};
-use crate::events::{Event, EventSink, Events, Handoff, HandoffPlace};
+use crate::events::{Event, EventSink, Events, Handoff};
 use crate::models::agent_threads::AgentThread;
 use crate::preprocessing::WorkerEnvironment;
 use crate::sync::triggers::TurnAttribution;
@@ -107,6 +108,15 @@ impl Library {
     }
 }
 
+fn to_song(id: &str) -> Value {
+    json!({ "kind": "song", "id": id })
+}
+
+/// The score a `library.go` to a song went to.
+fn score_of(answer: &Value) -> String {
+    answer["page"]["scoreId"].as_str().unwrap().to_owned()
+}
+
 fn listed<'a>(answer: &'a Value, id: &str) -> &'a Value {
     answer["songs"]
         .as_array()
@@ -116,8 +126,8 @@ fn listed<'a>(answer: &'a Value, id: &str) -> &'a Value {
         .unwrap_or_else(|| panic!("{id} is not listed in {answer}"))
 }
 
-fn song_place(track: &str, score: &str) -> HandoffPlace {
-    HandoffPlace::Song {
+fn score_page(track: &str, score: &str) -> Page {
+    Page::Score {
         track_id: track.to_owned(),
         score_id: score.to_owned(),
     }
@@ -126,7 +136,7 @@ fn song_place(track: &str, score: &str) -> HandoffPlace {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_file_from_a_path_is_imported_then_opened_on_this_venue() {
     let library = Library::new().await;
-    let host = library.host(Here::Venue);
+    let host = library.host(Here::On(Page::Rig));
     let audio = library.directory.path().join("My Song.wav");
     crate::test_support::write_wav(&audio, 1);
 
@@ -146,18 +156,18 @@ async fn a_file_from_a_path_is_imported_then_opened_on_this_venue() {
 
     let opened = host
         .call(
-            "library.open_song",
-            json!({ "id": id, "brief": "  Make a light show for this song.  " }),
+            "library.go",
+            json!({ "to": to_song(&id), "brief": "  Make a light show for this song.  " }),
         )
         .await
         .unwrap();
-    let score = opened["score_id"].as_str().unwrap().to_owned();
+    let score = score_of(&opened);
     assert_eq!(opened["created"], true);
     assert_eq!(
         library.handoffs.taken(),
         [Handoff {
             venue_id: library.venue.clone(),
-            place: song_place(&id, &score),
+            page: score_page(&id, &score),
             brief: Some("Make a light show for this song.".into()),
         }]
     );
@@ -167,19 +177,19 @@ async fn a_file_from_a_path_is_imported_then_opened_on_this_venue() {
     let songs = host.call("library.songs", json!({})).await.unwrap();
     assert_eq!(listed(&songs, &id)["score"]["id"], score.as_str());
     let again = host
-        .call("library.open_song", json!({ "id": id }))
+        .call("library.go", json!({ "to": to_song(&id) }))
         .await
         .unwrap();
-    assert_eq!(again["score_id"], score.as_str());
+    assert_eq!(score_of(&again), score);
     assert_eq!(again["created"], false);
     assert_eq!(
         library.handoffs.taken(),
         [Handoff {
             venue_id: library.venue.clone(),
-            place: song_place(&id, &score),
+            page: score_page(&id, &score),
             brief: None,
         }],
-        "without a brief the place is shown and nothing is asked there"
+        "without a brief the page is shown and nothing is asked there"
     );
     library.settle().await;
 }
@@ -188,7 +198,7 @@ async fn a_file_from_a_path_is_imported_then_opened_on_this_venue() {
 #[tokio::test]
 async fn an_imported_song_is_queued_by_the_time_the_import_answers() {
     let library = Library::new().await;
-    let host = library.host(Here::Venue);
+    let host = library.host(Here::On(Page::Rig));
     let audio = library.directory.path().join("song.wav");
     crate::test_support::write_wav(&audio, 1);
 
@@ -219,7 +229,7 @@ async fn an_imported_song_is_queued_by_the_time_the_import_answers() {
 #[tokio::test]
 async fn a_path_that_is_not_a_song_is_refused_with_the_reason() {
     let library = Library::new().await;
-    let host = library.host(Here::Venue);
+    let host = library.host(Here::On(Page::Rig));
     let missing = library.directory.path().join("gone.wav");
 
     let error = host
@@ -241,34 +251,38 @@ async fn a_path_that_is_not_a_song_is_refused_with_the_reason() {
 }
 
 #[tokio::test]
-async fn a_song_chat_opens_another_song_but_not_its_own() {
+async fn a_turn_on_a_song_goes_to_another_song_but_sends_no_brief_to_its_own() {
     let library = Library::new().await;
     library.song("one", "One").await;
     library.song("two", "Two").await;
-    let venue = library.host(Here::Venue);
-    let own = venue
-        .call("library.open_song", json!({ "id": "one" }))
-        .await
-        .unwrap()["score_id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let rig = library.host(Here::On(Page::Rig));
+    let own = score_of(
+        &rig.call("library.go", json!({ "to": to_song("one") }))
+            .await
+            .unwrap(),
+    );
     library.handoffs.taken();
 
-    let chat = library.host(Here::Score(own));
+    let chat = library.host(Here::On(score_page("one", &own)));
     let error = chat
-        .call("library.open_song", json!({ "id": "one", "brief": "more" }))
+        .call(
+            "library.go",
+            json!({ "to": to_song("one"), "brief": "more" }),
+        )
         .await
         .unwrap_err();
     assert_eq!(error.code, "refused");
     assert!(library.handoffs.taken().is_empty());
 
-    chat.call("library.open_song", json!({ "id": "two", "brief": "more" }))
-        .await
-        .unwrap();
+    chat.call(
+        "library.go",
+        json!({ "to": to_song("two"), "brief": "more" }),
+    )
+    .await
+    .unwrap();
     let handed = library.handoffs.taken();
     assert!(
-        matches!(&handed[..], [Handoff { place: HandoffPlace::Song { track_id, .. }, .. }] if track_id == "two"),
+        matches!(&handed[..], [Handoff { page: Page::Score { track_id, .. }, .. }] if track_id == "two"),
         "{handed:?}"
     );
 }
@@ -285,26 +299,42 @@ async fn a_score_someone_else_wrote_is_left_alone() {
     .execute(&library.services.db.0)
     .await
     .unwrap();
-    let host = library.host(Here::Venue);
+    let host = library.host(Here::On(Page::Rig));
 
     let opened = host
-        .call("library.open_song", json!({ "id": "one" }))
+        .call("library.go", json!({ "to": to_song("one") }))
         .await
         .unwrap();
 
     assert_eq!(opened["created"], true);
-    assert_ne!(opened["score_id"], "theirs");
+    assert_ne!(score_of(&opened), "theirs");
 }
 
 #[tokio::test]
-async fn the_perform_tab_is_a_place_to_hand_a_request_to() {
+async fn every_page_can_be_gone_to_and_sent_a_request() {
     let library = Library::new().await;
+    for (kind, page) in [("songs", Page::Songs), ("rig", Page::Rig)] {
+        let went = library
+            .host(Here::On(Page::Live))
+            .call("library.go", json!({ "to": { "kind": kind } }))
+            .await
+            .unwrap();
+        assert_eq!(went["handed"], false);
+        assert_eq!(
+            library.handoffs.taken(),
+            [Handoff {
+                venue_id: library.venue.clone(),
+                page,
+                brief: None,
+            }]
+        );
+    }
 
     let handed = library
-        .host(Here::Venue)
+        .host(Here::On(Page::Rig))
         .call(
-            "library.open_perform",
-            json!({ "brief": "Store four static looks as pads." }),
+            "library.go",
+            json!({ "to": { "kind": "live" }, "brief": "Store four static looks as pads." }),
         )
         .await
         .unwrap();
@@ -313,14 +343,17 @@ async fn the_perform_tab_is_a_place_to_hand_a_request_to() {
         library.handoffs.taken(),
         [Handoff {
             venue_id: library.venue.clone(),
-            place: HandoffPlace::Perform,
+            page: Page::Live,
             brief: Some("Store four static looks as pads.".into()),
         }]
     );
 
     let error = library
-        .host(Here::Perform)
-        .call("library.open_perform", json!({ "brief": "again" }))
+        .host(Here::On(Page::Live))
+        .call(
+            "library.go",
+            json!({ "to": { "kind": "live" }, "brief": "again" }),
+        )
         .await
         .unwrap_err();
     assert_eq!(error.code, "refused");
@@ -336,12 +369,12 @@ async fn a_subagent_reads_the_library_and_moves_nobody() {
     let songs = host.call("library.songs", json!({})).await.unwrap();
     assert_eq!(listed(&songs, "one")["title"], "One");
 
-    for (method, payload) in [
-        ("library.open_song", json!({ "id": "one", "brief": "go" })),
-        ("library.open_perform", json!({ "brief": "go" })),
-    ] {
-        let error = host.call(method, payload).await.unwrap_err();
-        assert_eq!(error.code, "refused", "{method}");
+    for to in [to_song("one"), json!({ "kind": "live" })] {
+        let error = host
+            .call("library.go", json!({ "to": to, "brief": "go" }))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, "refused", "{to}");
     }
     assert!(library.handoffs.taken().is_empty());
     let scores: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM scores")
@@ -355,8 +388,11 @@ async fn a_subagent_reads_the_library_and_moves_nobody() {
 async fn an_unknown_song_is_not_found() {
     let library = Library::new().await;
     let error = library
-        .host(Here::Venue)
-        .call("library.open_song", json!({ "id": "nope", "brief": "go" }))
+        .host(Here::On(Page::Rig))
+        .call(
+            "library.go",
+            json!({ "to": to_song("nope"), "brief": "go" }),
+        )
         .await
         .unwrap_err();
     assert_eq!(error.code, "not_found");
@@ -388,19 +424,25 @@ fn thread(kind: &str, subject: Option<(&str, &str)>, score: Option<&str>) -> Age
 }
 
 #[test]
-fn every_chat_with_a_venue_can_reach_the_library() {
+fn every_turn_with_a_venue_can_reach_the_library() {
     let venue = Some(("venue", "venue"));
     let at = |thread: &AgentThread| Here::of(thread).unwrap().map(|(_, here)| here);
 
-    assert_eq!(at(&thread("venue_rig", venue, None)), Some(Here::Venue));
-    assert_eq!(at(&thread("perform_set", venue, None)), Some(Here::Perform));
+    assert_eq!(
+        at(&thread("venue_rig", venue, None)),
+        Some(Here::On(Page::Rig))
+    );
+    assert_eq!(
+        at(&thread("perform_set", venue, None)),
+        Some(Here::On(Page::Live))
+    );
     assert_eq!(
         at(&thread(
             "track_copilot",
             Some(("track", "song")),
             Some("score")
         )),
-        Some(Here::Score("score".into()))
+        Some(Here::On(score_page("song", "score")))
     );
     assert_eq!(at(&thread("unbound", None, None)), None);
 
@@ -444,7 +486,7 @@ async fn only_a_song_never_analysed_before_waits_for_its_analysis() {
     analysed(&library, "again").await;
     let activity = library.services.analysis_tasks.activity().clone();
     let _batch = activity.batch(&["new".to_string(), "again".to_string()]);
-    let host = library.host(Here::Venue);
+    let host = library.host(Here::On(Page::Rig));
 
     let songs = host.call("library.songs", json!({})).await.unwrap();
     assert_eq!(listed(&songs, "new")["analysis"]["state"], "analysing");

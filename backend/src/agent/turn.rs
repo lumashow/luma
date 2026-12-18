@@ -88,6 +88,7 @@ pub(super) async fn run(
         claim: None,
         actual_model: None,
         document: None,
+        page: None,
     };
     let outcome = match turn.drive(prompt).await {
         Ok(()) => TurnOutcome::Completed,
@@ -134,6 +135,9 @@ struct Turn {
     /// What this thread edits that a tab shows, and the stamp this turn last
     /// saw on it. A moved stamp is what tells the tab to re-read.
     document: Option<(Document, String)>,
+    /// The page the person last wrote from, so the next message can say they
+    /// moved.
+    page: Option<super::Page>,
 }
 
 #[derive(Clone, PartialEq)]
@@ -356,12 +360,16 @@ impl Turn {
         self.spend.thread_id.clone_from(&self.thread_id);
         self.transcript = Transcript::from_rows(&detail.messages).map_err(AgentError::Invalid)?;
         self.head = self.transcript.head_message_id();
+        self.page = context::last_page(&self.transcript.messages);
         let resume_head = self.head.clone();
         // Resuming continues the open assistant row, when there is one, and
         // attributes its tools to the prompt that row answers.
         let mut resume_row = None;
         let prompt = match prompt {
-            Some(prompt) => Some(self.with_hand_edits(prompt).await),
+            Some(prompt) => {
+                let prompt = self.placed(prompt);
+                Some(self.with_hand_edits(prompt).await)
+            }
             None => None,
         };
         let turn_message_id = match &prompt {
@@ -531,12 +539,13 @@ impl Turn {
             }
 
             // A steer that arrived after the row's last step, or one a CLI
-            // engine never took: the next row answers it.
-            match self
-                .unsent
-                .pop_front()
-                .or_else(|| self.steer.try_recv().ok())
-            {
+            // engine never took (placed when it arrived): the next row
+            // answers it.
+            let next = match self.unsent.pop_front() {
+                Some(prompt) => Some(prompt),
+                None => self.steer.try_recv().ok().map(|prompt| self.placed(prompt)),
+            };
+            match next {
                 Some(prompt) => {
                     let prompt = self.with_hand_edits(prompt).await;
                     turn_message_id = self.append_user(&prompt).await?;
@@ -884,6 +893,7 @@ impl Turn {
             // The earliest point a steer can reach an API model: the step's
             // results are in, and the next request is not yet made.
             while let Ok(prompt) = self.steer.try_recv() {
+                let prompt = self.placed(prompt);
                 let user_id = uuid::Uuid::new_v4().to_string();
                 self.steer_into(
                     setup,
@@ -963,6 +973,16 @@ impl Turn {
     /// thread's last reply, when it was sent from the track editor. Only a
     /// prompt that starts a reply gets this: a steer lands while the agent's
     /// own edits are still unremembered.
+    /// Note in `prompt`'s context whether the person moved since they last
+    /// wrote, in the order the turn takes its prompts.
+    fn placed(&mut self, mut prompt: UserPrompt) -> UserPrompt {
+        if let Some(context) = prompt.context.as_mut() {
+            context::note_move(context, self.page.as_ref());
+            self.page.clone_from(&context.page);
+        }
+        prompt
+    }
+
     async fn with_hand_edits(&self, mut prompt: UserPrompt) -> UserPrompt {
         let Some(context) = prompt.context.as_mut() else {
             return prompt;
@@ -1324,6 +1344,7 @@ impl Turn {
                                 steering = false;
                                 continue;
                             };
+                            let prompt = self.placed(prompt);
                             let id = uuid::Uuid::new_v4().to_string();
                             let tools_open = !active.is_empty();
                             let steerer = &steerer;

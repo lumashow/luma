@@ -74,7 +74,7 @@ async fn test_pool(dir: &Path) -> SqlitePool {
         .expect("pool")
 }
 
-/// The requests chats handed to other places, as a host would hear them.
+/// The pages turns went to, as a host would hear them.
 #[derive(Clone, Default)]
 struct Handoffs(Arc<std::sync::Mutex<Vec<crate::events::Handoff>>>);
 
@@ -875,7 +875,7 @@ impl Fixture {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_venue_chat_finds_a_song_and_hands_the_request_to_its_chat() {
+async fn a_turn_on_the_rig_finds_a_song_and_takes_the_request_to_it() {
     let Some(f) = Fixture::new("song hand-off").await else {
         return;
     };
@@ -893,11 +893,11 @@ async fn a_venue_chat_finds_a_song_and_hands_the_request_to_its_chat() {
             r#"
 songs = luma.songs("hex")
 print(songs)
-luma.open_song(songs[0], brief="Make a light show for this song.")
+luma.go(songs[0], brief="Make a light show for this song.")
 "#,
         )
         .await;
-    expect_ok(&out, "hand a show to the song's chat");
+    expect_ok(&out, "take a show to the song");
     assert!(out.stdout.contains("Hex — Surgeon"), "{}", out.stdout);
     assert!(out.stdout.contains("no score here yet"), "{}", out.stdout);
     assert_eq!(out.repr.as_deref(), Some("True"), "{}", out.stdout);
@@ -911,8 +911,8 @@ luma.open_song(songs[0], brief="Make a light show for this song.")
         handoff.brief.as_deref(),
         Some("Make a light show for this song.")
     );
-    let crate::events::HandoffPlace::Song { track_id, score_id } = &handoff.place else {
-        panic!("a song's score, got {:?}", handoff.place);
+    let crate::agent::Page::Score { track_id, score_id } = &handoff.page else {
+        panic!("a song's score, got {:?}", handoff.page);
     };
     assert_eq!(track_id, TRACK_ID);
     let (track, venue): (String, String) =
@@ -926,7 +926,7 @@ luma.open_song(songs[0], brief="Make a light show for this song.")
         (TRACK_ID, venue_id.as_str())
     );
 
-    // The venue chat itself still has no score to edit.
+    // The turn on the rig itself still has no score to edit.
     let track = f.run_in_venue(&thread, &venue_id, "luma.track").await;
     assert!(
         track
@@ -1433,7 +1433,7 @@ except luma.PerformRefused as error:
         elsewhere
             .repr
             .as_deref()
-            .is_some_and(|repr| repr.contains("only in the Perform tab")),
+            .is_some_and(|repr| repr.contains("only for a message sent from Live")),
         "{:?}",
         elsewhere.repr
     );

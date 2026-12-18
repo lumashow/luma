@@ -372,11 +372,50 @@ impl ThreadScope {
     }
 }
 
+/// A page of the app: where the person was when they wrote, and where
+/// `luma.go` takes them.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum Page {
+    /// Arrange's song list.
+    Songs,
+    /// One song's score, in its tab on Arrange.
+    #[serde(rename_all = "camelCase")]
+    Score {
+        track_id: String,
+        score_id: String,
+    },
+    Rig,
+    Live,
+}
+
+impl Page {
+    /// The page as the context block names it.
+    #[must_use]
+    pub fn describe(&self) -> String {
+        match self {
+            Self::Songs => "Arrange, the song list".into(),
+            Self::Score { score_id, .. } => format!("Arrange, score {score_id}"),
+            Self::Rig => "Rig".into(),
+            Self::Live => "Live".into(),
+        }
+    }
+}
+
 /// `None` explicitly means nothing is open.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct TurnContext {
     pub scope: Option<ThreadScope>,
+    /// The page the message was sent from. Absent from rows written before
+    /// messages carried it.
+    #[serde(default)]
+    pub page: Option<Page>,
+    /// The page the person's message before this one was sent from, when it
+    /// was another: they moved since they last wrote. The turn that records
+    /// the message writes it; what a host sends here is replaced.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moved_from: Option<Page>,
     /// Absent from rows written before
     /// messages carried it.
     #[serde(default)]

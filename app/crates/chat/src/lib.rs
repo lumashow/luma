@@ -20,9 +20,9 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use luma_core::agent_links::ChatStatus;
-use luma_core::workspace::Target;
+use luma_core::workspace::{Mode, Target};
 use luma_core::{Action, Area, Event, Luma};
-use luma_lib::agent::{ThreadScope, TurnContext, TurnEvent};
+use luma_lib::agent::{Page, ThreadScope, TurnContext, TurnEvent};
 use rune::{Cx, El, Tx};
 
 pub use agent::{Agent, Turn};
@@ -133,8 +133,11 @@ fn target(scope: &ThreadScope) -> Option<Target> {
 /// subject, as the song list does.
 pub(crate) fn turn_context(s: &Luma, target: Option<&Target>) -> TurnContext {
     let Some(target) = target else {
+        let songs = s.venues.current().is_some() && s.workspace.mode() == Mode::Arrange;
         return TurnContext {
             scope: None,
+            page: songs.then_some(Page::Songs),
+            moved_from: None,
             editor: None,
             perform: None,
             comments: Vec::new(),
@@ -142,9 +145,22 @@ pub(crate) fn turn_context(s: &Luma, target: Option<&Target>) -> TurnContext {
     };
     TurnContext {
         scope: Some(scope(target)),
+        page: Some(page(target)),
+        moved_from: None,
         editor: s.agent.editor.and_then(|read| read(s, target)),
         perform: s.agent.perform.and_then(|read| read(s, target)),
         comments: Vec::new(),
+    }
+}
+
+fn page(target: &Target) -> Page {
+    match target {
+        Target::Score { track, score, .. } => Page::Score {
+            track_id: track.clone(),
+            score_id: score.clone(),
+        },
+        Target::Venue { .. } => Page::Rig,
+        Target::Perform { .. } => Page::Live,
     }
 }
 
@@ -180,27 +196,32 @@ pub(crate) fn ensure_panel(s: &mut Luma, thread: Option<&str>) {
     }
 }
 
-/// Follow a hand-off: show the place the agent sent a request to, and send the
-/// request from there as the conversation's next message, once the turn that
-/// handed it over has ended.
-pub fn hand_over(s: &mut Luma, handoff: luma_lib::events::Handoff, tx: &mut Tx) {
-    use luma_lib::events::HandoffPlace;
+/// Follow `luma.go`: show the page, and send the brief from there as the
+/// conversation's next message once the turn that went there has ended.
+pub fn go(s: &mut Luma, handoff: luma_lib::events::Handoff, tx: &mut Tx) {
     let venue = handoff.venue_id;
-    let target = match handoff.place {
-        HandoffPlace::Song { track_id, score_id } => Target::Score {
+    let target = match handoff.page {
+        Page::Songs => None,
+        Page::Score { track_id, score_id } => Some(Target::Score {
             venue,
             track: track_id,
             score: score_id,
-        },
-        HandoffPlace::Perform => Target::Perform { venue },
+        }),
+        Page::Rig => Some(Target::Venue { venue }),
+        Page::Live => Some(Target::Perform { venue }),
     };
-    s.emit(
-        Event::Open {
-            target: target.clone(),
-            thread: None,
-        },
-        tx,
-    );
+    match target {
+        Some(target) => s.emit(
+            Event::Open {
+                target,
+                thread: None,
+            },
+            tx,
+        ),
+        None => {
+            s.act(Action::ShowSongList, tx);
+        }
+    }
     let Some(brief) = handoff.brief else {
         return;
     };

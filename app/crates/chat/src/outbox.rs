@@ -224,6 +224,8 @@ mod tests {
         let at = |comment: &str| {
             Some(TurnContext {
                 scope: None,
+                page: None,
+                moved_from: None,
                 editor: None,
                 perform: None,
                 comments: vec![Comment {
