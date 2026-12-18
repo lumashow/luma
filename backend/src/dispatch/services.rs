@@ -58,7 +58,7 @@ pub struct AppServices {
     /// device. Off on a windowless host, which must never probe it.
     pub(crate) audio_device: bool,
     pub(crate) track_audio: crate::sync::audio::TrackAudio,
-    pub(crate) venue_files: crate::sync::venue_files::VenueFiles,
+    pub(crate) venue_files: Arc<crate::sync::venue_files::VenueFiles>,
     pub(crate) storage: StorageRoot,
     pub(crate) resources_root: PathBuf,
     /// In-memory index of the bundled fixture definitions. Held as an `Arc`
@@ -112,6 +112,7 @@ impl AppServices {
             perform: Arc::clone(&self.perform),
             inputs: Arc::clone(&self.inputs),
             controls: Arc::clone(&self.controls),
+            venue_files: Arc::clone(&self.venue_files),
             usage: self.usage.clone(),
             import: crate::agent_execution::library_host::ImportHandles {
                 workers: self.workers.clone(),
@@ -150,8 +151,11 @@ impl AppServices {
         host_audio.set_audio_output_enabled(false);
         let track_audio =
             crate::sync::audio::TrackAudio::new(db.0.clone(), state_db.0.clone(), storage.clone());
-        let venue_files =
-            crate::sync::venue_files::VenueFiles::new(db.0.clone(), state_db.0.clone(), &storage);
+        let venue_files = Arc::new(crate::sync::venue_files::VenueFiles::new(
+            db.0.clone(),
+            state_db.0.clone(),
+            &storage,
+        ));
         let controls = Arc::new(crate::controls::ControlBanks::default());
         let inputs = Arc::new(crate::inputs::InputHub::new(
             db.0.clone(),
