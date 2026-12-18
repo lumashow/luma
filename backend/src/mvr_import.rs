@@ -11,7 +11,6 @@
 use std::collections::{BTreeMap, HashMap};
 
 use glam::{DAffine3, DMat3, DMat4, DVec3};
-use luma_gdtf::FixtureType;
 use luma_mvr::{Matrix, Mvr, Object};
 use luma_scene::patch::Footprint;
 use luma_scene::venue::LocalTransform;
@@ -208,7 +207,7 @@ fn rotation(linear: DMat3) -> DMat3 {
 fn define<'a>(
     mvr: &Mvr,
     object: &'a Object,
-    types: &mut HashMap<&'a str, Result<(String, FixtureType), String>>,
+    types: &mut HashMap<&'a str, Result<(String, gdtf::File), String>>,
     definitions: &mut BTreeMap<String, FixtureDefinition>,
 ) -> Result<String, String> {
     let spec = object.gdtf_spec.as_deref().ok_or("it names no GDTF")?;
@@ -220,11 +219,11 @@ fn define<'a>(
                 .file(spec)
                 .or_else(|e| mvr.file(&format!("{spec}.gdtf")).map_err(|_| e))
                 .map_err(|e| format!("{spec}: {e}"))?;
-            let file = luma_gdtf::read(&data).map_err(|e| format!("{spec}: {e}"))?;
+            let file = gdtf::File::read(&data).map_err(|e| format!("{spec}: {e}"))?;
             Ok((format!("{:x}", Sha256::digest(&data)), file))
         })
-        .as_ref()
-        .map_err(String::clone)?;
+        .as_mut()
+        .map_err(|e| e.clone())?;
     let id = format!("{hash}/{mode}");
     if !definitions.contains_key(&id) {
         definitions.insert(id.clone(), gdtf::definition(file, hash, mode)?);
