@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use luma_core::keymap::context;
 use luma_core::shell::AreaOverlay;
-use luma_core::workspace::Target;
+use luma_core::workspace::{Mode, Target};
 use luma_core::{Event, LibraryError, Luma};
 use luma_lib::models::venues::{Venue, VenueMember, display_share_code, normalize_share_code};
 use luma_ui::dialog::morph::{self, MorphDialog, MorphSize, RouteDescriptor};
@@ -20,8 +20,8 @@ use crate::{door, me, me_mut, picker_overlay_up, saved_venues};
 mod share;
 mod view;
 
+pub(crate) use view::keys_for;
 pub use view::welcome_page;
-pub(crate) use view::{keys_for, status_dot};
 
 /// Kept on the device, not synced: each machine reopens its own place.
 pub(crate) const LAST_VENUE: &str = "last-venue";
@@ -407,6 +407,10 @@ fn landed(
         Ok(rows) => rows,
         Err(error) => return state.fail(error),
     };
+    me_mut(s).catalogue = Some(rows.clone());
+    let Some(state) = current(s, generation) else {
+        return;
+    };
     let remembered = match remembered {
         Ok(remembered) => remembered,
         Err(error) => return state.fail(error),
@@ -435,23 +439,34 @@ fn landed(
     sync_overlay(s);
 }
 
+/// Keeps the venues for the next time the dialog opens.
+pub(crate) fn remember(s: &mut Luma, venues: &[Venue]) {
+    me_mut(s).catalogue = Some(venues.to_vec());
+}
+
 pub(crate) fn show_venues(s: &mut Luma) {
     show_dialog(s, None);
 }
 
 pub(crate) fn show_dialog(s: &mut Luma, entry: Option<Entry>) {
     let generation = next_generation(s);
-    me_mut(s).picker = Some(VenuePicker::loading(generation, entry));
+    let mut state = VenuePicker::loading(generation, entry);
+    if let Some(venues) = me(s).catalogue.clone() {
+        state.finish(venues);
+    }
+    me_mut(s).picker = Some(state);
     sync_overlay(s);
     let pending = s.library.venues();
     s.spawn(pending, move |s, result, tx| {
+        if let Ok(rows) = &result {
+            remember(s, rows);
+        }
         let Some(state) = current(s, generation) else {
             return;
         };
         match result {
-            Ok(rows) => {
-                state.finish(rows);
-            }
+            Ok(rows) if state.loaded && !state.load_failed => state.refresh(rows),
+            Ok(rows) => state.finish(rows),
             Err(error) => state.fail(error),
         }
         let sharing = state
@@ -487,6 +502,9 @@ pub(crate) fn refresh(s: &mut Luma) {
         .map(|sharing| sharing.venue.id.clone());
     let pending = s.library.venues();
     s.spawn(pending, move |s, result, _| {
+        if let Ok(rows) = &result {
+            remember(s, rows);
+        }
         if let (Some(state), Ok(rows)) = (current(s, generation), result) {
             state.refresh(rows);
             sync_overlay(s);
@@ -620,7 +638,30 @@ pub(crate) fn open_listed(s: &mut Luma, id: &str, tx: &mut Tx) {
     let venue =
         picker(s).and_then(|state| state.venues.iter().find(|venue| venue.id == id).cloned());
     if let Some(venue) = venue {
+        let id = venue.id.clone();
         open_venue(s, venue, tx);
+        land_on(s, id, tx);
+    }
+}
+
+/// The page on screen comes along: a switch changes the venue, not where the
+/// person is in it. Rig and Live always have something to show, so a venue
+/// seen for the first time opens their body; Arrange lands on the song list,
+/// which the library area carries the selected song to.
+fn land_on(s: &mut Luma, venue: String, tx: &mut Tx) {
+    let target = match s.workspace.mode() {
+        Mode::Rig => Target::Venue { venue },
+        Mode::Live => Target::Perform { venue },
+        Mode::Arrange => return,
+    };
+    if s.workspace.active().is_none() {
+        s.emit(
+            Event::Open {
+                target,
+                thread: None,
+            },
+            tx,
+        );
     }
 }
 
