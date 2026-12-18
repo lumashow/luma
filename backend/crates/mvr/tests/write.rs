@@ -1,0 +1,177 @@
+use std::collections::BTreeMap;
+
+use luma_mvr::{Address, Content, Fixture, Layer, Matrix, Mvr, SceneNode, Source};
+
+fn uuid(n: u32) -> String {
+    format!("00000000-0000-4000-8000-{n:012x}")
+}
+
+fn node(n: u32, name: &str, content: Content) -> SceneNode {
+    SceneNode {
+        uuid: uuid(n),
+        name: name.into(),
+        matrix: Matrix([
+            [0., 1., 0.],
+            [-1., 0., 0.],
+            [0., 0., 1.],
+            [f64::from(n), 0.1 + 0.2, -1e-9],
+        ]),
+        content,
+    }
+}
+
+fn fixture(addresses: &[(u32, u32)]) -> Fixture {
+    Fixture {
+        gdtf: "Maker@Spot & co.gdtf".into(),
+        mode: "Wide <16\u{a0}bit>".into(),
+        fixture_id: "A101".into(),
+        addresses: addresses
+            .iter()
+            .map(|&(dmx_break, absolute)| Address {
+                dmx_break,
+                absolute,
+            })
+            .collect(),
+    }
+}
+
+fn layer(children: Vec<SceneNode>) -> Layer {
+    Layer {
+        uuid: uuid(1),
+        name: "Rig".into(),
+        children,
+    }
+}
+
+fn files() -> BTreeMap<String, Vec<u8>> {
+    BTreeMap::from([
+        ("Maker@Spot & co.gdtf".into(), vec![0, 1, 2, 255]),
+        ("deck.glb".into(), b"not really a mesh".to_vec()),
+    ])
+}
+
+#[test]
+fn what_is_written_reads_back() {
+    let name = "Spot \"<1>\" & co\t\r\nend ]]>";
+    let input = layer(vec![node(
+        2,
+        "Bar",
+        Content::Group(vec![
+            node(
+                3,
+                "Inner",
+                Content::Group(vec![node(
+                    4,
+                    name,
+                    Content::Fixture(fixture(&[(0, 1), (1, 613)])),
+                )]),
+            ),
+            node(5, "Spare", Content::Fixture(fixture(&[]))),
+            node(6, "Deck", Content::SceneObject(vec!["deck.glb".into()])),
+        ]),
+    )]);
+    let mvr = Mvr::new(&input, &files()).unwrap();
+
+    let [root, bar, inner, spot, spare, deck] = mvr.objects() else {
+        panic!("{:?}", mvr.objects());
+    };
+    assert_eq!(
+        [root, bar, inner, spot, spare, deck].map(|o| (o.kind.as_str(), o.parent)),
+        [
+            ("Layer", None),
+            ("GroupObject", Some(0)),
+            ("GroupObject", Some(1)),
+            ("Fixture", Some(2)),
+            ("Fixture", Some(1)),
+            ("SceneObject", Some(1)),
+        ]
+    );
+    assert_eq!((spot.uuid.clone(), spot.name.as_str()), (uuid(4), name));
+    assert_eq!(spot.matrix, node(4, "", Content::Group(vec![])).matrix);
+    let given = fixture(&[(0, 1), (1, 613)]);
+    assert_eq!(spot.gdtf_spec.as_deref(), Some(given.gdtf.as_str()));
+    assert_eq!(spot.gdtf_mode.as_deref(), Some(given.mode.as_str()));
+    assert_eq!(spot.fixture_id.as_deref(), Some("A101"));
+    let xml = mvr.file("GeneralSceneDescription.xml").unwrap();
+    let doc = roxmltree::Document::parse(std::str::from_utf8(&xml).unwrap()).unwrap();
+    let child = |parent: &str, field: &str| {
+        let node = doc.descendants().find(|n| n.has_tag_name(parent)).unwrap();
+        node.children()
+            .find(|n| n.has_tag_name(field))
+            .unwrap()
+            .text()
+    };
+    assert_eq!(child("Fixture", "FixtureIDNumeric"), Some("101"));
+    assert_eq!(child("SceneObject", "FixtureID"), None);
+    assert_eq!(child("SceneObject", "FixtureIDNumeric"), Some("0"));
+    assert_eq!(spot.addresses, given.addresses);
+    assert!(spare.addresses.is_empty());
+    assert_eq!(deck.geometry[0].source, Source::File("deck.glb".into()));
+    for (name, data) in files() {
+        assert_eq!(mvr.file(&name).unwrap(), data);
+    }
+
+    assert_eq!(Mvr::new(&input, &files()).unwrap().bytes(), mvr.bytes());
+    let moved = mvr.with_matrices(&[(&uuid(5), Matrix::default())]).unwrap();
+    assert_eq!(moved.objects()[4].matrix, Matrix::default());
+}
+
+#[test]
+fn refuses_what_would_lose_or_garble_something() {
+    let refused = |children, files: &BTreeMap<String, Vec<u8>>| {
+        Mvr::new(&layer(children), files).unwrap_err().to_string()
+    };
+    let one = |content| refused(vec![node(2, "a", content)], &files());
+    let patched = |edit: fn(&mut Fixture)| {
+        let mut f = fixture(&[(0, 1)]);
+        edit(&mut f);
+        one(Content::Fixture(f))
+    };
+
+    assert!(patched(|f| f.gdtf = "Other.gdtf".into()).contains("not a .gdtf file given"));
+    assert!(patched(|f| f.gdtf = "deck.glb".into()).contains("not a .gdtf file given"));
+    let missing = Content::SceneObject(vec!["gone.glb".into()]);
+    assert!(one(missing).contains("not a .glb file given"));
+    assert!(patched(|f| f.mode = " ".into()).contains("mode"));
+    assert!(patched(|f| f.fixture_id.clear()).contains("fixture ID"));
+    assert!(patched(|f| f.addresses[0].absolute = 0).contains("address"));
+    assert!(patched(|f| f.addresses.push(f.addresses[0])).contains("address"));
+
+    let group = |n| node(n, "g", Content::Group(vec![]));
+    let mut bad = group(2);
+    bad.uuid = "GROUP".into();
+    assert!(refused(vec![bad], &files()).contains("UUID"));
+    let mut nil = group(2);
+    nil.uuid = "00000000-0000-0000-0000-000000000000".into();
+    assert!(refused(vec![nil], &files()).contains("UUID"));
+    let mut same = group(10);
+    same.uuid = same.uuid.to_uppercase();
+    assert!(refused(vec![group(10), same], &files()).contains("two objects"));
+    assert!(refused(vec![group(1)], &files()).contains("two objects"));
+    let mut bent = group(2);
+    bent.matrix.0[3][0] = f64::INFINITY;
+    assert!(refused(vec![bent], &files()).contains("matrix"));
+    let mut bell = group(2);
+    bell.name = "\u{7}".into();
+    assert!(refused(vec![bell], &files()).contains("XML"));
+
+    for name in [
+        "a/b.glb",
+        "..\\b.glb",
+        ".glb",
+        "mesh.3ds",
+        "mesh",
+        "a?.glb",
+        " deck.glb",
+    ] {
+        let files = BTreeMap::from([(name.to_owned(), vec![])]);
+        assert!(refused(vec![], &files).contains("file name"), "{name}");
+    }
+    let twice = BTreeMap::from([("a.glb".into(), vec![]), ("A.glb".into(), vec![])]);
+    assert!(refused(vec![], &twice).contains("but for case"));
+
+    let deep = (2..200).fold(group(200), |inside, n| {
+        node(n, "g", Content::Group(vec![inside]))
+    });
+    assert!(refused(vec![deep], &files()).contains("deeply"));
+}
