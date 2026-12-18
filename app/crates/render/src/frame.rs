@@ -6,7 +6,7 @@ use glam::{Mat4, Vec2, Vec3};
 use crate::assets::{HdrImage, Library};
 use crate::overlay::Overlay;
 use crate::panel::Panel;
-use crate::scene_desc::{Geometry, PrimitiveState, Scene};
+use crate::scene_desc::{Geometry, Model, PrimitiveState, Scene};
 use luma_scene::coords::{three_pose_from_data, three_to_world_basis, world_from_three};
 use luma_scene::definition::{Definition, Drive};
 use luma_scene::luminaire::{
@@ -14,6 +14,7 @@ use luma_scene::luminaire::{
     lens_for, luminaire_for, model_kind, output_lumens, pixel_lens,
 };
 use luma_scene::mesh::{Glb, Image, Material, MeshData, Vertex};
+use luma_scene::Aabb;
 
 pub type Definitions = std::collections::BTreeMap<String, Definition>;
 
@@ -1586,10 +1587,20 @@ pub fn build_at(
         let object = Some(EditorObject::StagePiece(piece.id.clone()));
         let placed = draws.len();
         draws.extend(piece_draws(&piece.geometry, root, lib, &mut bank, object)?);
-        // Measured off the draws rather than the catalog: an assembly's real
-        // extent is its parts at their layout transforms, which is exactly
-        // what was just built.
-        bodies.add(&draws[placed..], bank.meshes());
+        if scene.render.show_cables {
+            match &piece.geometry {
+                // A model keeps its own measure. Its vertices can be millions,
+                // too many to read every frame.
+                Geometry::Model(Model { glb: Some(glb), .. }) => {
+                    let (min, max) = glb.bounds();
+                    bodies.add_box(Aabb::new(min, max).transformed(root));
+                }
+                // Measured off the draws rather than the catalog: an
+                // assembly's real extent is its parts at their layout
+                // transforms, which is exactly what was just built.
+                _ => bodies.add(&draws[placed..], bank.meshes()),
+            }
+        }
     }
 
     // The shake turns only what this frame sees; the stored camera and the
@@ -1628,7 +1639,7 @@ pub fn build_at(
     if scene.render.show_gizmos {
         floor_decal(Transparent::Compass);
     }
-    if let Some(cables) = scene.render.show_cables.then(|| bodies.mesh()).flatten() {
+    if let Some(cables) = bodies.mesh() {
         transparent.push(Transparent::Cables);
         // World space, hence the identity model: the drops were solved from
         // the pieces' world boxes, and posing them back through a piece's
@@ -1810,7 +1821,7 @@ mod tests {
     use std::collections::BTreeMap;
 
     use super::*;
-    use crate::scene_desc::{CameraPose, Fixture, RenderSettings};
+    use crate::scene_desc::{CameraPose, Fixture, Piece, RenderSettings};
     use luma_scene::{
         definition::Mode,
         environment::{VenueEnvironment, VenueHaze},
@@ -1875,6 +1886,48 @@ mod tests {
             gobo: 0,
             gobo_rotation: 0.0,
         }
+    }
+
+    /// Importing measures the model, and its vertices are dropped after that,
+    /// so only the measure can have hung it.
+    #[test]
+    fn a_flown_model_hangs_by_its_measured_box() {
+        const SPEAKER: &str = "stage_lab/speaker_dbr15.glb";
+        let mut library = library();
+        let file = std::fs::read(luma_scene::meshes_root().join(SPEAKER)).unwrap();
+        let mut glb = luma_scene::mesh::import::from_slice(&file).unwrap().glb;
+        for primitive in &mut glb.primitives {
+            primitive.vertices = Arc::from([]);
+        }
+        let mut cables = |geometry: Geometry, show_cables: bool| -> Vec<Vec3> {
+            let mut scene = scene(Vec::new());
+            scene.render.show_cables = show_cables;
+            scene.pieces = vec![Piece {
+                id: "flown".into(),
+                geometry,
+                kind: String::new(),
+                pos: [1.0, 2.0, 4.0],
+                rot: [0.0, 0.0, 0.5],
+                scale: 1.0,
+            }];
+            let frame = build(&scene, &Definitions::new(), 0.0, &mut library).unwrap();
+            let mesh = frame.meshes.iter().find(|m| m.key.starts_with("::cables"));
+            mesh.map_or_else(Vec::new, |mesh| {
+                mesh.vertices.iter().map(|v| v.position.into()).collect()
+            })
+        };
+        let model = Geometry::Model(Model {
+            hash: "0".repeat(64),
+            glb: Some(Arc::new(glb)),
+        });
+        let shipped = cables(Geometry::mesh(SPEAKER), true);
+        let imported = cables(model.clone(), true);
+        assert!(!shipped.is_empty());
+        assert_eq!(imported.len(), shipped.len());
+        for (a, b) in imported.iter().zip(&shipped) {
+            assert!(a.distance(*b) < 1e-3, "{a} {b}");
+        }
+        assert!(cables(model, false).is_empty());
     }
 
     #[test]
