@@ -413,19 +413,11 @@ impl Visualizer {
         wanted
     }
 
-    fn models_landed(&mut self, asked: Vec<String>, mut landed: BTreeMap<String, Arc<Glb>>) {
+    fn models_landed(&mut self, asked: Vec<String>, landed: VenueModels) {
         if !self.models.keys().eq(asked.iter()) {
             return; // A different set of pieces is already on stage.
         }
-        // A group with no geometry is still resolved once its archive is here.
-        let archives: std::collections::BTreeSet<_> = landed
-            .keys()
-            .filter_map(|key| mvr_object(key).map(|(hash, _)| hash.to_owned()))
-            .collect();
-        self.models.retain(|key, model| {
-            *model = landed.remove(key);
-            model.is_some() || mvr_object(key).is_some_and(|(hash, _)| archives.contains(hash))
-        });
+        self.models = landed;
         // A view nobody has moved is fitted again to what is now in the room.
         let untouched = !self.dragging_pose() && self.camera == self.opening_pose();
         let mut stage = self.stage.borrow_mut();
@@ -487,7 +479,7 @@ pub(crate) fn load_models(s: &mut Luma, venue: String, wanted: BTreeMap<String, 
     });
 }
 
-fn draw_models(scene: &mut scene_desc::Scene, models: &BTreeMap<String, Option<Arc<Glb>>>) {
+fn draw_models(scene: &mut scene_desc::Scene, models: &VenueModels) {
     for piece in &mut scene.pieces {
         if let scene_desc::Geometry::Model(model) = &mut piece.geometry {
             model.glb = models.get(&model.hash).cloned().flatten();
@@ -630,7 +622,7 @@ mod tests {
         let stand_in = state.framing.bounds();
         state.models_landed(
             vec![hash.clone()],
-            BTreeMap::from([(hash.clone(), deck.clone())]),
+            BTreeMap::from([(hash.clone(), Some(deck))]),
         );
         let framed = state.framing.bounds();
         assert_ne!(framed, stand_in, "framed by the model's own box");
@@ -662,7 +654,7 @@ mod tests {
         assert_eq!(batch.len(), 2);
         state.models_landed(
             batch.into_keys().collect(),
-            BTreeMap::from([(object.clone(), deck)]),
+            BTreeMap::from([(object.clone(), None), (group.clone(), None)]),
         );
         state.models_landed(vec![hash], BTreeMap::new());
         assert!(

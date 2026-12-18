@@ -36,6 +36,7 @@ use telemetry::*;
 use view_panel::*;
 use viewport::*;
 
+use luma_lib::stage_render::VenueModels;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
@@ -56,7 +57,7 @@ use luma_scene::{
     GizmoMode, Insets, Marquee, MaterialHandle, MeshHandle, NodeContent, NodeFlags, PivotMode,
     SceneGraph, Selection, Surface, SurfaceHit, Transform, TransformTarget, TriMesh, View,
     Viewfinder, ZoomLimits, apply_rotation, apply_translation, bvh::MeshSource, coords,
-    gizmo_scale, mesh::Glb, navigate,
+    gizmo_scale, navigate,
 };
 use luma_scene::{environment::VenueEnvironment, strobe::FixtureClock};
 use luma_ui::ladder;
@@ -100,7 +101,7 @@ pub struct Visualizer {
     pub(crate) venue_id: String,
     venue_name: String,
     /// Only the current rig's models. `None` while loading or for an empty group.
-    models: BTreeMap<String, Option<Arc<Glb>>>,
+    models: VenueModels,
     /// Compared alongside [`Self::venue_id`] so moving between scores — of one
     /// track or of two — re-composites instead of tearing the stage down.
     subject: Option<Lit>,

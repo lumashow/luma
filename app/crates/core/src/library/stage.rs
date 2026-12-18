@@ -6,8 +6,8 @@ use luma_lib::dispatch::handlers;
 use luma_lib::models::distribute::{DistributeLayout, DistributeReport};
 use luma_lib::models::fixtures::{FixtureDefinition, FixtureEntry, PatchedFixture};
 use luma_lib::models::venue_graph::{PlacementReport, Reach, ResolvedVenue, VenueGraphRows};
+use luma_lib::stage_render::VenueModels;
 use luma_scene::environment::{VenueEnvironment, VenueHaze};
-use luma_scene::mesh::Glb;
 use luma_scene::venue::LocalTransform;
 
 use super::{Library, LibraryError, refused};
@@ -78,7 +78,7 @@ impl Library {
         &self,
         venue_id: &str,
         refs: Vec<String>,
-    ) -> impl Future<Output = Result<BTreeMap<String, Arc<Glb>>, LibraryError>> + use<> {
+    ) -> impl Future<Output = Result<VenueModels, LibraryError>> + use<> {
         let venue_id = venue_id.to_owned();
         self.call("load_models", |services| async move {
             Ok(luma_lib::stage_render::load_models(services.venue_files(), &venue_id, refs).await)
