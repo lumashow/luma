@@ -250,8 +250,7 @@ async fn an_imported_scene_draws_its_models_shared_and_facing_out() {
     )
     .await
     .unwrap();
-    let mut geometry = geometry(&services, &imported.venue.id).await;
-    geometry.load_models(services.venue_files()).await;
+    let geometry = geometry(&services, &imported.venue.id).await;
 
     let pieces = geometry.pieces();
     let frame = frame(&geometry);
