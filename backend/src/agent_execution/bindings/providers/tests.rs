@@ -1033,12 +1033,9 @@ async fn an_array_is_one_editable_node_with_its_resolved_member_count() {
         "array",
         Some("stage_lab/speaker_dbr15.glb"),
         Some("PA"),
-        Some(&crate::models::venue_graph::NodePlacement {
-            parent,
-            my_socket: "mount".into(),
-            their_socket: "floor".into(),
-            roll: 0.0,
-        }),
+        Some(&luma_scene::venue::Edge::mated(
+            parent, "mount", "floor", 0.0,
+        )),
     )
     .await
     .unwrap();

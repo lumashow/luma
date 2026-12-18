@@ -31,8 +31,8 @@ use crate::catalog::{Family, Geometry};
 use crate::coords;
 use crate::sockets::{Polarity, ResolvedSocket, SocketType};
 use crate::venue::{
-    place_on, Edge, Node, NodeKind, NodeSockets, ResolvedVenue, SurfacePlacement, VenueGraph,
-    FLOOR_SOCKET,
+    place_on, Attachment, Edge, Mate, Node, NodeKind, NodeSockets, ResolvedVenue, SurfacePlacement,
+    VenueGraph, FLOOR_SOCKET,
 };
 
 /// The structural module, metres. Every buildable length is a whole multiple of
@@ -326,11 +326,14 @@ impl<'a, S: NodeSockets + ?Sized> Scene<'a, S> {
     fn claimed(&self, node: &str) -> BTreeSet<String> {
         let mut claimed = BTreeSet::new();
         for (child, edge) in self.graph.relations() {
+            let Some(mate) = edge.mate() else {
+                continue;
+            };
             if child.id == node {
-                claimed.insert(edge.my_socket.clone());
+                claimed.insert(mate.my_socket.clone());
             }
             if edge.parent == node {
-                claimed.insert(edge.their_socket.clone());
+                claimed.insert(mate.their_socket.clone());
             }
         }
         for check in self.graph.constraints() {
@@ -346,14 +349,16 @@ impl<'a, S: NodeSockets + ?Sized> Scene<'a, S> {
 
     /// For a light this is the beam it leaves at rest — beam is the mount
     /// normal — so it is the one field that answers "is this rig pointing where
-    /// I meant" without a second call.
+    /// I meant" without a second call. `None` for a node placed by a transform:
+    /// it sits on no face.
     #[must_use]
     pub fn mounted_face(&self, node: &str) -> Option<[f64; 3]> {
         let edge = self.graph.edge(node)?;
+        let mate = edge.mate()?;
         let host = self
             .world_sockets(&edge.parent)
             .into_iter()
-            .find(|(s, _, _)| s.name == edge.their_socket)?;
+            .find(|(s, _, _)| s.name == mate.their_socket)?;
         Some(facade_from_three(host.2).to_array())
     }
 
@@ -686,7 +691,10 @@ impl std::fmt::Display for Refusal {
                 joint,
                 turnable,
             } => {
-                write!(f, "a `{piece}` has no half that bolts to a {joint}: {host} chains only to another piece with a {joint}")?;
+                write!(
+                    f,
+                    "a `{piece}` has no half that bolts to a {joint}: {host} chains only to another piece with a {joint}"
+                )?;
                 match turnable {
                     Some(step) => write!(
                         f,
@@ -790,8 +798,9 @@ pub struct Plan {
     pub catalog_ref: String,
     pub label: Option<String>,
     pub params: BTreeMap<String, f64>,
-    /// The relation that places it. `parent` is a node id already in the graph.
-    pub edge: Edge,
+    /// The node it is bolted to, already in the graph, and the joint.
+    pub parent: String,
+    pub mate: Mate,
     /// A new roll for the **parent's** own edge, when this piece's direction is
     /// what chose the parent joint's exit face. Written before the child.
     pub parent_roll: Option<f64>,
@@ -814,6 +823,15 @@ pub struct Plan {
 }
 
 impl Plan {
+    /// The relation that places it.
+    #[must_use]
+    pub fn edge(&self) -> Edge {
+        Edge {
+            parent: self.parent.clone(),
+            attachment: Attachment::Socket(self.mate.clone()),
+        }
+    }
+
     /// The **one** ordering the plan implies: a re-rolled parent is written
     /// before the child that chose the roll, because the child mates the face
     /// that roll moved. Callers that persist rows instead of holding a graph
@@ -829,9 +847,11 @@ impl Plan {
         sockets: &S,
     ) -> Result<(), crate::venue::EdgeError> {
         if let Some(roll) = self.parent_roll {
-            if let Some(mut edge) = graph.edge(&self.edge.parent).cloned() {
-                edge.roll = roll;
-                graph.attach(&self.edge.parent, edge, sockets)?;
+            if let Some(mut edge) = graph.edge(&self.parent).cloned() {
+                if let Some(mate) = edge.mate_mut() {
+                    mate.roll = roll;
+                    graph.attach(&self.parent, edge, sockets)?;
+                }
             }
         }
         graph.insert(Node {
@@ -841,7 +861,7 @@ impl Plan {
             label: self.label.clone(),
             params: self.params.iter().map(|(k, v)| (k.clone(), *v)).collect(),
         });
-        graph.attach(id, self.edge.clone(), sockets)?;
+        graph.attach(id, self.edge(), sockets)?;
         if let Some((mine, target_node, target_socket)) = self.constraint.clone() {
             graph.load_constraint(crate::venue::Constraint {
                 node: id.to_string(),
@@ -934,7 +954,7 @@ pub fn compile<S: NodeSockets + ?Sized>(
         .sockets
         .bounds(&probe)
         .unwrap_or_else(|| DAabb::new(DVec3::ZERO, DVec3::ZERO));
-    if let Some((node, label)) = scene.blocker(&plan.world, bounds, &[&plan.edge.parent]) {
+    if let Some((node, label)) = scene.blocker(&plan.world, bounds, &[&plan.parent]) {
         return Err(Refusal::Collision { node, label });
     }
     plan.at = Footprint::of(&plan.world, bounds);
@@ -1350,8 +1370,8 @@ fn free_placement<S: NodeSockets + ?Sized>(
         catalog_ref: probe.catalog_ref.clone().unwrap_or_default(),
         label: None,
         params,
-        edge: Edge {
-            parent,
+        parent,
+        mate: Mate {
             my_socket: held.name.clone(),
             their_socket: host.name.clone(),
             roll: yaw,
@@ -1549,8 +1569,8 @@ fn chained<S: NodeSockets + ?Sized>(
             .iter()
             .map(|(k, v)| (k.to_string(), v))
             .collect(),
-        edge: Edge {
-            parent,
+        parent,
+        mate: Mate {
             my_socket: held.name.clone(),
             their_socket: host.name.clone(),
             roll,
@@ -1652,7 +1672,8 @@ fn chain_socket<S: NodeSockets + ?Sized>(
 }
 
 /// `None` when the host end's direction is not a choice — a straight run leaves
-/// the way it points, and a hinge fixed its own exit when it was built.
+/// the way it points, a hinge fixed its own exit when it was built, and a block
+/// placed by a transform has no joint to turn.
 fn exit_roll<S: NodeSockets + ?Sized>(
     scene: &Scene<'_, S>,
     node: &str,
@@ -1671,18 +1692,22 @@ fn exit_roll<S: NodeSockets + ?Sized>(
     if !is_turn {
         return Ok(None);
     }
-    let Some(edge) = scene.graph.edge(node) else {
+    let Some((edge, mate)) = scene
+        .graph
+        .edge(node)
+        .and_then(|edge| Some((edge, edge.mate()?)))
+    else {
         return Ok(None);
     };
     let grandparent = scene
         .world(&edge.parent)
         .ok_or_else(|| Refusal::UnknownNode(edge.parent.clone()))?;
-    let grandparent_socket = host_socket(scene, &edge.parent, &edge.their_socket)?;
+    let grandparent_socket = host_socket(scene, &edge.parent, &mate.their_socket)?;
     let held = scene
         .sockets
         .sockets(row)
         .into_iter()
-        .find(|s| s.name == edge.my_socket)
+        .find(|s| s.name == mate.my_socket)
         .ok_or_else(|| Refusal::UnknownNode(node.to_string()))?;
     let local = scene
         .sockets
@@ -1853,7 +1878,7 @@ fn leftover_tip<S: NodeSockets + ?Sized>(
         .sockets(probe)
         .into_iter()
         .filter(|s| s.socket_type.polarity() == Polarity::Neutral)
-        .filter(|s| s.name != plan.edge.my_socket)
+        .filter(|s| s.name != plan.mate.my_socket)
         .collect();
     let run = three_from_facade(DVec3::from(plan.run)).normalize_or_zero();
     let corner_exit = probe
@@ -1899,22 +1924,22 @@ fn pose_of<S: NodeSockets + ?Sized>(
     probe: &Node,
 ) -> Result<DMat4, Refusal> {
     let parent_world = scene
-        .world(&plan.edge.parent)
-        .ok_or_else(|| Refusal::UnknownNode(plan.edge.parent.clone()))?;
-    let host = host_socket(scene, &plan.edge.parent, &plan.edge.their_socket)?;
+        .world(&plan.parent)
+        .ok_or_else(|| Refusal::UnknownNode(plan.parent.clone()))?;
+    let host = host_socket(scene, &plan.parent, &plan.mate.their_socket)?;
     let held = scene
         .sockets
         .sockets(probe)
         .into_iter()
-        .find(|s| s.name == plan.edge.my_socket)
-        .ok_or_else(|| Refusal::UnknownNode(plan.edge.parent.clone()))?;
+        .find(|s| s.name == plan.mate.my_socket)
+        .ok_or_else(|| Refusal::UnknownNode(plan.parent.clone()))?;
     Ok(place_on(
         parent_world,
         &host,
         &held,
         probe.kind,
         SurfacePlacement {
-            yaw: plan.edge.roll,
+            yaw: plan.mate.roll,
             ..SurfacePlacement::FLUSH
         },
     ))
@@ -1929,9 +1954,9 @@ fn meet<S: NodeSockets + ?Sized>(
     target: &str,
 ) -> Result<f64, Refusal> {
     let parent_world = scene
-        .world(&plan.edge.parent)
-        .ok_or_else(|| Refusal::UnknownNode(plan.edge.parent.clone()))?;
-    let host = host_socket(scene, &plan.edge.parent, &plan.edge.their_socket)?;
+        .world(&plan.parent)
+        .ok_or_else(|| Refusal::UnknownNode(plan.parent.clone()))?;
+    let host = host_socket(scene, &plan.parent, &plan.mate.their_socket)?;
     let host_world = parent_world * socket_world(&host);
     let origin = host_world.w_axis.truncate();
     let along = host_world.z_axis.truncate().normalize_or_zero();
@@ -2114,7 +2139,7 @@ mod tests {
             (bottom - host_top).abs() < 1e-9,
             "its underside is at {bottom}, the host's top at {host_top}"
         );
-        assert_eq!(on.edge.their_socket, "top");
+        assert_eq!(on.mate.their_socket, "top");
     }
 
     /// An endpoint has a front, and nobody who puts a speaker down means it to
@@ -2315,12 +2340,7 @@ mod tests {
                 label: None,
                 params: Params::default(),
             },
-            crate::venue::Edge {
-                parent: "deck".into(),
-                my_socket: "top".into(),
-                their_socket: "top".into(),
-                roll: 0.0,
-            },
+            crate::venue::Edge::mated("deck", "top", "top", 0.0),
         );
         solved = resolve(&graph, &supply);
         let scene = Scene::new(&graph, &solved, &supply);
