@@ -338,10 +338,7 @@ impl VenueFiles {
         if self.visible(venue_id, hash).await?.1 != principal {
             return Err(SyncError::AuthRequired.into());
         }
-        let path = self.place(venue_id, hash, temp).await?;
-        // Groups and poses may have been worked out without it.
-        venue_graph::rig_changed();
-        Ok(path)
+        self.place(venue_id, hash, temp).await
     }
 
     /// Take a file out of the venue. Whoever calls this knows nothing refers
@@ -433,6 +430,8 @@ impl VenueFiles {
         blocking(move || {
             std::fs::create_dir_all(path.parent().expect("a venue's folder"))?;
             temp.persist(&path).map_err(|error| error.error)?;
+            // Groups and poses may have been worked out without it.
+            venue_graph::rig_changed();
             Ok(path)
         })
         .await
@@ -495,6 +494,7 @@ impl VenueFiles {
         &self,
         media_type: &str,
         uid: &str,
+        token: &str,
         stats: &mut FileSyncStats,
     ) -> Result<(), SyncError> {
         let rows: Vec<Row> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
@@ -519,6 +519,15 @@ impl VenueFiles {
             };
             if !self.retries().due(&key, Instant::now()) {
                 continue;
+            }
+            // As for an upload: offline, this ends the pass without a retry
+            // delay. A file that is not there is for `fetch` to say.
+            let object = object(&file.venue_id, &file.hash);
+            if let Err(error) = self.remote.object_exists(BUCKET, &object, token).await {
+                stats
+                    .errors
+                    .push(format!("download venue file {key}: {error}"));
+                break;
             }
             match self.fetch(&file.venue_id, &file.hash).await {
                 Ok(_) => {
@@ -724,7 +733,7 @@ fn object(venue_id: &str, hash: &FileHash) -> String {
     format!("{venue_id}/{hash}")
 }
 
-/// When to try a refused upload again. A file that Storage will not take
+/// When to try a refused transfer again. A file that Storage will not take
 /// (over the project's limit, say) is hundreds of megabytes each time.
 #[derive(Default)]
 struct Retries(HashMap<String, (u32, Instant)>);
@@ -1095,7 +1104,7 @@ mod tests {
         let mut stats = FileSyncStats::default();
         for uid in ["carol", "bob"] {
             bob.files
-                .download_missing(imported::MEDIA_TYPE, uid, &mut stats)
+                .download_missing(imported::MEDIA_TYPE, uid, "token", &mut stats)
                 .await
                 .unwrap();
         }
@@ -1104,6 +1113,27 @@ mod tests {
         assert!(!imported::awaiting_file(&path));
         let definition = crate::fixtures::definition(resources, &path).unwrap();
         assert_eq!(definition.model, "Second device");
+    }
+
+    #[tokio::test]
+    async fn a_download_missed_offline_is_made_as_soon_as_storage_answers() {
+        let storage = FakeStorage::start(None).await;
+        let mut bob = device("bob", &storage).await;
+        let hash = bob.receive("room", b"mesh", true).await;
+        storage.put(&format!("{BUCKET}/room/{hash}"), b"mesh");
+
+        let mut stats = FileSyncStats::default();
+        // Nothing listens on port 1.
+        for url in ["http://127.0.0.1:1", &storage.url] {
+            assert_eq!(stats.venue_files_downloaded, 0);
+            bob.files = bob.files.with_remote(url.to_owned());
+            bob.files
+                .download_missing(MESH, "bob", "token", &mut stats)
+                .await
+                .unwrap();
+            assert_eq!(stats.errors.len(), 1, "{:?}", stats.errors);
+        }
+        assert_eq!(stats.venue_files_downloaded, 1);
     }
 
     /// Anyone in a venue can write a row with a hash they have seen, and this

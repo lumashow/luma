@@ -108,12 +108,12 @@ pub async fn get_fixture_definition(
     services: &AppServices,
     path: String,
 ) -> Result<FixtureDefinition, CommandError> {
-    // An imported fixture is its venue's: fetching its file asks whether this
-    // account may have it, and downloads it when it is not here yet.
+    // An imported fixture is its venue's, so this account must be in it. A file
+    // not here yet is not waited for: `sync::media` downloads it, and says so.
     if let Some(named) = imported::parse(&path) {
         services
             .venue_files()
-            .fetch(named.venue_id, &named.hash)
+            .resolve(named.venue_id, &named.hash)
             .await?;
     }
     let root = services.resources_root.clone();

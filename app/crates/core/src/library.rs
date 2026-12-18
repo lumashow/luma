@@ -296,6 +296,7 @@ impl Library {
                 services.db().0.clone(),
                 services.state_pool().clone(),
                 services.storage().clone(),
+                services.events().clone(),
             )
         });
         let services = match &media {
