@@ -13,14 +13,15 @@
 //! row may only name a file of its own venue ([`belongs_to`]).
 
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
-use std::path::PathBuf;
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use once_cell::sync::Lazy;
 
 use crate::database::local::venue_access::AuthorizedVenue;
 use crate::models::fixtures::{FixtureDefinition, FixtureEntry};
-use crate::sync::venue_files::{is_path_segment, FileHash};
+use crate::sync::venue_files::{is_path_segment, FileHash, MAX_FILE_BYTES};
 
 pub const PREFIX: &str = "gdtf:";
 
@@ -98,6 +99,26 @@ pub(crate) fn read_from(folder: PathBuf) {
 /// Every mode of a file, by name: its definition, or why Luma cannot drive it.
 pub type Modes = BTreeMap<String, Result<Arc<FixtureDefinition>, String>>;
 
+/// Apply the venue file limit even if the source grows during the read.
+pub(crate) fn read_file(path: &Path) -> io::Result<Vec<u8>> {
+    let metadata = path.metadata()?;
+    if !metadata.is_file() {
+        return Err(io::Error::other("expected a regular file"));
+    }
+    let too_large = || io::Error::other("the file is too large");
+    if metadata.len() > MAX_FILE_BYTES {
+        return Err(too_large());
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)?
+        .take(MAX_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_FILE_BYTES {
+        return Err(too_large());
+    }
+    Ok(bytes)
+}
+
 /// The modes of a file's `bytes`.
 ///
 /// # Errors
@@ -174,7 +195,7 @@ fn modes(venue_id: &str, hash: &FileHash) -> Result<Arc<Modes>, String> {
     }
     let path = file_on_device(venue_id, hash)
         .ok_or("this fixture's file has not been downloaded to this device")?;
-    let bytes = std::fs::read(path).map_err(|error| error.to_string())?;
+    let bytes = read_file(&path).map_err(|error| error.to_string())?;
     let modes = Arc::new(lower(&bytes, hash)?);
     let bytes = decoded_bytes(modes.values().flatten().map(Arc::as_ref));
     kept().insert(key, modes.clone(), bytes);

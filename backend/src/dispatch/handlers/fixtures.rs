@@ -12,7 +12,7 @@ use crate::models::patch::{AutoPatchReport, UniverseCell};
 use crate::services::fixture_create;
 use crate::services::fixtures as fixture_service;
 use crate::services::patch as patch_service;
-use crate::sync::venue_files::{self, FileHash};
+use crate::sync::venue_files::FileHash;
 
 pub async fn get_patched_fixtures(
     services: &AppServices,
@@ -46,11 +46,7 @@ pub async fn import_gdtf(
         .unwrap_or_default();
     let (bytes, hash, modes) = tokio::task::spawn_blocking(move || {
         let refused = |why: String| CommandError::Invalid(format!("{}: {why}", path.display()));
-        let size = std::fs::metadata(&path).map_err(|error| refused(error.to_string()))?;
-        if size.len() > venue_files::MAX_FILE_BYTES {
-            return Err(refused("the file is too large".into()));
-        }
-        let bytes = std::fs::read(&path).map_err(|error| refused(error.to_string()))?;
+        let bytes = imported::read_file(&path).map_err(|error| refused(error.to_string()))?;
         let hash = FileHash::of(&bytes);
         let modes = imported::lower(&bytes, &hash).map_err(refused)?;
         if modes.values().all(Result::is_err) {
@@ -426,6 +422,12 @@ mod tests {
                 "{refused:?}"
             );
         }
+        std::fs::File::create(&source)
+            .unwrap()
+            .set_len(crate::sync::venue_files::MAX_FILE_BYTES + 1)
+            .unwrap();
+        assert!(imported::read_file(&source).is_err());
+        assert!(imported::read_file(directory.path()).is_err());
         assert!(services.venue_files().list(&room).await.unwrap().is_empty());
     }
 }
