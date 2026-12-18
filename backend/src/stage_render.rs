@@ -321,12 +321,10 @@ pub async fn load_models(
         }
     }
 
-    let mut models = BTreeMap::new();
+    let mut paths = Vec::new();
     for hash in hashes {
-        match load_model(files, venue_id, &hash).await {
-            Ok(model) => {
-                models.insert(hash.to_string(), model);
-            }
+        match files.fetch(venue_id, &hash).await {
+            Ok(path) => paths.push((hash, path)),
             Err(error) => log::warn!("[stage] model {hash} is not drawn: {error}"),
         }
     }
@@ -337,10 +335,21 @@ pub async fn load_models(
             Err(error) => log::warn!("[stage] scene {archive} is not drawn: {error}"),
         }
     }
-    let decoded = tokio::task::spawn_blocking(move || {
-        // Shared by every archive, so that the venue as a whole stays in bounds.
+    tokio::task::spawn_blocking(move || {
+        // Standalone models and archives draw on the same venue budget.
         let mut budget = Budget::default();
-        let mut models = Vec::new();
+        let mut models = BTreeMap::new();
+        for (hash, path) in paths {
+            let model = std::fs::File::open(path)
+                .map_err(|e| e.to_string())
+                .and_then(|file| import::read(file, &mut budget).map_err(|e| format!("{e:#}")));
+            match model {
+                Ok(model) => {
+                    models.insert(hash.to_string(), Arc::new(model.glb));
+                }
+                Err(error) => log::warn!("[stage] model {hash} is not drawn: {error:#}"),
+            }
+        }
         for (archive, path, objects) in archives {
             match scene_models(&archive, &path, &objects, &mut budget) {
                 Ok(found) => models.extend(found),
@@ -348,12 +357,12 @@ pub async fn load_models(
             }
         }
         models
-    });
-    match decoded.await {
-        Ok(found) => models.extend(found),
-        Err(error) => log::warn!("[stage] imported scenes are not drawn: {error}"),
-    }
-    models
+    })
+    .await
+    .unwrap_or_else(|error| {
+        log::warn!("[stage] venue models are not drawn: {error}");
+        BTreeMap::new()
+    })
 }
 
 /// The models of the `objects` of one archive, by their refs. An object is its
@@ -446,24 +455,6 @@ fn unsupported_fixture() -> Glb {
         ..Material::default()
     };
     Glb::solid(box_mesh(Vec3::splat(0.3)), material)
-}
-
-async fn load_model(
-    files: &VenueFiles,
-    venue_id: &str,
-    hash: &FileHash,
-) -> Result<Arc<Glb>, String> {
-    let path = files
-        .fetch(venue_id, hash)
-        .await
-        .map_err(|error| error.to_string())?;
-    tokio::task::spawn_blocking(move || {
-        let file = std::fs::File::open(path).map_err(|error| error.to_string())?;
-        let model = import::read(file).map_err(|error| format!("{error:#}"))?;
-        Ok(Arc::new(model.glb))
-    })
-    .await
-    .map_err(|error| error.to_string())?
 }
 
 /// One solved node as the piece the renderer draws, or `None` when the pose is

@@ -187,10 +187,10 @@ fn spend(left: &mut usize, amount: usize, what: &str) -> Result<()> {
 pub type Siblings<'a> = HashMap<&'a str, &'a [u8]>;
 
 /// Read a model from an open file or stream, off the UI thread.
-pub fn read(reader: impl Read) -> Result<Import> {
+pub fn read(reader: impl Read, budget: &mut Budget) -> Result<Import> {
     let mut bytes = Vec::new();
     reader.take(MAX_FILE_BYTES + 1).read_to_end(&mut bytes)?;
-    from_slice(&bytes)
+    from_slice_within(&bytes, budget)
 }
 
 /// Read a model from the bytes of a `.glb` file, off the UI thread.
@@ -1641,11 +1641,16 @@ mod tests {
     }
 
     #[test]
-    fn a_stream_reads_like_its_bytes() {
+    fn a_stream_reads_like_its_bytes_and_shares_the_venue_budget() {
         let glb = Model::triangle().glb();
+        let mut budget = Budget {
+            vertices: 3,
+            ..Budget::default()
+        };
         assert_eq!(
-            read(&*glb).unwrap().glb.bounds(),
+            read(&*glb, &mut budget).unwrap().glb.bounds(),
             from_slice(&glb).unwrap().glb.bounds()
         );
+        assert!(from_slice_within(&glb, &mut budget).is_err());
     }
 }
