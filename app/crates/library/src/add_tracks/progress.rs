@@ -10,7 +10,7 @@ use rune::{Color, El, GrowthSpec, ScrollSpec, col, el, row, text};
 
 use super::import::{ItemStatus, TrackImportActivity};
 use super::rows::{ROW_HEIGHT, empty_body, loading_body, track_row};
-use crate::songs;
+use crate::library;
 
 struct ProgressRow {
     id: String,
@@ -27,11 +27,11 @@ fn progress_rows(activity: &TrackImportActivity) -> impl Iterator<Item = Progres
         .rejected
         .iter()
         .enumerate()
-        .map(|(index, song)| ProgressRow {
+        .map(|(index, track)| ProgressRow {
             id: format!("rejected-{index}"),
-            title: song.name.clone(),
+            title: track.name.clone(),
             art: None,
-            status: ItemStatus::Failed(song.reason.clone()),
+            status: ItemStatus::Failed(track.reason.clone()),
         });
     rejected.chain(activity.items.iter().map(|item| ProgressRow {
         id: item.track_id.clone(),
@@ -42,7 +42,7 @@ fn progress_rows(activity: &TrackImportActivity) -> impl Iterator<Item = Progres
 }
 
 fn nth_row(s: &Luma, index: usize) -> Option<ProgressRow> {
-    songs(s)
+    library(s)
         .import
         .as_ref()
         .and_then(|activity| progress_rows(activity).nth(index))
@@ -60,7 +60,7 @@ pub(super) fn import_progress(s: &Luma, activity: Option<&TrackImportActivity>) 
         if activity.active {
             return loading_body(
                 "library/add-tracks-import-skeleton",
-                "Copying songs into the library…",
+                "Copying tracks into the library…",
             );
         }
         let message = activity
@@ -213,7 +213,7 @@ fn import_status_mark(status: &ItemStatus, label: &str) -> El {
 }
 
 pub fn import_status(s: &Luma) -> Option<String> {
-    let activity = songs(s).import.as_ref()?;
+    let activity = library(s).import.as_ref()?;
     let failed = !activity.active && (activity.failed() > 0 || activity.error.is_some());
     if !activity.active && (!failed || activity.seen) {
         return None;

@@ -27,7 +27,7 @@ pub(crate) struct Zoom {
     target: f32,
     velocity: f32,
     at: Instant,
-    /// The lowest zoom, in log scale: the whole song, or
+    /// The lowest zoom, in log scale: the whole track, or
     /// [`View::MIN_ZOOM`] on a short one.
     floor: f32,
 }

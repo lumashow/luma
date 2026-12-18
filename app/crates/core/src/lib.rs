@@ -14,9 +14,9 @@ pub mod preview;
 pub mod runtime;
 pub mod session;
 pub mod shell;
-pub mod songs;
 pub mod stage_links;
 pub mod tasks;
+pub mod tracks;
 pub mod workspace;
 
 pub use events::Event;
@@ -29,7 +29,7 @@ pub struct Luma {
     /// Area bodies are keyed by the `Target`s here.
     pub workspace: workspace::Modes<()>,
     pub venues: workspace::Venues<()>,
-    pub songs: songs::Songs,
+    pub tracks: tracks::Tracks,
     pub agent: agent_links::AgentLinks,
     pub live: live_links::LiveLinks,
     pub stage: stage_links::StageLinks,
@@ -98,7 +98,7 @@ impl Luma {
             shell: shell::Shell::default(),
             workspace: workspace::Modes::default(),
             venues: workspace::Venues::default(),
-            songs: songs::Songs::new(app.clone()),
+            tracks: tracks::Tracks::new(app.clone()),
             agent: agent_links::AgentLinks::default(),
             live: live_links::LiveLinks::default(),
             stage: stage_links::StageLinks::default(),

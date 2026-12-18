@@ -368,10 +368,7 @@ fn chip_row(tool: &ToolPart, ctx: &RowCtx) -> El {
         })
         .agent_node(NodeRole::Chip, text_label);
     let fold_fade = fold_fade();
-    let mut block = col()
-        .w_full()
-        .child_exit(fold_fade)
-        .child(summary);
+    let mut block = col().w_full().child_exit(fold_fade).child(summary);
     if open {
         block = block.child(
             detail_card(tool, cell.as_deref(), ctx)
@@ -585,8 +582,12 @@ fn json_section(
                     serde_json::Value::String(s) if s.trim().contains('\n') => {
                         body = body.child(text(k.clone()).font(mono).color(theme.text_faint));
                         for line in first_lines(
-                            s.lines().map(|l| clip(l.trim_end(), DETAIL_LINE_MAX)).collect(),
-                            theme::CHIP_DETAIL_MAX_LINES.saturating_sub(shown + 1).max(1),
+                            s.lines()
+                                .map(|l| clip(l.trim_end(), DETAIL_LINE_MAX))
+                                .collect(),
+                            theme::CHIP_DETAIL_MAX_LINES
+                                .saturating_sub(shown + 1)
+                                .max(1),
                         ) {
                             body = body.child(
                                 el().pl(10.0)
@@ -607,12 +608,7 @@ fn json_section(
                                 .min_w(0.0)
                                 .items_start()
                                 .gap(10.0)
-                                .child(
-                                    text(k.clone())
-                                        .font(mono)
-                                        .color(theme.text_faint)
-                                        .nowrap(),
-                                )
+                                .child(text(k.clone()).font(mono).color(theme.text_faint).nowrap())
                                 .child(
                                     text(rendered)
                                         .font(mono)
@@ -633,7 +629,13 @@ fn json_section(
                 .child(el().w_full().min_w(0.0).px(12.0).py(8.0).child(body));
         }
     }
-    section(heading, lines_of_json(value), tone.alpha(tone.a * 0.88), None, theme)
+    section(
+        heading,
+        lines_of_json(value),
+        tone.alpha(tone.a * 0.88),
+        None,
+        theme,
+    )
 }
 
 /// `scroll` keys the block when its lines may run past the card rather than

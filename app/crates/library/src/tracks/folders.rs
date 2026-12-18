@@ -15,7 +15,7 @@ use rune::{El, Tx, col, el, text};
 use super::{
     Column, Lit, Place, ROW_INSET, Tracks, column_row, focus_columns, page, page_mut, select_place,
 };
-use crate::{songs, songs_mut};
+use crate::{library, library_mut};
 
 /// Ids rather than snapshots of the rows: the folders are re-read after every
 /// change, and the menu acts on whatever the folder is by then.
@@ -25,7 +25,7 @@ pub(crate) enum Menu {
         at: (f32, f32),
         folder_id: String,
     },
-    Song {
+    Track {
         at: (f32, f32),
         track_id: String,
     },
@@ -39,10 +39,10 @@ pub(crate) struct Rename {
 }
 
 const NEW_FOLDER: &str = "New folder";
-const ALL_SONGS: &str = "All songs";
+const ALL_TRACKS: &str = "All tracks";
 const REPROCESS: &str = "Reprocess";
 /// Wide enough for a folder name of a few words beside its checkbox.
-const SONG_MENU_WIDTH: f32 = 200.;
+const TRACK_MENU_WIDTH: f32 = 200.;
 
 pub(crate) fn reload_folders(s: &mut Luma) {
     let Some(state) = page(s) else {
@@ -51,7 +51,7 @@ pub(crate) fn reload_folders(s: &mut Luma) {
     let (venue, generation) = (state.venue_id.clone(), state.load_generation);
     let pending = s.library.folders(&venue);
     s.spawn(pending, move |s, result, _tx| {
-        let rows = s.songs.rows().clone();
+        let rows = s.tracks.rows().clone();
         let Some(state) = page_mut(s)
             .filter(|state| state.venue_id == venue && state.load_generation == generation)
         else {
@@ -95,7 +95,7 @@ fn create_folder(s: &mut Luma) {
     let venue = state.venue_id.clone();
     let pending = s.library.create_folder(&venue, NEW_FOLDER);
     s.spawn(pending, move |s, created, _tx| {
-        let rows = s.songs.rows().clone();
+        let rows = s.tracks.rows().clone();
         let Some(state) = page_mut(s).filter(|state| state.venue_id == venue) else {
             return;
         };
@@ -126,7 +126,7 @@ fn start_folder_rename(s: &mut Luma, folder_id: String) {
     }) else {
         return;
     };
-    let me = songs_mut(s);
+    let me = library_mut(s);
     me.folder_field.set_text(name.clone());
     me.folder_field.focus();
     if let Some(state) = me.tracks.as_mut() {
@@ -142,7 +142,7 @@ fn finish_folder_rename(s: &mut Luma, save: bool) {
     let Some(rename) = page_mut(s).and_then(|state| state.rename.take()) else {
         return;
     };
-    let name = songs(s).folder_field.text().trim().to_string();
+    let name = library(s).folder_field.text().trim().to_string();
     if !save || name.is_empty() || name == rename.opened_on {
         return;
     }
@@ -150,24 +150,24 @@ fn finish_folder_rename(s: &mut Luma, save: bool) {
     change_folders(s, pending);
 }
 
-pub(crate) fn open_song_menu(s: &mut Luma, menu: Menu) {
+pub(crate) fn open_track_menu(s: &mut Luma, menu: Menu) {
     if let Some(state) = page_mut(s) {
         state.menu = Some(menu);
     }
 }
 
-pub(crate) fn close_song_menu(s: &mut Luma) -> bool {
+pub(crate) fn close_track_menu(s: &mut Luma) -> bool {
     page_mut(s).is_some_and(|state| state.menu.take().is_some())
 }
 
-/// The delete gesture: straight through when the folder holds no song, and
+/// The delete gesture: straight through when the folder holds no track, and
 /// through a confirmation when it holds some — the same rule a score's delete
 /// follows.
 fn request_delete_folder(s: &mut Luma, folder_id: String) {
-    close_song_menu(s);
+    close_track_menu(s);
     let Some((name, held)) = page(s).and_then(|state| {
         let folder = state.folders.iter().find(|folder| folder.id == folder_id)?;
-        let held = super::venue_songs(s)
+        let held = super::venue_tracks(s)
             .filter(|row| folder.track_ids.contains(&row.id))
             .count();
         Some((folder.name.clone(), held))
@@ -181,8 +181,8 @@ fn request_delete_folder(s: &mut Luma, folder_id: String) {
     s.ask(Confirm {
         title: format!("Delete the folder {name}?"),
         body: format!(
-            "It holds {held} {}. The songs and their scores stay in the venue.",
-            if held == 1 { "song" } else { "songs" }
+            "It holds {held} {}. The tracks and their scores stay in the venue.",
+            if held == 1 { "track" } else { "tracks" }
         ),
         verb: "Delete folder".into(),
         destructive: true,
@@ -197,11 +197,11 @@ fn delete_folder(s: &mut Luma, folder_id: &str) {
 
 /// The status bar shows it running.
 fn reprocess_track(s: &mut Luma, track_id: &str) {
-    close_song_menu(s);
+    close_track_menu(s);
     let pending = s.library.reprocess_track(track_id);
     s.spawn(pending, |s, result, _tx| {
         if let Err(error) = result {
-            s.report_failure("Could not reprocess the song", error);
+            s.report_failure("Could not reprocess the track", error);
         }
     });
 }
@@ -224,7 +224,7 @@ pub(super) fn column(s: &Luma, state: &Tracks) -> El {
         .h_full()
         .min_h(0.0)
         .scroll(rune::ScrollSpec::default())
-        .child(all_songs_row(
+        .child(all_tracks_row(
             state.path_state(Column::Places, *place == Place::All),
             0,
             state.all_count,
@@ -246,7 +246,7 @@ pub(super) fn column(s: &Luma, state: &Tracks) -> El {
             )
         }))
         // Under the folders' heading when there are folders, so the next in
-        // their run; alone under All songs otherwise.
+        // their run; alone under All tracks otherwise.
         .child(new_folder_row(if state.folders.is_empty() {
             1
         } else {
@@ -281,15 +281,15 @@ fn name_text(name: impl Into<String>, alpha: f32) -> El {
     )
 }
 
-fn all_songs_row(lit: Lit, index: usize, count: usize) -> El {
+fn all_tracks_row(lit: Lit, index: usize, count: usize) -> El {
     place_row(lit, index, "library/place-all".into(), IconName::Music)
         .on_press_tx(|s: &mut Luma, tx| {
             focus_columns(tx);
             select_place(s, Place::All);
         })
-        .child(name_text(ALL_SONGS, 0.9))
-        .children(place_tail(count, format!("{ALL_SONGS} songs: {count}")))
-        .agent_node(Role::Row, ALL_SONGS)
+        .child(name_text(ALL_TRACKS, 0.9))
+        .children(place_tail(count, format!("{ALL_TRACKS}: {count}")))
+        .agent_node(Role::Row, ALL_TRACKS)
 }
 
 fn folder_row(
@@ -314,7 +314,7 @@ fn folder_row(
         select_place(s, Place::Folder(select_id.clone()));
     })
     .on_secondary_press(move |s: &mut Luma, at, _tx| {
-        open_song_menu(
+        open_track_menu(
             s,
             Menu::Folder {
                 at: (at.x, at.y),
@@ -328,12 +328,18 @@ fn folder_row(
         name_text(folder.name.clone(), 0.85)
     })
     .children(status.map(|status| super::status_dot(status, &label)))
-    .children(place_tail(count, format!("{label} songs: {count}")))
+    .children(place_tail(
+        count,
+        format!(
+            "{label}: {count} {}",
+            if count == 1 { "track" } else { "tracks" }
+        ),
+    ))
     .agent_node(Role::Row, label)
 }
 
 /// Draft mode gives the field Enter and Escape
-/// ahead of the song list's own keys; presses inside it stop here, so placing
+/// ahead of the track list's own keys; presses inside it stop here, so placing
 /// the caret does not reselect the folder.
 fn name_field(s: &Luma, folder: &Folder) -> El {
     float::field()
@@ -342,9 +348,9 @@ fn name_field(s: &Luma, folder: &Folder) -> El {
         .min_w(0.0)
         .on_press(|_: &mut Luma| {})
         .child(
-            songs(s)
+            library(s)
                 .folder_field
-                .view(|s: &mut Luma| &mut songs_mut(s).folder_field)
+                .view(|s: &mut Luma| &mut library_mut(s).folder_field)
                 .key("library/folder-name")
                 .draft(true)
                 .on_event(|s: &mut Luma, event, _tx| match event {
@@ -383,20 +389,20 @@ pub(super) fn menu(state: &Tracks) -> Option<El> {
                         request_delete_folder(s, delete_id.clone())
                     })
                     .render(|s, _tx| {
-                        close_song_menu(s);
+                        close_track_menu(s);
                     }),
             )
         }
-        Menu::Song { at, track_id } => Some(song_menu(state, *at, track_id)),
+        Menu::Track { at, track_id } => Some(track_menu(state, *at, track_id)),
     }
 }
 
-/// Ticking a folder stays in the menu, so a song can be put in several
+/// Ticking a folder stays in the menu, so a track can be put in several
 /// folders at once.
-fn song_menu(state: &Tracks, at: (f32, f32), track_id: &str) -> El {
+fn track_menu(state: &Tracks, at: (f32, f32), track_id: &str) -> El {
     let reprocess_id = track_id.to_string();
     let card = float::popover_card()
-        .min_w(SONG_MENU_WIDTH)
+        .min_w(TRACK_MENU_WIDTH)
         .child(float::section_heading("Folders").pt(4.))
         .children(state.folders.is_empty().then(|| {
             // A line among a menu's rows, not a picker's empty list.
@@ -405,30 +411,33 @@ fn song_menu(state: &Tracks, at: (f32, f32), track_id: &str) -> El {
         .children(state.folders.iter().map(|folder| {
             let linked = folder.track_ids.iter().any(|id| id == track_id);
             let (folder_id, track_id) = (folder.id.clone(), track_id.to_string());
-            float::menu_row(RowState::Rest, format!("library/song-folder-{}", folder.id))
-                .on_press(move |s: &mut Luma| set_folder_track(s, &folder_id, &track_id, !linked))
-                .child(float::checkbox(linked))
-                .child(
-                    el().grow(1.0)
-                        .min_w(0.0)
-                        .shrink()
-                        .child(float::row_label(folder.name.clone())),
-                )
-                .agent_node(Role::Checkbox, folder.name.clone())
+            float::menu_row(
+                RowState::Rest,
+                format!("library/track-folder-{}", folder.id),
+            )
+            .on_press(move |s: &mut Luma| set_folder_track(s, &folder_id, &track_id, !linked))
+            .child(float::checkbox(linked))
+            .child(
+                el().grow(1.0)
+                    .min_w(0.0)
+                    .shrink()
+                    .child(float::row_label(folder.name.clone())),
+            )
+            .agent_node(Role::Checkbox, folder.name.clone())
         }))
         .child(float::divider().my(4.))
         .child(
-            float::menu_row(RowState::Rest, "library/song-reprocess")
+            float::menu_row(RowState::Rest, "library/track-reprocess")
                 .on_press(move |s: &mut Luma| reprocess_track(s, &reprocess_id))
                 .child(float::row_label(REPROCESS))
                 .agent_node(Role::Button, REPROCESS),
         );
     float::anchored_at(
-        "library/song-menu",
+        "library/track-menu",
         at,
         Dismiss::on_press_out(|s: &mut Luma, _tx: &mut Tx| {
-            close_song_menu(s);
+            close_track_menu(s);
         }),
-        card.agent_node(Role::Card, "Song folders"),
+        card.agent_node(Role::Card, "Track folders"),
     )
 }

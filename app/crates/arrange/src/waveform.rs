@@ -1,4 +1,4 @@
-//! The song's waveform. The stage's compositor draws it on the GPU from the
+//! The track's waveform. The stage's compositor draws it on the GPU from the
 //! whole signal (`luma_render::waveform`), smooth and as detailed as the zoom
 //! allows; until that is built, or with no stage, [`Peaks`] draws the stored
 //! band envelopes on the CPU, the bands laid low, then mid, then high, as the
@@ -29,7 +29,7 @@ const READY_TRIES: u32 = 40;
 
 type StripFn = Rc<dyn Fn(GpuWaveform, WaveformLayout) -> El>;
 
-/// The song on the GPU, and the timeline's and the minimap's strips of it,
+/// The track on the GPU, and the timeline's and the minimap's strips of it,
 /// each kept across frames so a scroll redraws only what it shows.
 pub(crate) struct Gpu {
     waveform: GpuWaveform,
@@ -62,7 +62,7 @@ impl Gpu {
         (self.timeline)(self.waveform.clone(), layout)
     }
 
-    /// The whole song across the strip.
+    /// The whole track across the strip.
     pub(crate) fn minimap(&self, scene: Rc<RefCell<Scene>>) -> El {
         let layout: WaveformLayout = Rc::new(move |[width, _]| {
             let duration = scene.borrow().duration;
@@ -88,7 +88,7 @@ impl Gpu {
     }
 }
 
-/// Builds the song's GPU waveform for the editor at `target`, once the stage
+/// Builds the track's GPU waveform for the editor at `target`, once the stage
 /// can take it. With no stage, or if it cannot be built, the CPU draws.
 pub(crate) fn load_gpu(s: &Luma, target: &Target, track: String, tries: u32) {
     let Some(link) = s.stage.waveform.as_ref() else {
@@ -121,7 +121,7 @@ pub(crate) fn load_gpu(s: &Luma, target: &Target, track: String, tries: u32) {
                 });
             });
         }
-        Err(error) => log::warn!("Could not build the song's GPU waveform: {error}"),
+        Err(error) => log::warn!("Could not build the track's GPU waveform: {error}"),
     });
 }
 
@@ -133,7 +133,7 @@ pub(crate) struct Peaks {
 #[derive(Clone, Copy)]
 pub(crate) enum Span {
     View(View),
-    Song,
+    Track,
 }
 
 impl Peaks {
@@ -178,7 +178,7 @@ impl Peaks {
         let columns = w.ceil().max(0.) as usize;
         let (start, per_column) = match span {
             Span::View(view) => (view.time_at(0.), 1. / f64::from(view.zoom)),
-            Span::Song => (0., self.duration / f64::from(w.max(1.))),
+            Span::Track => (0., self.duration / f64::from(w.max(1.))),
         };
         for (band, color) in colors.into_iter().enumerate() {
             // A run of equal columns is one rectangle, which a quiet passage

@@ -352,7 +352,7 @@ pub(crate) fn insertion(pen: &mut Pen, layout: Layout, menu: InsertMenu, view: V
     pen.outline(box_, 1., fade(accent, 0.4));
 }
 
-/// Behind the waveform, the loud parts of a song cover the very lines being
+/// Behind the waveform, the loud parts of a track cover the very lines being
 /// lined up.
 fn grid_over_waveform(pen: &mut Pen, beats: &BeatGrid, view: View, start: f64, end: f64) {
     let mut line = |time: f32, alpha: f32| {

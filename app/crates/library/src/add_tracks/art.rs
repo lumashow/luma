@@ -1,4 +1,4 @@
-//! An imported track's art is a file on disk, which `Songs::cover` hands
+//! An imported track's art is a file on disk, which `Tracks::cover` hands
 //! to Rune's image cache by path. A DJ library's row has no such file — its
 //! cover is a blob in Engine DJ's database, a thumbnail under Rekordbox's
 //! `share` folder, or only the picture inside the audio's tags — so the bytes
@@ -25,7 +25,7 @@ use luma_core::library::SourceTrack;
 use luma_lib::dispatch::ArtworkRef;
 use rune::Pixels;
 
-use crate::songs;
+use crate::library;
 
 /// The edge a thumbnail is decoded to: the row's art square at 2x, which is
 /// what it is drawn at on a retina display.
@@ -142,7 +142,7 @@ impl ArtCache {
 
 /// Each one that finishes pumps again, so the queue drains without anyone polling it.
 pub(super) fn pump_source_art(s: &Luma) {
-    while let Some((key, track)) = songs(s).art.next() {
+    while let Some((key, track)) = library(s).art.next() {
         let bytes = s.library.source_artwork(&track);
         let decoded = async move {
             match bytes.await {
@@ -157,7 +157,7 @@ pub(super) fn pump_source_art(s: &Luma) {
         };
         s.spawn(decoded, move |s, image, _tx| {
             let image = image.map(|(width, height, rgba)| Pixels::from_rgba(width, height, rgba));
-            songs(s).art.finish(key, image);
+            library(s).art.finish(key, image);
             pump_source_art(s);
         });
     }

@@ -177,9 +177,7 @@ impl Library {
     }
 
     /// What a report says about the app, as it would be sent.
-    pub fn report_details(
-        &self,
-    ) -> impl Future<Output = Result<String, LibraryError>> + use<> {
+    pub fn report_details(&self) -> impl Future<Output = Result<String, LibraryError>> + use<> {
         self.call("report_details", |services| async move {
             handlers::report::report_details(&services).await
         })

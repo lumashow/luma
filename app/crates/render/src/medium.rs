@@ -76,7 +76,7 @@ impl Uniform {
 }
 /// What [`outdoor_lit_bounds`] rounds outwards to, metres. A cone reaches 24
 /// to 60 m, so this adds a tenth to the bounds, and a show's lit sets land on
-/// a handful of them: on the main stage a song's drop rebuilt the glow's
+/// a handful of them: on the main stage a track's drop rebuilt the glow's
 /// occupancy nine times a second at exact bounds and once in two seconds
 /// at these.
 const LIT_BOUNDS_STEP_M: f32 = 8.0;

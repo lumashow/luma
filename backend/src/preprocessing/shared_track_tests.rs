@@ -1,4 +1,4 @@
-//! A venue member opening a song another member owns: every derived artifact
+//! A venue member opening a track another member owns: every derived artifact
 //! this device computes for it, and every one it leaves to the owner.
 
 use std::path::Path;
@@ -87,7 +87,7 @@ async fn a_member_caches_a_shared_songs_waveform_and_leaves_its_synced_analysis_
     let directory = tempfile::tempdir().unwrap();
     let services = member(directory.path()).await;
 
-    // Opening the song: the waveform is this device's cache, under the
+    // Opening the track: the waveform is this device's cache, under the
     // track's own owner.
     crate::dispatch::dispatch(
         &services,
@@ -165,7 +165,7 @@ async fn a_member_caches_a_shared_songs_waveform_and_leaves_its_synced_analysis_
             .is_err()
     );
 
-    // When sync removes the shared song, its cached waveform goes with it.
+    // When sync removes the shared track, its cached waveform goes with it.
     let mut download = services.db.0.begin().await.unwrap();
     crate::sync::triggers::local_only(&mut download)
         .await

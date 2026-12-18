@@ -411,7 +411,7 @@ pub(crate) mod tests {
         assert_eq!(ordinals, [4, 3, 2, 1]);
     }
 
-    /// Alice's library: one song lit in two rooms, another song in the first
+    /// Alice's library: one track lit in two rooms, another track in the first
     /// room, a score of Bob's in her room, and one in a room she cannot open.
     async fn library() -> (tempfile::TempDir, SqlitePool) {
         let (directory, pool) = test_pool().await;
@@ -490,7 +490,7 @@ pub(crate) mod tests {
             edit(&mut search);
             search
         };
-        // The same audio under another track row is the same song.
+        // The same audio under another track row is the same track.
         assert_eq!(
             found(
                 &pool,
@@ -520,7 +520,7 @@ pub(crate) mod tests {
             found(&pool, search(|s| s.text = Some("100%".into()))).await,
             ["here"]
         );
-        // One song's scores lead, and the rest follow by last write.
+        // One track's scores lead, and the rest follow by last write.
         assert_eq!(
             found(&pool, search(|s| s.first = Some("song".into()))).await,
             ["here", "there", "copy", "sunrise"]

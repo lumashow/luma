@@ -1,6 +1,6 @@
 //! The network behind [`super::score`]: a stem convolution, four dilated
-//! depthwise-separable blocks over the song's 64 bins, three poolings of what
-//! they find, and a small head that reads those beside the whole-song
+//! depthwise-separable blocks over the track's 64 bins, three poolings of what
+//! they find, and a small head that reads those beside the whole-track
 //! figures. 13,041 weights, stored as half floats in the order they are read
 //! here.
 
@@ -10,7 +10,7 @@ use super::features::{Features, BINS, CHANNELS, GLOBALS};
 
 const WEIGHTS: &[u8] = include_bytes!("completeness_v1.bin");
 
-/// One channel's value in every bin of the song.
+/// One channel's value in every bin of the track.
 type Lane = [f32; BINS];
 
 const STEM: usize = 24;
@@ -107,7 +107,7 @@ impl Block {
 }
 
 /// The bin `forward - back` away from `bin`, zero past either end of the
-/// song.
+/// track.
 fn tapped(lane: &Lane, bin: usize, forward: usize, back: usize) -> f32 {
     (bin + forward)
         .checked_sub(back)
@@ -160,7 +160,7 @@ impl Model {
         }
 
         // What the lanes hold on average, at their strongest, and quarter by
-        // quarter of the song; then the figures that describe it whole.
+        // quarter of the track; then the figures that describe it whole.
         let mut pooled = Vec::with_capacity(POOLED + GLOBALS);
         pooled.extend(lanes.iter().map(|lane| mean(lane.iter().copied())));
         pooled.extend(

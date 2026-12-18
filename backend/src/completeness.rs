@@ -4,7 +4,7 @@
 //! The model (`completeness/completeness_v1.bin`, 13,041 weights) was trained
 //! to tell a finished score from the same score cut short, thinned out or
 //! left dark where the music is loud. It renders nothing and runs no pattern:
-//! it reads where the clips are, what kind they are, and how loud the song is
+//! it reads where the clips are, what kind they are, and how loud the track is
 //! there. That is under a millisecond a score, so nothing is stored and an
 //! edit shows in the next listing.
 //!
@@ -17,9 +17,9 @@ mod model;
 
 pub use features::{Clip, Envelope};
 
-/// The estimate for a score of `clips` on a song `total_beats` long, with
+/// The estimate for a score of `clips` on a track `total_beats` long, with
 /// the track's `audio` when it has a waveform. A score with no clip inside
-/// the song is 0; one without audio is judged on its clips alone.
+/// the track is 0; one without audio is judged on its clips alone.
 pub fn score(clips: &[Clip], total_beats: f64, audio: Option<&Envelope>) -> f32 {
     features::extract(clips, total_beats, audio).map_or(0.0, |features| model::MODEL.run(&features))
 }
@@ -68,7 +68,7 @@ pub(crate) mod tests {
             .collect()
     }
 
-    /// The preview waveform of a song that is `intro` loud for its first
+    /// The preview waveform of a track that is `intro` loud for its first
     /// quarter and full after.
     pub(crate) fn waveform(intro: f32) -> Vec<f32> {
         (0..1000)
@@ -110,7 +110,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_dark_intro_costs_only_where_the_music_is_loud() {
-        // Nothing lit for the first quarter of the song.
+        // Nothing lit for the first quarter of the track.
         let late = clips(BEATS / 4.0, BEATS);
         let over_quiet = score(&late, BEATS, Some(&audio(0.02)));
         let over_loud = score(&late, BEATS, Some(&audio(0.9)));

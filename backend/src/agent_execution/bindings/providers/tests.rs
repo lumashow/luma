@@ -1181,7 +1181,7 @@ async fn venue_context_explains_that_no_track_is_open() {
     at(&v, "venue.pieces");
     let no_track = reason(&v, "track");
     assert!(
-        no_track.starts_with("no track is open") && no_track.contains("luma.open_song("),
+        no_track.starts_with("no track is open") && no_track.contains("luma.views.arrange.open("),
         "a chat with no track is told the way to one: {no_track}"
     );
     assert!(v.get("nodes").is_some());

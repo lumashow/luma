@@ -20,7 +20,7 @@ use luma_ui::{fonts, glass};
 use rune::{El, Tx, col, el, text};
 
 use super::{Column, Lit, ROW_INSET, Tracks, column_row, focus_columns, page, page_mut};
-use crate::{songs, songs_mut};
+use crate::{library, library_mut};
 
 pub(crate) struct ScoreRow {
     pub(crate) id: String,
@@ -183,11 +183,13 @@ impl Scores {
         self.load_failed = true;
     }
 
-    pub(crate) fn new(track: TrackBrowserRow) -> Self {
+    /// `listed`: the track's scores as last read, shown until they are read
+    /// again.
+    pub(crate) fn new(track: TrackBrowserRow, listed: Option<Rc<[ScoreRow]>>) -> Self {
         Self {
             track,
-            rows: Vec::new().into(),
-            loaded: false,
+            loaded: listed.is_some(),
+            rows: listed.unwrap_or_else(|| Vec::new().into()),
             load_failed: false,
             cursor: None,
             menu: None,
@@ -273,12 +275,12 @@ impl Tracks {
 }
 
 pub(crate) fn choose_score_item(s: &mut Luma, track_id: &str, item: Item, tx: &mut Tx) {
-    let Some(songs) = page_mut(s) else {
+    let Some(tracks) = page_mut(s) else {
         return;
     };
-    let here = songs.venue_id().to_string();
-    let here_name = songs.venue_name().to_string();
-    let Some(level) = songs.scores_of_mut(track_id) else {
+    let here = tracks.venue_id().to_string();
+    let here_name = tracks.venue_name().to_string();
+    let Some(level) = tracks.scores_of_mut(track_id) else {
         return;
     };
     let items = level.items(&here);
@@ -365,8 +367,8 @@ fn open_score_in_venue(s: &mut Luma, venue_id: String, track_id: String, score_i
             return;
         };
         s.emit(Event::OpenVenue(venue), tx);
-        if let Some(songs) = page_mut(s).filter(|songs| songs.venue_id == venue_id) {
-            songs.arrival = Some((track_id, score_id));
+        if let Some(tracks) = page_mut(s).filter(|tracks| tracks.venue_id == venue_id) {
+            tracks.arrival = Some((track_id, score_id));
         }
     });
 }
@@ -377,34 +379,83 @@ pub(crate) fn load_track_scores(s: &mut Luma, track_id: &str) {
     let pending = s.library.scores_across_venues(track_id);
     let track_id = track_id.to_string();
     s.spawn(pending, move |s, listing, _tx| {
-        with_scores(s, &track_id, |level, user| {
+        let listed = match &listing {
+            Ok(summaries) => remember(s, &track_id, summaries),
+            Err(_) => None,
+        };
+        with_scores(s, &track_id, |level, _| {
             level.loaded = true;
-            match listing {
-                Ok(summaries) => {
-                    level.rows = rows(&summaries, user);
+            match (listing, listed) {
+                (Ok(_), Some(listed)) => {
+                    level.rows = listed;
                     level.load_failed = false;
                 }
-                Err(error) => level.listing_failed(error),
+                (Ok(_), None) => {}
+                (Err(error), _) => level.listing_failed(error),
             }
         });
     });
 }
 
-pub(crate) fn reload_venue_tracks(s: &mut Luma) {
-    let Some(songs) = page(s) else {
+/// Reads the scores of every track not read yet, one track at a time so a
+/// listing someone asks for never waits behind the rest, and each landing
+/// starts the next: choosing any track then lists its scores at once.
+pub(crate) fn read_ahead(s: &mut Luma) {
+    let Some(page) = page(s).filter(|page| !page.reading_ahead) else {
         return;
     };
-    let venue = songs.venue_id().to_owned();
-    let generation = songs.load_generation();
+    let Some(track) = s
+        .tracks
+        .rows()
+        .iter()
+        .find(|track| !page.listings.contains_key(&track.id))
+        .map(|track| track.id.clone())
+    else {
+        return;
+    };
+    if let Some(page) = page_mut(s) {
+        page.reading_ahead = true;
+    }
+    let pending = s.library.scores_across_venues(&track);
+    s.spawn(pending, move |s, listing, _tx| {
+        if let Some(page) = page_mut(s) {
+            page.reading_ahead = false;
+        }
+        match listing {
+            Ok(summaries) => {
+                remember(s, &track, &summaries);
+                read_ahead(s);
+            }
+            // Stop rather than ask again at once; the next catalogue load
+            // takes it up.
+            Err(error) => log::warn!("Could not read ahead the scores of {track}: {error}"),
+        }
+    });
+}
+
+/// Keeps a track's scores for the next time it is chosen.
+fn remember(s: &mut Luma, track_id: &str, summaries: &[ScoreSummary]) -> Option<Rc<[ScoreRow]>> {
+    let page = page_mut(s)?;
+    let listed = rows(summaries, &page.user);
+    page.listings.insert(track_id.to_string(), listed.clone());
+    Some(listed)
+}
+
+pub(crate) fn reload_venue_tracks(s: &mut Luma) {
+    let Some(tracks) = page(s) else {
+        return;
+    };
+    let venue = tracks.venue_id().to_owned();
+    let generation = tracks.load_generation();
     let tracks = s.library.tracks(&venue);
     s.spawn(tracks, move |s, result, tx| {
-        super::songs_landed(s, &venue, generation, result, tx);
+        super::tracks_landed(s, &venue, generation, result, tx);
     });
 }
 
 pub(crate) fn refresh_score_listing(s: &mut Luma) {
     let selected =
-        page(s).and_then(|songs| songs.scores.as_ref().map(|scores| scores.track.id.clone()));
+        page(s).and_then(|tracks| tracks.scores.as_ref().map(|scores| scores.track.id.clone()));
     reload_venue_tracks(s);
     if let Some(track) = selected {
         load_track_scores(s, &track);
@@ -412,11 +463,11 @@ pub(crate) fn refresh_score_listing(s: &mut Luma) {
 }
 
 fn with_scores(s: &mut Luma, track_id: &str, edit: impl FnOnce(&mut Scores, &str)) {
-    let Some(songs) = page_mut(s) else {
+    let Some(tracks) = page_mut(s) else {
         return;
     };
-    let user = songs.user.clone();
-    if let Some(level) = songs.scores_of_mut(track_id) {
+    let user = tracks.user.clone();
+    if let Some(level) = tracks.scores_of_mut(track_id) {
         edit(level, &user);
     }
 }
@@ -424,10 +475,10 @@ fn with_scores(s: &mut Luma, track_id: &str, edit: impl FnOnce(&mut Scores, &str
 /// `create_score`, not `ensure_track_in_venue`: the row says *new*, and the
 /// idempotent form would silently hand back the score already there.
 fn create_listed_score(s: &mut Luma, track_id: &str) {
-    let Some(songs) = page(s) else {
+    let Some(tracks) = page(s) else {
         return;
     };
-    let venue_id = songs.venue_id().to_string();
+    let venue_id = tracks.venue_id().to_string();
     let pending = s.library.create_score(track_id, &venue_id, None);
     open_minted_score(s, track_id, pending, "Could not create the score");
 }
@@ -463,7 +514,7 @@ fn open_minted_score(
         let listing = s.library.scores_across_venues(&track_id);
         s.spawn(listing, move |s, listing, tx| {
             let open = match (&created, &listing, page(s)) {
-                (Ok(score), Ok(summaries), Some(songs)) => rows(summaries, songs.user())
+                (Ok(score), Ok(summaries), Some(tracks)) => rows(summaries, tracks.user())
                     .iter()
                     .find(|row| row.id == score.id)
                     .map(|row| (row.venue_id.clone(), row.id.clone())),
@@ -485,14 +536,14 @@ fn open_minted_score(
 }
 
 fn open_score_menu(s: &mut Luma, track_id: &str, menu: ScoreMenu) {
-    if let Some(level) = page_mut(s).and_then(|songs| songs.scores_of_mut(track_id)) {
+    if let Some(level) = page_mut(s).and_then(|tracks| tracks.scores_of_mut(track_id)) {
         level.menu = Some(menu);
     }
 }
 
 fn close_score_menu(s: &mut Luma) -> bool {
     page_mut(s)
-        .and_then(|songs| songs.scores.as_mut())
+        .and_then(|tracks| tracks.scores.as_mut())
         .is_some_and(|level| level.menu.take().is_some())
 }
 
@@ -501,7 +552,7 @@ fn close_score_menu(s: &mut Luma) -> bool {
 /// answered the same way stops being read.
 fn request_delete_score(s: &mut Luma, track_id: String, tx: &mut Tx) {
     let Some(menu) = page(s)
-        .and_then(|songs| songs.scores_of(&track_id))
+        .and_then(|tracks| tracks.scores_of(&track_id))
         .and_then(|level| level.menu.as_ref())
     else {
         return;
@@ -550,7 +601,7 @@ fn delete_score(s: &mut Luma, track_id: &str, score_id: &str, venue_id: &str, tx
         // Re-read the venue's track rows together with the track's scores so
         // removing the last score drops the track row, its coverage dot and
         // its score column in the same frame.
-        let venue = page(s).map(|songs| (songs.venue_id().to_owned(), songs.load_generation()));
+        let venue = page(s).map(|tracks| (tracks.venue_id().to_owned(), tracks.load_generation()));
         let tracks = venue.as_ref().map(|(id, _)| s.library.tracks(id));
         let listing = s.library.scores_across_venues(&track_id);
         s.spawn(
@@ -564,7 +615,7 @@ fn delete_score(s: &mut Luma, track_id: &str, score_id: &str, venue_id: &str, tx
             },
             move |s, (tracks, listing), tx| {
                 if let (Some((venue_id, generation)), Some(result)) = (venue, tracks) {
-                    super::songs_landed(s, &venue_id, generation, result, tx);
+                    super::tracks_landed(s, &venue_id, generation, result, tx);
                 }
                 with_scores(s, &track_id, |level, user| match listing {
                     Ok(summaries) => level.rows = rows(&summaries, user),
@@ -579,19 +630,19 @@ fn delete_score(s: &mut Luma, track_id: &str, score_id: &str, venue_id: &str, tx
 /// another venue's is not this list's subject.
 fn start_score_rename(s: &mut Luma, track_id: &str, score_id: &str) {
     let Some(row) = page(s)
-        .and_then(|songs| songs.scores_of(track_id))
+        .and_then(|tracks| tracks.scores_of(track_id))
         .and_then(|level| level.rows.iter().find(|row| row.id == score_id))
     else {
         return;
     };
     let opened_on = row.name.clone().unwrap_or_default();
-    let me = songs_mut(s);
+    let me = library_mut(s);
     me.score_field.set_text(opened_on.clone());
     me.score_field.focus();
     if let Some(level) = me
         .tracks
         .as_mut()
-        .and_then(|songs| songs.scores_of_mut(track_id))
+        .and_then(|tracks| tracks.scores_of_mut(track_id))
     {
         level.menu = None;
         level.rename = Some(Rename {
@@ -605,8 +656,8 @@ fn start_score_rename(s: &mut Luma, track_id: &str, score_id: &str) {
 /// ended it, and the keyboard then goes back to the columns; on a blur, focus
 /// has already gone where the person sent it.
 fn finish_score_rename(s: &mut Luma, save: bool, refocus: bool, tx: &mut Tx) {
-    let taken = page_mut(s).and_then(|songs| {
-        let level = songs.scores.as_mut()?;
+    let taken = page_mut(s).and_then(|tracks| {
+        let level = tracks.scores.as_mut()?;
         Some((level.track.id.clone(), level.rename.take()?))
     });
     let Some((track_id, rename)) = taken else {
@@ -615,7 +666,7 @@ fn finish_score_rename(s: &mut Luma, save: bool, refocus: bool, tx: &mut Tx) {
     if refocus {
         focus_columns(tx);
     }
-    let name = songs(s).score_field.text().trim().to_string();
+    let name = library(s).score_field.text().trim().to_string();
     if !save || name.is_empty() || name == rename.opened_on {
         return;
     }
@@ -652,7 +703,7 @@ pub(super) fn column(s: &Luma, state: &Tracks) -> El {
         return float::empty_row(if state.shown.is_empty() {
             ""
         } else {
-            "Select a song to see its scores"
+            "Select a track to see its scores"
         });
     };
     let venue = state.venue_id();
@@ -744,7 +795,7 @@ pub(super) fn column(s: &Luma, state: &Tracks) -> El {
         }))
         .agent_node(
             Role::Card,
-            format!("Scores of {}", luma_core::songs::name(track)),
+            format!("Scores of {}", luma_core::tracks::name(track)),
         )
 }
 
@@ -908,9 +959,9 @@ fn name_field(s: &Luma, row: &ScoreRow) -> El {
         .w_full()
         .on_press(|_: &mut Luma| {})
         .child(
-            songs(s)
+            library(s)
                 .score_field
-                .view(|s: &mut Luma| &mut songs_mut(s).score_field)
+                .view(|s: &mut Luma| &mut library_mut(s).score_field)
                 .key("library/score-name")
                 .draft(true)
                 .on_event(|s: &mut Luma, event, tx| match event {

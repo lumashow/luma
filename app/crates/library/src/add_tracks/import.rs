@@ -7,7 +7,7 @@ use luma_lib::models::tracks::{
 use rune::{FileDialogOptions, Tx};
 
 use super::{Route, dialog_mut};
-use crate::{songs_mut, tracks};
+use crate::{library_mut, tracks};
 
 pub(crate) struct TrackImportActivity {
     generation: u64,
@@ -16,8 +16,8 @@ pub(crate) struct TrackImportActivity {
     pub(super) active: bool,
     /// What went wrong with the import as a whole, in plain words.
     pub(super) error: Option<String>,
-    pub(super) rejected: Vec<RejectedSong>,
-    /// Every imported song joins it, which is what the person asked for by
+    pub(super) rejected: Vec<RejectedTrack>,
+    /// Every imported track joins it, which is what the person asked for by
     /// importing from there.
     venue_id: Option<String>,
     pub(super) items: Vec<ImportItem>,
@@ -31,7 +31,7 @@ pub(crate) struct TrackImportActivity {
     pub(super) version: u64,
 }
 
-pub(crate) struct RejectedSong {
+pub(crate) struct RejectedTrack {
     pub(super) name: String,
     pub(super) reason: String,
 }
@@ -92,7 +92,7 @@ impl ItemAnalysis {
             if total > 0 && !all_settled {
                 return ItemStatus::Failed("Analysis stopped before it finished".to_string());
             }
-            // Never queued and the import is over: the song was already in
+            // Never queued and the import is over: the track was already in
             // the library, so there was nothing to analyse.
             return ItemStatus::Ready;
         }
@@ -131,9 +131,9 @@ impl ItemAnalysis {
 }
 
 impl TrackImportActivity {
-    /// Only analysis events touch a song: phase one's copy events name the
-    /// song they copied too, and reading one of those as "analysis started"
-    /// is exactly how a song used to show Ready while it was still analysing.
+    /// Only analysis events touch a track: phase one's copy events name the
+    /// track they copied too, and reading one of those as "analysis started"
+    /// is exactly how a track used to show Ready while it was still analysing.
     fn apply(&mut self, event: &TrackImportProgress) {
         self.version = self.version.wrapping_add(1);
         if event.phase == TrackImportPhase::Complete {
@@ -163,7 +163,7 @@ impl TrackImportActivity {
                 .count()
     }
 
-    /// Once the songs are known it is counted off their rows, so the header
+    /// Once the tracks are known it is counted off their rows, so the header
     /// and the list cannot disagree: it reads as finished exactly when every
     /// row does.
     pub(super) fn summary(&self) -> String {
@@ -177,16 +177,16 @@ impl TrackImportActivity {
                     .count();
             if finished < total {
                 return if total == 1 {
-                    "Analyzing 1 song…".to_string()
+                    "Analyzing 1 track…".to_string()
                 } else {
-                    format!("Analyzing {total} songs · {finished} of {total} done")
+                    format!("Analyzing {total} tracks · {finished} of {total} done")
                 };
             }
             let failed = self.failed();
             return if failed > 0 {
                 format!("{failed} of {total} failed to import")
             } else {
-                format!("Imported {}", plural(total, "song"))
+                format!("Imported {}", plural(total, "track"))
             };
         }
         if self.active {
@@ -195,9 +195,9 @@ impl TrackImportActivity {
                 .as_ref()
                 .map_or((0, 0), |progress| (progress.done, progress.total));
             if total == 0 {
-                "Importing songs…".to_string()
+                "Importing tracks…".to_string()
             } else {
-                format!("Importing {} of {total} songs…", (done + 1).min(total))
+                format!("Importing {} of {total} tracks…", (done + 1).min(total))
             }
         } else if self.error.is_some() {
             "Import failed".to_string()
@@ -273,7 +273,7 @@ fn import_paths(s: &mut Luma, paths: Vec<std::path::PathBuf>, tx: &mut Tx) {
 }
 
 pub(super) fn begin_track_import(s: &mut Luma, request: TrackImportRequest, tx: &mut Tx) {
-    let me = songs_mut(s);
+    let me = library_mut(s);
     me.next_import = me
         .next_import
         .checked_add(1)
@@ -284,7 +284,7 @@ pub(super) fn begin_track_import(s: &mut Luma, request: TrackImportRequest, tx: 
         state.venue_id.clone()
     });
     super::preview::reap_preview(s, tx);
-    songs_mut(s).import = Some(TrackImportActivity {
+    library_mut(s).import = Some(TrackImportActivity {
         generation,
         import_id: None,
         progress: None,
@@ -297,7 +297,7 @@ pub(super) fn begin_track_import(s: &mut Luma, request: TrackImportRequest, tx: 
         early: Vec::new(),
         version: 0,
     });
-    let me = songs_mut(s);
+    let me = library_mut(s);
     if !me.watching_imports {
         me.watching_imports = true;
         s.watch(s.library.import_progress(), on_progress);
@@ -310,12 +310,12 @@ pub(super) fn begin_track_import(s: &mut Luma, request: TrackImportRequest, tx: 
                 if let Some(activity) = activity_of(s, generation) {
                     log::warn!("The import did not start: {error}");
                     activity.active = false;
-                    activity.error = Some("Could not import the songs".to_string());
+                    activity.error = Some("Could not import the tracks".to_string());
                 }
                 return;
             }
         };
-        s.emit(Event::SongsImported, tx);
+        s.emit(Event::TracksImported, tx);
         let Some(activity) = activity_of(s, generation) else {
             return;
         };
@@ -324,8 +324,8 @@ pub(super) fn begin_track_import(s: &mut Luma, request: TrackImportRequest, tx: 
             .failures
             .iter()
             .map(|failure| {
-                log::warn!("A song was not imported: {}", failure.message);
-                RejectedSong {
+                log::warn!("A track was not imported: {}", failure.message);
+                RejectedTrack {
                     name: failure
                         .name
                         .clone()
@@ -364,14 +364,14 @@ pub(super) fn begin_track_import(s: &mut Luma, request: TrackImportRequest, tx: 
 }
 
 fn activity_of(s: &mut Luma, generation: u64) -> Option<&mut TrackImportActivity> {
-    songs_mut(s)
+    library_mut(s)
         .import
         .as_mut()
         .filter(|activity| activity.generation == generation)
 }
 
 fn on_progress(s: &mut Luma, event: TrackImportProgress, _tx: &mut Tx) {
-    let Some(activity) = songs_mut(s).import.as_mut() else {
+    let Some(activity) = library_mut(s).import.as_mut() else {
         return;
     };
     if !activity.active {
@@ -387,11 +387,11 @@ fn on_progress(s: &mut Luma, event: TrackImportProgress, _tx: &mut Tx) {
     let complete = event.phase == TrackImportPhase::Complete;
     activity.apply(&event);
     activity.active = !complete;
-    // An error on a copy event is one song's, and that song is already among
+    // An error on a copy event is one track's, and that track is already among
     // the rejected.
     if let Some(error) = event.error.as_ref().filter(|_| complete) {
         log::warn!("The import reported: {error}");
-        activity.error = Some("Some songs could not be analyzed".to_string());
+        activity.error = Some("Some tracks could not be analyzed".to_string());
     }
     activity.progress = Some(event);
     if complete {
@@ -424,19 +424,19 @@ fn add_imported_to_venue(s: &mut Luma, venue_id: String, track_ids: Vec<String>)
         let rows = s.library.tracks(&venue_id);
         s.spawn(rows, move |s, rows, tx| {
             let generation = tracks::page(s)
-                .filter(|songs| songs.venue_id() == venue_id)
+                .filter(|tracks| tracks.venue_id() == venue_id)
                 .map(tracks::Tracks::load_generation);
             if let (Ok(rows), Some(generation)) = (rows, generation) {
-                tracks::songs_landed(s, &venue_id, generation, Ok(rows), tx);
+                tracks::tracks_landed(s, &venue_id, generation, Ok(rows), tx);
             }
         });
         if !errors.is_empty() {
             for error in &errors {
-                log::warn!("An imported song did not join the venue: {error}");
+                log::warn!("An imported track did not join the venue: {error}");
             }
             s.report(format!(
                 "Could not add {} to this venue",
-                plural(errors.len(), "imported song")
+                plural(errors.len(), "imported track")
             ));
         }
     });
@@ -482,7 +482,7 @@ fn audio_files_in(paths: Vec<std::path::PathBuf>) -> Vec<std::path::PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::{
-        ImportItem, ItemAnalysis, ItemStatus, RejectedSong, StageOutcome, TrackAnalysisEvent,
+        ImportItem, ItemAnalysis, ItemStatus, RejectedTrack, StageOutcome, TrackAnalysisEvent,
         TrackImportActivity, TrackImportPhase, TrackImportProgress,
     };
 
@@ -565,7 +565,7 @@ mod tests {
     }
 
     /// The bug this fold was rewritten for: phase one's "copied" event names
-    /// the song, and the old fold read it as analysis starting — so the
+    /// the track, and the old fold read it as analysis starting — so the
     /// scheduler's real start then read as the finish.
     #[test]
     fn a_copy_event_is_not_analysis() {
@@ -575,17 +575,17 @@ mod tests {
         activity.apply(&queued("a"));
         activity.apply(&started("a", "beat_grid"));
         assert!(matches!(status(&activity, 0), ItemStatus::Analyzing { .. }));
-        assert_eq!(activity.summary(), "Analyzing 2 songs · 0 of 2 done");
+        assert_eq!(activity.summary(), "Analyzing 2 tracks · 0 of 2 done");
     }
 
     #[test]
-    fn a_rejected_song_counts_as_failed() {
+    fn a_rejected_track_counts_as_failed() {
         let mut activity = activity();
         activity.items.clear();
         activity.active = false;
         let nothing = activity.summary();
-        activity.rejected.push(RejectedSong {
-            name: "song.mp3".into(),
+        activity.rejected.push(RejectedTrack {
+            name: "track.mp3".into(),
             reason: "Not an audio file Luma can read".into(),
         });
         assert_eq!(activity.failed(), 1);
@@ -638,7 +638,7 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_stage_fails_the_song_once_the_rest_settle() {
+    fn a_failed_stage_fails_the_track_once_the_rest_settle() {
         let mut activity = activity();
         activity.apply(&queued("a"));
         activity.apply(&started("a", "stems"));
@@ -662,7 +662,7 @@ mod tests {
     fn completion_settles_only_what_the_rows_can_account_for() {
         let mut activity = activity();
         // `a` was queued and stopped part-way; `b` was never queued, which is
-        // what a song already in the library looks like.
+        // what a track already in the library looks like.
         activity.apply(&queued("a"));
         activity.apply(&started("a", "beat_grid"));
         activity.apply(&event(TrackImportPhase::Complete, None, None));
@@ -684,12 +684,12 @@ mod tests {
         for stage in STAGES {
             activity.apply(&settled("a", stage, StageOutcome::Done));
         }
-        assert_eq!(activity.summary(), "Analyzing 2 songs · 1 of 2 done");
+        assert_eq!(activity.summary(), "Analyzing 2 tracks · 1 of 2 done");
         for stage in STAGES {
             activity.apply(&settled("b", stage, StageOutcome::Done));
         }
         // Before the terminal event arrives: the rows are the truth.
         assert!(activity.active);
-        assert_eq!(activity.summary(), "Imported 2 songs");
+        assert_eq!(activity.summary(), "Imported 2 tracks");
     }
 }

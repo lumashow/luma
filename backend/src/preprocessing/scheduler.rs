@@ -1144,7 +1144,7 @@ mod tests {
         assert!(classifier.is_complete(&ctx, "t1").await.unwrap());
         assert!(!queued().await, "a row from the current grid was queued");
 
-        // The song is analysed again, or another device's grid syncs in:
+        // The track is analysed again, or another device's grid syncs in:
         // a second grid, beside the one the row was computed against.
         tracks_db::record_track_beats(
             &mut *pool.acquire().await.unwrap(),

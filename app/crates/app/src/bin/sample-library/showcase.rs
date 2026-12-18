@@ -14,10 +14,10 @@ use crate::session::PRINCIPAL;
 const ASSETS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../harness/showcase");
 
 const VENUE: &str = "venue-main";
-const SONG: &str = "track-night-bloom";
+const TRACK: &str = "track-night-bloom";
 /// Night Bloom's beat grid: 120 bpm, so a bar of four is two seconds.
 const BEATS_PER_SECOND: f64 = 2.0;
-const SONG_SECONDS: f64 = 96.0;
+const TRACK_SECONDS: f64 = 96.0;
 
 const BEAM: &str = "lib:northlight/arc-beam";
 /// The made-up fixture library the sample is patched from, under the
@@ -27,7 +27,7 @@ const LASER: &str = "builtin:laser-projector";
 const DECK: &str = "stage_lab/stage_praticavel_2x1x1.glb";
 
 /// id, title, artist, art, bpm, seconds. Only Night Bloom has audio.
-const SONGS: [(&str, &str, &str, &str, f64, f64); 7] = [
+const TRACKS: [(&str, &str, &str, &str, f64, f64); 7] = [
     (
         "t-glass",
         "Glass Harbour",
@@ -87,7 +87,7 @@ const SONGS: [(&str, &str, &str, &str, f64, f64); 7] = [
 ];
 
 pub fn copy_assets(dir: &Path) {
-    let art = SONGS.iter().map(|song| song.3).chain(["night-bloom"]);
+    let art = TRACKS.iter().map(|track| track.3).chain(["night-bloom"]);
     let files = art.map(|art| format!("art/{art}.jpg")).chain([
         "night-bloom.mp3".into(),
         format!("{FIXTURE_LIBRARY}/index.json"),
@@ -163,15 +163,15 @@ pub async fn rows(pool: &SqlitePool, dir: &Path) {
 
     let art = |name: &str| dir.join(format!("art/{name}.jpg")).display().to_string();
     db.track(
-        SONG,
+        TRACK,
         ("Night Bloom", "Halden", "Night Bloom"),
-        SONG_SECONDS,
+        TRACK_SECONDS,
         &dir.join("night-bloom.mp3").display().to_string(),
         &art("night-bloom"),
     )
     .await;
-    db.beats(SONG, 60. * BEATS_PER_SECOND, SONG_SECONDS).await;
-    for (id, title, artist, cover, bpm, seconds) in SONGS {
+    db.beats(TRACK, 60. * BEATS_PER_SECOND, TRACK_SECONDS).await;
+    for (id, title, artist, cover, bpm, seconds) in TRACKS {
         let file = format!("/sample-library/{id}.mp3");
         db.track(id, (title, artist, title), seconds, &file, &art(cover))
             .await;
@@ -187,7 +187,7 @@ pub async fn rows(pool: &SqlitePool, dir: &Path) {
         (
             "f-peak",
             "Peak time",
-            &[SONG, "t-orbit", "t-undertow", "t-static", "t-pilgrim"],
+            &[TRACK, "t-orbit", "t-undertow", "t-static", "t-pilgrim"],
         ),
         ("f-closing", "Closing", &["t-afterglow", "t-glass"]),
     ] {
@@ -326,12 +326,12 @@ const LASERS: &[&str] = &["group-lasers"];
 const BEAMS: &[&str] = &["group-back_beams", "group-front_beams"];
 
 /// Night Bloom's finished score, three more written part of the way through
-/// their songs and three empty ones, so the song list shows every stage of a
+/// their tracks and three empty ones, so the track list shows every stage of a
 /// score. Answers the id of Night Bloom's.
 pub async fn scores(services: &AppServices) -> Value {
     let score =
         |track: &str, name: &str| json!({ "trackId": track, "venueId": VENUE, "name": name });
-    let main = call(services, "create_score", score(SONG, "Headline set")).await;
+    let main = call(services, "create_score", score(TRACK, "Headline set")).await;
 
     // Seconds: intro 0–16, build 16–32, drop 32–64, break 64–80, outro 80–96.
     let headline = [
@@ -359,7 +359,7 @@ pub async fn scores(services: &AppServices) -> Value {
     });
     place(services, &main, &headline).await;
 
-    // Beats written, of the 480, 642 and 718 their songs run to.
+    // Beats written, of the 480, 642 and 718 their tracks run to.
     for (track, name, written) in [
         ("t-glass", "Opener", 256.),
         ("t-orbit", "Peak", 128.),
@@ -374,7 +374,7 @@ pub async fn scores(services: &AppServices) -> Value {
     main["id"].clone()
 }
 
-/// A score written `until` beats into its song and no further: phrases of
+/// A score written `until` beats into its track and no further: phrases of
 /// thirty-two beats, each a colour under a movement on the back beams, the
 /// front beams joining every second one.
 fn draft(until: f64) -> Vec<Placed> {
@@ -419,7 +419,7 @@ async fn place(services: &AppServices, score: &Value, clips: &[Placed]) {
 
 /// A finished conversation about the drop in Night Bloom's score (`score`, its
 /// id), as a turn writes one: the ask, then an answer in two steps, the first
-/// reading the song in Python. Arrange opens on the newest conversation about
+/// reading the track in Python. Arrange opens on the newest conversation about
 /// the score it shows.
 pub async fn conversation(services: &AppServices, score: &Value) {
     const ASK: &str = "The drop feels flat. Can you make it hit harder?";
@@ -437,7 +437,7 @@ pub async fn conversation(services: &AppServices, score: &Value) {
             "requestId": "sample-library-drop",
             "agentKind": "track_copilot",
             "subjectKind": "track",
-            "subjectId": SONG,
+            "subjectId": TRACK,
             "venueId": VENUE,
             "scoreId": score,
             "title": "Make the drop hit harder",
