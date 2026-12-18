@@ -1,7 +1,7 @@
 use std::f64::consts::FRAC_PI_2;
 use std::io::Cursor;
 
-use glam::{DAffine3, DQuat, Vec3};
+use glam::{DQuat, Vec3};
 use luma_render::materials::ALUMINIUM;
 use luma_scene::catalog::face_set_from_bits;
 use luma_scene::patch::Footprint;
@@ -12,7 +12,7 @@ use super::*;
 use crate::database::local::venue_access::Write;
 use crate::database::local::venue_graph as graph_db;
 use crate::dispatch::{handlers::venues::create_venue, AppServices};
-use crate::mvr_import::{meshes::meshes, plan, tests::archive, tests::head, Warning as Lost};
+use crate::mvr_import::{plan, tests::archive, tests::head, Warning as Lost};
 use crate::services::fixture_create::{self, ModelNumbering, Naming, NewFixture};
 use crate::storage::StorageRoot;
 use crate::sync::fake_storage::FakeStorage;
@@ -218,8 +218,6 @@ async fn a_rig_reads_back_where_it_stood_with_its_patch_and_files() {
     }
     assert_eq!(mvr.file(&format!("{hash}.gdtf")).unwrap(), gdtf);
 
-    // A model's vertex, Y-up in metres, is at `(x, -z, y)` in MVR's
-    // millimetres, and has to land where Luma drew it.
     for (id, file, bytes) in [
         (model.clone(), format!("{boxes}.glb"), BOXES.to_vec()),
         (
@@ -232,17 +230,21 @@ async fn a_rig_reads_back_where_it_stood_with_its_patch_and_files() {
         assert_eq!(mvr.file(&file).unwrap(), bytes);
         let world = solved.pose(&id).unwrap().world;
         for vertex in [DVec3::ZERO, DVec3::X, DVec3::Y, DVec3::Z] {
-            let in_mvr = DVec3::new(vertex.x, -vertex.z, vertex.y) * 1000.0;
-            let drawn = read
-                .local
-                .matrix()
-                .transform_point3(read.from_mvr.transform_point3(in_mvr));
+            let drawn = model_point(read, vertex);
             assert!(
                 drawn.abs_diff_eq(world.transform_point3(vertex), 1e-9),
                 "{id}: {vertex} is drawn at {drawn}"
             );
         }
     }
+}
+
+// glTF uses metres and Y-up. MVR uses millimetres and Z-up.
+fn model_point(node: &crate::mvr_import::Node<'_>, at: DVec3) -> DVec3 {
+    let in_mvr = DVec3::new(at.x, -at.z, at.y) * 1000.0;
+    node.local
+        .matrix()
+        .transform_point3(node.from_mvr.transform_point3(in_mvr))
 }
 
 #[tokio::test]
@@ -287,21 +289,29 @@ async fn generated_truss_reads_back_as_the_mesh_the_stage_draws() {
     let plan = plan(&mvr).unwrap();
     let node = |id: &str| {
         let uuid = uuid(id);
-        plan.nodes
-            .iter()
-            .position(|n| n.object.uuid == uuid)
-            .unwrap()
+        plan.nodes.iter().find(|n| n.object.uuid == uuid).unwrap()
     };
-    let fixture = &plan.nodes[node(&hung)];
+    let fixture = node(&hung);
     let patched = fixture.fixture.as_ref().unwrap().patch;
     assert_eq!(patched, Footprint::new(1, 100, 5));
     let stood = solved.pose(&hung).unwrap().world;
     assert!(fixture.local.matrix().abs_diff_eq(stood, 1e-9));
 
-    let drawn = meshes(&mvr, &plan).unwrap();
-    assert_eq!(drawn.missing.len(), 0);
-    assert_eq!(drawn.instances.len(), 4);
-    assert_eq!(drawn.files.len(), 3, "trusses of one length share a file");
+    let file = |id: &str| {
+        let [geometry] = &node(id).object.geometry[..] else {
+            panic!("one model")
+        };
+        assert_eq!(geometry.matrix, luma_mvr::Matrix::default());
+        let luma_mvr::Source::File(name) = &geometry.source else {
+            panic!("a GLB")
+        };
+        name
+    };
+    assert_eq!(
+        file(&long),
+        file(&twin),
+        "trusses of one length share a file"
+    );
     let straight = Procedural::Truss { span: 4.0 };
     let faces = face_set_from_bits(21.0);
     for (id, part) in [
@@ -310,9 +320,7 @@ async fn generated_truss_reads_back_as_the_mesh_the_stage_draws() {
         (&corner, Procedural::Corner { faces }),
         (&hinge, Procedural::Hinge { angle: 35.0 }),
     ] {
-        let instance = drawn.instances.iter().find(|i| i.node == node(id)).unwrap();
-        let import =
-            luma_scene::mesh::import::from_slice(&drawn.files[instance.file].data).unwrap();
+        let import = luma_scene::mesh::import::from_slice(&mvr.file(file(id)).unwrap()).unwrap();
         assert!(import.omitted.is_empty(), "{:?}", import.omitted);
         let [read] = &import.glb.primitives[..] else {
             panic!("one primitive");
@@ -321,15 +329,13 @@ async fn generated_truss_reads_back_as_the_mesh_the_stage_draws() {
         assert_eq!(read.indices, mesh.indices);
         assert_eq!(read.vertices.len(), mesh.vertices.len());
         let world = solved.pose(id).unwrap().world;
-        let placed =
-            DAffine3::from_mat4(plan.nodes[instance.node].local.matrix()) * instance.transform;
+        let placed = node(id);
         for (read, built) in read.vertices.iter().zip(mesh.vertices.iter()) {
             assert_eq!(read.position, built.position);
             assert!(Vec3::from(read.normal).abs_diff_eq(built.normal.into(), 1e-6));
             let at = Vec3::from(read.position).as_dvec3();
-            assert!(placed
-                .transform_point3(at)
-                .abs_diff_eq(world.transform_point3(at), 1e-9));
+            let drawn = model_point(placed, at);
+            assert!(drawn.abs_diff_eq(world.transform_point3(at), 1e-9));
         }
         assert_eq!(read.material.base_color, ALUMINIUM.base_color);
         assert_eq!(read.material.metallic, ALUMINIUM.metallic);
