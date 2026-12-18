@@ -207,13 +207,13 @@ pub fn page_has_agent(s: &Luma) -> bool {
     !s.shell.settings_open
 }
 
-/// The one change that slides the panel, so it animates even when no input
-/// in the window caused it (a script's action).
-pub fn toggle_agent(s: &mut Luma, tx: &mut Tx) {
+/// The one change that slides the panel. The shell moves it frame by frame,
+/// so it slides whether or not input in the window caused it (a script's
+/// action).
+pub fn toggle_agent(s: &mut Luma, _: &mut Tx) {
     if page_has_agent(s) {
         s.shell.agent_hidden = !s.shell.agent_hidden;
         panes::slide_agent(s);
-        tx.animated();
     }
 }
 
@@ -313,32 +313,28 @@ fn page_plate(content: El, named: bool) -> El {
 fn working_row(s: &Luma, cx: &mut Cx<Luma>) -> El {
     let window_width = cx.window_size().0;
     let agent = panes::agent_width(s, window_width);
-    let sliding = panes::sliding(s);
+    let openness = panes::agent_openness(s);
     let mut row = row().key("working-row").grow(1.0).min_h(0.0).w_full();
-    let open = panes::agent_open_width(s, window_width).filter(|_| agent.is_some() || sliding);
+    let open = panes::agent_open_width(s, window_width).filter(|_| openness > 0.0);
     if let Some(open) = open {
         // Laid out at its open width throughout, so a slide reveals the
         // chat rather than re-wrapping it.
-        let panel = pane::pane(agent.unwrap_or(0.0), open, pages::agent_panel(s, cx))
+        let panel = pane::driven_pane(openness, open, pages::agent_panel(s, cx))
             .key(context::THREAD)
             .agent_node(Role::Card, "Agent");
         row = row
             .child(panel)
             .child(el().w(SEAM_WIDTH).h_full().fill(glass::window_trim()));
     }
-    let row = row
-        .child(
-            col()
-                .key(context::WORKSPACE)
-                .grow(1.0)
-                .min_w(0.0)
-                .h_full()
-                .child(content(s, cx)),
-        )
-        .children(agent.map(|width| panes::agent_grip(width, panes::page_width(window_width))));
-    // The whole row, not the panel alone: the page beside a closing panel
-    // snapped to its full width and covered the panel as it shrank.
-    if sliding { row.animated_changes() } else { row }
+    row.child(
+        col()
+            .key(context::WORKSPACE)
+            .grow(1.0)
+            .min_w(0.0)
+            .h_full()
+            .child(content(s, cx)),
+    )
+    .children(agent.map(|width| panes::agent_grip(width, panes::page_width(window_width))))
 }
 
 fn content(s: &Luma, cx: &mut Cx<Luma>) -> El {
