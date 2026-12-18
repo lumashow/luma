@@ -435,17 +435,19 @@ impl VenueFiles {
         byte_size: u64,
         token: &str,
     ) -> Result<NamedTempFile, VenueFileError> {
-        let mut response = self
-            .remote
-            .open_object(BUCKET, &object(venue_id, hash), token)
-            .await
-            .map_err(|error| {
-                if error.is_missing_object() {
-                    VenueFileError::Missing
-                } else {
-                    error.into()
-                }
-            })?;
+        let stalled = |_| SyncError::Network("the download stalled".into());
+        let object = object(venue_id, hash);
+        let mut response =
+            tokio::time::timeout(STALL, self.remote.open_object(BUCKET, &object, token))
+                .await
+                .map_err(stalled)?
+                .map_err(|error| {
+                    if error.is_missing_object() {
+                        VenueFileError::Missing
+                    } else {
+                        error.into()
+                    }
+                })?;
         let disk = self.disk.clone();
         let (temp, file) = blocking(move || {
             let temp = disk.incoming()?;
@@ -459,7 +461,7 @@ impl VenueFiles {
         loop {
             let chunk = tokio::time::timeout(STALL, response.chunk())
                 .await
-                .map_err(|_| SyncError::Network("the download stalled".into()))?
+                .map_err(stalled)?
                 .map_err(|error| SyncError::Network(error.to_string()))?;
             let Some(chunk) = chunk else { break };
             received += chunk.len() as u64;
@@ -718,6 +720,10 @@ impl Disk {
             Ok(now.duration_since(modified).is_ok_and(|age| age > than))
         };
         for venue in entries(&self.0)? {
+            // A file here is not ours: Finder leaves a `.DS_Store`.
+            if !venue.is_dir() {
+                continue;
+            }
             let Some(venue_id) = venue.file_name().and_then(|name| name.to_str()) else {
                 continue;
             };
@@ -1070,6 +1076,25 @@ mod tests {
         bob.files.fetch("room", &hash).await.unwrap();
     }
 
+    /// Every later fetch of the file waits for this one.
+    #[tokio::test]
+    async fn a_storage_that_never_answers_is_given_up() {
+        let storage = FakeStorage::start(None).await;
+        let mut bob = device("bob", &storage).await;
+        // Connections are taken, and nothing reads them.
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        bob.files.remote = Storage::new(
+            format!("http://{}", silent.local_addr().unwrap()),
+            "test-key".into(),
+        );
+        tokio::time::pause();
+        let download = bob.files.download("room", &hash(b"mesh"), 4, "token").await;
+        assert!(matches!(
+            download,
+            Err(VenueFileError::Sync(SyncError::Network(_)))
+        ));
+    }
+
     #[tokio::test]
     async fn a_stranger_gets_neither_the_record_nor_the_bytes() {
         let storage = FakeStorage::start(None).await;
@@ -1195,6 +1220,7 @@ mod tests {
             .import("room", "stage.glb", MESH, &b"mesh"[..])
             .await
             .unwrap();
+        std::fs::write(alice.files.disk.0.join(".DS_Store"), b"Finder's").unwrap();
         alice.files.remove("room", &file.hash).await.unwrap();
         let gone = alice.files.resolve("room", &file.hash).await;
         assert!(matches!(gone, Err(VenueFileError::Refused(_))));
