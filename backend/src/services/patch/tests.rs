@@ -1088,6 +1088,41 @@ async fn a_light_held_by_a_transform_can_be_hung_again() {
     assert_eq!(paperwork(&patched(&pool).await), paperwork(&patch));
 }
 
+/// A drag writes new transforms for nodes that already hang by one, all of
+/// them or none, and turns no joint into a transform.
+#[tokio::test]
+async fn only_nodes_held_by_a_transform_are_moved_and_together() {
+    use luma_scene::venue::{Edge, LocalTransform};
+
+    let (_directory, pool) = seeded().await;
+    let resources = resources_root();
+    let stage = crate::services::stage_ops::Stage::new(&pool, &resources, VENUE);
+    for node in [MOVERS[0], MOVERS[1]] {
+        stage
+            .rehang(node, Edge::free("run-upstage", LocalTransform::IDENTITY))
+            .await
+            .unwrap();
+    }
+    let held = stage.rows().await.unwrap();
+    let to = |x| LocalTransform::new(glam::DVec3::new(x, 0.5, 0.0), glam::DQuat::IDENTITY).unwrap();
+
+    stage
+        .move_free(&[(MOVERS[0].into(), to(1.0)), (MOVERS[2].into(), to(2.0))])
+        .await
+        .expect_err("the second is on a socket");
+    assert_eq!(stage.rows().await.unwrap().nodes, held.nodes);
+
+    stage
+        .move_free(&[(MOVERS[0].into(), to(1.0)), (MOVERS[1].into(), to(2.0))])
+        .await
+        .unwrap();
+    let moved = stage.rows().await.unwrap();
+    for (id, x) in [(MOVERS[0], 1.0), (MOVERS[1], 2.0)] {
+        let node = moved.nodes.iter().find(|node| node.id == id).unwrap();
+        assert_eq!(node.placement, Some(Edge::free("run-upstage", to(x))));
+    }
+}
+
 /// The table itself refuses a placement that is neither a joint nor a
 /// transform, whoever writes it, so no reader has to guess.
 #[tokio::test]

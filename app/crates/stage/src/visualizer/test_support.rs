@@ -69,3 +69,27 @@ pub(super) fn visualizer(build: Option<crate::stage::Build>, pick: PickSnapshot)
         })),
     }
 }
+
+/// A venue with nothing in it.
+pub(super) fn empty_rig() -> Rig {
+    use luma_lib::models::venue_graph::{VenueGraphRows, VenueNode};
+    Rig {
+        fixtures: Vec::new(),
+        venue: Default::default(),
+        definitions: HashMap::new(),
+        environment: Default::default(),
+        haze: Default::default(),
+        lasers: Default::default(),
+        rows: VenueGraphRows {
+            nodes: vec![VenueNode {
+                id: "venue".into(),
+                venue_id: "venue".into(),
+                kind: "venue".into(),
+                catalog_ref: None,
+                label: None,
+                placement: None,
+            }],
+            ..Default::default()
+        },
+    }
+}

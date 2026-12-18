@@ -861,6 +861,34 @@ impl<'a> Stage<'a> {
         self.report(access, node_id).await
     }
 
+    /// Move nodes that already hang by a transform, each still on its parent,
+    /// as one edit. A node on a socket is refused: no socketed node becomes a
+    /// free one here, which the server would not accept before format 8.
+    ///
+    /// The report is about the last node named.
+    pub async fn move_free(
+        &self,
+        moves: &[(String, luma_scene::venue::LocalTransform)],
+    ) -> Result<PlacementReport> {
+        let mut access = self.write().await?;
+        let ids: Vec<&str> = moves.iter().map(|(id, _)| id.as_str()).collect();
+        require_in_venue(&mut access, &ids).await?;
+        let graph = venue_graph::graph(&mut access).await?;
+        for (node_id, transform) in moves {
+            let Some(edge) = graph.edge(node_id).filter(|edge| edge.mate().is_none()) else {
+                return Err(StageError::Refused(format!(
+                    "`{node_id}` is not held by a transform"
+                )));
+            };
+            let edge = Edge::free(edge.parent.clone(), *transform);
+            venue_graph_db::set_placement(&mut access, node_id, &edge).await?;
+        }
+        let Some(last) = ids.last() else {
+            return Err(StageError::Refused("nothing to move".into()));
+        };
+        self.report(access, last).await
+    }
+
     /// `member_node_id` names *any* fixture of the row; the row is derived —
     /// every fixture of the same model chained on the same host face — never
     /// stored, so there is no row id to go stale. The lights of the row stay
