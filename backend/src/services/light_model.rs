@@ -1,53 +1,74 @@
-//! One long-lived Python worker (`python/light/serve.py`) keeps the model
-//! loaded, and one task owns it: it keeps the newest request of each deck, a
-//! playing deck's first, and asks the worker one at a time. A request is never cut off mid-reply, since
-//! killing the worker would load the model again; the reply to a request its
-//! deck has moved on from is thrown away instead. A worker that dies is
-//! started again by the next request.
+//! Light made from a song by a worker, an executable of its own that is not
+//! part of the app: it is offered wherever one is installed ([`find`]).
 //!
-//! The model writes clips, as a score's are, and streams them: each bar's
+//! One thread owns the worker. It starts it when light is first asked about
+//! and keeps it running, since loading it takes a while. A deck has one show
+//! at a time. One show is begun at a time, a playing deck's first, because
+//! hearing a song is the slow part; once its first bar is here the next is
+//! begun, and the worker makes them side by side. When a deck moves on, its
+//! show is cancelled. A worker that dies is started again by the next request.
+//!
+//! The light is clips, as a score's are, and they are streamed: each bar's
 //! as soon as it is made, so a deck is lit from its first bar while the rest
-//! of the song is still being made. Judged, it makes several candidates, has
-//! its judges pick one, and sends that one's clips at the end.
+//! of the song is still being made. The worker keeps a finished show, so its
+//! style can change from any beat on.
 //!
-//! Each result is kept on disk, named by the song, its grid, the venue's
-//! heads, the model and whether it was judged, so the same song in the same
-//! venue loads at once the next time.
+//! Each show made in one style is kept on disk, named by the song, its grid,
+//! the venue's heads, the worker, the model and the style, so the same song in
+//! the same venue loads at once the next time.
 //!
-//! The worker speaks JSON lines. A request:
+//! # The protocol
 //!
-//! ```json
-//! {"id": 1, "audio": "/abs/song.mp3",
-//!  "grid": {"beats": [0.5, 1.0], "downbeats": [0.5], "beats_per_bar": 4},
-//!  "library": "/abs/luma.db", "venue_id": "…", "resources_root": "/abs",
-//!  "cells": [{"id": "fixture:0", "position": [0.0, 1.0, 2.0]}],
-//!  "judged": false, "model": "40000"}
-//! ```
+//! The worker reads its stdin and answers on its stdout; stderr is its log. It
+//! ends when its stdin does. Every message is a frame: its length as four
+//! bytes, little-endian, then that much MessagePack, a map whose `type` names
+//! the message. A field whose value is nothing may be left out, and a `type`
+//! or a field the reader does not know is skipped.
 //!
-//! `model` names a checkpoint, `weights/<model>.pt` in the worker's folder
-//! ([`models_in`]); it is left out when the folder has none.
+//! The app says, in [`ToWorker`]:
 //!
-//! Any number of `{"id": 1, "progress": "…"}` and `{"id": 1, "clips": {"<id>":
-//! <clip>, …}, "through": 16.0}`, each clip as a score stores it and final up
-//! to beat `through`, then `{"id": 1, "ok": {}}` or `{"id": 1, "err": "…"}`.
+//! - `hello {protocol_version}`, first. Answered by `ready`.
+//! - `generate {id, audio, grid: {beats, downbeats, beats_per_bar}, library,
+//!   venue_id, resources_root, cells: [{id: "fixture:head", position}], model,
+//!   style}`: light a song. `library` is this app's database and
+//!   `resources_root` its resources; `model` is one of `ready`'s.
+//! - `update_style {id, style, from}`: make show `id` in `style` from the
+//!   first bar that begins at or after beat `from`, or from where it has got
+//!   to if that is earlier. Also once it is done.
+//! - `cancel {id}`: stop making show `id` and forget it.
+//!
+//! A style is `{sliders, taste, radius, strength}`, [`LightStyle`]; none is
+//! the worker's own choice.
+//!
+//! The worker answers, in [`FromWorker`]:
+//!
+//! - `ready {protocol_version, version_hash, models, capabilities:
+//!   {streaming, live_style_update, style_clone}, sliders: [{name, low,
+//!   high}]}`. `version_hash` changes whenever the same request might be
+//!   answered otherwise.
+//! - `progress {id, text}`
+//! - `clips {id, clips: {"<id>": clip}, from, through}`: the light of beats
+//!   `from` to `through`, each clip as a score stores it. Whatever came before
+//!   that starts at or after `from` is void.
+//! - `done {id}`, `err {id, message}` or `cancelled {id}`.
 
 use std::collections::{BTreeMap, HashMap};
+use std::io::{self, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
-use std::sync::{Arc, Mutex};
+use std::process::{Child, Stdio};
+use std::sync::{mpsc, Arc, Mutex};
 
-use serde::Deserialize;
-use serde_json::{json, Value};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
 use sha2::{Digest, Sha256};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
-use tokio::process::{Child, ChildStdin, ChildStdout};
-use tokio::sync::mpsc;
 
 use crate::models::beat_grid::BeatGrid;
-use crate::preprocessing::WorkerEnvironment;
+use crate::models::perform::{LightSlider, LightStyle};
 use crate::storage::StorageRoot;
 
-const RESOURCE: &str = "light";
+const PROTOCOL: u32 = 1;
+/// Far past any message: a length beyond it is not one.
+const LONGEST_FRAME: usize = 64 << 20;
 const CACHE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
 pub(crate) type Clips = BTreeMap<String, luma_patterns::Clip>;
@@ -62,216 +83,344 @@ pub(crate) struct LightRequest {
     pub grid: BeatGrid,
     pub venue_id: String,
     pub cells: Vec<(String, [f32; 3])>,
-    /// The checkpoint to make it with, one of [`MakeLight::models`]; `None`
-    /// is the worker's own default.
+    /// The model to make it with, one of [`Offers::models`]; `None` is the
+    /// worker's own default.
     pub model: Option<String>,
-    /// Judge candidates and send the chosen one whole, rather than stream
-    /// one as it is made.
-    pub judged: bool,
+    /// `None` is the model's own choice.
+    pub style: Option<LightStyle>,
 }
 
 #[derive(Debug)]
 pub(crate) enum LightEvent {
     Progress(String),
-    /// More clips, final up to beat `through`: what the model makes from
-    /// there on may still begin. Light read from disk comes whole.
+    /// The light of beats `from` to `through`. Whatever came before that
+    /// starts at or after `from` is void. Light read from disk comes whole.
     Clips {
         clips: Clips,
+        from: f64,
         through: f64,
     },
     Done(Result<(), String>),
 }
 
-/// Hears one request's progress and then its outcome, unless its deck asks
-/// again or is forgotten first.
+/// Hears of one deck's show until the deck asks for another or is forgotten.
 pub(crate) type Reply = Box<dyn FnMut(LightEvent) + Send>;
 
+/// What light can be made with. Empty while that is not known yet.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Offers {
+    /// Oldest first.
+    pub models: Vec<String>,
+    /// What a style's sliders are, in order.
+    pub sliders: Vec<LightSlider>,
+}
+
 pub(crate) trait MakeLight: Send + Sync {
-    /// `reply` is never called
-    /// before this returns: the caller may hold a lock `reply` takes.
+    /// Light `deck`'s song, in place of what it asked for before. `reply` is
+    /// never called before this returns: the caller may hold a lock it takes.
     fn make(&self, deck: u8, urgent: bool, request: LightRequest, reply: Reply);
+    /// Make `deck`'s show in another style from the next bar after beat
+    /// `from` on. What played before it stays as it was. `reply` hears of it
+    /// as it did of the rest.
+    fn restyle(&self, deck: u8, style: Option<LightStyle>, from: f64);
     fn forget(&self, deck: u8);
-    /// The checkpoints light can be made with, oldest first; empty while
-    /// they are not known yet, or when the worker has only its default.
-    fn models(&self) -> Vec<String>;
+    fn offers(&self) -> Offers;
 }
 
-/// The checkpoints in a worker's `weights` folder: the stems of its `.pt`
-/// files, by number where they are numbers (training steps), numbers first,
-/// then by name.
-fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
-    let mut ia = a.as_bytes();
-    let mut ib = b.as_bytes();
-    while !ia.is_empty() && !ib.is_empty() {
-        let da = ia[0].is_ascii_digit();
-        let db = ib[0].is_ascii_digit();
-        if da && db {
-            let la = ia.iter().take_while(|c| c.is_ascii_digit()).count();
-            let lb = ib.iter().take_while(|c| c.is_ascii_digit()).count();
-            let na = std::str::from_utf8(&ia[..la])
-                .ok()
-                .and_then(|s| s.parse::<u128>().ok());
-            let nb = std::str::from_utf8(&ib[..lb])
-                .ok()
-                .and_then(|s| s.parse::<u128>().ok());
-            let ord = na.cmp(&nb).then_with(|| la.cmp(&lb));
-            if ord != std::cmp::Ordering::Equal {
-                return ord;
-            }
-            ia = &ia[la..];
-            ib = &ib[lb..];
-        } else {
-            let ord = ia[0].cmp(&ib[0]);
-            if ord != std::cmp::Ordering::Equal {
-                return ord;
-            }
-            ia = &ia[1..];
-            ib = &ib[1..];
-        }
-    }
-    ia.len().cmp(&ib.len())
-}
-
-pub(crate) fn models_in(weights: &Path) -> Vec<String> {
-    let Ok(entries) = std::fs::read_dir(weights) else {
-        return Vec::new();
-    };
-    let mut models: Vec<String> = entries
-        .flatten()
-        .map(|entry| entry.path())
-        .filter(|path| path.is_file() && path.extension().is_some_and(|ext| ext == "pt"))
-        .filter_map(|path| Some(path.file_stem()?.to_str()?.to_owned()))
-        .collect();
-    models.sort_by(|a, b| match (a.parse::<u64>(), b.parse::<u64>()) {
-        (Ok(a), Ok(b)) => a.cmp(&b),
-        (Ok(_), Err(_)) => std::cmp::Ordering::Less,
-        (Err(_), Ok(_)) => std::cmp::Ordering::Greater,
-        (Err(_), Err(_)) => natural_cmp(a, b),
-    });
-    models
-}
-
-/// `None` when this build has no light worker: the model is not part of the
-/// app, and is offered wherever a `python/light` folder is installed beside
-/// the other workers.
-pub(crate) fn new(
-    workers: &WorkerEnvironment,
-    storage: &StorageRoot,
-    resources_root: &Path,
-) -> Option<Arc<dyn MakeLight>> {
-    if !workers.has_resource(RESOURCE) {
-        return None;
-    }
-    let workers = workers.clone();
-    let prepare = move || {
-        let dir = workers.deploy_resource(RESOURCE)?;
-        let version = crate::runtime::python::deployed_resource_hash(&dir)
-            .ok_or_else(|| format!("{} was not deployed whole", dir.display()))?;
-        let mut env = vec![("PYTHONUNBUFFERED".to_string(), PathBuf::from("1"))];
-        if crate::runtime::ffmpeg::ffmpeg_dir().is_some() {
-            env.push(("LUMA_FFMPEG".into(), crate::runtime::ffmpeg::ffmpeg_path()));
-        }
-        let python = workers.clone();
-        Ok(Launch {
-            program: Box::new(move || python.python()),
-            args: vec![dir.join("serve.py")],
-            models: models_in(&dir.join("weights")),
-            dir,
-            env,
-            version,
-        })
-    };
+/// `None` when there is no worker.
+pub(crate) fn new(storage: &StorageRoot, resources_root: &Path) -> Option<Arc<dyn MakeLight>> {
+    let program = find(storage)?;
+    log::info!("[light] the worker is {}", program.display());
+    let resources = resources_root.to_path_buf();
+    let launch = move || start(&program, &resources);
     Some(Arc::new(LightModel::new(
-        Box::new(prepare),
+        Box::new(launch),
         storage.luma_db_path(),
         resources_root.to_path_buf(),
         storage.deck_light_dir(),
     )))
 }
 
-pub(crate) struct Launch {
-    /// Finds the interpreter, each time the worker starts: the worker's
-    /// folder (and the models in it) is known before Python is set up.
-    pub program: Interpreter,
-    pub args: Vec<PathBuf>,
-    pub dir: PathBuf,
-    pub env: Vec<(String, PathBuf)>,
-    /// Changes whenever the worker's folder does: part of every kept
-    /// result's name.
-    pub version: String,
-    pub models: Vec<String>,
+/// The worker's executable, the first there is of: what `LUMA_LIGHT_BIN`
+/// names; `light/luma-model` in the app's storage, where one can be put
+/// without touching a signed app; the same in the app's resources; and, for
+/// a source build, the one built in a `luma-model` checkout beside this one.
+/// The worker finds what else it needs beside itself.
+fn find(storage: &StorageRoot) -> Option<PathBuf> {
+    let named = std::env::var_os("LUMA_LIGHT_BIN").map(PathBuf::from);
+    // Tests bring their own.
+    if cfg!(test) {
+        return named.filter(|path| path.is_file());
+    }
+    let name = format!("luma-model{}", std::env::consts::EXE_SUFFIX);
+    let stored = storage.path().join("light").join(&name);
+    let installed = crate::resources::resource_dir();
+    let bundled = installed.as_ref().map(|dir| dir.join("light").join(&name));
+    let built = installed.is_none().then(|| {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../luma-model/target/release")
+            .join(&name)
+    });
+    [named, Some(stored), bundled, built]
+        .into_iter()
+        .flatten()
+        .find(|path| path.is_file())
 }
 
-pub(crate) type Interpreter = Box<dyn Fn() -> Result<PathBuf, String> + Send + Sync>;
+fn start(program: &Path, resources_root: &Path) -> Result<Link, String> {
+    let mut command = crate::runtime::command::command(program);
+    command.stdin(Stdio::piped()).stdout(Stdio::piped());
+    if crate::runtime::ffmpeg::ffmpeg_dir().is_some() {
+        command.env("LUMA_FFMPEG", crate::runtime::ffmpeg::ffmpeg_path());
+    }
+    // The fixtures this app reads, which may be newer than those it shipped with.
+    if let Some(root) = crate::resources::fixture_library_root(Some(resources_root)) {
+        command.env("LUMA_FIXTURE_LIBRARY_ROOT", root);
+    }
+    let mut process = command.spawn().map_err(|error| {
+        format!(
+            "Could not start the light model {}: {error}",
+            program.display()
+        )
+    })?;
+    let to = process.stdin.take().ok_or("The light model has no stdin")?;
+    let from = process
+        .stdout
+        .take()
+        .ok_or("The light model has no stdout")?;
+    Ok(Link {
+        to: Box::new(to),
+        from: Box::new(from),
+        process: Some(process),
+    })
+}
 
-type Prepared = Arc<Mutex<Option<Arc<Launch>>>>;
+/// A worker that was started: where it reads, where it answers, and its
+/// process, if it is one.
+pub(crate) struct Link {
+    to: Box<dyn Write + Send>,
+    from: Box<dyn Read + Send>,
+    process: Option<Child>,
+}
 
-pub(crate) type Prepare = Box<dyn Fn() -> Result<Launch, String> + Send + Sync>;
+pub(crate) type Launch = Box<dyn Fn() -> Result<Link, String> + Send>;
 
-enum Message {
+// ---------------------------------------------------------------------------
+// The protocol
+// ---------------------------------------------------------------------------
+
+#[derive(Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum ToWorker<'a> {
+    Hello {
+        protocol_version: u32,
+    },
+    Generate {
+        id: u64,
+        audio: &'a Path,
+        grid: WireGrid<'a>,
+        library: &'a Path,
+        venue_id: &'a str,
+        resources_root: &'a Path,
+        cells: Vec<WireCell<'a>>,
+        model: Option<&'a str>,
+        style: Option<&'a LightStyle>,
+    },
+    UpdateStyle {
+        id: u64,
+        style: Option<&'a LightStyle>,
+        from: f64,
+    },
+    Cancel {
+        id: u64,
+    },
+}
+
+#[derive(Serialize)]
+struct WireGrid<'a> {
+    beats: &'a [f32],
+    downbeats: &'a [f32],
+    beats_per_bar: i32,
+}
+
+impl<'a> WireGrid<'a> {
+    /// A grid with no downbeats counts from its offset, as
+    /// [`BeatGrid::timeline`] does.
+    fn new(grid: &'a BeatGrid) -> Self {
+        Self {
+            beats: &grid.beats,
+            downbeats: match grid.downbeats.as_slice() {
+                [] => std::slice::from_ref(&grid.downbeat_offset),
+                downbeats => downbeats,
+            },
+            beats_per_bar: grid.beats_per_bar,
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct WireCell<'a> {
+    id: &'a str,
+    position: [f32; 3],
+}
+
+impl<'a> WireCell<'a> {
+    fn new((id, position): &'a (String, [f32; 3])) -> Self {
+        Self {
+            id,
+            position: *position,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum FromWorker {
+    Ready(Ready),
+    Progress {
+        id: u64,
+        text: String,
+    },
+    Clips {
+        id: u64,
+        clips: Clips,
+        from: f64,
+        through: f64,
+    },
+    Done {
+        id: u64,
+    },
+    Err {
+        id: u64,
+        message: String,
+    },
+    /// `cancelled`, whose deck has moved on, or something newer than this app.
+    #[serde(other)]
+    Other,
+}
+
+#[derive(Deserialize)]
+struct Ready {
+    protocol_version: u32,
+    version_hash: String,
+    #[serde(default)]
+    models: Vec<String>,
+    #[serde(default)]
+    capabilities: Capabilities,
+    #[serde(default)]
+    sliders: Vec<LightSlider>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct Capabilities {
+    live_style_update: bool,
+}
+
+fn write_frame(to: &mut impl Write, message: &impl Serialize) -> io::Result<()> {
+    let body = rmp_serde::to_vec_named(message).map_err(io::Error::other)?;
+    let mut frame = (body.len() as u32).to_le_bytes().to_vec();
+    frame.extend(body);
+    to.write_all(&frame)?;
+    to.flush()
+}
+
+/// The next frame's body, or `None` where the stream ends between two.
+fn read_frame(from: &mut impl Read) -> io::Result<Option<Vec<u8>>> {
+    let mut length = [0; 4];
+    match from.read_exact(&mut length) {
+        Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
+        read => read?,
+    }
+    let length = u32::from_le_bytes(length) as usize;
+    if length > LONGEST_FRAME {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("a frame of {length} bytes"),
+        ));
+    }
+    let mut body = vec![0; length];
+    from.read_exact(&mut body)?;
+    Ok(Some(body))
+}
+
+// ---------------------------------------------------------------------------
+// The worker's owner
+// ---------------------------------------------------------------------------
+
+enum Event {
+    /// Someone wants to know what the worker offers.
+    Wake,
     Make {
         deck: u8,
         urgent: bool,
         request: Box<LightRequest>,
         reply: Reply,
     },
+    Restyle {
+        deck: u8,
+        style: Option<LightStyle>,
+        from: f64,
+    },
     Forget {
         deck: u8,
     },
+    /// From the worker of `run`.
+    Said {
+        run: u64,
+        message: FromWorker,
+    },
+    /// The worker of `run` is gone.
+    Gone {
+        run: u64,
+        why: Option<String>,
+    },
+    Stop,
 }
 
 pub(crate) struct LightModel {
-    messages: mpsc::UnboundedSender<Message>,
-    owner: Mutex<Option<Owner>>,
-    launch: Prepared,
+    events: mpsc::Sender<Event>,
+    offers: Arc<Mutex<Option<Offers>>>,
 }
 
 impl LightModel {
-    /// The worker's folder is
-    /// deployed at once, on a thread of its own, so its models are known
-    /// before anything asks for light.
     pub(crate) fn new(
-        prepare: Prepare,
+        launch: Launch,
         library: PathBuf,
         resources_root: PathBuf,
         cache: PathBuf,
     ) -> Self {
-        let (messages, inbox) = mpsc::unbounded_channel();
-        let prepare = Arc::new(prepare);
-        let launch = Prepared::default();
-        {
-            let (prepare, launch) = (prepare.clone(), launch.clone());
-            std::thread::spawn(move || {
-                prepared(&prepare, &launch).ok();
-            });
-        }
-        Self {
-            messages,
-            owner: Mutex::new(Some(Owner {
-                inbox,
-                prepare,
-                library,
-                resources_root,
-                cache,
-                launch: launch.clone(),
-                worker: None,
-                next_id: 0,
-            })),
+        let (events, inbox) = mpsc::channel();
+        let offers = Arc::default();
+        let owner = Owner {
             launch,
-        }
+            library,
+            resources_root,
+            cache,
+            events: events.clone(),
+            offers: Arc::clone(&offers),
+            worker: None,
+            decks: HashMap::new(),
+            count: 0,
+        };
+        std::thread::spawn(move || owner.run(&inbox));
+        Self { events, offers }
     }
 
-    fn send(&self, message: Message) {
-        if let Some(owner) = self.owner.lock().expect("light model poisoned").take() {
-            tokio::spawn(owner.run());
-        }
-        let _ = self.messages.send(message);
+    fn send(&self, event: Event) {
+        let _ = self.events.send(event);
+    }
+}
+
+impl Drop for LightModel {
+    fn drop(&mut self) {
+        self.send(Event::Stop);
     }
 }
 
 impl MakeLight for LightModel {
     fn make(&self, deck: u8, urgent: bool, request: LightRequest, reply: Reply) {
-        self.send(Message::Make {
+        self.send(Event::Make {
             deck,
             urgent,
             request: Box::new(request),
@@ -279,341 +428,417 @@ impl MakeLight for LightModel {
         });
     }
 
+    fn restyle(&self, deck: u8, style: Option<LightStyle>, from: f64) {
+        self.send(Event::Restyle { deck, style, from });
+    }
+
     fn forget(&self, deck: u8) {
-        self.send(Message::Forget { deck });
+        self.send(Event::Forget { deck });
     }
 
-    fn models(&self) -> Vec<String> {
-        self.launch
-            .lock()
-            .expect("light model poisoned")
-            .as_ref()
-            .map(|launch| launch.models.clone())
-            .unwrap_or_default()
+    fn offers(&self) -> Offers {
+        let mut offers = self.offers.lock().expect("light model poisoned");
+        offers
+            .get_or_insert_with(|| {
+                self.send(Event::Wake);
+                Offers::default()
+            })
+            .clone()
     }
-}
-
-fn prepared(prepare: &Prepare, slot: &Prepared) -> Result<Arc<Launch>, String> {
-    if let Some(launch) = slot.lock().expect("light model poisoned").clone() {
-        return Ok(launch);
-    }
-    let launch = Arc::new(prepare()?);
-    *slot.lock().expect("light model poisoned") = Some(launch.clone());
-    Ok(launch)
 }
 
 struct Worker {
-    // Held so the process is killed and reaped when the worker is dropped.
-    _child: Child,
-    stdin: ChildStdin,
-    replies: Lines<BufReader<ChildStdout>>,
+    run: u64,
+    to: Box<dyn Write + Send>,
+    process: Option<Child>,
+    /// What it answered to `hello`, once it has.
+    ready: Option<Ready>,
 }
 
-struct Queued {
-    seq: u64,
+impl Drop for Worker {
+    fn drop(&mut self) {
+        if let Some(process) = &mut self.process {
+            let _ = process.kill();
+            let _ = process.wait();
+        }
+    }
+}
+
+/// Say something to the worker, if there is one. That it is gone is heard from
+/// the thread that listens to it.
+fn tell(worker: &mut Option<Worker>, message: &ToWorker) {
+    if let Some(worker) = worker {
+        if let Err(error) = write_frame(&mut worker.to, message) {
+            log::warn!("[light] the worker did not hear: {error}");
+        }
+    }
+}
+
+struct Deck {
+    /// When it asked, among all that did.
+    asked: u64,
     urgent: bool,
     request: LightRequest,
     reply: Reply,
+    show: Show,
 }
 
-struct Flight {
-    deck: u8,
-    seq: u64,
-    id: u64,
-    out: PathBuf,
-    made: Clips,
-    reply: Reply,
+enum Show {
+    /// To be read from disk or asked of the worker.
+    Waiting,
+    /// The worker's show `id`.
+    Asked {
+        id: u64,
+        /// Its first bar is here.
+        begun: bool,
+        done: bool,
+        made: Clips,
+        /// Where to keep it, while it is all in one style.
+        keep: Option<PathBuf>,
+    },
+    /// The worker has nothing of it: it was read from disk, or failed.
+    Over,
 }
 
-#[derive(Deserialize)]
-struct WorkerReply {
-    id: u64,
-    progress: Option<String>,
-    clips: Option<Clips>,
-    through: Option<f64>,
-    ok: Option<Value>,
-    err: Option<String>,
+struct Owner {
+    launch: Launch,
+    library: PathBuf,
+    resources_root: PathBuf,
+    cache: PathBuf,
+    /// For the threads that listen to the workers.
+    events: mpsc::Sender<Event>,
+    offers: Arc<Mutex<Option<Offers>>>,
+    worker: Option<Worker>,
+    decks: HashMap<u8, Deck>,
+    /// Numbers workers, requests and shows.
+    count: u64,
 }
 
-#[derive(Default)]
-struct Queue {
-    waiting: BTreeMap<u8, Queued>,
-    /// The newest request of each deck; a reply to any other is stale.
-    latest: HashMap<u8, u64>,
-    seq: u64,
-}
+impl Owner {
+    fn run(mut self, inbox: &mpsc::Receiver<Event>) {
+        while let Ok(event) = inbox.recv() {
+            if matches!(event, Event::Stop) {
+                return;
+            }
+            self.take(event);
+            self.begin_next();
+        }
+    }
 
-impl Queue {
-    fn take(&mut self, message: Message) {
-        self.seq += 1;
-        match message {
-            Message::Make {
+    fn number(&mut self) -> u64 {
+        self.count += 1;
+        self.count
+    }
+
+    fn take(&mut self, event: Event) {
+        match event {
+            Event::Wake => self.start(),
+            Event::Make {
                 deck,
                 urgent,
                 request,
                 reply,
             } => {
-                self.latest.insert(deck, self.seq);
-                let queued = Queued {
-                    seq: self.seq,
+                self.forget(deck);
+                let deck_asks = Deck {
+                    asked: self.number(),
                     urgent,
                     request: *request,
                     reply,
+                    show: Show::Waiting,
                 };
-                self.waiting.insert(deck, queued);
+                self.decks.insert(deck, deck_asks);
             }
-            Message::Forget { deck } => {
-                self.latest.insert(deck, self.seq);
-                self.waiting.remove(&deck);
+            Event::Restyle { deck, style, from } => self.restyle(deck, style, from),
+            Event::Forget { deck } => self.forget(deck),
+            Event::Said { run, message } => {
+                if self.worker.as_ref().is_some_and(|worker| worker.run == run) {
+                    self.hear(message);
+                }
+            }
+            Event::Gone { run, why } => {
+                if self.worker.as_ref().is_some_and(|worker| worker.run == run) {
+                    self.lose(why.as_deref());
+                }
+            }
+            Event::Stop => unreachable!("the loop ends on it"),
+        }
+    }
+
+    fn forget(&mut self, deck: u8) {
+        if let Some(Deck {
+            show: Show::Asked { id, .. },
+            ..
+        }) = self.decks.remove(&deck)
+        {
+            tell(&mut self.worker, &ToWorker::Cancel { id });
+        }
+    }
+
+    fn restyle(&mut self, deck: u8, style: Option<LightStyle>, from: f64) {
+        let live = self
+            .worker
+            .as_ref()
+            .and_then(|worker| worker.ready.as_ref())
+            .is_some_and(|ready| ready.capabilities.live_style_update);
+        let Some(asks) = self.decks.get_mut(&deck) else {
+            return;
+        };
+        asks.request.style.clone_from(&style);
+        match &mut asks.show {
+            Show::Waiting => {}
+            Show::Asked { id, done, keep, .. } if live => {
+                // Part of it is in the style it had.
+                (*done, *keep) = (false, None);
+                let style = style.as_ref();
+                let update = ToWorker::UpdateStyle {
+                    id: *id,
+                    style,
+                    from,
+                };
+                tell(&mut self.worker, &update);
+            }
+            // Made again from the start, which the worker does much faster
+            // than it plays.
+            show => {
+                let show = std::mem::replace(show, Show::Waiting);
+                if let Show::Asked { id, .. } = show {
+                    tell(&mut self.worker, &ToWorker::Cancel { id });
+                }
             }
         }
     }
 
-    fn next(&mut self) -> Option<(u8, Queued)> {
-        let deck = self
-            .waiting
-            .iter()
-            .min_by_key(|(_, queued)| (!queued.urgent, queued.seq))
-            .map(|(deck, _)| *deck)?;
-        self.waiting.remove_entry(&deck)
+    /// Start the worker, if there is none.
+    fn start(&mut self) {
+        if self.worker.is_some() {
+            return;
+        }
+        let Link { to, from, process } = match (self.launch)() {
+            Ok(link) => link,
+            Err(message) => return self.refuse(&message),
+        };
+        let (run, events) = (self.number(), self.events.clone());
+        std::thread::spawn(move || listen(run, from, &events));
+        self.worker = Some(Worker {
+            run,
+            to,
+            process,
+            ready: None,
+        });
+        let hello = ToWorker::Hello {
+            protocol_version: PROTOCOL,
+        };
+        tell(&mut self.worker, &hello);
     }
-}
 
-struct Owner {
-    inbox: mpsc::UnboundedReceiver<Message>,
-    prepare: Arc<Prepare>,
-    library: PathBuf,
-    resources_root: PathBuf,
-    cache: PathBuf,
-    launch: Prepared,
-    worker: Option<Worker>,
-    next_id: u64,
-}
-
-impl Owner {
-    async fn run(mut self) {
-        let mut queue = Queue::default();
-        let mut flight: Option<Flight> = None;
-        loop {
-            while flight.is_none() {
-                while let Ok(message) = self.inbox.try_recv() {
-                    queue.take(message);
-                }
-                let Some((deck, queued)) = queue.next() else {
-                    break;
-                };
-                flight = self.begin(deck, queued).await;
+    /// Every deck waiting for light is told why it gets none.
+    fn refuse(&mut self, message: &str) {
+        log::warn!("[light] {message}");
+        for deck in self.decks.values_mut() {
+            if matches!(deck.show, Show::Waiting) {
+                deck.show = Show::Over;
+                (deck.reply)(LightEvent::Done(Err(message.to_owned())));
             }
-            tokio::select! {
-                message = self.inbox.recv() => match message {
-                    Some(message) => queue.take(message),
-                    None => return,
+        }
+    }
+
+    /// The worker is gone, with every show it had.
+    fn lose(&mut self, why: Option<&str>) {
+        let ready = self.worker.take().is_some_and(|w| w.ready.is_some());
+        let message = match why {
+            Some(why) => format!("The light model stopped: {why}"),
+            None => "The light model stopped".to_owned(),
+        };
+        for deck in self.decks.values_mut() {
+            if let Show::Asked { done, .. } = deck.show {
+                deck.show = Show::Over;
+                if !done {
+                    (deck.reply)(LightEvent::Done(Err(message.clone())));
+                }
+            }
+        }
+        // One that never got ready would not the next time either.
+        if !ready {
+            self.refuse(&message);
+        }
+    }
+
+    /// Begin the next deck's show, unless the worker is still hearing one.
+    fn begin_next(&mut self) {
+        while !self
+            .decks
+            .values()
+            .any(|deck| matches!(deck.show, Show::Asked { begun: false, .. }))
+        {
+            let next = self
+                .decks
+                .iter()
+                .filter(|(_, deck)| matches!(deck.show, Show::Waiting))
+                .min_by_key(|(_, deck)| (!deck.urgent, deck.asked));
+            let Some((&next, _)) = next else {
+                return;
+            };
+            match self.worker.as_ref().map(|worker| {
+                worker
+                    .ready
+                    .as_ref()
+                    .map(|ready| ready.version_hash.clone())
+            }) {
+                // Once it is ready, this is tried again.
+                Some(None) => return,
+                Some(Some(version)) => self.begin(next, &version),
+                None => return self.start(),
+            }
+        }
+    }
+
+    fn begin(&mut self, next: u8, version: &str) {
+        let id = self.number();
+        let deck = self.decks.get_mut(&next).expect("it is waiting");
+        let out = self
+            .cache
+            .join(format!("{}.json", key(&deck.request, version)));
+        if let Some(clips) = read(&out) {
+            deck.show = Show::Over;
+            (deck.reply)(LightEvent::Clips {
+                clips,
+                from: 0.,
+                through: f64::INFINITY,
+            });
+            (deck.reply)(LightEvent::Done(Ok(())));
+            return;
+        }
+        deck.show = Show::Asked {
+            id,
+            begun: false,
+            done: false,
+            made: Clips::new(),
+            keep: Some(out),
+        };
+        let request = &deck.request;
+        let generate = ToWorker::Generate {
+            id,
+            audio: &request.audio,
+            grid: WireGrid::new(&request.grid),
+            library: &self.library,
+            venue_id: &request.venue_id,
+            resources_root: &self.resources_root,
+            cells: request.cells.iter().map(WireCell::new).collect(),
+            model: request.model.as_deref(),
+            style: request.style.as_ref(),
+        };
+        tell(&mut self.worker, &generate);
+    }
+
+    fn hear(&mut self, message: FromWorker) {
+        let (id, message) = match message {
+            FromWorker::Ready(ready) => return self.meet(ready),
+            FromWorker::Other => return,
+            FromWorker::Progress { id, text } => (id, LightEvent::Progress(text)),
+            FromWorker::Clips {
+                id,
+                clips,
+                from,
+                through,
+            } => (
+                id,
+                LightEvent::Clips {
+                    clips,
+                    from,
+                    through,
                 },
-                line = next_line(&mut self.worker), if flight.is_some() => {
-                    let mut current = flight.take().expect("a request is in flight");
-                    let fresh = queue.latest.get(&current.deck) == Some(&current.seq);
-                    match self.answer(&mut current, line, fresh).await {
-                        Some(outcome) if fresh => (current.reply)(LightEvent::Done(outcome)),
-                        Some(_) => {}
-                        None => flight = Some(current),
+            ),
+            FromWorker::Done { id } => (id, LightEvent::Done(Ok(()))),
+            FromWorker::Err { id, message } => (id, LightEvent::Done(Err(message))),
+        };
+        // A show no deck has any more was cancelled.
+        let deck = self
+            .decks
+            .values_mut()
+            .find(|deck| matches!(deck.show, Show::Asked { id: of, .. } if of == id));
+        let Some(Deck { show, reply, .. }) = deck else {
+            return;
+        };
+        let Show::Asked {
+            begun,
+            done,
+            made,
+            keep,
+            ..
+        } = show
+        else {
+            return;
+        };
+        match &message {
+            LightEvent::Progress(_) => {}
+            LightEvent::Clips { clips, from, .. } => {
+                *begun = true;
+                made.retain(|_, clip| clip.start < *from);
+                made.extend(clips.clone());
+            }
+            LightEvent::Done(Ok(())) => {
+                (*begun, *done) = (true, true);
+                // Kept before it is said to be done, so asking again reads it.
+                if let Some(out) = keep.take() {
+                    if let Err(error) = store(&self.cache, &out, made) {
+                        log::warn!("[light] could not keep {}: {error}", out.display());
                     }
                 }
             }
+            LightEvent::Done(Err(_)) => *show = Show::Over,
         }
+        reply(message);
     }
 
-    /// Start answering `queued`: from disk when it was made before, else by
-    /// the worker. `None` when it has been answered already.
-    async fn begin(&mut self, deck: u8, mut queued: Queued) -> Option<Flight> {
-        let started = self.ask(&queued.request).await;
-        let (id, out) = match started {
-            Ok(Asked::Kept(clips)) => {
-                (queued.reply)(LightEvent::Clips {
-                    clips,
-                    through: f64::INFINITY,
-                });
-                (queued.reply)(LightEvent::Done(Ok(())));
-                return None;
-            }
-            Ok(Asked::Worker { id, out }) => (id, out),
-            Err(message) => {
-                (queued.reply)(LightEvent::Done(Err(message)));
-                return None;
-            }
-        };
-        Some(Flight {
-            deck,
-            seq: queued.seq,
-            id,
-            out,
-            made: Clips::new(),
-            reply: queued.reply,
-        })
-    }
-
-    async fn ask(&mut self, request: &LightRequest) -> Result<Asked, String> {
-        let (prepare, slot) = (self.prepare.clone(), self.launch.clone());
-        let launch = tokio::task::spawn_blocking(move || prepared(&prepare, &slot))
-            .await
-            .map_err(|error| format!("The light model did not start: {error}"))??;
-        let out = self
-            .cache
-            .join(format!("{}.json", key(request, &launch.version)));
-        if let Some(clips) = read(&out).await {
-            return Ok(Asked::Kept(clips));
-        }
-        tokio::fs::create_dir_all(&self.cache)
-            .await
-            .map_err(|error| format!("Could not make {}: {error}", self.cache.display()))?;
-        if self.worker.is_none() {
-            self.worker = Some(start(&launch)?);
-        }
-        self.next_id += 1;
-        let id = self.next_id;
-        let line = self.request_line(id, request);
-        let worker = self.worker.as_mut().expect("started above");
-        if let Err(error) = worker.stdin.write_all(format!("{line}\n").as_bytes()).await {
+    /// The worker is ready, if it speaks as this app does.
+    fn meet(&mut self, ready: Ready) {
+        if ready.protocol_version != PROTOCOL {
             self.worker = None;
-            return Err(format!("The light model stopped: {error}"));
+            return self.refuse(&format!(
+                "The light model speaks version {} of its protocol, and this Luma version {PROTOCOL}",
+                ready.protocol_version
+            ));
         }
-        Ok(Asked::Worker { id, out })
-    }
-
-    fn request_line(&self, id: u64, request: &LightRequest) -> Value {
-        let mut line = json!({
-            "id": id,
-            "audio": request.audio,
-            "grid": grid(&request.grid),
-            "library": self.library,
-            "venue_id": request.venue_id,
-            "resources_root": self.resources_root,
-            "cells": request
-                .cells
-                .iter()
-                .map(|(id, position)| json!({ "id": id, "position": position }))
-                .collect::<Vec<_>>(),
-            "judged": request.judged,
+        *self.offers.lock().expect("light model poisoned") = Some(Offers {
+            models: ready.models.clone(),
+            sliders: ready.sliders.clone(),
         });
-        if let Some(model) = &request.model {
-            line["model"] = json!(model);
+        if let Some(worker) = &mut self.worker {
+            worker.ready = Some(ready);
         }
-        line
     }
+}
 
-    /// Take one line from the worker for `flight`. `Some` is its outcome,
-    /// `None` that it is still being answered.
-    async fn answer(
-        &mut self,
-        flight: &mut Flight,
-        line: std::io::Result<Option<String>>,
-        fresh: bool,
-    ) -> Option<Result<(), String>> {
-        let line = match line {
-            Ok(Some(line)) => line,
-            Ok(None) | Err(_) => {
-                self.worker = None;
-                return Some(Err("The light model stopped".into()));
-            }
-        };
-        let Ok(reply) = serde_json::from_str::<WorkerReply>(&line) else {
-            log::warn!("[light] the worker said something that is not a reply: {line}");
-            return None;
-        };
-        if reply.id != flight.id {
-            return None;
-        }
-        if let Some(error) = reply.err {
-            return Some(Err(error));
-        }
-        if let Some(clips) = reply.clips {
-            flight.made.extend(clips.clone());
-            if fresh {
-                (flight.reply)(LightEvent::Clips {
-                    clips,
-                    through: reply.through.unwrap_or(0.),
-                });
-            }
-        }
-        if reply.ok.is_some() {
-            let (cache, out) = (self.cache.clone(), flight.out.clone());
-            let made = std::mem::take(&mut flight.made);
-            // Kept before it is said to be done, so asking again reads it.
-            let _ = tokio::task::spawn_blocking(move || {
-                if let Err(error) = keep(&out, &made) {
-                    log::warn!("[light] could not keep {}: {error}", out.display());
+/// Pass on what the worker of `run` says until it is gone.
+fn listen(run: u64, from: impl Read, events: &mpsc::Sender<Event>) {
+    let mut from = BufReader::new(from);
+    let why = loop {
+        match read_frame(&mut from) {
+            Ok(Some(body)) => match rmp_serde::from_slice(&body) {
+                Ok(message) => {
+                    if events.send(Event::Said { run, message }).is_err() {
+                        return;
+                    }
                 }
-                crate::perform::deck_media::evict(&cache, &out, &Default::default(), CACHE_BYTES);
-            })
-            .await;
-            return Some(Ok(()));
+                Err(error) => log::warn!("[light] the worker said something else: {error}"),
+            },
+            Ok(None) => break None,
+            Err(error) => break Some(error.to_string()),
         }
-        if let (Some(progress), true) = (reply.progress, fresh) {
-            (flight.reply)(LightEvent::Progress(progress));
-        }
-        None
-    }
-}
-
-enum Asked {
-    /// Made before, and kept.
-    Kept(Clips),
-    /// Asked of the worker as `id`, to write `out`.
-    Worker { id: u64, out: PathBuf },
-}
-
-/// The worker's next line, or never when there is no worker.
-async fn next_line(worker: &mut Option<Worker>) -> std::io::Result<Option<String>> {
-    match worker {
-        Some(worker) => worker.replies.next_line().await,
-        None => std::future::pending().await,
-    }
-}
-
-fn start(launch: &Launch) -> Result<Worker, String> {
-    let program = (launch.program)()?;
-    let mut command = crate::runtime::command::async_command(&program);
-    command
-        .args(&launch.args)
-        .current_dir(&launch.dir)
-        .envs(launch.env.iter().map(|(key, value)| (key, value)))
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .kill_on_drop(true);
-    let mut child = command.spawn().map_err(|error| {
-        format!(
-            "Could not start the light model {}: {error}",
-            program.display()
-        )
-    })?;
-    let stdin = child.stdin.take().ok_or("The light model has no stdin")?;
-    let stdout = child.stdout.take().ok_or("The light model has no stdout")?;
-    Ok(Worker {
-        _child: child,
-        stdin,
-        replies: BufReader::new(stdout).lines(),
-    })
-}
-
-/// A grid with no downbeats counts from its
-/// offset, as [`BeatGrid::timeline`] does.
-fn grid(grid: &BeatGrid) -> Value {
-    let downbeats = if grid.downbeats.is_empty() {
-        vec![grid.downbeat_offset]
-    } else {
-        grid.downbeats.clone()
     };
-    json!({
-        "beats": grid.beats,
-        "downbeats": downbeats,
-        "beats_per_bar": grid.beats_per_bar,
-    })
+    let _ = events.send(Event::Gone { run, why });
 }
+
+// ---------------------------------------------------------------------------
+// Light kept on disk
+// ---------------------------------------------------------------------------
 
 fn key(request: &LightRequest, version: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(request.hash.as_bytes());
     hasher.update([0]);
-    hasher.update(grid(&request.grid).to_string().as_bytes());
+    hasher.update(json!(WireGrid::new(&request.grid)).to_string().as_bytes());
     for (id, position) in &request.cells {
         hasher.update(id.as_bytes());
         hasher.update([0]);
@@ -622,200 +847,234 @@ fn key(request: &LightRequest, version: &str) -> String {
         }
     }
     hasher.update(version.as_bytes());
-    if let Some(model) = &request.model {
-        hasher.update([0]);
-        hasher.update(model.as_bytes());
-    }
-    hasher.update([u8::from(request.judged)]);
+    hasher.update(json!([request.model, request.style]).to_string().as_bytes());
     format!("{:x}", hasher.finalize())[..32].to_string()
 }
 
-/// Keep `clips` at `out`, whole or not at all.
-fn keep(out: &Path, clips: &Clips) -> Result<(), String> {
+/// Keep `clips` at `out` in `cache`, whole or not at all, and make room for
+/// them.
+fn store(cache: &Path, out: &Path, clips: &Clips) -> Result<(), String> {
     let part = out.with_extension("part");
     let json = serde_json::to_vec(clips).map_err(|error| error.to_string())?;
+    std::fs::create_dir_all(cache).map_err(|error| error.to_string())?;
     std::fs::write(&part, json).map_err(|error| error.to_string())?;
-    std::fs::rename(&part, out).map_err(|error| error.to_string())
+    std::fs::rename(&part, out).map_err(|error| error.to_string())?;
+    crate::perform::deck_media::evict(cache, out, &Default::default(), CACHE_BYTES);
+    Ok(())
 }
 
 /// The clips kept at `out`; `None` when there are none to read, so they are
 /// made again.
-async fn read(out: &Path) -> Option<Clips> {
-    let out = out.to_path_buf();
-    tokio::task::spawn_blocking(move || {
-        let bytes = std::fs::read(&out).ok()?;
-        match serde_json::from_slice(&bytes) {
-            Ok(clips) => {
-                crate::perform::deck_media::mark_used(&out);
-                Some(clips)
-            }
-            Err(error) => {
-                log::warn!("[light] {} is not clips: {error}", out.display());
-                None
-            }
+fn read(out: &Path) -> Option<Clips> {
+    let bytes = std::fs::read(out).ok()?;
+    match serde_json::from_slice(&bytes) {
+        Ok(clips) => {
+            crate::perform::deck_media::mark_used(out);
+            Some(clips)
         }
-    })
-    .await
-    .ok()
-    .flatten()
+        Err(error) => {
+            log::warn!("[light] {} is not clips: {error}", out.display());
+            None
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::time::{Duration, Instant};
+    use std::io::{PipeReader, PipeWriter};
+    use std::sync::Weak;
+    use std::time::Duration;
+
+    use serde_json::Value;
 
     use super::*;
 
-    const STUB: &str = r#"
-import json, os, sys, time
-def note(text):
-    with open(os.environ["STUB_LOG"], "a") as log:
-        log.write(text + "\n")
-note("start")
-for line in sys.stdin:
-    request = json.loads(line)
-    name = os.path.basename(request["audio"])
-    note("run " + name)
-    note("model " + request.get("model", "default"))
-    print(json.dumps({"id": request["id"], "progress": "listening to " + name}), flush=True)
-    if name.startswith("die"):
-        sys.exit(1)
-    def bar(n):
-        clip = {"name": name, "start": 4.0 * n, "duration": 4.0, "seed": n,
-                "graph": {"version": 5, "nodes": {}}}
-        print(json.dumps({"id": request["id"], "clips": {"bar%d" % n: clip}, "through": 4.0 * (n + 1)}), flush=True)
-    bar(0)
-    if name.startswith("slow"):
-        while not os.path.exists(os.environ["STUB_GATE"]):
-            time.sleep(0.01)
-    bar(1)
-    print(json.dumps({"id": request["id"], "ok": {}}), flush=True)
-"#;
+    const PATIENCE: Duration = Duration::from_secs(30);
 
+    /// A worker in a thread, on pipes. It makes two bars of a song: both at
+    /// once, or for a song named `slow…` one, and for one named `mute…` none,
+    /// until [`Stub::finish`]. At one named `die…` it ends.
     struct Stub {
         dir: tempfile::TempDir,
-        heard: HashMap<String, Clips>,
-        events: mpsc::UnboundedReceiver<(String, LightEvent)>,
-        sender: mpsc::UnboundedSender<(String, LightEvent)>,
+        /// Everything the workers were told, in order.
+        told: Arc<Mutex<mpsc::Receiver<Value>>>,
+        tell: mpsc::Sender<Value>,
+        /// Where the last worker started answers, while it runs.
+        out: Arc<Mutex<Weak<Mutex<PipeWriter>>>>,
+        heard: mpsc::Receiver<(String, LightEvent)>,
+        hear: mpsc::Sender<(String, LightEvent)>,
+        ready: Value,
+    }
+
+    fn bar(id: &Value, song: &str, from: u32) -> Value {
+        let clip = json!({
+            "name": song, "start": from, "duration": 4.0, "seed": from,
+            "graph": {"version": 5, "nodes": {
+                "n0": {"kind": "color", "inputs": {"color": [1.0, 0.5, 0.0]}}}},
+        });
+        let clips = json!({ format!("bar{}", from / 4): clip });
+        json!({ "type": "clips", "id": id, "clips": clips, "from": from, "through": from + 4 })
+    }
+
+    fn serve(
+        requests: &mut PipeReader,
+        out: &Mutex<PipeWriter>,
+        told: &mpsc::Sender<Value>,
+        ready: &Value,
+    ) {
+        while let Some(body) = read_frame(requests).unwrap() {
+            let request: Value = rmp_serde::from_slice(&body).unwrap();
+            let id = request["id"].clone();
+            let mut answers = Vec::new();
+            match request["type"].as_str().unwrap() {
+                "hello" => answers.push(ready.clone()),
+                "generate" => {
+                    let song = request["audio"].as_str().unwrap().replace("/songs/", "");
+                    if song.starts_with("die") {
+                        told.send(request).unwrap();
+                        break;
+                    }
+                    answers.push(json!({ "type": "progress", "id": id, "text": "Listening" }));
+                    if !song.starts_with("mute") {
+                        answers.push(bar(&id, &song, 0));
+                        if !song.starts_with("slow") {
+                            answers.push(bar(&id, &song, 4));
+                            answers.push(json!({ "type": "done", "id": id }));
+                        }
+                    }
+                }
+                "update_style" => {
+                    answers.push(bar(&id, "restyled", 4));
+                    answers.push(json!({ "type": "done", "id": id }));
+                }
+                _ => answers.push(json!({ "type": "cancelled", "id": id })),
+            }
+            told.send(request).unwrap();
+            for answer in answers {
+                write_frame(&mut *out.lock().unwrap(), &answer).unwrap();
+            }
+        }
     }
 
     impl Stub {
         fn new() -> Self {
-            let dir = tempfile::tempdir().unwrap();
-            std::fs::write(dir.path().join("serve.py"), STUB).unwrap();
-            let (sender, events) = mpsc::unbounded_channel();
+            let (tell, told) = mpsc::channel();
+            let (hear, heard) = mpsc::channel();
             Self {
-                dir,
-                heard: HashMap::new(),
-                events,
-                sender,
+                dir: tempfile::tempdir().unwrap(),
+                told: Arc::new(Mutex::new(told)),
+                tell,
+                out: Arc::default(),
+                heard,
+                hear,
+                ready: json!({
+                    "type": "ready", "protocol_version": PROTOCOL, "version_hash": "stub",
+                    "models": ["first", "second"],
+                    "capabilities": {"streaming": true, "live_style_update": true, "style_clone": true},
+                    "sliders": [{"name": "warmth", "low": -1.0, "high": 1.0}],
+                }),
             }
         }
 
         fn model(&self) -> LightModel {
-            let root = self.dir.path().to_path_buf();
-            let prepare = move || {
-                Ok(Launch {
-                    program: Box::new(|| Ok("python3".into())),
-                    args: vec![root.join("serve.py")],
-                    dir: root.clone(),
-                    env: vec![
-                        ("STUB_LOG".into(), root.join("log")),
-                        ("STUB_GATE".into(), root.join("gate")),
-                    ],
-                    version: "stub".into(),
-                    models: models_in(&root.join("weights")),
+            let (last, tell, ready) = (self.out.clone(), self.tell.clone(), self.ready.clone());
+            let launch = move || {
+                let (mut requests, to) = io::pipe().unwrap();
+                let (from, answers) = io::pipe().unwrap();
+                let out = Arc::new(Mutex::new(answers));
+                *last.lock().unwrap() = Arc::downgrade(&out);
+                let (tell, ready) = (tell.clone(), ready.clone());
+                std::thread::spawn(move || serve(&mut requests, &out, &tell, &ready));
+                Ok(Link {
+                    to: Box::new(to),
+                    from: Box::new(from),
+                    process: None,
                 })
             };
             LightModel::new(
-                Box::new(prepare),
+                Box::new(launch),
                 self.dir.path().join("luma.db"),
-                self.dir.path().join("fixtures"),
+                self.dir.path().join("resources"),
                 self.dir.path().join("light"),
             )
         }
 
-        fn ask(&self, model: &LightModel, deck: u8, urgent: bool, song: &str) {
-            self.ask_with(model, deck, urgent, song, None);
+        fn ask(&self, model: &LightModel, deck: u8, song: &str) {
+            self.ask_with(model, deck, false, request(song));
         }
 
-        fn ask_judged(&self, model: &LightModel, deck: u8, song: &str) {
-            let sender = self.sender.clone();
-            let tag = song.to_string();
-            model.make(
-                deck,
-                false,
-                LightRequest {
-                    judged: true,
-                    ..request(song)
-                },
-                Box::new(move |event| {
-                    let _ = sender.send((tag.clone(), event));
-                }),
-            );
+        fn ask_with(&self, model: &LightModel, deck: u8, urgent: bool, request: LightRequest) {
+            let (hear, song) = (self.hear.clone(), request.hash.clone());
+            let reply = move |event| drop(hear.send((song.clone(), event)));
+            model.make(deck, urgent, request, Box::new(reply));
         }
 
-        fn ask_with(
-            &self,
-            model: &LightModel,
-            deck: u8,
-            urgent: bool,
-            song: &str,
-            checkpoint: Option<&str>,
-        ) {
-            let sender = self.sender.clone();
-            let tag = song.to_string();
-            model.make(
-                deck,
-                urgent,
-                LightRequest {
-                    model: checkpoint.map(str::to_string),
-                    ..request(song)
-                },
-                Box::new(move |event| {
-                    let _ = sender.send((tag.clone(), event));
-                }),
-            );
-        }
-
-        fn log(&self) -> Vec<String> {
-            std::fs::read_to_string(self.dir.path().join("log"))
-                .unwrap_or_default()
-                .lines()
-                .map(str::to_string)
-                .collect()
-        }
-
-        async fn log_until(&self, ready: impl Fn(&[String]) -> bool) {
-            let deadline = Instant::now() + Duration::from_secs(30);
-            while !ready(&self.log()) {
-                assert!(
-                    Instant::now() < deadline,
-                    "never logged so: {:?}",
-                    self.log()
-                );
-                tokio::time::sleep(Duration::from_millis(5)).await;
+        /// What the worker is told next, but for `hello`.
+        fn told(&self) -> Value {
+            let told = self.told.lock().unwrap();
+            loop {
+                let request = told.recv_timeout(PATIENCE).expect("the worker is told");
+                if request["type"] != "hello" {
+                    return request;
+                }
             }
         }
 
-        fn open_gate(&self) {
-            std::fs::write(self.dir.path().join("gate"), "").unwrap();
+        fn told_nothing(&self) -> bool {
+            let told = self.told.lock().unwrap();
+            told.try_iter().all(|request| request["type"] == "hello")
         }
 
-        async fn next(&mut self) -> (String, LightEvent) {
-            let next = tokio::time::timeout(Duration::from_secs(30), self.events.recv());
-            next.await.expect("an event").unwrap()
+        /// The song the worker is asked to light next.
+        fn asked(&self) -> String {
+            let told = self.told();
+            assert_eq!(told["type"], "generate", "{told}");
+            told["audio"].as_str().unwrap().replace("/songs/", "")
         }
 
-        async fn done(&mut self) -> (String, Result<Clips, String>) {
+        /// Have the worker make the rest of show `id`.
+        fn finish(&self, id: &Value) {
+            let out = self.out.lock().unwrap().upgrade().expect("it runs");
+            let mut out = out.lock().unwrap();
+            write_frame(&mut *out, &bar(id, "rest", 4)).unwrap();
+            write_frame(&mut *out, &json!({ "type": "done", "id": id })).unwrap();
+        }
+
+        fn next(&self) -> (String, LightEvent) {
+            self.heard.recv_timeout(PATIENCE).expect("an event")
+        }
+
+        /// The next clips: their song, and from and through where.
+        fn clips(&self) -> (String, Clips, f64, f64) {
             loop {
-                match self.next().await {
+                match self.next() {
+                    (
+                        song,
+                        LightEvent::Clips {
+                            clips,
+                            from,
+                            through,
+                        },
+                    ) => return (song, clips, from, through),
+                    (_, LightEvent::Progress(_)) => {}
+                    (song, LightEvent::Done(outcome)) => panic!("{song} done: {outcome:?}"),
+                }
+            }
+        }
+
+        /// Hear until a show is done: its song, and what it came to.
+        fn done(&self) -> (String, Result<Clips, String>) {
+            let mut made: HashMap<String, Clips> = HashMap::new();
+            loop {
+                match self.next() {
                     (song, LightEvent::Done(outcome)) => {
-                        let made = self.heard.remove(&song).unwrap_or_default();
-                        return (song, outcome.map(|()| made));
+                        let clips = made.remove(&song).unwrap_or_default();
+                        return (song, outcome.map(|()| clips));
                     }
-                    (song, LightEvent::Clips { clips, .. }) => {
-                        self.heard.entry(song).or_default().extend(clips);
+                    (song, LightEvent::Clips { clips, from, .. }) => {
+                        let made = made.entry(song).or_default();
+                        made.retain(|_, clip| clip.start < from);
+                        made.extend(clips);
                     }
                     (_, LightEvent::Progress(_)) => {}
                 }
@@ -829,7 +1088,7 @@ for line in sys.stdin:
             hash: song.into(),
             grid: BeatGrid {
                 beats: vec![0.5, 1.0, 1.5, 2.0],
-                downbeats: vec![0.5],
+                downbeats: vec![],
                 bpm: 120.,
                 downbeat_offset: 0.5,
                 beats_per_bar: 4,
@@ -840,171 +1099,393 @@ for line in sys.stdin:
                 ("par:1".into(), [1., 1., 2.]),
             ],
             model: None,
-            judged: false,
+            style: None,
         }
     }
 
-    fn runs(log: &[String]) -> Vec<&str> {
-        log.iter()
-            .filter_map(|line| line.strip_prefix("run "))
-            .collect()
-    }
-
-    #[tokio::test]
-    async fn the_newest_request_of_each_deck_wins_and_a_playing_deck_goes_first() {
-        let mut stub = Stub::new();
-        let model = stub.model();
-        stub.ask(&model, 1, false, "slow-a");
-        stub.log_until(|log| runs(log) == ["slow-a"]).await;
-
-        stub.ask(&model, 1, false, "b");
-        stub.ask(&model, 2, false, "c");
-        stub.ask(&model, 2, false, "d");
-        stub.ask(&model, 3, false, "e");
-        stub.ask(&model, 4, true, "f");
-        stub.open_gate();
-
-        let mut answered = Vec::new();
-        for _ in 0..4 {
-            let (song, outcome) = stub.done().await;
-            assert_eq!(outcome.unwrap().len(), 2, "{song}");
-            answered.push(song);
+    fn warm() -> LightStyle {
+        LightStyle {
+            sliders: Some(vec![0.75]),
+            radius: 1.,
+            ..Default::default()
         }
-        assert_eq!(answered, ["f", "b", "d", "e"]);
-        assert_eq!(
-            runs(&stub.log()),
-            ["slow-a", "f", "b", "d", "e"],
-            "slow-a ran to its end, and c never ran"
+    }
+
+    #[test]
+    fn a_frame_is_its_length_and_a_map_with_a_type() {
+        let mut out = Vec::new();
+        write_frame(&mut out, &ToWorker::Cancel { id: 7 }).unwrap();
+        assert_eq!(out[..4], (out.len() as u32 - 4).to_le_bytes());
+        let mut from = out.as_slice();
+        let body = read_frame(&mut from).unwrap().unwrap();
+        let said: Value = rmp_serde::from_slice(&body).unwrap();
+        assert_eq!(said, json!({ "type": "cancel", "id": 7 }));
+        assert!(read_frame(&mut from).unwrap().is_none(), "nothing more");
+
+        assert!(read_frame(&mut &out[..6]).is_err(), "cut short");
+        assert!(
+            read_frame(&mut [255; 8].as_slice()).is_err(),
+            "no such length"
         );
-        // Its first bar may have come while deck 1 still wanted it; nothing
-        // after deck 1 moved on.
-        assert!(stub.events.try_recv().is_err(), "slow-a was never done");
-        let heard = stub.heard.remove("slow-a").unwrap_or_default();
-        assert!(!heard.contains_key("bar1"), "slow-a's second bar was heard");
     }
 
-    #[tokio::test]
-    async fn a_dead_worker_starts_again_on_the_next_request() {
-        let mut stub = Stub::new();
+    #[test]
+    fn a_request_says_everything_about_the_show() {
+        let stub = Stub::new();
         let model = stub.model();
-        stub.ask(&model, 1, false, "die");
-        let (_, outcome) = stub.done().await;
-        assert!(outcome.is_err(), "a worker that dies answers nothing");
-
-        stub.ask(&model, 1, false, "song");
-        let (song, outcome) = stub.done().await;
-        assert_eq!(song, "song");
-        assert!(outcome.is_ok());
-        let starts = stub.log().iter().filter(|line| *line == "start").count();
-        assert_eq!(starts, 2);
-    }
-
-    #[tokio::test]
-    async fn light_made_once_is_read_from_disk_after() {
-        let mut stub = Stub::new();
-        let model = stub.model();
-        stub.ask(&model, 1, false, "song");
-        let made = stub.done().await.1.unwrap();
-
-        stub.ask(&model, 2, false, "song");
-        assert_eq!(stub.done().await.1.unwrap(), made);
-        let later = stub.model();
-        stub.ask(&later, 1, false, "song");
-        assert_eq!(stub.done().await.1.unwrap(), made);
-        assert_eq!(runs(&stub.log()), ["song"]);
-        assert_eq!(stub.log().iter().filter(|line| *line == "start").count(), 1);
-
-        let mut other = request("song");
-        other.cells.pop();
-        let sender = stub.sender.clone();
-        later.make(
-            1,
-            false,
-            other,
-            Box::new(move |event| {
-                let _ = sender.send(("other".into(), event));
-            }),
-        );
-        assert_eq!(stub.done().await.1.unwrap().len(), 2);
-        assert_eq!(runs(&stub.log()), ["song", "song"]);
-
-        stub.ask_judged(&later, 1, "song");
-        assert_eq!(stub.done().await.1.unwrap().len(), 2);
-        assert_eq!(runs(&stub.log()), ["song", "song", "song"]);
-    }
-
-    #[tokio::test]
-    async fn a_bars_clips_arrive_before_the_song_is_made() {
-        let mut stub = Stub::new();
-        let model = stub.model();
-        stub.ask(&model, 1, false, "slow");
-        let first = loop {
-            match stub.next().await {
-                (_, LightEvent::Clips { clips, through }) => break (clips, through),
-                (_, LightEvent::Progress(_)) => {}
-                (_, LightEvent::Done(outcome)) => panic!("done before any clip: {outcome:?}"),
-            }
+        let asks = LightRequest {
+            model: Some("first".into()),
+            style: Some(warm()),
+            ..request("song")
         };
-        assert_eq!(first.0.keys().collect::<Vec<_>>(), ["bar0"]);
-        assert_eq!(first.1, 4.0, "final through the first bar");
-        stub.open_gate();
-        let (_, rest) = stub.done().await;
+        stub.ask_with(&model, 1, false, asks);
+        let told = stub.told();
+        assert_eq!(
+            told["grid"],
+            json!({ "beats": [0.5, 1.0, 1.5, 2.0], "downbeats": [0.5], "beats_per_bar": 4 }),
+            "with no downbeats, bars count from the offset"
+        );
+        assert_eq!(
+            told["cells"][1],
+            json!({ "id": "par:1", "position": [1.0, 1.0, 2.0] })
+        );
+        assert_eq!(told["style"], json!({ "sliders": [0.75], "radius": 1.0 }));
+        assert_eq!(
+            (&told["model"], &told["venue_id"]),
+            (&json!("first"), &json!("venue"))
+        );
+        assert!(told["library"].as_str().unwrap().ends_with("luma.db"));
+    }
+
+    #[test]
+    fn what_the_worker_offers_is_known_once_it_is_ready() {
+        let stub = Stub::new();
+        let model = stub.model();
+        assert_eq!(model.offers(), Offers::default(), "not yet");
+        // It is ready by the time it has made something.
+        stub.ask(&model, 1, "song");
+        stub.done().1.unwrap();
+        let offers = model.offers();
+        assert_eq!(offers.models, ["first", "second"]);
+        assert_eq!(offers.sliders[0].name, "warmth");
+        assert_eq!(offers.sliders[0].middle(), 0.);
+    }
+
+    #[test]
+    fn the_newest_request_of_each_deck_wins_and_a_playing_deck_goes_first() {
+        let stub = Stub::new();
+        let model = stub.model();
+        stub.ask(&model, 9, "mute");
+        let mute = stub.told()["id"].clone();
+
+        stub.ask(&model, 1, "a");
+        stub.ask(&model, 1, "b");
+        stub.ask(&model, 2, "c");
+        stub.ask(&model, 3, "d");
+        model.forget(3);
+        stub.ask_with(&model, 4, true, request("e"));
+        stub.finish(&mute);
+
+        let answered: Vec<String> = (0..4)
+            .map(|_| {
+                let (song, outcome) = stub.done();
+                assert_eq!(outcome.unwrap().len(), if song == "mute" { 1 } else { 2 });
+                song
+            })
+            .collect();
+        assert_eq!(answered, ["mute", "e", "b", "c"]);
+        assert_eq!([stub.asked(), stub.asked(), stub.asked()], ["e", "b", "c"]);
+        assert!(stub.told_nothing(), "a and d were never asked for");
+    }
+
+    #[test]
+    fn a_show_begins_while_another_is_still_being_made() {
+        let stub = Stub::new();
+        let model = stub.model();
+        stub.ask(&model, 1, "slow");
+        let slow = stub.told()["id"].clone();
+        let (_, clips, from, through) = stub.clips();
+        assert_eq!(clips.keys().collect::<Vec<_>>(), ["bar0"]);
+        assert_eq!((from, through), (0., 4.), "the first bar, before the rest");
+
+        stub.ask(&model, 2, "quick");
+        assert_eq!(stub.done().0, "quick");
+        stub.finish(&slow);
+        let (song, rest) = stub.done();
+        assert_eq!(song, "slow");
         assert_eq!(rest.unwrap().keys().collect::<Vec<_>>(), ["bar1"]);
     }
 
     #[test]
-    fn checkpoints_are_the_weights_in_training_order() {
-        let dir = tempfile::tempdir().unwrap();
-        assert!(
-            models_in(&dir.path().join("weights")).is_empty(),
-            "no folder"
-        );
-        let weights = dir.path().join("weights");
-        std::fs::create_dir(&weights).unwrap();
-        assert!(models_in(&weights).is_empty(), "an empty folder");
-        for file in ["40000.pt", "9000.pt", "10000.pt", "best.pt", "notes.txt"] {
-            std::fs::write(weights.join(file), "").unwrap();
-        }
-        assert_eq!(models_in(&weights), ["9000", "10000", "40000", "best"]);
+    fn a_deck_that_moves_on_cancels_its_show_and_hears_no_more_of_it() {
+        let stub = Stub::new();
+        let model = stub.model();
+        stub.ask(&model, 1, "slow");
+        let slow = stub.told()["id"].clone();
+        stub.clips();
+
+        stub.ask(&model, 1, "next");
+        assert_eq!(stub.told(), json!({ "type": "cancel", "id": slow }));
+        stub.finish(&slow);
+        assert_eq!(stub.done().0, "next");
+        let next = stub.told()["id"].clone();
+        model.forget(1);
+        assert_eq!(stub.told(), json!({ "type": "cancel", "id": next }));
+        assert!(stub.heard.try_recv().is_err());
     }
 
-    #[tokio::test]
-    async fn each_checkpoint_makes_and_keeps_light_of_its_own() {
-        let mut stub = Stub::new();
-        let weights = stub.dir.path().join("weights");
-        std::fs::create_dir(&weights).unwrap();
-        for file in ["40000.pt", "10000.pt"] {
-            std::fs::write(weights.join(file), "").unwrap();
-        }
+    #[test]
+    fn a_worker_that_dies_starts_again_for_the_next_request() {
+        let stub = Stub::new();
         let model = stub.model();
-        let deadline = Instant::now() + Duration::from_secs(30);
-        while model.models().is_empty() {
-            assert!(Instant::now() < deadline, "the models were never read");
-            tokio::time::sleep(Duration::from_millis(5)).await;
+        stub.ask(&model, 1, "die");
+        assert!(stub.done().1.is_err(), "the deck is told");
+        stub.ask(&model, 1, "song");
+        let (song, outcome) = stub.done();
+        assert_eq!((song.as_str(), outcome.is_ok()), ("song", true));
+    }
+
+    #[test]
+    fn a_worker_that_speaks_another_version_is_turned_down() {
+        let mut stub = Stub::new();
+        stub.ready["protocol_version"] = json!(PROTOCOL + 1);
+        let model = stub.model();
+        stub.ask(&model, 1, "song");
+        let why = stub.done().1.unwrap_err();
+        assert!(why.contains("version"), "{why}");
+        assert!(stub.told_nothing());
+    }
+
+    #[test]
+    fn light_made_once_is_read_from_disk_after() {
+        let stub = Stub::new();
+        let model = stub.model();
+        stub.ask(&model, 1, "song");
+        let made = stub.done().1.unwrap();
+        assert_eq!(stub.asked(), "song");
+
+        stub.ask(&model, 2, "song");
+        assert_eq!(stub.done().1.unwrap(), made);
+        let later = stub.model();
+        stub.ask(&later, 1, "song");
+        assert_eq!(stub.done().1.unwrap(), made);
+        assert!(stub.told_nothing());
+
+        // Another rig, model or style is another show.
+        let mut others = [request("song"), request("song"), request("song")];
+        others[0].cells.pop();
+        others[1].model = Some("first".into());
+        others[2].style = Some(warm());
+        for other in others {
+            stub.ask_with(&later, 1, false, other);
+            stub.done().1.unwrap();
+            while stub.told()["type"] != "generate" {}
         }
-        assert_eq!(model.models(), ["10000", "40000"]);
+    }
 
-        stub.ask_with(&model, 1, false, "song", Some("10000"));
-        stub.done().await.1.unwrap();
-        stub.ask_with(&model, 1, false, "song", Some("40000"));
-        stub.done().await.1.unwrap();
-        stub.ask_with(&model, 1, false, "song", Some("10000"));
-        stub.done().await.1.unwrap();
-        let log = stub.log();
-        let asked: Vec<&str> = log
-            .iter()
-            .filter_map(|line| line.strip_prefix("model "))
-            .collect();
-        assert_eq!(asked, ["10000", "40000"], "the second 10000 was kept");
-        let kept = std::fs::read_dir(stub.dir.path().join("light"))
-            .unwrap()
-            .flatten()
-            .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "json"))
-            .count();
-        assert_eq!(kept, 2);
+    #[test]
+    fn a_finished_show_changes_style_from_a_beat_on() {
+        let stub = Stub::new();
+        let model = stub.model();
+        stub.ask(&model, 1, "song");
+        stub.done().1.unwrap();
+        let id = stub.told()["id"].clone();
 
-        stub.ask(&model, 1, false, "other");
-        stub.done().await.1.unwrap();
-        assert_eq!(stub.log().last().map(String::as_str), Some("model default"));
+        model.restyle(1, Some(warm()), 3.5);
+        let told = stub.told();
+        assert_eq!(
+            told,
+            json!({ "type": "update_style", "id": id, "style": warm(), "from": 3.5 })
+        );
+        let (_, clips, from, _) = stub.clips();
+        assert_eq!((from, clips["bar1"].name.as_str()), (4., "restyled"));
+        assert!(matches!(stub.next().1, LightEvent::Done(Ok(()))));
+
+        // Half of it is in another style, so it is not the song's show in
+        // this one, nor does the plain one change.
+        for (style, second) in [(Some(warm()), "song"), (None, "song")] {
+            let asks = LightRequest {
+                style,
+                ..request("song")
+            };
+            stub.ask_with(&model, 2, false, asks);
+            assert_eq!(stub.done().1.unwrap()["bar1"].name, second);
+        }
+    }
+
+    #[test]
+    fn a_show_read_from_disk_is_made_again_in_another_style() {
+        let stub = Stub::new();
+        let before = stub.model();
+        stub.ask(&before, 1, "song");
+        stub.done().1.unwrap();
+        stub.asked();
+
+        let model = stub.model();
+        stub.ask(&model, 1, "song");
+        stub.done().1.unwrap();
+        model.restyle(1, Some(warm()), 100.);
+        let told = stub.told();
+        assert_eq!(
+            (&told["type"], &told["style"]),
+            (&json!("generate"), &json!(warm()))
+        );
+        let (_, _, from, _) = stub.clips();
+        assert_eq!(from, 0., "whole");
+    }
+
+    /// The installed worker, on a song and a venue of a real library:
+    ///
+    /// ```sh
+    /// LUMA_LIGHT_BIN=…/luma-model LIGHT_LIBRARY=…/com.luma.luma \
+    ///   LIGHT_TRACK="Title" LIGHT_VENUE=name \
+    ///   cargo test --release the_installed_worker -- --ignored --nocapture
+    /// ```
+    #[tokio::test]
+    #[ignore = "needs a worker and a library"]
+    async fn the_installed_worker_lights_a_song() {
+        use crate::database::local::venue_access::{Read, VenueAccess, VenueResource};
+        use crate::eval::context::{resolve_selection_primitives_with_access, ProjectorMode};
+        use std::time::Instant;
+
+        let var = |name: &str| std::env::var(name).unwrap_or_else(|_| panic!("{name} is not set"));
+        let library = PathBuf::from(var("LIGHT_LIBRARY")).join("luma.db");
+        let options = sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(&library)
+            .read_only(true);
+        let pool = sqlx::SqlitePool::connect_with(options).await.unwrap();
+        let (audio, hash, beats, downbeats, beats_per_bar): (String, String, String, String, i32) =
+            sqlx::query_as(
+                "SELECT t.file_path, t.track_hash, b.beats_json, b.downbeats_json, b.beats_per_bar
+                 FROM tracks t JOIN track_beats b ON b.track_id = t.id WHERE t.title = ?",
+            )
+            .bind(var("LIGHT_TRACK"))
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let venue_id: String = sqlx::query_scalar("SELECT id FROM venues WHERE name = ?")
+            .bind(var("LIGHT_VENUE"))
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let resources = crate::resources::source_resources_root().unwrap();
+        let mut access = VenueAccess::<Read>::read(&pool, VenueResource::Venue(&venue_id))
+            .await
+            .unwrap();
+        let cells = resolve_selection_primitives_with_access(
+            &mut access,
+            &resources,
+            &crate::models::selection::Selection::all(),
+            ProjectorMode::One,
+        )
+        .await
+        .unwrap();
+        let request = LightRequest {
+            audio: audio.into(),
+            hash,
+            grid: BeatGrid {
+                beats: serde_json::from_str(&beats).unwrap(),
+                downbeats: serde_json::from_str(&downbeats).unwrap(),
+                bpm: 0.,
+                downbeat_offset: 0.,
+                beats_per_bar,
+            },
+            venue_id,
+            cells: cells.into_iter().map(|c| (c.id, c.position)).collect(),
+            model: None,
+            style: None,
+        };
+
+        let stub = Stub::new();
+        let storage = StorageRoot::from_path(stub.dir.path().into());
+        let program = find(&storage).expect("LUMA_LIGHT_BIN names a worker");
+        let root = resources.clone();
+        let model = LightModel::new(
+            Box::new(move || start(&program, &root)),
+            library,
+            resources,
+            stub.dir.path().join("light"),
+        );
+        // Luma plays a score without the clips that fail its checks.
+        let checked = |clips: &Clips| {
+            let base = luma_patterns::standard_library();
+            let failed: Vec<_> = clips
+                .iter()
+                .filter_map(|(id, clip)| luma_patterns::Score::validate_clip(&base, id, clip).err())
+                .collect();
+            println!("{} of {} clips would not play", failed.len(), clips.len());
+            for error in &failed {
+                println!("  {error}");
+            }
+        };
+
+        let began = Instant::now();
+        stub.ask_with(&model, 1, true, request.clone());
+        let (_, mut made, from, mut reached) = stub.clips();
+        println!(
+            "first bar after {:?}, offers {:?}",
+            began.elapsed(),
+            model.offers()
+        );
+        assert_eq!((from, reached), (0., 4.));
+        let mut bars = 1;
+        loop {
+            match stub.next().1 {
+                LightEvent::Clips {
+                    clips,
+                    from,
+                    through,
+                } => {
+                    assert_eq!(from, reached, "bar after bar");
+                    (reached, bars) = (through, bars + 1);
+                    made.extend(clips);
+                }
+                LightEvent::Progress(_) => {}
+                LightEvent::Done(outcome) => {
+                    outcome.unwrap();
+                    break;
+                }
+            }
+        }
+        println!(
+            "{} clips over {bars} bars after {:?}",
+            made.len(),
+            began.elapsed()
+        );
+        checked(&made);
+
+        // A slider moves in the middle of the song.
+        let sliders = model.offers().sliders;
+        let style = LightStyle {
+            sliders: Some(sliders.iter().map(|slider| slider.low).collect()),
+            radius: 1.,
+            ..Default::default()
+        };
+        let playing = (f64::from(bars) / 8.).floor() * 4. + 1.5;
+        let began = Instant::now();
+        model.restyle(1, Some(style), playing);
+        let (_, clips, from, _) = stub.clips();
+        println!("restyled from beat {from} after {:?}", began.elapsed());
+        assert_eq!(from, playing + 2.5, "from the next bar");
+        checked(&clips);
+
+        // The deck moves on while the rest is being made.
+        model.forget(1);
+        let began = Instant::now();
+        let other = LightRequest {
+            style: None,
+            hash: "again".into(),
+            ..request
+        };
+        stub.ask_with(&model, 1, true, other);
+        loop {
+            if let (song, LightEvent::Clips { from, .. }) = stub.next() {
+                if song == "again" {
+                    println!("and the next show after {:?}", began.elapsed());
+                    assert_eq!(from, 0.);
+                    return;
+                }
+            }
+        }
     }
 }

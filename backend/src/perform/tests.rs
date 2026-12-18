@@ -978,8 +978,8 @@ async fn a_speed_fader_changes_a_chases_rate_on_the_bar() {
 use std::sync::{Arc, Mutex};
 
 use crate::models::beat_grid::BeatGrid;
-use crate::models::perform::LightStatus;
-use crate::services::light_model::{Clips, LightEvent, LightRequest, MakeLight, Reply};
+use crate::models::perform::{LightStatus, LightStyle};
+use crate::services::light_model::{Clips, LightEvent, LightRequest, MakeLight, Offers, Reply};
 
 const RED: [f32; 3] = [1., 0., 0.];
 const BLUE: [f32; 3] = [0., 0., 1.];
@@ -1003,36 +1003,47 @@ fn grid() -> BeatGrid {
     }
 }
 
-fn red_clips() -> Clips {
+/// One clip of `color` on every head, from beat `start` to the end.
+fn wash_clips(name: &str, color: [f32; 3], start: f64) -> Clips {
     let clip = serde_json::from_value(json!({
-        "name": "Red", "start": 0.0, "duration": 400.0, "seed": 0,
+        "name": name, "start": start, "duration": 400.0 - start, "seed": 0,
         "graph": {"version": 5, "nodes": {
-            "color1": {"kind": "color", "inputs": {"color": [1.0, 0.0, 0.0]}}}}
+            "color1": {"kind": "color", "inputs": {"color": color}}}}
     }))
     .unwrap();
-    [("red".to_string(), clip)].into()
+    [(name.to_string(), clip)].into()
 }
 
-/// A light model that makes every head red, and remembers what it was asked.
-/// `streaming` sends the clip and never finishes, as a model still making
-/// the rest of the song.
+fn red_clips() -> Clips {
+    wash_clips("red", RED, 0.)
+}
+
+/// A light model that makes every head red, or blue from where it is given
+/// another style, and remembers what it was asked. `streaming` sends the clip
+/// and never finishes, as a model still making the rest of the song.
 #[derive(Default)]
 struct FakeLight {
     asked: Mutex<Vec<(u8, LightRequest)>>,
     forgot: Mutex<Vec<u8>>,
     models: Vec<String>,
     streaming: bool,
+    /// Who hears of each deck's light.
+    replies: Mutex<std::collections::HashMap<u8, Arc<Mutex<Reply>>>>,
 }
 
 impl MakeLight for FakeLight {
-    fn make(&self, deck: u8, _urgent: bool, request: LightRequest, mut reply: Reply) {
+    fn make(&self, deck: u8, _urgent: bool, request: LightRequest, reply: Reply) {
         self.asked.lock().unwrap().push((deck, request));
         let streaming = self.streaming;
-        // From a task of its own, as the model answers.
-        tokio::spawn(async move {
+        let reply = Arc::new(Mutex::new(reply));
+        self.replies.lock().unwrap().insert(deck, reply.clone());
+        // From a thread of its own, as the model answers.
+        std::thread::spawn(move || {
+            let mut reply = reply.lock().unwrap();
             reply(LightEvent::Progress("Listening".into()));
             reply(LightEvent::Clips {
                 clips: red_clips(),
+                from: 0.,
                 through: 4.,
             });
             if !streaming {
@@ -1041,12 +1052,29 @@ impl MakeLight for FakeLight {
         });
     }
 
+    fn restyle(&self, deck: u8, _style: Option<LightStyle>, from: f64) {
+        let reply = self.replies.lock().unwrap()[&deck].clone();
+        std::thread::spawn(move || {
+            let mut reply = reply.lock().unwrap();
+            let from = (from / 4.).ceil() * 4.;
+            reply(LightEvent::Clips {
+                clips: wash_clips("restyled", BLUE, from),
+                from,
+                through: from + 4.,
+            });
+            reply(LightEvent::Done(Ok(())));
+        });
+    }
+
     fn forget(&self, deck: u8) {
         self.forgot.lock().unwrap().push(deck);
     }
 
-    fn models(&self) -> Vec<String> {
-        self.models.clone()
+    fn offers(&self) -> Offers {
+        Offers {
+            models: self.models.clone(),
+            sliders: Vec::new(),
+        }
     }
 }
 
@@ -1144,10 +1172,7 @@ async fn a_deck_with_no_score_plays_light_made_from_its_song() {
     assert_eq!(asked.len(), 1);
     let ((deck, request), grid) = (&asked[0], grid());
     assert_eq!(*deck, 1);
-    assert_eq!(
-        request.model, None,
-        "a model with no checkpoints names none"
-    );
+    assert_eq!(request.model, None, "a worker with no models names none");
     assert_eq!(
         (request.hash.as_str(), &request.grid.beats),
         ("song", &grid.beats)
@@ -1272,7 +1297,7 @@ async fn loading_another_song_clears_the_light() {
 }
 
 #[tokio::test]
-async fn another_checkpoint_lights_the_lit_deck_again_and_leaves_a_scored_one() {
+async fn another_model_lights_the_lit_deck_again_and_leaves_a_scored_one() {
     use crate::models::perform::LightModels;
 
     let (_dir, services, venue) = library().await;
@@ -1310,11 +1335,11 @@ async fn another_checkpoint_lights_the_lit_deck_again_and_leaves_a_scored_one() 
     assert_eq!(asked(&light), [(1, Some("40000".into()))], "the newest");
     assert_eq!(
         session.state().light_models,
-        LightModels {
+        Some(LightModels {
             models: vec!["10000".into(), "40000".into()],
             chosen: Some("40000".into()),
-            judged: false,
-        }
+            ..Default::default()
+        })
     );
 
     session.choose_light_model("10000").unwrap();
@@ -1324,7 +1349,7 @@ async fn another_checkpoint_lights_the_lit_deck_again_and_leaves_a_scored_one() 
         "{:?}",
         state.decks[0].light
     );
-    assert_eq!(state.light_models.chosen.as_deref(), Some("10000"));
+    assert_eq!(state.light_models.unwrap().chosen.as_deref(), Some("10000"));
     let state = until_on(&session, |state| state.decks[0].light == LightStatus::Ready).await;
     assert_eq!(
         asked(&light),
@@ -1332,28 +1357,88 @@ async fn another_checkpoint_lights_the_lit_deck_again_and_leaves_a_scored_one() 
         "deck 2 asked nothing"
     );
     assert!(scored(&state) && state.decks[1].light == LightStatus::Off);
-    assert!(
-        session.choose_light_model("99").is_err(),
-        "no such checkpoint"
-    );
+    assert!(session.choose_light_model("99").is_err(), "no such model");
+}
 
-    // Judged light is asked for again too, and of the lit deck only.
-    session.judge_light(true);
-    assert!(session.state().light_models.judged);
-    let judged = || -> Vec<(u8, bool)> {
-        let asked = light.asked.lock().unwrap();
-        asked.iter().map(|(deck, r)| (*deck, r.judged)).collect()
+#[tokio::test]
+async fn a_style_changes_a_playing_deck_from_its_next_bar() {
+    let (_dir, services, venue) = library().await;
+    two_groups(&services, &venue).await;
+    let light = Arc::new(FakeLight::default());
+    // Playing about beat 60: 30 s in, at two beats a second.
+    let (session, rkbx) = lit_deck(&services, &venue, light.clone()).await;
+    let style = LightStyle {
+        sliders: Some(vec![0.5]),
+        radius: 1.,
+        ..Default::default()
     };
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while judged().len() < 3 {
-        assert!(
-            Instant::now() < deadline,
-            "never asked again: {:?}",
-            judged()
-        );
-        tokio::time::sleep(Duration::from_millis(5)).await;
+    session.style_light(Some(style.clone()));
+    until_on(&session, |state| state.decks[0].light == LightStatus::Ready).await;
+    assert_eq!(
+        session.state().light_models.unwrap().style,
+        Some(style.clone())
+    );
+    let starts = || -> Vec<(String, f64)> {
+        let state = session.shared.lock();
+        let clips = state.decks[&1].made.score().clips;
+        clips
+            .into_values()
+            .map(|clip| (clip.name, clip.start))
+            .collect()
+    };
+    let made = starts();
+    assert_eq!(made[0], ("red".into(), 0.), "what has played stays");
+    let (name, next_bar) = &made[1];
+    assert!(
+        name == "restyled" && (60. ..=72.).contains(next_bar),
+        "{made:?}"
+    );
+    playing_until(&services, &rkbx, |left, right| {
+        left.0 > 0. && near(left.1, BLUE) && right.0 > 0. && near(right.1, BLUE)
+    })
+    .await;
+
+    // The next song is lit in it from the start.
+    rkbx.load(1, "Another", "Someone", 120.0);
+    until_on(&session, |state| {
+        state.decks.len() == 2 && state.decks[1].track == DeckMatch::Unmatched
+    })
+    .await;
+    give_song(&session, 2);
+    until_on(&session, |state| state.decks[1].light == LightStatus::Ready).await;
+    let asked = light.asked.lock().unwrap();
+    let styles: Vec<_> = asked
+        .iter()
+        .map(|(deck, r)| (*deck, r.style.clone()))
+        .collect();
+    assert_eq!(styles, [(1, None), (2, Some(style))]);
+}
+
+/// Light made again takes the place of what it is made for, and what was
+/// there plays on until the new light gets to it.
+#[test]
+fn new_light_replaces_the_old_bar_by_bar() {
+    let bars = |name: &str, from: u32, to: u32| -> Clips {
+        (from..to)
+            .flat_map(|bar| wash_clips(&format!("{name}{bar}"), RED, f64::from(bar * 4)))
+            .collect()
+    };
+    let mut made = super::Made::default();
+    for bar in 0..4 {
+        let from = f64::from(bar * 4);
+        made.take(bars("a", bar, bar + 1), from, from + 4.);
     }
-    assert_eq!(judged(), [(1, false), (1, false), (1, true)]);
+    let names = |made: &super::Made| -> Vec<String> {
+        let mut clips: Vec<_> = made.score().clips.into_values().collect();
+        clips.sort_by(|a, b| a.start.total_cmp(&b.start));
+        clips.into_iter().map(|clip| clip.name).collect()
+    };
+    assert_eq!(names(&made), ["a0", "a1", "a2", "a3"]);
+    made.take(bars("b", 1, 2), 4., 8.);
+    assert_eq!(names(&made), ["a0", "b1", "a2", "a3"]);
+    made.take(bars("b", 2, 3), 8., 12.);
+    made.take(bars("c", 1, 2), 4., 8.);
+    assert_eq!(names(&made), ["a0", "c1", "b2", "a3"], "and once more");
 }
 
 #[tokio::test]
@@ -1433,8 +1518,5 @@ async fn with_no_light_model_an_unscored_deck_says_so_and_offers_none() {
     })
     .await;
     assert_eq!(state.decks[0].light, LightStatus::Unavailable);
-    assert_eq!(
-        state.light_models,
-        crate::models::perform::LightModels::default()
-    );
+    assert_eq!(state.light_models, None, "no worker, nothing to pick");
 }

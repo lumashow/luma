@@ -52,20 +52,59 @@ pub struct PerformState {
     /// where each effect plays.
     #[serde(flatten)]
     pub bank: crate::controls::Playing,
-    /// The light model's checkpoints, for Live to pick from.
-    pub light_models: LightModels,
+    /// The light models, for Live to pick from; `None` where no light worker
+    /// is installed.
+    pub light_models: Option<LightModels>,
 }
 
-/// The checkpoints of the light model ([`LightStatus`]), oldest first, and
-/// the one light is made with. Empty when the model is off or offers none.
+/// The models that light a song from its audio ([`LightStatus`]), oldest first,
+/// and the one light is made with. Empty until the worker has said what it
+/// offers, or when it offers only its default.
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LightModels {
     pub models: Vec<String>,
     pub chosen: Option<String>,
-    /// Light is judged: made as candidates the judges pick from, which
-    /// waits for the whole song, rather than streamed as it is made.
-    pub judged: bool,
+    /// What a style can set, in the order [`LightStyle::sliders`] has them.
+    pub sliders: Vec<LightSlider>,
+    /// The style light is made in, or `None` for the model's own choice.
+    pub style: Option<LightStyle>,
+}
+
+/// One thing a person can ask of light, from `low` to `high`; a style that
+/// says nothing of it is in the middle.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LightSlider {
+    pub name: String,
+    pub low: f32,
+    pub high: f32,
+}
+
+impl LightSlider {
+    #[must_use]
+    pub fn middle(&self) -> f32 {
+        (self.low + self.high) / 2.
+    }
+}
+
+/// How light made from audio should look. The light model defines what is in
+/// it ([`LightModels::sliders`]).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct LightStyle {
+    /// A value for each slider; the middle of them all if `None`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sliders: Option<Vec<f32>>,
+    /// What some designer's shows have in common, in the model's own numbers:
+    /// made by it, and only handed back to it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub taste: Option<Vec<f32>>,
+    /// How far to go from the model's own choice, 0, to this, 1.
+    pub radius: f32,
+    /// How hard to hold to it; as hard as the model would if `None`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub strength: Option<f32>,
 }
 
 impl PerformState {
@@ -73,7 +112,7 @@ impl PerformState {
         latency_ms: f32,
         clock: Option<PerformClock>,
         bank: crate::controls::Playing,
-        light_models: LightModels,
+        light_models: Option<LightModels>,
     ) -> Self {
         Self {
             source: None,

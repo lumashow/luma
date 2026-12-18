@@ -26,11 +26,11 @@ use crate::controls::ControlBanks;
 use crate::database::local::venue_access::{Read, VenueAccess, VenueResource};
 use crate::host_audio::HostAudioState;
 use crate::models::perform::{
-    DeckAudio, DeckMatch, LightModels, LightStatus, PerformClock, PerformDeck, PerformSource,
-    PerformState,
+    DeckAudio, DeckMatch, LightModels, LightStatus, LightStyle, PerformClock, PerformDeck,
+    PerformSource, PerformState,
 };
 use crate::render_engine::{Built, PerformDeckInput, RenderEngine, SceneTarget};
-use crate::services::light_model::{Clips, LightEvent, LightRequest, MakeLight};
+use crate::services::light_model::{Clips, LightEvent, LightRequest, MakeLight, Offers};
 use crate::storage::StorageRoot;
 use clock::DeckFollower;
 use deck_media::DeckMedia;
@@ -104,6 +104,18 @@ struct Deck {
     light_for: Option<LightFor>,
 }
 
+impl Deck {
+    /// The beat of its song the deck is at, 0 before it has begun.
+    fn beat_at(&self, now: Instant) -> f64 {
+        let position = self.follower.clock().map(|clock| clock.position_at(now));
+        let grid = self.media.as_ref().and_then(|media| media.beats.as_ref());
+        position
+            .zip(grid)
+            .and_then(|(seconds, grid)| grid.timeline().ok()?.beat_at(seconds).ok())
+            .map_or(0., |beat| beat.max(0.))
+    }
+}
+
 /// A running fetch, cancelled when dropped.
 struct Fetch(JoinHandle<()>);
 
@@ -140,9 +152,9 @@ struct Made {
     /// beat `through`.
     clips: Clips,
     through: f64,
-    /// What it made for the same song before (on another grid, or with
-    /// another checkpoint), played past `through` until the new light has
-    /// reached the end.
+    /// What it made for the same song before (on another grid, with another
+    /// model or in another style), played past `through` until the new light
+    /// has reached the end.
     kept: Clips,
     scene: Option<crate::eval::Scene>,
     /// A compile is running; `stale` when the clips changed after it began.
@@ -162,6 +174,19 @@ impl Made {
         luma_patterns::Score {
             clips: self.clips.clone().into_iter().chain(kept).collect(),
         }
+    }
+
+    /// Take the light of beats `from` to `through`, which is the end of what
+    /// the model has made. What it takes the place of is kept.
+    fn take(&mut self, clips: Clips, from: f64, through: f64) {
+        let (before, after) = std::mem::take(&mut self.clips)
+            .into_iter()
+            .partition(|(_, clip)| clip.start < from);
+        self.kept.retain(|_, clip| clip.start >= self.through);
+        self.kept.extend::<Clips>(after);
+        self.clips = before;
+        self.clips.extend(clips);
+        self.through = through;
     }
 }
 
@@ -191,12 +216,12 @@ struct State {
     set_clock: Option<LiveClock>,
     /// The followed source's players' files, when it can hand them over.
     files: Option<stagelinq::DeckFiles>,
-    /// The light model's checkpoint picked on Live, `None` for the newest.
+    /// The light model picked on Live, `None` for the newest.
     /// Kept for the session.
     light_model: Option<String>,
-    /// Light is judged: made as candidates the judges pick from, which waits
-    /// for the whole song. Kept for the session.
-    light_judged: bool,
+    /// The style light is made in, `None` for the model's own choice. Kept
+    /// for the session.
+    light_style: Option<LightStyle>,
 }
 
 struct Shared {
@@ -262,7 +287,7 @@ impl PerformSession {
                     set_clock: None,
                     files: None,
                     light_model: None,
-                    light_judged: false,
+                    light_style: None,
                 }),
                 render,
                 controls,
@@ -415,13 +440,13 @@ impl PerformSession {
         }
     }
 
-    /// Make light with checkpoint `model` of the light model from now on:
+    /// Make light with `model` from now on:
     /// every deck lit from its audio, or waiting for that light, asks again
     /// with it. A deck with a score is left alone.
     pub fn choose_light_model(&self, model: &str) -> Result<(), String> {
         let maker = self.shared.light.as_ref().ok_or("The light model is off")?;
-        if !maker.models().iter().any(|known| known == model) {
-            return Err(format!("The light model has no checkpoint {model}"));
+        if !maker.offers().models.iter().any(|known| known == model) {
+            return Err(format!("There is no light model {model}"));
         }
         let mut state = self.shared.lock();
         state.light_model = Some(model.to_owned());
@@ -429,12 +454,22 @@ impl PerformSession {
         Ok(())
     }
 
-    /// Judge the light model's light from now on, or stream it: every deck
-    /// lit from its audio, or waiting for that light, asks again.
-    pub fn judge_light(&self, judged: bool) {
+    /// Make light in `style`, or as the model would, from now on: a deck lit
+    /// from its audio changes at its next bar, and what it has played stays.
+    pub fn style_light(&self, style: Option<LightStyle>) {
+        let Some(maker) = &self.shared.light else {
+            return;
+        };
+        let now = Instant::now();
         let mut state = self.shared.lock();
-        state.light_judged = judged;
-        self.ask_light_again(&mut state);
+        state.light_style.clone_from(&style);
+        let lit = |(_, deck): &(_, &mut Deck)| deck.light_for.is_some();
+        for (id, deck) in state.decks.iter_mut().filter(lit) {
+            deck.light_status = LightStatus::Making {
+                progress: String::new(),
+            };
+            maker.restyle(*id, style.clone(), deck.beat_at(now));
+        }
     }
 
     /// Ask again for every deck that asked for light, after what it is made
@@ -451,15 +486,14 @@ impl PerformSession {
         }
     }
 
-    fn light_models(&self, state: &State) -> LightModels {
-        let Some(maker) = &self.shared.light else {
-            return LightModels::default();
-        };
-        LightModels {
-            models: maker.models(),
-            chosen: chosen_model(maker.as_ref(), state.light_model.as_deref()),
-            judged: state.light_judged,
-        }
+    fn light_models(&self, state: &State) -> Option<LightModels> {
+        let Offers { models, sliders } = self.shared.light.as_ref()?.offers();
+        Some(LightModels {
+            chosen: chosen_model(&models, state.light_model.as_deref()),
+            models,
+            sliders,
+            style: state.light_style.clone(),
+        })
     }
 
     pub fn set_latency(&self, latency_ms: f32) {
@@ -1132,8 +1166,7 @@ impl Shared {
             return;
         };
         let (run, venue_id) = (state.run, state.venue_id.clone());
-        let model = chosen_model(maker.as_ref(), state.light_model.as_deref());
-        let judged = state.light_judged;
+        let model = chosen_model(&maker.offers().models, state.light_model.as_deref());
         let Some(deck) = state.decks.get_mut(&id) else {
             return;
         };
@@ -1174,13 +1207,12 @@ impl Shared {
             hash: media.hash.clone(),
             grid: deck_media::fingerprint(&grid),
             model,
-            judged,
         };
         if deck.light_for.as_ref() == Some(&wanted) {
             return;
         }
         // The same song asked again (on an edited grid, or of another
-        // checkpoint) keeps what it has, placed on its grid now, until the
+        // model) keeps what it has, placed on its grid now, until the
         // new light reaches past it.
         let same_song = deck
             .light_for
@@ -1238,9 +1270,12 @@ impl Shared {
                     deck.light_status = LightStatus::Making { progress };
                 }
             }
-            LightEvent::Clips { clips, through } => {
-                deck.made.clips.extend(clips);
-                deck.made.through = deck.made.through.max(through);
+            LightEvent::Clips {
+                clips,
+                from,
+                through,
+            } => {
+                deck.made.take(clips, from, through);
                 self.compile_made(&mut state, job.deck);
             }
             LightEvent::Done(Ok(())) => {
@@ -1458,19 +1493,17 @@ async fn library_media(shared: &Shared, track_id: &str) -> Option<Arc<DeckMedia>
 }
 
 /// What a deck asked light for: its song, the song's grid (its
-/// fingerprint), the checkpoint and whether it is judged.
+/// fingerprint) and the model. Its style changes while it plays.
 #[derive(Clone, Debug, PartialEq)]
 struct LightFor {
     hash: String,
     grid: u64,
     model: Option<String>,
-    judged: bool,
 }
 
-/// The checkpoint light is made with: the one picked, while the model still
-/// has it, else the newest; `None` when the model offers none.
-fn chosen_model(maker: &dyn MakeLight, picked: Option<&str>) -> Option<String> {
-    let models = maker.models();
+/// The model light is made with: the one picked, while it is still offered,
+/// else the newest; `None` when none is.
+fn chosen_model(models: &[String], picked: Option<&str>) -> Option<String> {
     picked
         .filter(|picked| models.iter().any(|model| model == picked))
         .map(str::to_owned)
@@ -1569,6 +1602,7 @@ async fn ask_light(
 ) {
     let heads = venue_heads(&shared, &venue_id).await;
     let mut state = shared.lock();
+    let style = state.light_style.clone();
     let Some(deck) = Shared::light_deck(&mut state, &job) else {
         return;
     };
@@ -1599,18 +1633,22 @@ async fn ask_light(
         venue_id,
         cells,
         model: job.wanted.model.clone(),
-        judged: job.wanted.judged,
+        style,
     };
     let weak = Arc::downgrade(&shared);
     let deck = job.deck;
-    // Asked under the state lock, so a newer request or a forget for this
-    // deck reaches the model after this one.
+    // The model answers from a thread of its own, and what it makes is
+    // compiled here.
+    let runtime = tokio::runtime::Handle::current();
+    // Asked under the state lock, so a newer request, another style or a
+    // forget for this deck reaches the model after this one.
     maker.make(
         deck,
         urgent,
         request,
         Box::new(move |event| {
             if let Some(shared) = weak.upgrade() {
+                let _runtime = runtime.enter();
                 shared.light_event(&job, event);
             }
         }),
@@ -1629,7 +1667,7 @@ async fn venue_heads(shared: &Shared, venue_id: &str) -> Result<Vec<(String, [f3
             &mut access,
             &shared.resources_root,
             &crate::models::selection::Selection::all(),
-            crate::eval::context::ProjectorMode::None,
+            crate::eval::context::ProjectorMode::One,
         )
         .await?
         .into_iter()

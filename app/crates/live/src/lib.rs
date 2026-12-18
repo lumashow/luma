@@ -8,6 +8,7 @@ mod backend;
 mod body;
 mod deck_strip;
 mod decks;
+mod glimpse;
 mod grid;
 mod inspector;
 mod pattern_sheet;

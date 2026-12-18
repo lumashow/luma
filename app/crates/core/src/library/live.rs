@@ -4,7 +4,9 @@ use luma_lib::controls::Control;
 use luma_lib::dispatch::handlers;
 use luma_lib::dispatch::handlers::inputs::{Binding, InputState, Mode};
 use luma_lib::models::beat_grid::BeatGrid;
-use luma_lib::models::perform::{PerformLayout, PerformPattern, PerformSource, PerformState};
+use luma_lib::models::perform::{
+    LightStyle, PerformLayout, PerformPattern, PerformSource, PerformState,
+};
 use luma_lib::models::waveforms::WaveformSignal;
 
 use super::{Library, LibraryError};
@@ -113,13 +115,13 @@ impl Library {
         })
     }
 
-    /// Judge the light from audio, waiting for the whole song, or stream it.
-    pub fn perform_judge_light(
+    /// Make light from audio in `style`, or as the model would.
+    pub fn perform_light_style(
         &self,
-        judged: bool,
+        style: Option<LightStyle>,
     ) -> impl Future<Output = Result<(), LibraryError>> + use<> {
-        self.call("perform_judge_light", move |services| async move {
-            handlers::perform::perform_judge_light(&services, judged).await
+        self.call("perform_light_style", move |services| async move {
+            handlers::perform::perform_light_style(&services, style).await
         })
     }
 

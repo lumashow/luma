@@ -160,7 +160,7 @@ impl AppServices {
             storage.clone(),
             resources_root.clone(),
             host_audio.clone(),
-            crate::services::light_model::new(&workers, &storage, &resources_root),
+            crate::services::light_model::new(&storage, &resources_root),
         ));
         let share_codes = Arc::new(crate::services::venue_sharing::SupabaseShareCodes::new(
             state_db.0.clone(),
