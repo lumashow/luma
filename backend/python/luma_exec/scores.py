@@ -91,7 +91,7 @@ class Reference(GraphTrack):
     `filmstrip()`, and `review()`. Expose useful controls on older graphs before calling
     `edit.add_clip(clip.graph, name=clip.name, at=clip.at, selection=...)` on
     the open track. Positions are on this score's own track's bars, which are
-    the open track's when it is the same song (`same_track`). `venue` is its
+    the open track's when it is the same track (`same_track`). `venue` is its
     own room: `describe()`, `groups()`, `fixtures` and `render(t=...)`, which
     shows this score on that rig.
     """
@@ -192,11 +192,11 @@ class Scores:
         self._track, self._figures = track, figures
 
     def find(self, text=None, *, track=None, venue=None, uses=None, limit=20):
-        """Your scores, this song's first and then the newest.
+        """Your scores, this track's first and then the newest.
 
-        `text` is words that must each appear in the score, song, artist or
+        `text` is words that must each appear in the score, track, artist or
         venue name. `track` is a track id, such as `luma.track.id` for this
-        song on other rigs. `venue` is a venue name or part of one. `uses` is
+        track on other rigs. `venue` is a venue name or part of one. `uses` is
         part of a clip name, such as a preset's. Filters combine. The score
         you are editing is left out.
         """

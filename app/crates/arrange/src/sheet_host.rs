@@ -238,7 +238,7 @@ impl Host for TrackHost {
             || end - start < MIN_CLIP
             || end > f64::from(editor.transport.duration) + 1e-6
         {
-            Some("Choose a duration that fits in the song.")
+            Some("Choose a duration that fits in the track.")
         } else if editor.clips.iter().any(|c| {
             c.id != clip.id && c.z == clip.z && c.start < end - 1e-6 && c.end > start + 1e-6
         }) {

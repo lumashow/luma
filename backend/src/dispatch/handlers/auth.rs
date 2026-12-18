@@ -581,9 +581,9 @@ async fn rollback_auth_switch(
 }
 
 /// Sign out's host-side commit boundary: it closes this device's write
-/// admission for the signed-in account and deletes nothing. Venues, songs and
+/// admission for the signed-in account and deletes nothing. Venues, tracks and
 /// their analysis stay as that account's cache, hidden until it signs in
-/// again (`auth_visible_tracks`, `auth_venue_access`), so a song that has not
+/// again (`auth_visible_tracks`, `auth_venue_access`), so a track that has not
 /// finished uploading is still here to upload.
 pub async fn wipe_database(services: &AppServices) -> Result<(), CommandError> {
     let db = &services.db;
@@ -763,7 +763,7 @@ mod tests {
         assert_eq!(of("otp", 418, "{}"), SignInFailure::Other);
     }
 
-    /// Signing out deletes nothing: a song with a score, a song without one
+    /// Signing out deletes nothing: a track with a score, a track without one
     /// and the venue are all still on this device afterwards.
     #[tokio::test]
     async fn sign_out_keeps_the_library() {
@@ -809,7 +809,7 @@ mod tests {
         );
     }
 
-    /// A song that has not uploaded yet is still queued after signing out,
+    /// A track that has not uploaded yet is still queued after signing out,
     /// and signing out queues nothing of its own. The next write on the same
     /// connection is an edit again.
     #[tokio::test]

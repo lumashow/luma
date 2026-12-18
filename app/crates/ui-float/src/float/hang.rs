@@ -5,8 +5,7 @@ use rune::{Align, Effect, El, Side, SpringPair, Transition, Tx, Vec2, el};
 use rune_kit::headless::Dismiss as Light;
 
 use super::frosted_card;
-use luma_ui_base::motion;
-use luma_ui_base::rpx;
+use luma_ui_base::{motion, rpx};
 
 /// Dismissal is a property of *being* a float, so it is stated once, here,
 /// and every `anchored_*` call site has to say which of the two it is.
@@ -55,6 +54,9 @@ pub fn take_mounted() -> Vec<El> {
 const MENU_GAP: f32 = 6.0;
 
 const DRIFT: f32 = 2.0;
+
+/// The size a float opens from, toward its trigger.
+const GROW_FROM: f32 = 0.96;
 
 /// Which way it opens is not a parameter: Rune flips a float that
 /// does not fit to the other side, so the window edge decides and a menu near
@@ -127,6 +129,20 @@ pub fn anchored_left<S: 'static>(
     )
 }
 
+/// Hang `content` to the left of the trigger and level with it, for a card
+/// that says more about what the pointer is on. It leaves a column of
+/// triggers in view, and comes and goes with the pointer, so nothing
+/// dismisses it: mount it only while the pointer is on its trigger.
+pub fn hover_card(id: impl Into<String>, trigger: &str, content: El) -> El {
+    hang::<()>(
+        id.into(),
+        trigger,
+        (Side::Left, Align::Center, rpx(MENU_GAP)),
+        Dismiss::Never,
+        frosted_card(content),
+    )
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Corner {
     TopLeft,
@@ -187,8 +203,8 @@ fn hang<S: 'static>(
         .anchored(trigger, side, align, gap)
         .instant_changes()
         .transition(crate::reduced::transition(lift(resolved)));
-    match dismiss {
-        Dismiss::Never => card,
+    let (layer, card) = match dismiss {
+        Dismiss::Never => (Vec::new(), card),
         Dismiss::OnPressOut(dismiss) => {
             let mut layer = Vec::new();
             let close = dismiss.clone();
@@ -198,41 +214,48 @@ fn hang<S: 'static>(
                 })
                 .mount_anchored(card, trigger, &mut layer)
                 .on_escape(move |s: &mut S, tx: &mut Tx| dismiss(s, tx));
-            // The press-out leaves the wheel alone: a wheel beside an open
-            // float still dollies the stage or scrolls the list under it.
-            let layer = layer.into_iter().map(El::wheel_passes_below);
-            // Full-window, because the scrim inside it fills its parent. No
-            // entrance of its own: Rune's default fade would multiply the
-            // card's lift, which is the only motion a float has.
-            crate::reduced::entrances(el())
-                .key(format!("{id}-host"))
-                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-                .transition(crate::reduced::transition(Transition::identity()))
-                .children(layer)
-                .child(card)
+            (layer, card)
         }
-    }
+    };
+    // The press-out leaves the wheel alone: a wheel beside an open float
+    // still dollies the stage or scrolls the list under it.
+    let layer = layer.into_iter().map(El::wheel_passes_below);
+    // Every float has a host. The card lands its own changes at once, and
+    // under the shell, which does too, Rune keeps the exit only of an
+    // element riding its parent's: a card mounted bare vanishes when it
+    // closes. Full-window, because a scrim inside it fills its parent. No
+    // entrance of its own: Rune's default fade would multiply the card's
+    // lift, which is the only motion a float has.
+    crate::reduced::entrances(el())
+        .key(format!("{id}-host"))
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .transition(crate::reduced::transition(Transition::identity()))
+        .children(layer)
+        .child(card)
 }
 
 /// `side` is where the float sits relative to its trigger, so a flipped float
-/// still moves toward its trigger.
+/// still grows out of its trigger. It does not fade in: the blur is there from
+/// the first frame, because fading the card blends the sharp scene back
+/// through it. It fades out.
 fn lift(side: Side) -> Transition {
-    let toward = match side {
-        Side::Bottom => Vec2::new(0.0, -DRIFT),
-        Side::Top => Vec2::new(0.0, DRIFT),
-        Side::Left => Vec2::new(DRIFT, 0.0),
-        Side::Right => Vec2::new(-DRIFT, 0.0),
+    let (toward, anchor) = match side {
+        Side::Bottom => (Vec2::new(0.0, -DRIFT), Vec2::new(0.5, 0.0)),
+        Side::Top => (Vec2::new(0.0, DRIFT), Vec2::new(0.5, 1.0)),
+        Side::Left => (Vec2::new(DRIFT, 0.0), Vec2::new(1.0, 0.5)),
+        Side::Right => (Vec2::new(-DRIFT, 0.0), Vec2::new(0.0, 0.5)),
+    };
+    let small = Effect {
+        scale: GROW_FROM,
+        anchor,
+        offset: toward,
+        ..Effect::IDENTITY
     };
     Transition {
-        insertion: Effect {
-            // Fading the whole card blends the sharp scene back through its blur.
-            offset: toward,
-            ..Effect::IDENTITY
-        },
+        insertion: small,
         removal: Effect {
             opacity: 0.0,
-            offset: toward,
-            ..Effect::IDENTITY
+            ..small
         },
         springs: SpringPair::new(motion::MENU_IN, motion::MENU_OUT),
         ..Transition::identity()

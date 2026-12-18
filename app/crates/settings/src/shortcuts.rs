@@ -12,7 +12,7 @@ pub(crate) fn recorder_key(row: &Shortcut) -> String {
 }
 
 /// Listen for `row`'s next keystroke. Every key goes to the recorder while it
-/// listens: ⌘P records as ⌘P rather than opening the song list.
+/// listens: ⌘P records as ⌘P rather than opening the track list.
 pub(crate) fn record(s: &mut Luma, row: &'static Shortcut, tx: &mut Tx) {
     let page = page_mut(s);
     page.recording = Some(row.id);
@@ -233,7 +233,7 @@ fn situations() -> Vec<At> {
         [&[WORKSPACE][..], rig].concat(),
         vec![WORKSPACE, VISUALIZER],
         vec![THREAD],
-        vec![SONGS],
+        vec![TRACKS],
         vec![VISUALIZER_FULLSCREEN, VISUALIZER],
         [&[VISUALIZER_FULLSCREEN][..], rig].concat(),
     ];

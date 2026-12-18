@@ -28,7 +28,7 @@ use crate::models::universe::{PrimitiveState, UniverseState};
 const LIT_STEP: f32 = 1.0 / 128.0;
 
 /// Samples per [`Stretch`] of the lit table: two seconds. Small enough that
-/// a song is many stretches to share between cores, and that an edited clip
+/// a track is many stretches to share between cores, and that an edited clip
 /// puts few of them out of date.
 const LIT_CHUNK: usize = 256;
 

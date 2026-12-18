@@ -196,7 +196,7 @@ pub fn waveform_high() -> Color {
     rgb(0xffffff)
 }
 
-/// The whole song in the timeline's minimap: one quiet shape, so the lens and
+/// The whole track in the timeline's minimap: one quiet shape, so the lens and
 /// the clips drawn over it read first.
 pub fn waveform_overview() -> Color {
     grey(0x5a)

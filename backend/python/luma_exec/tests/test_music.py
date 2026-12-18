@@ -226,7 +226,7 @@ class MusicUnitTests(unittest.TestCase):
 
     def test_stems_without_a_beat_grid_are_missing_music_not_an_error(self):
         # Every cell builds luma.music as it starts, so raising here would fail
-        # every cell on a song whose beats could not be found.
+        # every cell on a track whose beats could not be found.
         features = LumaRecord({"beats": Unavailable("the model did not download", "luma.features.beats"),
                                "drum_onsets": LumaRecord({}, "luma.features.drum_onsets"),
                                "mert": Unavailable("not run", "luma.features.mert")}, "luma.features")

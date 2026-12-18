@@ -64,7 +64,7 @@ pub struct LightModels {
     pub models: Vec<String>,
     pub chosen: Option<String>,
     /// Light is judged: made as candidates the judges pick from, which
-    /// waits for the whole song, rather than streamed as it is made.
+    /// waits for the whole track, rather than streamed as it is made.
     pub judged: bool,
 }
 
@@ -95,7 +95,7 @@ impl PerformState {
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum PerformClock {
-    /// The master deck's song, on that song's beat grid.
+    /// The master deck's track, on that track's beat grid.
     Deck { deck: u8 },
     /// The tapped tempo, for a set with no DJ software: a live band.
     Tap(Tempo),
@@ -124,9 +124,9 @@ pub struct PerformDeck {
     pub rate: f64,
     pub playing: bool,
     pub track: DeckMatch,
-    /// The deck's own song, for a source that can hand it over.
+    /// The deck's own track, for a source that can hand it over.
     pub audio: DeckAudio,
-    /// Light made from that song, for a deck with no score to play.
+    /// Light made from that track, for a deck with no score to play.
     pub light: LightStatus,
     /// The deck's channel fader, 0–1, as the source reports it; 1 for a
     /// source that does not.
@@ -134,12 +134,12 @@ pub struct PerformDeck {
 }
 
 /// Light made from a deck's audio by a light model, which lights a deck
-/// whose song has no score in the venue.
+/// whose track has no score in the venue.
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 #[serde(tag = "state", rename_all = "camelCase")]
 pub enum LightStatus {
     /// Nothing asked for: the model is off, the deck has a score, or it has
-    /// no song or grid of its own to make light from.
+    /// no track or grid of its own to make light from.
     #[default]
     Off,
     /// Being made. `progress` is what the model says it is doing.
@@ -155,11 +155,11 @@ pub enum LightStatus {
     Unavailable,
 }
 
-/// Where a deck's own copy of its song is.
+/// Where a deck's own copy of its track is.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(tag = "state", rename_all = "camelCase")]
 pub enum DeckAudio {
-    /// The source can't provide the song, or nothing is loaded.
+    /// The source can't provide the track, or nothing is loaded.
     Unavailable,
     /// Being copied from the player, 0–1.
     Fetching {

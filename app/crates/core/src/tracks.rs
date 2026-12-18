@@ -1,9 +1,9 @@
-//! The library's songs: the one place a song's name, artist and cover live.
-//! An area holds a track id and reads the song here as it draws, so a tab,
-//! the song list and the editor show the same song the moment it is known.
+//! The library's tracks: the one place a track's name, artist and cover live.
+//! An area holds a track id and reads the track here as it draws, so a tab,
+//! the track list and the editor show the same track the moment it is known.
 //!
 //! The library reads them, as a venue opens and after anything that adds a
-//! song, and is their only writer.
+//! track, and is their only writer.
 
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
@@ -16,7 +16,7 @@ use rune::{AppHandle, El, Image, ImageCache, Pixels, SurfaceFit, el};
 
 use crate::Luma;
 
-/// A song's analysis in flight, as the last look at the background work found
+/// A track's analysis in flight, as the last look at the background work found
 /// it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InFlight {
@@ -26,13 +26,13 @@ pub struct InFlight {
     pub unheard: bool,
 }
 
-pub struct Songs {
+pub struct Tracks {
     rows: Rc<[TrackBrowserRow]>,
     in_flight: HashMap<String, InFlight>,
     covers: Covers,
 }
 
-impl Songs {
+impl Tracks {
     pub(crate) fn new(app: AppHandle<Luma>) -> Self {
         Self {
             rows: Rc::from(Vec::new()),
@@ -41,7 +41,7 @@ impl Songs {
         }
     }
 
-    /// Every song in the library, each saying whether the open venue has it
+    /// Every track in the library, each saying whether the open venue has it
     /// (`is_in_venue`).
     pub fn rows(&self) -> &Rc<[TrackBrowserRow]> {
         &self.rows
@@ -55,13 +55,15 @@ impl Songs {
         self.get(track).map(name)
     }
 
-    /// Whether the song is in its first analysis, which its chat cannot listen
+    /// Whether the track is in its first analysis, which its chat cannot listen
     /// without.
     pub fn unheard(&self, track: &str) -> bool {
-        self.in_flight.get(track).is_some_and(|song| song.unheard)
+        self.in_flight
+            .get(track)
+            .is_some_and(|flight| flight.unheard)
     }
 
-    /// The songs whose analysis moved since the last look: started, went on to
+    /// The tracks whose analysis moved since the last look: started, went on to
     /// another step, or ended. Each may have written something an open view
     /// shows.
     pub fn analysis_moved(&mut self, now: HashMap<String, InFlight>) -> Vec<String> {
@@ -70,14 +72,14 @@ impl Songs {
         moved
     }
 
-    /// The library's alone: its song list holds places in these rows, and
+    /// The library's alone: its track list holds places in these rows, and
     /// places itself again as it replaces them.
     pub fn replace(&mut self, rows: Rc<[TrackBrowserRow]>) {
         self.rows = rows;
     }
 
     /// A cover on its plate. The plate is always there and the image sits
-    /// *inside* it, which is what makes the two states one rect: a song with
+    /// *inside* it, which is what makes the two states one rect: a track with
     /// no art, a path that no longer resolves, and a decode still in flight
     /// all show the same square, and none of them can reflow what holds it.
     pub fn cover(&self, path: Option<&str>, size: f32, rounded: bool) -> El {
@@ -98,20 +100,20 @@ fn moved(before: &HashMap<String, InFlight>, now: &HashMap<String, InFlight>) ->
     let ended = before.keys().filter(|track| !now.contains_key(*track));
     let went_on = now
         .iter()
-        .filter(|(track, song)| before.get(*track) != Some(song))
+        .filter(|(track, flight)| before.get(*track) != Some(flight))
         .map(|(track, _)| track);
     ended.chain(went_on).cloned().collect()
 }
 
-/// What a song is called: its title, or failing that its file's name.
-pub fn name(song: &TrackBrowserRow) -> String {
-    if let Some(title) = song.title.as_ref().filter(|title| !title.is_empty()) {
+/// What a track is called: its title, or failing that its file's name.
+pub fn name(track: &TrackBrowserRow) -> String {
+    if let Some(title) = track.title.as_ref().filter(|title| !title.is_empty()) {
         return title.clone();
     }
-    std::path::Path::new(&song.file_path)
+    std::path::Path::new(&track.file_path)
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_else(|| song.file_path.clone())
+        .unwrap_or_else(|| track.file_path.clone())
 }
 
 /// A dropped handle frees its pixels; 512 thumbnails of a
@@ -201,26 +203,26 @@ impl Covers {
 mod tests {
     use super::*;
 
-    fn at(songs: &[(&str, &str)]) -> HashMap<String, InFlight> {
-        songs
+    fn at(tracks: &[(&str, &str)]) -> HashMap<String, InFlight> {
+        tracks
             .iter()
             .map(|(track, doing)| {
-                let song = InFlight {
+                let flight = InFlight {
                     doing: (*doing).into(),
                     unheard: true,
                 };
-                ((*track).into(), song)
+                ((*track).into(), flight)
             })
             .collect()
     }
 
     #[test]
-    fn a_song_moves_when_its_analysis_starts_goes_on_or_ends() {
+    fn a_track_moves_when_its_analysis_starts_goes_on_or_ends() {
         let before = at(&[("still", "stems"), ("on", "beats"), ("ended", "stems")]);
         let now = at(&[("still", "stems"), ("on", "stems"), ("started", "beats")]);
-        let mut songs = moved(&before, &now);
-        songs.sort();
-        assert_eq!(songs, ["ended", "on", "started"]);
+        let mut tracks = moved(&before, &now);
+        tracks.sort();
+        assert_eq!(tracks, ["ended", "on", "started"]);
         assert!(moved(&now, &now).is_empty());
     }
 }

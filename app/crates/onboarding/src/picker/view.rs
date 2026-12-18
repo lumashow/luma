@@ -45,7 +45,7 @@ pub(crate) fn keys_for(s: &Luma, action: Action) -> Option<String> {
     Keystroke::parse(&keys).map(|stroke| shortcut::binding_text(&[stroke]))
 }
 
-pub(crate) fn status_dot(status: luma_core::agent_links::ChatStatus, subject: &str) -> El {
+fn status_dot(status: luma_core::agent_links::ChatStatus, subject: &str) -> El {
     use luma_core::agent_links::ChatStatus;
     let (color, word) = match status {
         ChatStatus::Working => (ladder::status_warn(), "working"),

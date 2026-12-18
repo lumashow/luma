@@ -1,5 +1,5 @@
-//! The score crumb's menu lists the song's scores in other venues too, since
-//! "the same song, scored in the warehouse too" is what the operator cannot
+//! The score crumb's menu lists the track's scores in other venues too, since
+//! "the same track, scored in the warehouse too" is what the operator cannot
 //! otherwise find from a timeline.
 
 use std::future::Future;
@@ -56,7 +56,7 @@ fn toggle(s: &mut Luma) {
         renaming: None,
     });
     s.spawn(pending, move |s, listing, _| {
-        // An answer about another song is a stale one: the menu was closed
+        // An answer about another track is a stale one: the menu was closed
         // and reopened over a different score meanwhile.
         let Some(menu) = crate::arrange(s)
             .switcher
@@ -67,7 +67,7 @@ fn toggle(s: &mut Luma) {
             return;
         };
         menu.rows =
-            Some(listing.map_err(|error| log::warn!("Could not load the song's scores: {error}")));
+            Some(listing.map_err(|error| log::warn!("Could not load the track's scores: {error}")));
     });
 }
 
@@ -228,7 +228,7 @@ fn duplicate(s: &mut Luma) {
 }
 
 /// Opens the score `pending` mints once it exists. The listings are told
-/// first: the song list re-reads its scores on `DocumentsChanged`, and a copy
+/// first: the track list re-reads its scores on `DocumentsChanged`, and a copy
 /// it has not read is a row it cannot show.
 pub(crate) fn open_minted(
     s: &mut Luma,
@@ -263,7 +263,7 @@ fn crumb_label(words: String, ink: f32) -> El {
         .truncate()
 }
 
-/// Which of the song's scores is up, in the Arrange toolbar: the song is
+/// Which of the track's scores is up, in the Arrange toolbar: the track is
 /// its tab.
 pub(crate) fn trigger(s: &Luma, editor: &crate::editor::Editor) -> El {
     let open = crate::arrange_ref(s).switcher.open.as_ref();
@@ -280,7 +280,7 @@ pub(crate) fn trigger(s: &Luma, editor: &crate::editor::Editor) -> El {
             Role::Button,
             format!(
                 "{} · {}",
-                s.songs.name(&editor.track_id).unwrap_or_default(),
+                s.tracks.name(&editor.track_id).unwrap_or_default(),
                 editor.score_label()
             ),
         )

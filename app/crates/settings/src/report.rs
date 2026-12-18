@@ -245,7 +245,7 @@ fn writing(report: &Report, note: &TextInput) -> El {
         .child(include)
         .child(enclosure(report))
         .child(luma_ui::caption(
-            "Goes to the people who make Luma, with your account. The log can name your songs and files.",
+            "Goes to the people who make Luma, with your account. The log can name your tracks and files.",
         ))
         .children(
             (report.phase == Phase::NotSent).then(|| {

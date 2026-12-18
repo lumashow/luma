@@ -84,7 +84,7 @@ pub(crate) fn show_sign_in(s: &mut Luma, expired: bool, tx: &mut Tx) {
     {
         let me = me_mut(s);
         me.picker = None;
-        me.menu = None;
+        me.menu = false;
         me.arriving = None;
         me.open = None;
         me.saved = Default::default();

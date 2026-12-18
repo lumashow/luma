@@ -175,7 +175,7 @@ pub async fn rename_score(
     Ok(())
 }
 
-/// Copy a score and its clips into a new score of the same song in the same
+/// Copy a score and its clips into a new score of the same track in the same
 /// venue, named `name`.
 pub async fn duplicate_score(
     services: &AppServices,
@@ -289,7 +289,7 @@ mod tests {
         .is_err());
     }
 
-    /// A copy is a new score of the same song and venue, with the source's
+    /// A copy is a new score of the same track and venue, with the source's
     /// clips and the given name; the source is untouched. The copy's clips are rows of their own:
     /// new ids, with the labels the source's clips have.
     #[tokio::test]

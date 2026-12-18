@@ -93,7 +93,7 @@ mod tests {
             .unwrap_or_else(|error| panic!("{name}: {error:?}"))
     }
 
-    async fn venue_with_songs(services: &AppServices) -> String {
+    async fn venue_with_tracks(services: &AppServices) -> String {
         let venue = call(
             services,
             "create_venue",
@@ -154,14 +154,14 @@ mod tests {
             .unwrap()
     }
 
-    /// A link is found by its folder and its song, never by an id spelled
+    /// A link is found by its folder and its track, never by an id spelled
     /// from them: linking again keeps the row, and a link taken out and put
     /// back is a new row.
     #[tokio::test]
     async fn a_link_is_found_by_its_folder_and_song() {
         let directory = tempfile::tempdir().unwrap();
         let services = services(directory.path()).await;
-        let venue = venue_with_songs(&services).await;
+        let venue = venue_with_tracks(&services).await;
         let folder = call(
             &services,
             "create_folder",
@@ -207,7 +207,7 @@ mod tests {
     async fn a_song_in_two_folders_is_one_song_and_deleting_a_folder_keeps_it() {
         let directory = tempfile::tempdir().unwrap();
         let services = services(directory.path()).await;
-        let venue = venue_with_songs(&services).await;
+        let venue = venue_with_tracks(&services).await;
 
         let create = |name: &'static str| {
             let services = &services;
@@ -249,7 +249,7 @@ mod tests {
             json!({ "folderId": warmup, "trackId": "song-a", "linked": true }),
         )
         .await;
-        // A track with no score in the venue is not one of its songs.
+        // A track with no score in the venue is not one of its tracks.
         assert!(dispatch(
             &services,
             "set_folder_track",

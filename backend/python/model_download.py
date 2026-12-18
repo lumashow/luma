@@ -97,7 +97,7 @@ def fetch(checkpoint: Checkpoint, folder: pathlib.Path, pause=time.sleep) -> pat
                 flush=True,
             )
     # No byte count: the scheduler pauses a step whose error repeats word for
-    # word on several songs.
+    # word on several tracks.
     raise ModelDownloadError(f"The {checkpoint.title} model did not finish downloading: {cause}")
 
 

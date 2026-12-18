@@ -1188,9 +1188,11 @@ mod tests {
         let mut prompt = prompt_with(attached());
         prompt.context = Some(super::super::TurnContext {
             scope: None,
+            page: None,
             editor: None,
             perform: None,
             comments: Vec::new(),
+            tabs: Vec::new(),
         });
         let mut transcript = Transcript::default();
         for event in [

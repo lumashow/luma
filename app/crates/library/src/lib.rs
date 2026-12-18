@@ -1,6 +1,7 @@
 use std::rc::Rc;
 
 use luma_core::keymap::Action;
+use luma_core::workspace::Target;
 use luma_core::{Area, Event, Luma};
 use luma_ui::text_input::TextInput;
 use rune::Tx;
@@ -9,15 +10,15 @@ mod add_tracks;
 mod tracks;
 
 pub use add_tracks::import_status;
-pub use tracks::view as song_list;
+pub use tracks::view as track_list;
 
 pub const AREA: Area = Area::new("library")
-    .install(|s| s.insert_area(Songs::new()))
+    .install(|s| s.insert_area(Library::new()))
     .on_action(on_action)
     .on_event(on_event)
     .on_frame(add_tracks::on_frame);
 
-pub(crate) struct Songs {
+pub(crate) struct Library {
     pub(crate) tracks: Option<tracks::Tracks>,
     /// The person's, not the venue's: they carry over.
     pub(crate) widths: [f32; 2],
@@ -35,7 +36,7 @@ pub(crate) struct Songs {
     venue_generation: u64,
 }
 
-impl Songs {
+impl Library {
     fn new() -> Self {
         let mut search = TextInput::search(tracks::PLACEHOLDER);
         search.set_text_size(tracks::HEADER_TEXT);
@@ -58,22 +59,23 @@ impl Songs {
     }
 }
 
-pub(crate) fn songs(s: &Luma) -> &Songs {
-    s.area::<Songs>()
+pub(crate) fn library(s: &Luma) -> &Library {
+    s.area::<Library>()
 }
 
-pub(crate) fn songs_mut(s: &mut Luma) -> &mut Songs {
-    s.area_mut::<Songs>()
+pub(crate) fn library_mut(s: &mut Luma) -> &mut Library {
+    s.area_mut::<Library>()
 }
 
 fn on_action(s: &mut Luma, action: Action, tx: &mut Tx) -> bool {
     match action {
-        Action::AddSongs => {
+        Action::AddTracks => {
             add_tracks::show_add_tracks(s, tx);
             true
         }
         Action::NewScore => tracks::scores::new_score(s, tx),
-        Action::ShowSongList => tracks::open_song_list(s, tx),
+        Action::ShowTrackList => tracks::open_track_list(s, tx),
+        Action::NewTab => tracks::new_tab(s),
         Action::ImportTracks => add_tracks::chord(s, tx),
         _ => false,
     }
@@ -83,24 +85,33 @@ fn on_event(s: &mut Luma, event: &Event, tx: &mut Tx) {
     match event {
         Event::OpenVenue(venue) => tracks::open_venue(s, venue.clone(), tx),
         Event::DocumentsChanged => tracks::scores::refresh_score_listing(s),
+        // The list is re-read each time it is brought forward, so a score
+        // edited in front of it needs nothing. It is already forward in two
+        // cases: a tab has just closed onto it, and that tab's last write
+        // lands after it has.
+        Event::Closed(Target::Score { .. }) | Event::ScoreSaved
+            if tracks::front_track(s).is_none() =>
+        {
+            tracks::scores::refresh_score_listing(s);
+        }
         Event::ReplicaChanged(tables) => {
             // A download of `drafts` alone is a subagent's scratch copy.
             if tables.iter().any(|table| table != "drafts") {
                 tracks::scores::refresh_score_listing(s);
             }
         }
-        Event::RevealSong(track) => tracks::reveal_song(s, track, tx),
-        Event::ChooseSongToPlay => add_tracks::show_track_to_play(s, tx),
+        Event::RevealTrack(track) => tracks::reveal_track(s, track, tx),
+        Event::ChooseTrackToPlay => add_tracks::show_track_to_play(s, tx),
         Event::ConnectDecks(kind) => add_tracks::connect_source(s, *kind, tx),
         Event::ShowSources => add_tracks::show_source_dialog(s, tx),
         Event::ShowTrackImport => add_tracks::show_track_import(s, tx),
         Event::SignedOut => {
             add_tracks::stop_source_preview(s, tx);
-            let me = songs_mut(s);
+            let me = library_mut(s);
             me.import = None;
             me.dialog = None;
             me.tracks = None;
-            s.songs.replace(Rc::from(Vec::new()));
+            s.tracks.replace(Rc::from(Vec::new()));
         }
         _ => {}
     }

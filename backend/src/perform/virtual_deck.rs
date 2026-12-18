@@ -64,14 +64,14 @@ pub(crate) fn follow(shared: Arc<Shared>, host: HostAudioState, run: u64) -> Joi
     })
 }
 
-/// The deck is gone, so the song on it stops. A file being auditioned was
+/// The deck is gone, so the track on it stops. A file being auditioned was
 /// never the deck's and plays on.
-pub(crate) fn stop_song(host: &HostAudioState) {
+pub(crate) fn stop_track(host: &HostAudioState) {
     let snapshot = host.snapshot();
     let on_deck = snapshot.track_id.is_some_and(|id| !id.starts_with("file:"));
     if snapshot.is_playing && on_deck {
         if let Err(error) = host.control(snapshot.session, HostAudioControl::Pause) {
-            log::warn!("Could not stop the virtual deck's song: {error}");
+            log::warn!("Could not stop the virtual deck's track: {error}");
         }
     }
 }
