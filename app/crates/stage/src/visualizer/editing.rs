@@ -2,7 +2,7 @@ use super::*;
 
 pub(crate) enum ReleaseAct {
     Place(Vec2),
-    CommitPose(Vec<String>, GizmoHandle),
+    CommitPose(Vec<String>),
 }
 
 pub(super) enum EditorDrag {
@@ -312,9 +312,7 @@ impl Visualizer {
             // A finished gizmo drag in a venue being built owes the graph its
             // poses: the drag previewed by writing the scene, and the scene is
             // not where a node's position lives.
-            EditorDrag::Gizmo {
-                originals, handle, ..
-            } => {
+            EditorDrag::Gizmo { originals, .. } => {
                 let nodes: Vec<String> = originals
                     .iter()
                     .filter(|_| self.build.is_some())
@@ -322,7 +320,7 @@ impl Visualizer {
                         EditorObject::StagePiece(id) | EditorObject::Fixture(id) => id.clone(),
                     })
                     .collect();
-                return (!nodes.is_empty()).then_some(ReleaseAct::CommitPose(nodes, handle));
+                return (!nodes.is_empty()).then_some(ReleaseAct::CommitPose(nodes));
             }
             _ => return None,
         }
@@ -604,9 +602,14 @@ fn set_object_pose(
     position: Vec3,
     rotation: Quat,
 ) {
-    let (pos, rot) = coords::data_pose_of(
-        to_world().inverse() * Mat4::from_rotation_translation(rotation, position),
+    // Near a quarter turn, rounding a unit quaternion in f32 can turn
+    // the other two Euler angles into noise. Normalize before extracting them.
+    let world = glam::DMat4::from_rotation_translation(
+        rotation.as_dquat().normalize(),
+        position.as_dvec3(),
     );
+    let (pos, rot) = coords::data_pose_of_d(to_world().as_dmat4().inverse() * world);
+    let (pos, rot) = (pos.map(|v| v as f32), rot.map(|v| v as f32));
     match object {
         EditorObject::Fixture(id) => {
             if let Some(object) = scene.fixtures.iter_mut().find(|object| &object.id == id) {
@@ -658,6 +661,26 @@ mod tests {
                 rot: [0.0; 3],
                 aim: [0.0; 2],
             }],
+        }
+    }
+
+    #[test]
+    fn turning_a_sideways_deck_keeps_the_requested_orientation() {
+        let mut scene = deck_with_a_light();
+        let deck = EditorObject::StagePiece("deck".into());
+        scene.pieces[0].rot[2] = std::f32::consts::FRAC_PI_2;
+        let start = object_pose(&scene, &deck).unwrap();
+        for step in -1800..=1800 {
+            let turn = Quat::from_rotation_x((step as f32 / 10.0).to_radians());
+            let wanted = turn * start.rotation;
+            set_object_pose(&mut scene, &deck, start.position, wanted);
+            let actual = object_pose(&scene, &deck).unwrap().rotation;
+            for axis in [Vec3::X, Vec3::Y, Vec3::Z] {
+                assert!(
+                    (actual * axis).distance(wanted * axis) < 1e-5,
+                    "step {step}"
+                );
+            }
         }
     }
 

@@ -2,9 +2,9 @@ use std::collections::HashMap;
 
 use luma_lib::models::venue_graph::ResolvedVenue;
 use luma_scene::catalog::VenueSockets;
+use luma_scene::coords;
 use luma_scene::sockets::ResolvedSocket;
 use luma_scene::venue::{Attachment, Edge, LocalTransform, NodeKind, NodeSockets as _, VenueGraph};
-use luma_scene::{GizmoHandle, coords};
 
 use luma_core::library::Rig;
 use luma_render::frame::EditorObject;
@@ -591,26 +591,14 @@ impl Build {
     /// A light is drawn turned to its aim while its transform places its
     /// mount, so what carries over to the stored transform is the drag, not
     /// the drawn pose.
-    pub(super) fn moved_transform(
-        &self,
-        node: &str,
-        drawn: glam::DMat4,
-        handle: GizmoHandle,
-    ) -> Option<LocalTransform> {
+    pub(super) fn moved_transform(&self, node: &str, drawn: glam::DMat4) -> Option<LocalTransform> {
         let edge = self.graph.edge(node)?;
         let Attachment::Free(stored) = &edge.attachment else {
             return None;
         };
         let parent = self.room.pose(&edge.parent)?;
         let was = parent * stored.matrix();
-        let original = self.room.pose(node)?;
-        let now = match handle {
-            GizmoHandle::RotateAxis(_) | GizmoHandle::RotateScreen => {
-                drawn * original.inverse() * was
-            }
-            // A rounded preview near a 90° turn must never turn a translated piece.
-            _ => glam::DMat4::from_translation((drawn.w_axis - original.w_axis).truncate()) * was,
-        };
+        let now = drawn * self.room.pose(node)?.inverse() * was;
         // The drawn pose went through `f32`: a click on a handle is not a move.
         if now.abs_diff_eq(was, 1e-4) {
             return None;
@@ -1021,20 +1009,13 @@ pub(super) mod tests {
         assert_eq!(build.carried_by(&[truss]), [carried.clone()]);
         assert!(build.carried_by(&[carried]).is_empty());
 
-        use luma_scene::GizmoHandle::{RotateScreen, TranslateScreen};
-        assert_eq!(build.moved_transform("light", drawn, RotateScreen), None);
-        let shifted = DMat4::from_translation(DVec3::X) * drawn;
-        let rounded = shifted * DMat4::from_rotation_y(0.00035);
-        let translated = build
-            .moved_transform("light", rounded, TranslateScreen)
-            .unwrap();
-        assert!((parent * translated.matrix() * aim).abs_diff_eq(shifted, 1e-9));
+        assert_eq!(build.moved_transform("light", drawn), None);
         let drag = DMat4::from_rotation_translation(
             DQuat::from_rotation_y(0.7),
             DVec3::new(1.0, -0.5, 2.0),
         );
         let moved = build
-            .moved_transform("light", drag * drawn, RotateScreen)
+            .moved_transform("light", drag * drawn)
             .expect("it moved");
         assert!((parent * moved.matrix()).abs_diff_eq(drag * parent * stored.matrix(), 1e-9));
     }
