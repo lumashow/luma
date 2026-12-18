@@ -55,7 +55,13 @@ use roxmltree::{Document, Node, ParsingOptions};
 /// washes with dozens of modes, are a few megabytes.
 const MAX_DESCRIPTION: u64 = 32 << 20;
 const MAX_XML_NODES: u32 = 1_000_000;
+/// Every element that declares a namespace copies the ones it inherits, so the
+/// parser's memory takes the square of these. A GDTF needs none.
+const MAX_NAMESPACES: usize = 10_000;
 const MAX_MODES: usize = 256;
+/// Bytes of a name that is copied into everything under it or built again for
+/// every mode. Published ones are well under a hundred.
+const MAX_NAME: usize = 256;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct FixtureType {
@@ -189,6 +195,9 @@ pub fn read(gdtf: &[u8]) -> Result<FixtureType, Error> {
     if text.len() as u64 > MAX_DESCRIPTION {
         return Err(Error::TooLarge);
     }
+    if text.matches("xmlns").nth(MAX_NAMESPACES).is_some() {
+        return Err(Error::Malformed("too many namespaces".into()));
+    }
     let options = ParsingOptions {
         nodes_limit: MAX_XML_NODES,
         ..ParsingOptions::default()
@@ -270,4 +279,13 @@ fn child<'a, 'i: 'a>(node: Node<'a, 'i>, tag: &'a str) -> Option<Node<'a, 'i>> {
 
 fn text<'a>(node: Node<'a, '_>, attribute: &str) -> &'a str {
     node.attribute(attribute).unwrap_or_default()
+}
+
+/// [`text`] no longer than [`MAX_NAME`].
+fn name<'a>(node: Node<'a, '_>, attribute: &str) -> Result<&'a str, Refused> {
+    let name = text(node, attribute);
+    if name.len() > MAX_NAME {
+        return refuse(format!("a {attribute} is longer than {MAX_NAME} bytes"));
+    }
+    Ok(name)
 }

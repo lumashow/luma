@@ -10,7 +10,9 @@ description = "Reads a GDTF file into the build and control Luma draws and drive
 [dependencies]
 glam = "0.30"
 luma-fixture = { path = "../luma-fixture" }
-roxmltree = "0.21"
+# From 0.21.3 an element's attributes are capped: checking them for duplicates
+# takes the square of their number.
+roxmltree = "0.21.3"
 # Reading only: stored and deflated entries are the two a GDTF may use.
 zip = { version = "8.6", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 

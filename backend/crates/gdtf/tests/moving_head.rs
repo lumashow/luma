@@ -745,6 +745,21 @@ fn a_hostile_file_is_refused_and_not_unpacked() {
         Err(Error::Xml(_))
     ));
 
+    // Each is compared with every other of its element.
+    let attributes: String = (0..100_000).map(|i| format!("a{i}='' ")).collect();
+    let wide = format!("<GDTF {attributes}/>");
+    assert!(matches!(
+        read(&archive(&[("description.xml", wide.as_bytes())])),
+        Err(Error::Xml(_))
+    ));
+
+    // Each inherits, and copies, every one above it.
+    let spaces = format!("<GDTF>{}</GDTF>", "<a xmlns='b'/>".repeat(10_001));
+    assert!(matches!(
+        read(&archive(&[("description.xml", spaces.as_bytes())])),
+        Err(Error::Malformed(why)) if why.contains("namespaces")
+    ));
+
     let refusal = |extra: String| {
         Head {
             extra_geometry: extra,
@@ -766,6 +781,50 @@ fn a_hostile_file_is_refused_and_not_unpacked() {
         ..Head::default()
     };
     assert_ne!(crowded.refusal(), "read");
+}
+
+/// A name is repeated by what is built under it, so a long one would multiply
+/// the file's size by its functions or its modes.
+#[test]
+fn a_name_too_long_to_repeat_is_refused() {
+    let long = "x".repeat(10_000);
+    let usual = Head::default().channels;
+    for (what, head) in [
+        (
+            "Geometry",
+            Head {
+                channels: usual.clone() + &channel(&long, "6", "Zoom", ""),
+                ..Head::default()
+            },
+        ),
+        (
+            "Attribute",
+            Head {
+                channels: usual.clone() + &channel("Beam", "6", &long, ""),
+                ..Head::default()
+            },
+        ),
+        (
+            "Name",
+            Head {
+                extra_geometry: format!(r#"<Geometry Name="{long}"/>"#),
+                ..Head::default()
+            },
+        ),
+        (
+            "Model",
+            Head {
+                extra_geometry: format!(r#"<Geometry Name="Cover" Model="{long}"/>"#),
+                ..Head::default()
+            },
+        ),
+    ] {
+        let why = head.refusal();
+        assert!(
+            why.contains(&format!("a {what} is longer")),
+            "{what}: {why:.80}"
+        );
+    }
 }
 
 /// Damage anywhere is an answer, never a panic.

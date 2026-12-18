@@ -268,6 +268,23 @@ fn a_lit_head_opens_its_shutter_and_strobes_by_it() {
     assert!(40 <= sent(0.2) && sent(0.2) < sent(0.8));
 }
 
+/// Nothing says where a channel that closes, dims and opens is dark or full
+/// but its default, and held open it would be lit at any dimmer or master.
+#[test]
+fn a_channel_that_is_shutter_and_dimmer_keeps_its_default() {
+    let both = r#"<DMXChannel Offset="5" Geometry="Beam"><LogicalChannel Attribute="Shutter1">
+<ChannelFunction Attribute="Shutter1" DMXFrom="0/1" Default="3/1" PhysicalFrom="0" PhysicalTo="0"/>
+<ChannelFunction Attribute="Dimmer" DMXFrom="8/1"/>
+<ChannelFunction Attribute="Shutter1Strobe" DMXFrom="135/1" PhysicalFrom="1" PhysicalTo="20"/>
+<ChannelFunction Attribute="Shutter1" DMXFrom="240/1" PhysicalFrom="1" PhysicalTo="1"/>
+</LogicalChannel></DMXChannel>"#;
+    let def = read(&(CHANNELS.to_string() + both));
+    for (dimmer, master) in [(0.0, 1.0), (1.0, 0.0), (1.0, 1.0)] {
+        let head = (&def, ADDRESS as i64, white(dimmer, [0.0; 2]));
+        assert_eq!(send_all(&[head], master, None)[ADDRESS - 1 + 4], 3);
+    }
+}
+
 #[test]
 fn an_angle_past_the_travel_stops_at_the_nearer_end() {
     let def = read(CHANNELS);

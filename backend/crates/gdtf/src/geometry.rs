@@ -10,7 +10,7 @@ use luma_fixture::{
 use roxmltree::Node;
 
 use crate::value::{float, position};
-use crate::{child, refuse, text, Beam, Note, Refused};
+use crate::{child, name, refuse, text, Beam, Note, Refused};
 
 const MAX_GEOMETRIES: usize = 4096;
 /// How near 1 the cosine between a head's axis and the one Luma turns about
@@ -53,6 +53,7 @@ pub struct Tree<'a, 'i> {
 struct Part<'a, 'i> {
     node: Node<'a, 'i>,
     name: &'a str,
+    model: &'a str,
     parent: Option<usize>,
     local: DMat4,
     /// Its frame in the fixture's GDTF space, with every axis at 0.
@@ -93,7 +94,8 @@ impl<'a, 'i> Tree<'a, 'i> {
         let local = position(node)?;
         self.parts.push(Part {
             node,
-            name: text(node, "Name"),
+            name: name(node, "Name")?,
+            model: name(node, "Model")?,
             parent,
             local,
             world: parent.map_or(local, |p| self.parts[p].world * local),
@@ -121,12 +123,10 @@ impl<'a, 'i> Tree<'a, 'i> {
     }
 
     pub fn note_models(&self, notes: &mut Vec<Note>) {
-        notes.extend(self.parts.iter().filter_map(|p| {
-            let model = p.node.attribute("Model").filter(|m| !m.is_empty())?;
-            Some(Note::Undrawn {
-                geometry: p.name.into(),
-                model: model.into(),
-            })
+        let modelled = self.parts.iter().filter(|p| !p.model.is_empty());
+        notes.extend(modelled.map(|p| Note::Undrawn {
+            geometry: p.name.into(),
+            model: p.model.into(),
         }));
     }
 }

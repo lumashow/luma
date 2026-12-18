@@ -16,7 +16,7 @@ use roxmltree::Node;
 
 use crate::geometry::{Axis, Rig, Tree};
 use crate::value::{dmx, float};
-use crate::{child, children, refuse, text, Note, Refused};
+use crate::{child, children, name, refuse, text, Note, Refused};
 
 const UNIVERSE: usize = 512;
 /// `Control` drives a value of at most three bytes.
@@ -71,7 +71,7 @@ pub fn channels<'a, 'i>(mode: Node<'a, 'i>) -> Result<Vec<Channel<'a, 'i>>, Refu
 }
 
 fn channel<'a, 'i>(node: Node<'a, 'i>) -> Result<Channel<'a, 'i>, Refused> {
-    let geometry = text(node, "Geometry");
+    let geometry = name(node, "Geometry")?;
     let slots = slots(text(node, "Offset"))?;
     if !slots.is_empty() {
         match node.attribute("DMXBreak").unwrap_or("1") {
@@ -87,10 +87,10 @@ fn channel<'a, 'i>(node: Node<'a, 'i>) -> Result<Channel<'a, 'i>, Refused> {
     // A virtual channel has no width of its own. Its values are never sent.
     let width = if slots.is_empty() { 4 } else { slots.len() };
     let mut functions = Vec::new();
-    let mut name = None;
+    let mut first = None;
     for logical in children(node, "LogicalChannel") {
-        let feature = text(logical, "Attribute");
-        let channel = name.get_or_insert_with(|| format!("{geometry}_{feature}"));
+        let feature = name(logical, "Attribute")?;
+        let channel = first.get_or_insert_with(|| format!("{geometry}_{feature}"));
         for (i, f) in children(logical, "ChannelFunction").enumerate() {
             let attribute = text(f, "Attribute");
             let own = match f.attribute("Name") {
@@ -278,8 +278,10 @@ impl Channel<'_, '_> {
 
     /// A shutter's ranges, when some of them are stated to be open. A range
     /// between open and closed, or an effect, is left out: nothing selects it.
+    /// A channel that also dims is none: holding it open would hold it at full.
     fn shutter(&self) -> Option<Vec<Range>> {
         if self.slots.len() > DRIVEN_BYTES
+            || self.has("Dimmer")
             || self.overlaps()
             || self.functions.iter().any(Function::conditional)
         {
