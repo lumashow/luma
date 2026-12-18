@@ -14,10 +14,7 @@ pub mod library_host;
 pub mod perform_host;
 #[cfg(test)]
 mod python_constants_tests;
-pub mod sandbox;
 mod spoken_groups;
-#[cfg(all(test, target_os = "macos"))]
-mod sandbox_tests;
 pub mod track_host;
 pub mod venue_host;
 pub mod worker_launcher;
@@ -33,7 +30,6 @@ pub use bindings::{
 };
 pub use cell_host::CellHost;
 pub use error::{DataPlaneError, Result};
-pub use worker_launcher::{SandboxPolicy, WorkerLauncher};
 pub use worker_process::{
     CancelToken, ExecOutcome, ExecStatus, HostCallError, HostCallHandler, WorkerConfig,
     WorkerHandle,

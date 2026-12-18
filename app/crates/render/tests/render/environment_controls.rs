@@ -631,12 +631,29 @@ fn material_lab_maps_debug_views_and_uploads_are_deterministic() {
         .push_str("#original-normal");
     let original_pixels = renderer.render(&original, WIDTH, HEIGHT, 1).unwrap();
     let mirrored_pixels = renderer.render(&mirrored, WIDTH, HEIGHT, 1).unwrap();
-    assert!(
-        (mean_channel(&original_pixels, 1) - mean_channel(&mirrored_pixels, 1)).abs() < 1.0,
-        "mirroring reversed the mapped bitangent: {:.2} vs {:.2}",
-        mean_channel(&original_pixels, 1),
-        mean_channel(&mirrored_pixels, 1),
-    );
+    // The same reflected panel, authored in millimetres instead of metres.
+    // Changing units leaves the surface and its tangent frame in place.
+    let panel = &mut mirrored.meshes[mesh];
+    panel.key.push_str("#mm");
+    for vertex in std::sync::Arc::make_mut(&mut panel.vertices) {
+        vertex.position = vertex.position.map(|v| v * 1000.0);
+    }
+    mirrored.draws[mirrored_draw].model *= Mat4::from_scale(Vec3::splat(0.001));
+    let mm_pixels = renderer.render(&mirrored, WIDTH, HEIGHT, 1).unwrap();
+    // Tangent-space +Y can map to any world-space component.
+    for channel in 0..3 {
+        let plain = mean_channel(&original_pixels, channel);
+        let reflected = mean_channel(&mirrored_pixels, channel);
+        let mm = mean_channel(&mm_pixels, channel);
+        assert!(
+            (plain - reflected).abs() < 1.0,
+            "mirroring changed normal channel {channel}: {plain} vs {reflected}"
+        );
+        assert!(
+            (reflected - mm).abs() < 1.0,
+            "unit conversion changed normal channel {channel}: {reflected} vs {mm}"
+        );
+    }
 }
 
 #[test]

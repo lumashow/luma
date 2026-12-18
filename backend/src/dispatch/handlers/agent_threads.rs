@@ -1,3 +1,4 @@
+use crate::agent::attachment;
 use crate::database::local::agent_threads as db;
 use crate::dispatch::AppServices;
 use crate::error::CommandError;
@@ -67,7 +68,10 @@ pub async fn agent_thread_delete(
     thread_id: String,
 ) -> Result<(), CommandError> {
     let owner_user_id = services.require_session().await?;
-    let children = db::delete_thread(&services.db.0, &thread_id, &owner_user_id).await?;
+    let pool = &services.db.0;
+    let attached = attachment::of_conversation(pool, &thread_id).await?;
+    let children = db::delete_thread(pool, &thread_id, &owner_user_id).await?;
+    attachment::forget(pool, &services.storage, &attached).await?;
     for child in children {
         services.workspaces.retire_thread(&child).await?;
     }

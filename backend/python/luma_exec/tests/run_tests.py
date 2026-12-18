@@ -511,6 +511,19 @@ def test_record_repr_is_compact_but_catalog_remains_explicit():
 
 
 @test
+def test_subprocess_sees_eof_and_the_next_cell_reaches_the_worker():
+    client = fresh()
+    result = ok(client.execute("""
+import subprocess, sys
+child = subprocess.run([sys.executable, "-c", "import sys; print(len(sys.stdin.read()))"],
+                       stdout=subprocess.PIPE, check=True, text=True)
+int(child.stdout)
+""", REV1))
+    assert result["repr"] == "0", result
+    assert ok(client.execute("6 * 7"))["repr"] == "42"
+
+
+@test
 def test_synchronous_host_call_round_trip():
     client = fresh()
     seen = []
@@ -669,22 +682,14 @@ def test_shutdown():
 
 
 def run_stdlib_suites() -> int:
-    """The focused suites next door, in the same command.
-
-    `test_score.py`, `test_venue.py`, `test_perform.py`, `test_library.py`,
-    `test_worker.py` and `test_music.py`
-    drive the same facades this file drives through a worker, at a smaller
-    radius and with no venv — which is exactly why they are easy to forget. They went unrun for a
-    whole surface; one command is the fix.
-    """
+    """Run the focused suites beside this driver."""
     import unittest
 
+    names = ("test_clip", "test_score", "test_venue", "test_perform", "test_library",
+             "test_worker", "test_music", "test_files")
     loader = unittest.TestLoader()
-    suite = unittest.TestSuite(
-        loader.loadTestsFromName(name)
-        for name in ("test_clip", "test_score", "test_venue", "test_perform", "test_library", "test_worker", "test_music")
-    )
-    print("\n--- stdlib suites (test_clip, test_score, test_venue, test_perform, test_library, test_worker, test_music) ---")
+    suite = unittest.TestSuite(loader.loadTestsFromName(name) for name in names)
+    print(f"\n--- stdlib suites ({', '.join(names)}) ---")
     result = unittest.TextTestRunner(verbosity=1, stream=sys.stdout).run(suite)
     return len(result.failures) + len(result.errors)
 

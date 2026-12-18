@@ -2534,6 +2534,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "luma-mvr"
+version = "0.1.0"
+dependencies = [
+ "roxmltree",
+ "zip",
+]
+
+[[package]]
 name = "luma-patterns"
 version = "0.1.0"
 dependencies = [
@@ -2574,9 +2582,11 @@ dependencies = [
  "fixture-kinematics",
  "glam",
  "gltf",
+ "image",
  "luma-fixture",
  "serde",
  "serde_json",
+ "urlencoding",
 ]
 
 [[package]]

@@ -39,6 +39,11 @@ pub struct PythonCellFigure {
     pub width: u32,
     pub height: u32,
     pub base64_png: String,
+    /// A picture of a file the user attached. The model is sent it like any
+    /// other, and it is not uploaded with the thread's figures: another device
+    /// that opens the chat shows its size in its place.
+    #[serde(default)]
+    pub local: bool,
 }
 
 /// What the transcript keeps for one executed cell — the `python` tool's stored

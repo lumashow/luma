@@ -6,6 +6,7 @@ members = [
     "crates/fixture-kinematics",
     "crates/luma-fixture",
     "crates/gdtf",
+    "crates/mvr",
     "crates/patterns",
     "crates/sync",
 ]

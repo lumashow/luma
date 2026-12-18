@@ -1,6 +1,7 @@
 //! Pictures and files waiting in the composer to go with the next message:
-//! pasted screenshots, files copied in a file manager and pasted, and files
-//! dropped on the panel. The backend reads and bounds each one
+//! files picked with the composer's + button, files dropped on the panel or
+//! copied in a file manager and pasted, and pasted screenshots. Attaching a
+//! file is how a person lets the agent open it. The backend reads and bounds each one
 //! ([`luma_lib::agent::attachment`]); this module holds them while that runs,
 //! shows them as chips and says why one could not be attached.
 
@@ -12,7 +13,7 @@ use luma_lib::agent::attachment::Source;
 use luma_ui::icons::IconName;
 use luma_ui::node::{AgentNode as _, Role as NodeRole};
 use luma_ui::{Enabled, glass};
-use rune::{ClipboardContent, El, SurfaceFit, Tx, col, el, row, text};
+use rune::{ClipboardContent, El, FileDialogOptions, SurfaceFit, Tx, col, el, row, text};
 
 use crate::panel::Panel;
 use crate::theme::{self, Theme};
@@ -22,6 +23,9 @@ use crate::{PanelKey, panel_mut};
 const THUMB: (f32, f32) = (64.0, 48.0);
 /// A file chip's width: its name is cut to it.
 const CARD_W: f32 = 168.0;
+
+/// Under the name of a PDF that was attached on another device.
+const ELSEWHERE: &str = "Not on this device";
 
 #[derive(Default)]
 pub struct Draft {
@@ -235,6 +239,27 @@ pub(crate) fn drop_files(s: &mut Luma, key: &PanelKey, paths: &[PathBuf]) {
     }
 }
 
+/// The composer's + button: the system's own dialog, for any number of files.
+pub(crate) fn choose(key: &PanelKey, tx: &mut Tx) {
+    let kinds = [
+        "pdf", "png", "jpg", "jpeg", "webp", "gif", "txt", "md", "csv", "json",
+    ];
+    let options = FileDialogOptions {
+        title: "Attach files".into(),
+        filters: vec![(
+            "PDFs, pictures and text".into(),
+            kinds.map(str::to_owned).to_vec(),
+        )],
+        ..FileDialogOptions::default()
+    };
+    let key = key.clone();
+    tx.open_files(options, move |s: &mut Luma, chosen, _| match chosen {
+        Ok(Some(paths)) => drop_files(s, &key, &paths),
+        Ok(None) => {}
+        Err(error) => s.report_failure("Could not open the file dialog", error),
+    });
+}
+
 pub(crate) fn hover(s: &mut Luma, key: &PanelKey, over: bool) {
     if let Some(p) = panel_mut(s, key) {
         p.composer.files.hovering = over;
@@ -257,6 +282,10 @@ fn attach(s: &mut Luma, key: &PanelKey, name: String, source: Source) {
     let key = key.clone();
     s.spawn(read, move |s, read, _| {
         if let Some(p) = panel_mut(s, &key) {
+            if read.is_ok() {
+                p.cells.borrow_mut().look_again();
+                p.bump();
+            }
             p.composer.files.settle(id, read);
         }
     });
@@ -300,7 +329,7 @@ pub(crate) fn strip(s: &Luma, p: &Panel, theme: &Theme) -> Option<El> {
     let mut chips = row()
         .key(format!("{}/attachments", p.key.scope()))
         .w_full()
-        .wrap()
+        .flex_wrap()
         .gap(theme::SPACE_SM)
         .px(theme::SPACE_MD)
         .pt(theme::SPACE_MD)
@@ -327,7 +356,7 @@ pub(crate) fn sent(
     }
     let mut chips = row()
         .w_full()
-        .wrap()
+        .flex_wrap()
         .justify_end()
         .gap(theme::SPACE_SM)
         .pb(theme::SPACE_XS);
@@ -361,8 +390,15 @@ fn face_with(s: &Luma, ctx: SentCtx<'_>, attachment: &Attachment, theme: &Theme)
             path,
             width,
             height,
+            original,
         } => {
-            let label = format!("{name}, {width}×{height}");
+            let mut label = format!("{name}, {width}×{height}");
+            // The picture itself is the chat's copy, which syncs.
+            if original.is_some()
+                && !crate::python_cell::has_file(s, ctx.key, ctx.cells, ctx.agent, attachment)
+            {
+                label += ", original file not on this device";
+            }
             let thumb = el()
                 .size(THUMB.0, THUMB.1)
                 .radius(luma_ui::radius::CONTROL)
@@ -378,6 +414,14 @@ fn face_with(s: &Luma, ctx: SentCtx<'_>, attachment: &Attachment, theme: &Theme)
         Attachment::Text { name, text } => {
             let size = format!("{} lines", text.lines().count().max(1));
             card(name, &size, theme)
+        }
+        Attachment::Document { name, bytes, .. } => {
+            if crate::python_cell::has_file(s, ctx.key, ctx.cells, ctx.agent, attachment) {
+                let size = luma_lib::agent::attachment::size(*bytes);
+                card(name, &format!("PDF, {size}"), theme)
+            } else {
+                card(name, ELSEWHERE, theme)
+            }
         }
     }
 }
@@ -474,9 +518,12 @@ mod tests {
     fn a_refused_file_leaves_no_chip_and_says_why_until_the_next_attach() {
         let mut draft = Draft::default();
         let id = draft.begin("movie.mov".into());
-        draft.settle(id, Err("movie.mov is not a picture or text.".into()));
+        draft.settle(id, Err("movie.mov is not a picture, a PDF or text.".into()));
         assert!(draft.is_empty());
-        assert_eq!(draft.refused(), Some("movie.mov is not a picture or text."));
+        assert_eq!(
+            draft.refused(),
+            Some("movie.mov is not a picture, a PDF or text.")
+        );
         draft.begin("notes.txt".into());
         assert_eq!(draft.refused(), None);
     }

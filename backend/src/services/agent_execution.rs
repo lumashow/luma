@@ -431,26 +431,27 @@ pub async fn run_python_cell_inner(
         )
     });
     let usage = live.usage.clone();
-    let mut host = CellHost::new(track, venue, perform, library, usage.clone());
-    if let Some(host) = &mut host {
-        host.auditions = live.auditions.clone();
-    }
+    let files = crate::agent_execution::cell_host::ConversationFiles {
+        runtime: tokio::runtime::Handle::current(),
+        pool: pool.clone(),
+        storage: storage.clone(),
+        thread: thread_id,
+    };
+    let mut host = CellHost::new(files, track, venue, perform, library, usage.clone());
+    host.auditions = live.auditions.clone();
     let executed = tokio::task::spawn_blocking(move || {
         // Once blocking execution begins, the task itself owns admission. If
         // the async command future is dropped, deletion still cannot overtake
         // the detached kernel/host-call work.
         let _lease = lease;
         workspace_for_cell.install_revision(&manifest)?;
-        let outcome = match host.as_ref() {
-            Some(host) => workspace_for_cell.run_cell_with_host(
-                &code,
-                DEFAULT_CELL_TIMEOUT,
-                &cancel,
-                host,
-                operation_scope.as_ref(),
-            ),
-            None => workspace_for_cell.run_cell(&code, DEFAULT_CELL_TIMEOUT, &cancel),
-        };
+        let outcome = workspace_for_cell.run_cell_with_host(
+            &code,
+            DEFAULT_CELL_TIMEOUT,
+            &cancel,
+            &host,
+            operation_scope.as_ref(),
+        );
         Ok::<_, String>(project(&workspace_for_cell, outcome, &usage))
     })
     .await;
@@ -545,6 +546,7 @@ fn project(workspace: &Workspace, outcome: CellOutcome, usage: &Usage) -> Python
             width: figure.width,
             height: figure.height,
             base64_png: BASE64.encode(&bytes),
+            local: figure.local,
         });
     }
 
