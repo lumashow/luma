@@ -963,6 +963,10 @@ def build_namespace(
         k: _convert(v, store, f"luma.{k}") for k, v in root.items()
     }
 
+    from .files import Files
+
+    items["files"] = Files(host_call, workspace, figures)
+
     # A track thread gets one semantic object over the same manifest values and
     # artifact store. Venue threads retain the plain identity record: they have
     # no score to transact against.

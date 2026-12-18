@@ -2,6 +2,7 @@ use std::cell::Cell;
 
 use luma_core::Luma;
 use luma_ui::Borders as _;
+use luma_ui::Enabled;
 use luma_ui::icons::IconName;
 use luma_ui::node::{AgentNode as _, Role as NodeRole};
 use luma_ui::text_input::{self, TextInput};
@@ -259,7 +260,8 @@ pub(crate) fn view(
     let mut cluster = row()
         .key(format!("{}/cluster", key.scope()))
         .items_center()
-        .gap(theme::SPACE_SM);
+        .gap(theme::SPACE_SM)
+        .child(attach(key));
     if let Some(picker) = picker {
         cluster = cluster.child(picker);
     }
@@ -352,6 +354,16 @@ pub(crate) fn view(
 /// How far the compact pill's controls sit further in than the expanded
 /// pill's, so the two read as one cluster moving.
 pub const CLUSTER_X_DELTA: f32 = 4.0;
+
+fn attach(key: &PanelKey) -> El {
+    let panel = key.clone();
+    luma_ui::icon_button(IconName::Plus, Enabled::Yes)
+        .key(format!("{}/attach", key.scope()))
+        .on_press_tx(move |_: &mut Luma, tx| crate::attachments::choose(&panel, tx))
+        .agent_node(NodeRole::Button, "Attach files")
+        .el()
+        .help("Attach a PDF, a picture or a text file")
+}
 
 fn send(key: &PanelKey, action: Action, theme: &Theme) -> El {
     let enabled = action != Action::Inert;

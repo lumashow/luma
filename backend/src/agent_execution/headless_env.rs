@@ -6,7 +6,6 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use super::sandbox;
 use super::worker_launcher::numba_cache_dir;
 use super::worker_process::{CancelToken, WorkerConfig, WorkerHandle};
 use super::workspace::{PythonWorkspaceService, WorkerEnv};
@@ -39,12 +38,8 @@ pub fn resolve_worker_env(cache_dir: &Path) -> Result<WorkerEnv, String> {
             worker_script.display()
         ));
     }
-    Ok(WorkerEnv::new(
-        python_bin,
-        worker_script,
-        Arc::new(sandbox::default_launcher),
-    )
-    .with_numba_seed(numba_cache_dir(&kernel_cache_workspace(cache_dir))))
+    Ok(WorkerEnv::new(python_bin, worker_script)
+        .with_numba_seed(numba_cache_dir(&kernel_cache_workspace(cache_dir))))
 }
 
 /// The workspace of the worker [`warm_kernel_cache`] starts: its numba cache
@@ -53,7 +48,7 @@ fn kernel_cache_workspace(cache_dir: &Path) -> PathBuf {
     cache_dir.join("agent-kernel-cache")
 }
 
-/// Start one worker, sandboxed like any other, and stop it once it is ready,
+/// Start one worker and stop it once it is ready,
 /// so the numba kernels its preload compiles are cached where
 /// [`WorkerEnv::numba_seed`] points. Only this worker writes there, and it runs
 /// no cell, so what each workspace is seeded with comes from Luma's own code.
@@ -68,7 +63,6 @@ pub fn warm_kernel_cache(cache_dir: &Path) -> Result<(), String> {
             python_bin: env.python_bin,
             worker_script: env.worker_script,
             workspace_dir,
-            launcher: (env.launcher_factory)()?,
         },
         &CancelToken::new(),
     )?;

@@ -16,7 +16,6 @@ use crate::agent_execution::bindings::manifest::{
     TensorRef,
 };
 use crate::agent_execution::bindings::BindingBuilder;
-use crate::agent_execution::sandbox;
 use crate::agent_execution::worker_process::{CancelToken, ExecStatus, HostCallError};
 use crate::agent_execution::workspace::{
     CellOutcome, PythonWorkspaceService, WorkerEnv, Workspace,
@@ -54,11 +53,7 @@ fn fixture(name: &str) -> Option<Fixture> {
         return None;
     };
     let tmp = tempfile::tempdir().unwrap();
-    let env = WorkerEnv::new(
-        python_bin,
-        worker_script(),
-        Arc::new(sandbox::default_launcher),
-    );
+    let env = WorkerEnv::new(python_bin, worker_script());
     let service = PythonWorkspaceService::with_env(tmp.path().to_path_buf(), env);
     let workspace = service.workspace_for_test("thread-under-test").unwrap();
     Some(Fixture {
@@ -161,6 +156,29 @@ fn expect_ok(outcome: &CellOutcome, what: &str) {
         outcome.stderr,
         outcome.traceback
     );
+}
+
+#[test]
+fn worker_can_use_local_files_and_run_programs() {
+    let Some(fx) = fixture("worker_can_use_local_files_and_run_programs") else {
+        return;
+    };
+    fx.install("Files", &[0.5, 1.0]);
+    let input = fx.sources.path().join("input with spaces.txt");
+    let output = fx.sources.path().join("output.txt");
+    std::fs::write(&input, "stage").unwrap();
+    let out = fx.run(&format!(r#"
+from pathlib import Path
+import os, sys, subprocess
+assert "PYTHONPATH" not in os.environ and "LUMA_AI_GATEWAY_API_KEY" not in os.environ
+assert os.environ["PATH"]
+assert Path.cwd().name == "scratch"
+assert Path(os.environ["NUMBA_CACHE_DIR"]).parent == Path.cwd()
+data = Path({}).read_text()
+subprocess.run([sys.executable, "-c", "import pathlib,sys; pathlib.Path(sys.argv[1]).write_text(sys.argv[2])", {}, data], check=True)
+"#, serde_json::json!(input), serde_json::json!(output)));
+    expect_ok(&out, "external file and subprocess");
+    assert_eq!(std::fs::read_to_string(output).unwrap(), "stage");
 }
 
 #[test]

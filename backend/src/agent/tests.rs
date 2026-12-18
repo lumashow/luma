@@ -1042,6 +1042,189 @@ async fn an_attached_image_reaches_the_model_and_stays_with_its_row() {
     );
 }
 
+async fn attached_path(
+    fixture: &Fixture,
+    thread: &str,
+    address: &str,
+) -> Option<std::path::PathBuf> {
+    let files = attachment::list_files(fixture.pool(), fixture.services.storage(), thread)
+        .await
+        .unwrap();
+    let entry = files
+        .as_array()?
+        .iter()
+        .find(|file| file["address"] == address)?;
+    entry["path"].as_str().map(std::path::PathBuf::from)
+}
+
+#[tokio::test]
+async fn attachments_follow_the_conversation_and_its_delegates() {
+    let fixture = fixture().await;
+    let service =
+        AgentService::new(fixture.services.clone()).with_model(Arc::new(ScriptedModel::new(vec![
+            tool_then_reply().remove(1),
+        ])));
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("par.pdf");
+    std::fs::write(&path, b"%PDF-1.7 the chart").unwrap();
+    let manual = service
+        .attach(attachment::Source::File(path.clone()))
+        .await
+        .expect("attached");
+    let address = manual.address().expect("a file has an address");
+    let typed = path.to_str().unwrap().to_owned();
+
+    // Not sent yet: nothing in the conversation names it.
+    let early = attached_path(&fixture, &fixture.thread_id, &address).await;
+    assert!(early.is_none());
+
+    let prompt = UserPrompt {
+        text: format!("The manual is also at {typed}"),
+        context: None,
+        attachments: vec![manual.clone()],
+    };
+    drain(&mut service.turn(&fixture.thread_id, prompt)).await;
+
+    // What the person has moved or deleted since is not what is read.
+    std::fs::remove_file(&path).unwrap();
+    let opened = attached_path(&fixture, &fixture.thread_id, &address)
+        .await
+        .expect("opened");
+    assert_eq!(std::fs::read(opened).unwrap(), b"%PDF-1.7 the chart");
+    assert!(attached_path(&fixture, &fixture.thread_id, &typed)
+        .await
+        .is_none());
+
+    let parent = crate::database::local::agent_threads::get_thread(
+        fixture.pool(),
+        &fixture.thread_id,
+        TEST_OWNER,
+    )
+    .await
+    .unwrap()
+    .thread;
+    let open = |parent_thread_id: Option<String>| {
+        crate::database::local::agent_threads::create_thread(
+            fixture.pool(),
+            crate::models::agent_threads::CreateAgentThreadInput {
+                request_id: uuid::Uuid::new_v4().to_string(),
+                agent_kind: parent.agent_kind.clone(),
+                subject_kind: parent.subject_kind.clone(),
+                subject_id: parent.subject_id.clone(),
+                venue_id: parent.venue_id.clone(),
+                score_id: parent.score_id.clone(),
+                title: None,
+                parent_call_id: parent_thread_id.as_ref().map(|_| "call".to_owned()),
+                parent_thread_id,
+            },
+            TEST_OWNER,
+        )
+    };
+    let child = open(Some(fixture.thread_id.clone())).await.unwrap();
+    let stranger = open(None).await.unwrap();
+    attached_path(&fixture, &child.id, &address)
+        .await
+        .expect("the delegate opens what its parent was given");
+    assert!(attached_path(&fixture, &stranger.id, &address)
+        .await
+        .is_none());
+
+    // The bytes stay here: nothing is queued, and the chat takes them with it.
+    let queued: i64 = sqlx::query_scalar("SELECT count(*) FROM agent_figure_uploads")
+        .fetch_one(fixture.pool())
+        .await
+        .unwrap();
+    assert_eq!(queued, 0);
+    let storage = fixture.services.storage();
+    let Attachment::Document { sha, .. } = &manual else {
+        panic!("a document: {manual:?}");
+    };
+    assert!(storage.attachment_path(sha).is_file());
+    crate::dispatch::handlers::agent_threads::agent_thread_delete(
+        &fixture.services,
+        fixture.thread_id.clone(),
+    )
+    .await
+    .unwrap();
+    assert!(!storage.attachment_path(sha).exists());
+}
+
+/// A picture's PNG syncs with the chat however it was attached. Its file does
+/// not. The preview never stands in for the original.
+#[tokio::test]
+async fn an_image_file_syncs_the_chats_copy_and_opens_the_original() {
+    use base64::Engine as _;
+    let fixture = fixture().await;
+    let scripted = Arc::new(ScriptedModel::new(vec![tool_then_reply().remove(1)]));
+    let service = AgentService::new(fixture.services.clone())
+        .with_model(Arc::clone(&scripted) as Arc<dyn super::model::ModelClient>);
+    let directory = tempfile::tempdir().unwrap();
+    let file = directory.path().join("front.png");
+    let original = swatch(3000, 2000, [220, 20, 20]);
+    std::fs::write(&file, &original).unwrap();
+    let photo = service
+        .attach(attachment::Source::File(file.clone()))
+        .await
+        .expect("attached");
+    let Attachment::Image { path, .. } = &photo else {
+        panic!("an image: {photo:?}");
+    };
+    let storage = fixture.services.storage();
+    let copy = std::fs::read(super::figures::cached(storage, path)).unwrap();
+    assert_ne!(copy, original);
+
+    let prompt = UserPrompt {
+        text: "Is this the front?".into(),
+        context: None,
+        attachments: vec![photo.clone()],
+    };
+    drain(&mut service.turn(&fixture.thread_id, prompt)).await;
+    let queued: Vec<String> = sqlx::query_scalar("SELECT path FROM agent_figure_uploads")
+        .fetch_all(fixture.pool())
+        .await
+        .unwrap();
+    assert_eq!(queued, [path.clone()], "the copy, and nothing else");
+    let sent = &scripted.requests()[0].messages[0].content;
+    let Some(super::model::ContentBlock::Image { data, .. }) = sent.get(1) else {
+        panic!("the image is not in the request: {sent:?}");
+    };
+    let sent = base64::engine::general_purpose::STANDARD
+        .decode(data)
+        .unwrap();
+    assert_eq!(sent, copy, "the model is sent the copy");
+
+    let address = photo.address().unwrap();
+    let opened = attached_path(&fixture, &fixture.thread_id, &address)
+        .await
+        .expect("opened");
+    let sha = super::figures::sha(&original);
+    assert_eq!(std::fs::read(opened).unwrap(), original);
+
+    // Another device has the chat and its copy of the picture.
+    std::fs::remove_file(storage.attachment_path(&sha)).unwrap();
+    let blocks = photo.blocks(storage);
+    let [super::model::ContentBlock::Image { .. }, super::model::ContentBlock::Text(note)] =
+        blocks.as_slice()
+    else {
+        panic!("still seen: {blocks:?}");
+    };
+    assert!(note.contains("attach it again") && !note.contains(&address));
+    assert!(attached_path(&fixture, &fixture.thread_id, &address)
+        .await
+        .is_none());
+
+    // Attached again here, it is the same file under the same address.
+    let again = service
+        .attach(attachment::Source::File(file))
+        .await
+        .expect("attached");
+    assert_eq!(again, photo);
+    let opened = attached_path(&fixture, &fixture.thread_id, &address)
+        .await
+        .expect("opened");
+    assert_eq!(std::fs::read(opened).unwrap(), original);
+}
+
 #[tokio::test]
 #[ignore = "live: needs LUMA_AI_GATEWAY_API_KEY and a network"]
 async fn a_live_turn_sees_an_attached_image() {

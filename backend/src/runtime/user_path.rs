@@ -11,8 +11,8 @@
 //! A Windows launcher can have an older PATH than a new terminal. Append
 //! the machine and user PATHs from the registry, then installer defaults.
 //!
-//! The tools Luma bundles are found from the resource directory instead, and
-//! sandboxed workers set their own PATH on purpose; neither goes through here.
+//! The agent worker also uses this PATH to find installed programs.
+//! Luma finds bundled tools in the resource directory.
 //!
 //! The snapshot is taken once per process and cached, a failure included, and
 //! is defensive about hostile shell init:

@@ -1,10 +1,10 @@
-//! Luma's sandboxed Python workspace, served to an out-of-process coding agent
+//! Luma's Python workspace, served to an out-of-process coding agent
 //! over MCP.
 //!
 //! The in-app track copilot gets one tool — `python`, against a persistent
 //! kernel whose namespace is the current track, venue, score, audio and
 //! analysis products under `luma`. This binary hands that same kernel, with the
-//! same bindings and the same seatbelt sandbox, to any MCP client: Claude Code
+//! same bindings and the permissions of the user running Luma, to any MCP client: Claude Code
 //! opens a track and then *is* the copilot, with a real interpreter instead of
 //! a description of one.
 //!

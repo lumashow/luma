@@ -85,9 +85,16 @@ impl Auditions {
     }
 }
 
-/// Absent domains are absent *capabilities*: a thread with no venue in scope
-/// gets a `forbidden`, never a silently empty picture.
+/// Files follow the conversation. They are available even with no venue open.
+pub struct ConversationFiles {
+    pub runtime: tokio::runtime::Handle,
+    pub pool: sqlx::SqlitePool,
+    pub storage: crate::storage::StorageRoot,
+    pub thread: String,
+}
+
 pub struct CellHost {
+    files: ConversationFiles,
     pub(crate) auditions: Option<Auditions>,
     track: Option<std::sync::Arc<TrackHost>>,
     venue: Option<VenueHost>,
@@ -97,26 +104,23 @@ pub struct CellHost {
 }
 
 impl CellHost {
-    /// `None` when the cell has no host capability at all, which is the
-    /// difference between `run_cell_with_host` and `run_cell`.
-    #[must_use]
     pub fn new(
+        files: ConversationFiles,
         track: Option<std::sync::Arc<TrackHost>>,
         venue: Option<VenueHost>,
         perform: Option<PerformHost>,
         library: Option<LibraryHost>,
         usage: Usage,
-    ) -> Option<Self> {
-        (track.is_some() || venue.is_some() || perform.is_some() || library.is_some()).then_some(
-            Self {
-                auditions: None,
-                track,
-                venue,
-                perform,
-                library,
-                usage,
-            },
-        )
+    ) -> Self {
+        Self {
+            files,
+            auditions: None,
+            track,
+            venue,
+            perform,
+            library,
+            usage,
+        }
     }
 
     fn route(
@@ -125,6 +129,19 @@ impl CellHost {
         payload: Value,
         context: &HostCallContext,
     ) -> Result<Value, HostCallError> {
+        if method == "files.list" {
+            context.check()?;
+            let files = &self.files;
+            return files.runtime.block_on(supervise(
+                async {
+                    crate::agent::attachment::list_files(&files.pool, &files.storage, &files.thread)
+                        .await
+                        .map_err(|msg| HostCallError::new("internal", msg))
+                },
+                context,
+                call_limit(context)?,
+            ));
+        }
         if method == "audio.emit" {
             return self
                 .auditions

@@ -11,7 +11,7 @@ CLI:
     cwd is expected to be <workspace>/scratch; env is host-controlled.
 
 Startup:
-    1. `proto_fd = os.dup(1)` — protocol frames go there and ONLY there.
+    1. Save the protocol pipes on private descriptors. Give cells empty stdin.
     2. fd 1 and fd 2 are `dup2`'d onto capture pipes, so *native* writes are
        caught too (design §14.5); reader threads drain them forever into 32 KiB
        bounded buffers so a chatty C extension can never block on a full pipe.
@@ -332,6 +332,11 @@ class Worker:
         self._proto_lock = threading.Lock()
 
         # --- fd isolation (design §14.5) --------------------------------
+        # Programs launched by a cell must see EOF instead of consuming
+        # the next request or the reply to a host call.
+        self._requests = os.fdopen(os.dup(0), "r", encoding="utf-8")
+        with open(os.devnull, "rb") as empty:
+            os.dup2(empty.fileno(), 0)
         self._proto_fd = os.dup(1)
         self._proto = os.fdopen(self._proto_fd, "w", buffering=1, encoding="utf-8")
         out_r, out_w = os.pipe()
@@ -517,7 +522,7 @@ class Worker:
         self._host_call_pending = True
         try:
             self.send(frame)
-            line = sys.stdin.readline()
+            line = self._requests.readline()
             if not line:
                 raise LumaHostCallError(
                     "protocol_error", "the host closed stdin while a call was pending"
@@ -716,7 +721,7 @@ class Worker:
 
         while True:
             try:
-                line = sys.stdin.readline()
+                line = self._requests.readline()
             except KeyboardInterrupt:
                 # A SIGINT that arrived between cells must not kill the worker.
                 continue

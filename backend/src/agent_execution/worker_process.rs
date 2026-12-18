@@ -3,7 +3,7 @@
 //! One [`WorkerHandle`] owns one live CPython kernel: its pipes, its reader
 //! threads, its process group, and the interruption ladder. It knows nothing
 //! about threads, tracks or SQLite — a workspace directory, an
-//! interpreter, a script and a launcher is the whole world.
+//! Python interpreter and a script are all it needs.
 //!
 //! ## Why this is synchronous
 //!
@@ -24,7 +24,7 @@
 
 use std::collections::{HashSet, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Child, ChildStdin};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
@@ -34,7 +34,7 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 use serde_json::{json, Value};
 
-use crate::agent_execution::worker_launcher::{SandboxPolicy, WorkerLauncher};
+use crate::agent_execution::worker_launcher;
 
 /// How often a worker that is still starting says so in the log. Startup has
 /// no deadline: a cold start on a loaded machine is slow, not broken, and the
@@ -301,6 +301,8 @@ pub struct FigureRef {
     pub artifact_rel: String,
     pub width: u32,
     pub height: u32,
+    /// Made from a file that is not uploaded, so it is not either.
+    pub local: bool,
 }
 
 /// What one `exec` produced. Mirrors the worker's terminal `result` frame plus
@@ -368,7 +370,6 @@ pub struct WorkerConfig {
     pub python_bin: PathBuf,
     pub worker_script: PathBuf,
     pub workspace_dir: PathBuf,
-    pub launcher: Box<dyn WorkerLauncher>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -404,21 +405,10 @@ impl WorkerHandle {
             python_bin,
             worker_script,
             workspace_dir,
-            launcher,
         } = config;
 
-        let policy = SandboxPolicy::new(
-            workspace_dir,
-            worker_script
-                .parent()
-                .map(Path::to_path_buf)
-                .unwrap_or_default(),
-            venv_root(&python_bin),
-        );
-
-        let mut child = launcher
-            .launch(&python_bin, &worker_script, &policy)
-            .map_err(|e| format!("failed to launch python worker ({}): {e}", launcher.name()))?;
+        let mut child = worker_launcher::launch(&python_bin, &worker_script, &workspace_dir)
+            .map_err(|e| format!("failed to launch python worker: {e}"))?;
         let pid = child.id() as i32;
 
         let stdout = child
@@ -1161,28 +1151,13 @@ fn figure_ref(value: &Value) -> Option<FigureRef> {
         artifact_rel: value.get("artifact_rel")?.as_str()?.to_string(),
         width: value.get("width").and_then(Value::as_u64).unwrap_or(0) as u32,
         height: value.get("height").and_then(Value::as_u64).unwrap_or(0) as u32,
+        local: value.get("local").and_then(Value::as_bool).unwrap_or(false),
     })
-}
-
-fn venv_root(python_bin: &Path) -> PathBuf {
-    python_bin
-        .parent()
-        .and_then(Path::parent)
-        .map(Path::to_path_buf)
-        .unwrap_or_default()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn venv_root_strips_bin_python() {
-        assert_eq!(
-            venv_root(Path::new("/cache/python-env/bin/python3")),
-            Path::new("/cache/python-env")
-        );
-    }
 
     #[test]
     fn cancel_token_is_shared_across_clones() {
