@@ -3253,7 +3253,12 @@ async fn an_mvr_round_trips_through_another_members_device() {
     if format < 8 {
         // Until free placement is enabled the entire import must be refused.
         drained(&a.sql).await;
-        assert!(!not_saved(&a.sql).await.is_empty());
+        let refusals = not_saved(&a.sql).await;
+        assert!(
+            refusals.iter().any(|r| r.contains("requires sync format 8")),
+            "{refusals:?}"
+        );
+        eprintln!("Skipping the offline round trip until server format 8");
         let saved: bool =
             sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM public.venues WHERE id = $1)")
                 .bind(&venue)
