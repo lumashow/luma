@@ -109,8 +109,14 @@ grant select on auth.users to anon, authenticated;
 grant usage on schema public to anon, authenticated;
 
 create schema storage;
-create table storage.buckets (id text primary key, name text not null, public boolean);
-create table storage.objects (id uuid primary key, bucket_id text, name text);
+create table storage.buckets (
+    id text primary key, name text not null, public boolean, file_size_limit bigint);
+create table storage.objects (
+    id uuid primary key default gen_random_uuid(), bucket_id text, name text,
+    unique (bucket_id, name));
+alter table storage.objects enable row level security;
+grant usage on schema storage to authenticated;
+grant select, insert, update, delete on storage.objects to authenticated;
 """
 
 # The migration creates powersync_role without a usable password, as the

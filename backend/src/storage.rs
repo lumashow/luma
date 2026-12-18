@@ -45,6 +45,12 @@ impl StorageRoot {
         self.0.join("fixture-library")
     }
 
+    /// `<root>/venue-files` — the files venues own, `<venue>/<sha256>`. The
+    /// layout under it belongs to [`crate::sync::venue_files`].
+    pub fn venue_files_dir(&self) -> PathBuf {
+        self.0.join("venue-files")
+    }
+
     pub fn luma_db_path(&self) -> PathBuf {
         self.0.join("luma.db")
     }
@@ -170,6 +176,14 @@ impl StorageRoot {
     /// SHA-256 of the PNG. See [`crate::agent::figures`].
     pub fn agent_figure_path(&self, sha: &str) -> PathBuf {
         self.0.join("agent-figures").join(format!("{sha}.png"))
+    }
+
+    /// `<root>/attachments/<sha>` — the PDF, or the original of the picture, a
+    /// person attached to a chat message, by the SHA-256 of its bytes. Nothing
+    /// uploads the file. See
+    /// [`crate::agent::attachment`].
+    pub fn attachment_path(&self, sha: &str) -> PathBuf {
+        self.0.join("attachments").join(sha)
     }
 
     pub fn ensure_track_storage(&self) -> Result<(), String> {

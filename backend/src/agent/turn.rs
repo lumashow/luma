@@ -1031,7 +1031,8 @@ impl Turn {
     }
 
     /// Fold and store the user row `id`, whose text is already folded, and
-    /// send its attached images up with the thread's figures.
+    /// send its attached images up with the thread's figures. Only the PNG the
+    /// chat shows goes: the file it was made from, like a PDF, does not.
     async fn record_user(&mut self, id: &str, prompt: &UserPrompt) -> Result<(), AgentError> {
         let pool = self.service.services().db().0.clone();
         for attachment in &prompt.attachments {

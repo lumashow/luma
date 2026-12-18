@@ -39,8 +39,13 @@ class FigureSink:
         self._registered: list[dict[str, Any]] = []
         self._warnings: list[str] = []
 
-    def register(self, artifact_rel: str, width: int, height: int) -> str:
+    def register(
+        self, artifact_rel: str, width: int, height: int, *, local: bool = False
+    ) -> str:
         """Record a PNG the host already wrote under `outputs/`.
+
+        `local` is a picture of a file the user attached. It is shown like any
+        other and, like the file, not uploaded with the chat.
 
         Returns the path it will be reported under. Raises `ValueError` on a
         path that does not name a file in the workspace's output area — the
@@ -57,6 +62,7 @@ class FigureSink:
                 "artifact_rel": f"{OUTPUTS_DIR}/{parts[1]}",
                 "width": int(width),
                 "height": int(height),
+                **({"local": True} if local else {}),
             }
         )
         return rel

@@ -1,0 +1,504 @@
+//! Reads an MVR (DIN SPEC 15801, <https://github.com/mvrdevelopment/spec>) and
+//! moves objects in it.
+//!
+//! The archive a caller hands over is the one it keeps: [`Mvr::with_matrices`]
+//! rewrites the `<Matrix>` of the objects it moves, and copies the rest of the
+//! scene and the compressed data of every other entry. ZIP metadata may
+//! change. Nothing is extracted to disk.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io::{Cursor, Read, Write};
+use std::ops::Range;
+use std::sync::Arc;
+
+use roxmltree::{Document, Node, ParsingOptions};
+use zip::{CompressionMethod, ZipArchive, ZipWriter};
+
+const SCENE: &str = "GeneralSceneDescription.xml";
+const MAX_ARCHIVE: usize = 512 << 20;
+const MAX_ENTRIES: usize = 10_000;
+/// Uncompressed. A scene of thousands of fixtures is a few megabytes.
+const MAX_SCENE: u64 = 32 << 20;
+/// Uncompressed, for any other entry.
+const MAX_FILE: u64 = 256 << 20;
+const MAX_XML_NODES: u32 = 1_000_000;
+const MAX_NAMESPACES: usize = 10_000;
+/// Objects inside objects.
+const MAX_DEPTH: usize = 64;
+
+/// Why a file was not read or an edit not made.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Error(String);
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Error {}
+
+impl From<zip::result::ZipError> for Error {
+    fn from(error: zip::result::ZipError) -> Self {
+        Self(format!("zip: {error}"))
+    }
+}
+
+impl From<std::io::Error> for Error {
+    fn from(error: std::io::Error) -> Self {
+        Self(format!("zip: {error}"))
+    }
+}
+
+fn error<T>(message: impl Into<String>) -> Result<T, Error> {
+    Err(Error(message.into()))
+}
+
+/// A placement in the parent's space, as the file writes it: the images `u`,
+/// `v`, `w` of the three axes, then the origin `o` in millimetres. Right-handed
+/// and Z-up.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Matrix(pub [[f64; 3]; 4]);
+
+impl Default for Matrix {
+    fn default() -> Self {
+        Self([[1., 0., 0.], [0., 1., 0.], [0., 0., 1.], [0., 0., 0.]])
+    }
+}
+
+impl std::str::FromStr for Matrix {
+    type Err = Error;
+
+    fn from_str(text: &str) -> Result<Self, Error> {
+        let parse = || {
+            let mut rows = [[0.; 3]; 4];
+            let mut rest = text.trim();
+            for row in &mut rows {
+                let (inside, after) = rest.strip_prefix('{')?.split_once('}')?;
+                let mut values = inside.split(',');
+                for value in row {
+                    *value = values.next()?.trim().parse().ok()?;
+                }
+                if values.next().is_some() {
+                    return None;
+                }
+                rest = after.trim_start();
+            }
+            (rest.is_empty() && rows.as_flattened().iter().copied().all(f64::is_finite))
+                .then_some(Self(rows))
+        };
+        parse().ok_or_else(|| Error("invalid matrix".into()))
+    }
+}
+
+impl std::fmt::Display for Matrix {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // `{}` writes the shortest text that reads back as the same number.
+        self.0
+            .iter()
+            .try_for_each(|[x, y, z]| write!(f, "{{{x},{y},{z}}}"))
+    }
+}
+
+/// A layer, group, fixture or other member of the scene tree.
+#[derive(Debug, Clone)]
+pub struct Object {
+    /// The element's name: `Layer`, `GroupObject`, `Fixture`, `Truss`,
+    /// `SceneObject` or any other the file has.
+    pub kind: String,
+    pub uuid: String,
+    pub name: String,
+    /// Index into [`Mvr::objects`]. Layers have none.
+    pub parent: Option<usize>,
+    pub matrix: Matrix,
+    /// The UUID of the fixture this is one more body of.
+    pub multipatch: Option<String>,
+    /// The archive entry that defines it. Some writers leave off `.gdtf`.
+    pub gdtf_spec: Option<String>,
+    pub gdtf_mode: Option<String>,
+    pub fixture_id: Option<String>,
+    pub addresses: Vec<Address>,
+    /// The name of the hanging position it belongs to.
+    pub position: Option<Arc<str>>,
+    /// The geometry of the parent's GDTF it is mounted on. `matrix` is then
+    /// relative to that geometry.
+    pub child_position: Option<String>,
+    pub invert_pan: bool,
+    pub invert_tilt: bool,
+    pub geometry: Vec<Geometry>,
+    /// The scene text a new matrix replaces: the `<Matrix>` element, or the
+    /// empty span it goes in. `None` for an element with nothing inside.
+    matrix_span: Option<Range<usize>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Address {
+    /// The DMX break, as written.
+    pub dmx_break: u32,
+    /// The first channel of the first universe is 1. Zero means unpatched.
+    pub absolute: u32,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Geometry {
+    pub source: Source,
+    pub matrix: Matrix,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Source {
+    /// An archive entry. A name without an extension means `.3ds`.
+    File(String),
+    /// The UUID of a [`Symdef`].
+    Symbol(String),
+}
+
+/// Geometry the scene places more than once.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Symdef {
+    pub uuid: String,
+    pub name: String,
+    pub geometry: Vec<Geometry>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Mvr {
+    bytes: Vec<u8>,
+    scene: String,
+    objects: Vec<Object>,
+    symdefs: Vec<Symdef>,
+}
+
+impl Mvr {
+    pub fn read(bytes: Vec<u8>) -> Result<Self, Error> {
+        if bytes.len() > MAX_ARCHIVE {
+            return error("the archive is too large");
+        }
+        let mut zip = ZipArchive::new(Cursor::new(bytes.as_slice()))?;
+        if zip.len() > MAX_ENTRIES {
+            return error("the archive has too many entries");
+        }
+        let directory = usize::try_from(zip.central_directory_start())
+            .ok()
+            .and_then(|start| bytes.get(start..));
+        if directory.map(listed_entries) != Some(zip.len()) {
+            return error("two entries have the same name");
+        }
+        let mut packed = 0u64;
+        for index in 0..zip.len() {
+            let entry = zip.by_index_raw(index)?;
+            if entry.encrypted()
+                || !matches!(
+                    entry.compression(),
+                    CompressionMethod::Stored | CompressionMethod::Deflated
+                )
+            {
+                return error(format!("{:?} is not stored or deflated", entry.name()));
+            }
+            packed = packed.saturating_add(entry.compressed_size());
+        }
+        // Entries that share data would be written out once each.
+        if packed > bytes.len() as u64 {
+            return error("the archive's entries overlap");
+        }
+        let scene = String::from_utf8(read_entry(&mut zip, SCENE, MAX_SCENE)?)
+            .map_err(|_| Error(format!("{SCENE} is not UTF-8")))?;
+        let (objects, symdefs) = parse(&scene)?;
+        Ok(Self {
+            bytes,
+            scene,
+            objects,
+            symdefs,
+        })
+    }
+
+    /// The archive: what was read, or what an edit made of it.
+    #[must_use]
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    /// Depth first, in the file's order: a parent comes before its children.
+    #[must_use]
+    pub fn objects(&self) -> &[Object] {
+        &self.objects
+    }
+
+    #[must_use]
+    pub fn symdefs(&self) -> &[Symdef] {
+        &self.symdefs
+    }
+
+    /// One entry of the archive, uncompressed.
+    pub fn file(&self, name: &str) -> Result<Vec<u8>, Error> {
+        read_entry(
+            &mut ZipArchive::new(Cursor::new(self.bytes.as_slice()))?,
+            name,
+            MAX_FILE,
+        )
+    }
+
+    /// This archive with each named object placed by its new matrix, local to
+    /// its parent. An object already there is not rewritten, so moves that
+    /// change nothing give back the same bytes. Layers cannot be moved.
+    pub fn with_matrices(&self, moves: &[(&str, Matrix)]) -> Result<Self, Error> {
+        let mut splices = BTreeMap::new();
+        for &(uuid, matrix) in moves {
+            let Some(object) = self
+                .objects
+                .iter()
+                .find(|o| o.uuid.eq_ignore_ascii_case(uuid))
+            else {
+                return error(format!("no object {uuid}"));
+            };
+            if object.kind == "Layer" {
+                return error("a layer cannot be moved");
+            }
+            if !matrix.0.as_flattened().iter().copied().all(f64::is_finite) {
+                return error("a matrix must be finite");
+            }
+            let Some(span) = &object.matrix_span else {
+                return error(format!("object {uuid} is empty"));
+            };
+            if matrix == object.matrix {
+                splices.remove(&span.start);
+            } else {
+                splices.insert(span.start, (span.clone(), matrix));
+            }
+        }
+        if splices.is_empty() {
+            return Ok(self.clone());
+        }
+        let mut scene = self.scene.clone();
+        // Last first, so the earlier spans still hold.
+        for (span, matrix) in splices.into_values().rev() {
+            scene.replace_range(span, &format!("<Matrix>{matrix}</Matrix>"));
+        }
+
+        let mut source = ZipArchive::new(Cursor::new(self.bytes.as_slice()))?;
+        let mut out = ZipWriter::new(Cursor::new(Vec::new()));
+        out.set_raw_comment(source.comment().into())?;
+        for index in 0..source.len() {
+            let entry = source.by_index_raw(index)?;
+            if entry.name() == SCENE {
+                out.start_file(SCENE, entry.options())?;
+                out.write_all(scene.as_bytes())?;
+            } else {
+                out.raw_copy_file(entry)?;
+            }
+        }
+        Self::read(out.finish()?.into_inner())
+    }
+}
+
+/// The records of a central directory. `zip` keeps one of two entries with one
+/// name, and a rewrite would drop the other.
+fn listed_entries(mut directory: &[u8]) -> usize {
+    let mut count = 0;
+    while let Some(header) = directory
+        .first_chunk::<46>()
+        .filter(|h| h.starts_with(b"PK\x01\x02"))
+    {
+        let length = |at: usize| usize::from(u16::from_le_bytes([header[at], header[at + 1]]));
+        let record = 46 + length(28) + length(30) + length(32);
+        directory = directory.get(record..).unwrap_or_default();
+        count += 1;
+    }
+    count
+}
+
+fn read_entry(
+    zip: &mut ZipArchive<Cursor<&[u8]>>,
+    name: &str,
+    limit: u64,
+) -> Result<Vec<u8>, Error> {
+    let mut data = Vec::new();
+    // The declared size is the file's own claim, so count what comes out.
+    zip.by_name(name)?.take(limit + 1).read_to_end(&mut data)?;
+    if data.len() as u64 > limit {
+        return error(format!("{name:?} is too large"));
+    }
+    Ok(data)
+}
+
+fn parse(scene: &str) -> Result<(Vec<Object>, Vec<Symdef>), Error> {
+    // roxmltree copies all inherited bindings for each element declaring a
+    // namespace. Bound that work before it allocates, including in vendor XML.
+    if scene.matches("xmlns").count() > MAX_NAMESPACES {
+        return error("too many XML namespace declarations");
+    }
+    let options = ParsingOptions {
+        nodes_limit: MAX_XML_NODES,
+        ..ParsingOptions::default()
+    };
+    let document =
+        Document::parse_with_options(scene, options).map_err(|e| Error(format!("{SCENE}: {e}")))?;
+    let root = document.root_element();
+    if root.tag_name().name() != "GeneralSceneDescription"
+        || root.attribute("verMajor") != Some("1")
+    {
+        return error("not an MVR 1.x scene");
+    }
+    let Some(body) = child(root, "Scene") else {
+        return error("the file has no Scene");
+    };
+
+    let mut reader = Reader::default();
+    let mut symdefs = Vec::new();
+    for node in child(body, "AUXData").into_iter().flat_map(elements) {
+        match node.tag_name().name() {
+            "Position" => {
+                reader.positions.insert(
+                    uuid(node)?.to_ascii_lowercase(),
+                    node.attribute("name").unwrap_or_default().into(),
+                );
+            }
+            "Symdef" => symdefs.push(Symdef {
+                uuid: uuid(node)?,
+                name: attribute(node, "name"),
+                geometry: geometry(child(node, "ChildList"))?,
+            }),
+            _ => {}
+        }
+    }
+    if let Some(layers) = child(body, "Layers") {
+        reader.walk(layers, None, 0)?;
+    }
+    Ok((reader.objects, symdefs))
+}
+
+#[derive(Default)]
+struct Reader {
+    positions: HashMap<String, Arc<str>>,
+    seen: HashSet<String>,
+    objects: Vec<Object>,
+}
+
+impl Reader {
+    fn walk(&mut self, list: Node, parent: Option<usize>, depth: usize) -> Result<(), Error> {
+        if depth > MAX_DEPTH {
+            return error("the scene is nested too deeply");
+        }
+        for node in elements(list) {
+            // A new <Matrix> must inherit the object's namespace.
+            if node.tag_name().namespace() != node.default_namespace() {
+                return error("prefixed MVR objects are unsupported");
+            }
+            let uuid = uuid(node)?;
+            // An edit names its object by UUID.
+            if !self.seen.insert(uuid.to_ascii_lowercase()) {
+                return error(format!("two objects have the UUID {uuid}"));
+            }
+            let mut addresses = Vec::new();
+            for address in child(node, "Addresses").into_iter().flat_map(elements) {
+                if address.tag_name().name() == "Address" {
+                    addresses.push(read_address(address)?);
+                }
+            }
+            let owned = |name| text(node, name).map(str::to_owned);
+            let index = self.objects.len();
+            self.objects.push(Object {
+                kind: node.tag_name().name().to_owned(),
+                uuid,
+                name: attribute(node, "name"),
+                parent,
+                matrix: matrix(node)?,
+                multipatch: node.attribute("multipatch").map(str::to_owned),
+                gdtf_spec: owned("GDTFSpec"),
+                gdtf_mode: owned("GDTFMode"),
+                fixture_id: owned("FixtureID"),
+                addresses,
+                position: text(node, "Position")
+                    .and_then(|id| self.positions.get(&id.to_ascii_lowercase()))
+                    .cloned(),
+                child_position: owned("ChildPosition"),
+                invert_pan: text(node, "DMXInvertPan") == Some("true"),
+                invert_tilt: text(node, "DMXInvertTilt") == Some("true"),
+                geometry: geometry(child(node, "Geometries"))?,
+                matrix_span: child(node, "Matrix")
+                    .map(|m| m.range())
+                    .or_else(|| node.first_child().map(|c| c.range().start..c.range().start)),
+            });
+            if let Some(children) = child(node, "ChildList") {
+                self.walk(children, Some(index), depth + 1)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The child elements in the node's own namespace: a vendor's are not MVR's.
+fn elements<'a, 'input>(node: Node<'a, 'input>) -> impl Iterator<Item = Node<'a, 'input>> {
+    node.children()
+        .filter(move |c| c.is_element() && c.tag_name().namespace() == node.tag_name().namespace())
+}
+
+fn child<'a, 'input>(node: Node<'a, 'input>, name: &str) -> Option<Node<'a, 'input>> {
+    elements(node).find(|c| c.tag_name().name() == name)
+}
+
+fn text<'a>(node: Node<'a, '_>, name: &str) -> Option<&'a str> {
+    let text = child(node, name)?.text()?.trim();
+    (!text.is_empty()).then_some(text)
+}
+
+fn attribute(node: Node, name: &str) -> String {
+    node.attribute(name).unwrap_or_default().to_owned()
+}
+
+fn uuid(node: Node) -> Result<String, Error> {
+    match node.attribute("uuid") {
+        Some(uuid) => Ok(uuid.to_owned()),
+        None => error(format!("a {} has no uuid", node.tag_name().name())),
+    }
+}
+
+fn matrix(node: Node) -> Result<Matrix, Error> {
+    text(node, "Matrix").map_or(Ok(Matrix::default()), str::parse)
+}
+
+/// `break` and either an absolute address or `universe.channel`.
+fn read_address(node: Node) -> Result<Address, Error> {
+    let value = node.text().unwrap_or_default().trim();
+    let absolute = || match value.split_once('.') {
+        None if value.is_empty() => Some(0),
+        Some(("0", "0")) => Some(0),
+        None => value.parse().ok(),
+        Some((universe, channel)) => {
+            let before = universe.parse::<u32>().ok()?.checked_sub(1)?;
+            let channel = channel.parse().ok().filter(|c| (1..=512).contains(c))?;
+            before.checked_mul(512)?.checked_add(channel)
+        }
+    };
+    let dmx_break = node.attribute("break").unwrap_or("0").parse().ok();
+    match (dmx_break, absolute()) {
+        (Some(dmx_break), Some(absolute)) => Ok(Address {
+            dmx_break,
+            absolute,
+        }),
+        _ => error("invalid DMX address"),
+    }
+}
+
+fn geometry(list: Option<Node>) -> Result<Vec<Geometry>, Error> {
+    let mut geometry = Vec::new();
+    for node in list.into_iter().flat_map(elements) {
+        let source = match node.tag_name().name() {
+            "Geometry3D" => node
+                .attribute("fileName")
+                .map(|f| Source::File(f.to_owned())),
+            "Symbol" => node
+                .attribute("symdef")
+                .map(|s| Source::Symbol(s.to_owned())),
+            _ => continue,
+        };
+        let Some(source) = source else {
+            return error(format!("a {} names nothing", node.tag_name().name()));
+        };
+        geometry.push(Geometry {
+            source,
+            matrix: matrix(node)?,
+        });
+    }
+    Ok(geometry)
+}

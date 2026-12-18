@@ -1,12 +1,10 @@
-use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Weak};
 
 use sqlx::SqlitePool;
-use tokio::sync::Mutex;
 
 use super::error::SyncError;
+use super::single_flight::SingleFlight;
 use crate::database::local::auth;
 use crate::database::local::track_access::{Operate, Read, VisibleTrackAccess};
 use crate::database::local::write_admission::{enter_remote_writes, leave_remote_writes};
@@ -18,7 +16,7 @@ pub(crate) struct TrackAudio {
     state_pool: SqlitePool,
     storage: StorageRoot,
     remote: Storage,
-    downloads: Mutex<HashMap<String, Weak<Mutex<()>>>>,
+    downloads: SingleFlight,
 }
 
 #[derive(sqlx::FromRow, PartialEq)]
@@ -36,25 +34,12 @@ impl TrackAudio {
             state_pool,
             storage,
             remote: Storage::from_config(),
-            downloads: Mutex::default(),
+            downloads: SingleFlight::default(),
         }
     }
 
     pub(crate) async fn ensure(&self, track_id: &str) -> Result<PathBuf, SyncError> {
-        let lock = {
-            let mut downloads = self.downloads.lock().await;
-            downloads.retain(|_, lock| lock.strong_count() > 0);
-            let entry = downloads.entry(track_id.to_owned()).or_default();
-            match entry.upgrade() {
-                Some(lock) => lock,
-                None => {
-                    let lock = Arc::new(Mutex::new(()));
-                    *entry = Arc::downgrade(&lock);
-                    lock
-                }
-            }
-        };
-        let _download = lock.lock().await;
+        let _download = self.downloads.enter(track_id).await;
         let mut access = VisibleTrackAccess::<Read>::read(&self.pool, track_id)
             .await
             .map_err(SyncError::Local)?;
@@ -175,6 +160,7 @@ mod tests {
     use super::*;
     use crate::database::local::{database, state};
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     struct Server {

@@ -5,6 +5,9 @@ use serde_json::Value;
 
 use crate::sync::error::SyncError;
 
+/// How long a Storage transfer may go without a byte before it is given up.
+pub const STALL: Duration = Duration::from_secs(60);
+
 pub struct Storage {
     client: reqwest::Client,
     base_url: String,
@@ -37,30 +40,68 @@ impl Storage {
         content_type: &str,
         access_token: &str,
     ) -> Result<String, SyncError> {
-        let url = format!("{}/storage/v1/object/{}/{}", self.base_url, bucket, path);
-
-        let res = self
-            .client
-            .post(&url)
-            .header("apikey", &self.anon_key)
-            .header("Authorization", format!("Bearer {}", access_token))
+        let request = self
+            .object_request(reqwest::Method::POST, bucket, path, access_token)
             .header("Content-Type", content_type)
             .header("x-upsert", "true")
-            .body(file_bytes)
-            .send()
-            .await
-            .map_err(|e| SyncError::Network(e.to_string()))?;
-
-        if !res.status().is_success() {
-            let status = res.status().as_u16();
-            let text = res.text().await.unwrap_or_default();
-            return Err(SyncError::Api {
-                status,
-                message: text,
-            });
-        }
+            .body(file_bytes);
+        succeeded(request).await?;
 
         Ok(format!("{}/{}", bucket, path))
+    }
+
+    /// Put a file where no object is yet, without reading it into memory. An
+    /// object already there stands, and the answer is
+    /// [`SyncError::is_existing_object`].
+    pub async fn create_object(
+        &self,
+        bucket: &str,
+        path: &str,
+        file: tokio::fs::File,
+        byte_size: u64,
+        content_type: &str,
+        access_token: &str,
+    ) -> Result<(), SyncError> {
+        // A dead connection must not hold the media loop for good. The bound
+        // grows with the file, down to 32 KB/s.
+        let timeout = STALL + Duration::from_secs(byte_size / (32 * 1024));
+        let request = self
+            .object_request(reqwest::Method::POST, bucket, path, access_token)
+            .header("Content-Type", content_type)
+            .header("Content-Length", byte_size)
+            .timeout(timeout)
+            .body(file);
+        succeeded(request).await.map(drop)
+    }
+
+    /// Whether an object the caller may read is at `path`.
+    pub async fn object_exists(
+        &self,
+        bucket: &str,
+        path: &str,
+        access_token: &str,
+    ) -> Result<bool, SyncError> {
+        let request = self
+            .object_request(reqwest::Method::HEAD, bucket, path, access_token)
+            .timeout(STALL);
+        match succeeded(request).await {
+            Ok(_) => Ok(true),
+            // A HEAD has no body to say which 400 it is.
+            Err(SyncError::Api {
+                status: 400 | 404, ..
+            }) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// One object's response, its body unread.
+    pub async fn open_object(
+        &self,
+        bucket: &str,
+        path: &str,
+        access_token: &str,
+    ) -> Result<reqwest::Response, SyncError> {
+        succeeded(self.object_request(reqwest::Method::GET, bucket, path, access_token)).await
     }
 
     pub async fn download_file(
@@ -69,31 +110,43 @@ impl Storage {
         path: &str,
         access_token: &str,
     ) -> Result<Vec<u8>, SyncError> {
-        let url = format!("{}/storage/v1/object/{}/{}", self.base_url, bucket, path);
-
-        let res = self
-            .client
-            .get(&url)
-            .header("apikey", &self.anon_key)
-            .header("Authorization", format!("Bearer {}", access_token))
-            .send()
-            .await
-            .map_err(|e| SyncError::Network(e.to_string()))?;
-
-        if !res.status().is_success() {
-            let status = res.status().as_u16();
-            let text = res.text().await.unwrap_or_default();
-            return Err(SyncError::Api {
-                status,
-                message: text,
-            });
-        }
-
-        res.bytes()
+        self.open_object(bucket, path, access_token)
+            .await?
+            .bytes()
             .await
             .map(|b| b.to_vec())
             .map_err(|e| SyncError::Network(e.to_string()))
     }
+
+    fn object_request(
+        &self,
+        method: reqwest::Method,
+        bucket: &str,
+        path: &str,
+        access_token: &str,
+    ) -> reqwest::RequestBuilder {
+        self.client
+            .request(
+                method,
+                format!("{}/storage/v1/object/{bucket}/{path}", self.base_url),
+            )
+            .header("apikey", &self.anon_key)
+            .header("Authorization", format!("Bearer {access_token}"))
+    }
+}
+
+async fn succeeded(request: reqwest::RequestBuilder) -> Result<reqwest::Response, SyncError> {
+    let response = request
+        .send()
+        .await
+        .map_err(|error| SyncError::Network(error.to_string()))?;
+    if response.status().is_success() {
+        return Ok(response);
+    }
+    Err(SyncError::Api {
+        status: response.status().as_u16(),
+        message: response.text().await.unwrap_or_default(),
+    })
 }
 
 /// The header a PostgREST request names the data format this build reads in:

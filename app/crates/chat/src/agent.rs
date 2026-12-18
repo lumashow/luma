@@ -207,6 +207,18 @@ impl Agent {
         async move { task.await.map_err(|error| error.to_string())? }
     }
 
+    /// Whether this device has the file behind `attachment`.
+    pub fn has_attached(
+        &self,
+        attachment: luma_lib::agent::Attachment,
+    ) -> impl std::future::Future<Output = bool> + Send + use<> {
+        let service = self.service.clone();
+        let task = self
+            .runtime
+            .spawn(async move { service.has_attached(attachment).await });
+        async move { task.await.unwrap_or(false) }
+    }
+
     pub fn figure(
         &self,
         path: String,

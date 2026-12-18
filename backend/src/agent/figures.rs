@@ -19,16 +19,20 @@ use crate::sync::supabase::Storage;
 pub const BUCKET: &str = "agent-figures";
 
 /// Cache a figure `thread` made and queue its upload. One made in a
-/// conversation held on this device ([`crate::sync::chats`]) stays here.
+/// conversation held on this device ([`crate::sync::chats`]) stays here, and
+/// so does a `local` one: a picture of a file that is not uploaded.
 pub async fn store(
     pool: &SqlitePool,
     storage: &StorageRoot,
     owner: &str,
     thread: &str,
     png: &[u8],
+    local: bool,
 ) -> Result<String, String> {
     let path = path(owner, &cache(storage, png)?);
-    queue(pool, thread, &path).await?;
+    if !local {
+        queue(pool, thread, &path).await?;
+    }
     Ok(path)
 }
 
@@ -70,12 +74,15 @@ pub fn path(owner: &str, sha: &str) -> String {
 
 #[must_use]
 pub fn cached(storage: &StorageRoot, path: &str) -> PathBuf {
-    let sha = path
-        .rsplit('/')
+    storage.agent_figure_path(sha_of(path))
+}
+
+/// The hash a figure `path` names.
+pub(super) fn sha_of(path: &str) -> &str {
+    path.rsplit('/')
         .next()
         .and_then(|name| name.strip_suffix(".png"))
-        .unwrap_or_default();
-    storage.agent_figure_path(sha)
+        .unwrap_or_default()
 }
 
 pub async fn load(
@@ -102,7 +109,7 @@ pub async fn load(
     Ok(bytes)
 }
 
-fn write_atomic(dest: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
+pub(super) fn write_atomic(dest: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
     let write = || {
         if let Some(dir) = dest.parent() {
             std::fs::create_dir_all(dir)?;
@@ -111,7 +118,7 @@ fn write_atomic(dest: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
         std::fs::write(&tmp, bytes)?;
         std::fs::rename(&tmp, dest)
     };
-    write().map_err(|error| format!("write figure {}: {error}", dest.display()))
+    write().map_err(|error| format!("write {}: {error}", dest.display()))
 }
 
 #[cfg(test)]
@@ -132,10 +139,19 @@ mod tests {
         .await
         .unwrap();
 
-        let owned = store(&pool, &storage, "u1", "t1", b"png").await.unwrap();
-        let again = store(&pool, &storage, "u1", "t1", b"png").await.unwrap();
-        let theirs = store(&pool, &storage, "u2", "t2", b"png").await.unwrap();
-        let kept = store(&pool, &storage, "u1", "kept", b"private")
+        let owned = store(&pool, &storage, "u1", "t1", b"png", false)
+            .await
+            .unwrap();
+        let again = store(&pool, &storage, "u1", "t1", b"png", false)
+            .await
+            .unwrap();
+        let theirs = store(&pool, &storage, "u2", "t2", b"png", false)
+            .await
+            .unwrap();
+        let kept = store(&pool, &storage, "u1", "kept", b"private", false)
+            .await
+            .unwrap();
+        let page = store(&pool, &storage, "u1", "t1", b"a page", true)
             .await
             .unwrap();
 
@@ -151,9 +167,10 @@ mod tests {
         assert_eq!(
             queued.len(),
             2,
-            "a held conversation's figure is not queued"
+            "neither a held conversation's figure nor a local one is queued"
         );
         assert!(queued.contains(&owned) && queued.contains(&theirs));
         assert_eq!(std::fs::read(cached(&storage, &kept)).unwrap(), b"private");
+        assert_eq!(std::fs::read(cached(&storage, &page)).unwrap(), b"a page");
     }
 }

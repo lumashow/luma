@@ -18,8 +18,10 @@ use sha2::{Digest, Sha256};
 use sqlx::SqlitePool;
 
 use super::connector::Connector;
+use super::fake_storage::FakeStorage;
 use super::schema::schema;
 use super::service::{refused, DOWNLOAD_APPLIES};
+use super::venue_files::{Availability, VenueFiles};
 
 /// The two accounts `deploy/test-stack/run.py` puts in `auth.users`
 /// before it runs these tests. Fixed rather than minted here because the
@@ -3009,6 +3011,264 @@ async fn a_parent_and_its_children_deleted_together_arrive_without_a_refusal() {
             "the server did not flag the venue's {table}"
         );
     }
+
+    a.close().await;
+    b.close().await;
+}
+
+/// A device's venue files, transferring through `storage` as its account.
+async fn venue_files(
+    database: &Database,
+    directory: &Path,
+    user: &str,
+    storage: &FakeStorage,
+) -> VenueFiles {
+    let state = crate::database::local::state::init_state_db_at(directory)
+        .await
+        .expect("state database")
+        .0;
+    crate::database::local::auth::install_test_session(&state, user).await;
+    let root = crate::storage::StorageRoot::from_path(directory.to_owned());
+    VenueFiles::new(database.sql.clone(), state, &root).with_remote(storage.url.clone())
+}
+
+async fn upload_files(files: &VenueFiles, containers: &Containers, user: &str) -> usize {
+    let mut stats = super::files::FileSyncStats::default();
+    files
+        .upload_pending(
+            user,
+            &mint_jwt(&containers.secret, user),
+            &mut stats,
+            &super::progress::Progress::default(),
+        )
+        .await
+        .expect("upload pass");
+    assert_eq!(stats.errors, Vec::<String>::new());
+    stats.venue_files_uploaded
+}
+
+/// A venue's file goes from the owner's disk to a member's through the
+/// shipped policies: the fake Storage asks them of every object, as the
+/// account that sent the request.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the PowerSync test containers; see deploy/test-stack/run.py"]
+async fn a_venues_file_reaches_its_members_and_nobody_else() {
+    let Some(containers) = Containers::from_env() else {
+        eprintln!("skipping: LUMA_TEST_POWERSYNC_URL / _POSTGREST_URL / _JWT_SECRET unset");
+        return;
+    };
+    let directory = tempfile::tempdir().expect("temp dir");
+    let (at_a, at_b) = (directory.path().join("a"), directory.path().join("b"));
+    let a = device(&at_a, &containers, USER).await;
+    let b = device(&at_b, &containers, OTHER).await;
+    let admin = admin(&containers).await;
+    let storage = FakeStorage::start(Some(admin.clone())).await;
+    let owner = venue_files(&a, &at_a, USER, &storage).await;
+    let member = venue_files(&b, &at_b, OTHER, &storage).await;
+
+    let (venue, score, code) = (unique("venue"), unique("score"), unique("code"));
+    seed(&a.sql, USER, &venue, &score, &[]).await;
+    sqlx::query("UPDATE venues SET share_code = ? WHERE id = ?")
+        .bind(&code)
+        .bind(&venue)
+        .execute(&a.sql)
+        .await
+        .expect("share code");
+    wait_for_upload(&a.sql).await;
+    assert_eq!(rpc_join(&containers, OTHER, &code).await, venue);
+    let mesh = vec![7u8; 3 * 1024 * 1024];
+    let stage = |bytes: &[u8]| std::io::Cursor::new(bytes.to_vec());
+    const GLB: &str = "model/gltf-binary";
+
+    // The record first, then the bytes, then where they are.
+    let file = owner
+        .import(&venue, "stage.glb", GLB, stage(&mesh))
+        .await
+        .expect("import");
+    let rows = count("venue_files", "venue_id", &venue);
+    settles(&b.sql, &rows, "1", "the file's record").await;
+    assert_eq!(
+        member
+            .resolve(&venue, &file.hash)
+            .await
+            .expect("record")
+            .availability,
+        Availability::Pending
+    );
+    wait_for_upload(&a.sql).await;
+    assert_eq!(upload_files(&owner, &containers, USER).await, 1);
+    let object = format!("{venue}/{}", file.hash);
+    let place = format!(
+        "SELECT storage_path FROM venue_files WHERE id = '{venue}:{}'",
+        file.hash
+    );
+    settles(
+        &b.sql,
+        &place,
+        &format!("venue-files/{object}"),
+        "where the bytes are",
+    )
+    .await;
+    let fetched = member
+        .fetch(&venue, &file.hash)
+        .await
+        .expect("a member's fetch");
+    assert_eq!(std::fs::read(fetched).expect("fetched"), mesh);
+
+    // A member importing it again has the owner's file, not a second one, and
+    // the row still says where its bytes are.
+    let again = member
+        .import(&venue, "copy.glb", GLB, stage(&mesh))
+        .await
+        .expect("import again");
+    assert_eq!(
+        (again.name.as_str(), &again.hash),
+        ("stage.glb", &file.hash)
+    );
+
+    // Both bring the same new file to the venue before either hears of it.
+    a.sync.disconnect().await;
+    b.sync.disconnect().await;
+    let both = owner
+        .import(&venue, "truss.glb", GLB, stage(b"truss"))
+        .await
+        .expect("the owner's")
+        .hash;
+    member
+        .import(&venue, "truss (1).glb", GLB, stage(b"truss"))
+        .await
+        .expect("the member's");
+    connect(&a, &containers, USER).await;
+    wait_for_upload(&a.sql).await;
+    assert_eq!(upload_files(&owner, &containers, USER).await, 1);
+    wait_for_upload(&a.sql).await;
+    connect(&b, &containers, OTHER).await;
+    wait_for_upload(&b.sql).await;
+    let held = format!(
+        "SELECT name || ' ' || uid || ' ' || storage_path FROM venue_files WHERE id = '{venue}:{both}'"
+    );
+    let expected = format!("truss.glb {USER} venue-files/{venue}/{both}");
+    settles(&a.sql, &held, &expected, "the owner's import stands").await;
+    settles(&b.sql, &held, &expected, "the member's import joined it").await;
+    settles(&b.sql, &rows, "2", "one row a file").await;
+
+    // Storage's own answers. An object is neither replaced nor put where no
+    // row names it, and a stranger sees nothing.
+    let client = super::supabase::Storage::new(storage.url.clone(), "test-key".into());
+    let put = async |object: &str, user: &str| {
+        let path = directory.path().join("other");
+        std::fs::write(&path, b"other").expect("other bytes");
+        let bytes = tokio::fs::File::open(path).await.expect("other bytes");
+        let token = mint_jwt(&containers.secret, user);
+        client
+            .create_object("venue-files", object, bytes, 5, GLB, &token)
+            .await
+    };
+    let reads = async |user: &str| {
+        let token = mint_jwt(&containers.secret, user);
+        client
+            .object_exists("venue-files", &object, &token)
+            .await
+            .expect("an answer")
+    };
+    assert!(put(&object, OTHER).await.unwrap_err().is_existing_object());
+    let unnamed = format!("{venue}/{}", "0".repeat(64));
+    assert!(put(&unnamed, USER).await.is_err(), "an object no row names");
+    assert!(put(&object, STRANGER).await.is_err());
+    assert!(reads(USER).await && reads(OTHER).await && !reads(STRANGER).await);
+    let theirs = format!("/venue_files?venue_id=eq.{venue}&select=id");
+    assert_eq!(
+        get(&containers, STRANGER, &theirs).await,
+        serde_json::json!([])
+    );
+    let claimed = "1".repeat(64);
+    let status = upload(
+        &containers,
+        STRANGER,
+        serde_json::json!({
+            "table": "venue_files", "id": format!("{venue}:{claimed}"), "op": "PUT",
+            "data": { "uid": STRANGER, "venue_id": venue, "sha256": claimed, "byte_size": 5,
+                      "name": "x", "media_type": GLB },
+        }),
+    )
+    .await;
+    assert_eq!(status, 403, "a stranger put a file in the venue");
+
+    // Deleting takes it off both devices and out of reach. Importing it again
+    // brings it back with nothing to send.
+    member.remove(&venue, &file.hash).await.expect("remove");
+    wait_for_upload(&b.sql).await;
+    settles(&a.sql, &rows, "1", "the deleted file").await;
+    assert!(!reads(USER).await, "a deleted file is still served");
+    let uploads = storage.count("POST");
+    owner
+        .import(&venue, "stage.glb", GLB, stage(&mesh))
+        .await
+        .expect("import it back");
+    wait_for_upload(&a.sql).await;
+    settles(
+        &b.sql,
+        &place,
+        &format!("venue-files/{object}"),
+        "the file brought back",
+    )
+    .await;
+    assert_eq!(storage.count("POST"), uploads);
+
+    crate::services::venue_sharing::remove_member(&a.sql, &venue, OTHER)
+        .await
+        .expect("remove the member");
+    settles(&b.sql, &rows, "0", "a removed member's records").await;
+    assert!(!reads(OTHER).await, "a removed member still reads the file");
+    assert!(member.fetch(&venue, &file.hash).await.is_err());
+
+    a.close().await;
+    b.close().await;
+}
+
+/// The sync rules ship before the client that has the table, so a device on
+/// the older build is sent its rows first and updates later.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the PowerSync test containers; see deploy/test-stack/run.py"]
+async fn rows_sent_to_a_build_without_their_table_are_there_after_it_updates() {
+    let Some(containers) = Containers::from_env() else {
+        eprintln!("skipping: LUMA_TEST_POWERSYNC_URL / _POSTGREST_URL / _JWT_SECRET unset");
+        return;
+    };
+    let directory = tempfile::tempdir().expect("temp dir");
+    let (at_a, at_b) = (directory.path().join("a"), directory.path().join("b"));
+    let a = device(&at_a, &containers, USER).await;
+    let storage = FakeStorage::start(None).await;
+    let files = venue_files(&a, &at_a, USER, &storage).await;
+    let (venue, score) = (unique("venue"), unique("score"));
+    seed(&a.sql, USER, &venue, &score, &[]).await;
+
+    let (_db, connections) = crate::database::local::database::open_app_db_at(&at_b)
+        .await
+        .expect("app database");
+    crate::database::local::auth::arm_write_admission(connections.sql(), Some(USER))
+        .await
+        .expect("write admission");
+    let mut older = schema();
+    older.raw_tables.retain(|table| table.name != "venue_files");
+    let b = connections
+        .start(older, HttpClient::new())
+        .await
+        .expect("powersync");
+    connect(&b, &containers, USER).await;
+    files
+        .import(&venue, "stage.glb", "model/gltf-binary", &b"mesh"[..])
+        .await
+        .expect("import");
+    let parked = "SELECT COUNT(*) || '' FROM ps_untyped WHERE type = 'venue_files'";
+    settles(&b.sql, parked, "1", "the row the older build cannot place").await;
+    b.close().await;
+
+    // Nothing changes on the server from here on.
+    let b = device(&at_b, &containers, USER).await;
+    let rows = count("venue_files", "venue_id", &venue);
+    settles(&b.sql, &rows, "1", "the row, after the update").await;
+    settles(&b.sql, parked, "0", "its parked copy").await;
 
     a.close().await;
     b.close().await;

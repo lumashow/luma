@@ -66,7 +66,7 @@ fn mesh_vertex(vertex: MeshVertex) -> VsOut {
     // orientation in w so cross(N,T)*w still points along the transformed
     // bitangent. Treat a singular transform as non-mirrored; it has no stable
     // handedness (and no visible surface) to recover.
-    let model_handedness = select(1.0, -1.0, determinant(model3) < -1e-8);
+    let model_handedness = select(1.0, -1.0, determinant(model3) < 0.0);
     out.tangent = vec4<f32>(
         (inst.model * vec4<f32>(tangent.xyz, 0.0)).xyz,
         tangent.w * model_handedness,
