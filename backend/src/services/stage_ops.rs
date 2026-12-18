@@ -29,11 +29,12 @@ use std::path::Path;
 
 use glam::{DMat4, DVec3};
 use luma_scene::build;
-use luma_scene::catalog::VenueSockets;
+use luma_scene::catalog::{VenueSockets, MODEL_PREFIX};
+use luma_scene::mesh::import;
 use luma_scene::sockets::{ResolvedSocket, SocketType};
 use luma_scene::venue::{
-    sockets_of, Attachment, Constraint, Edge, Node, NodeKind, NodeSockets as _, Params,
-    ResolvedVenue as Solved, VenueGraph, FLOOR_SOCKET, SEAT_PARAMS,
+    sockets_of, Attachment, Constraint, Edge, LocalTransform, Node, NodeKind, NodeSockets as _,
+    Params, ResolvedVenue as Solved, VenueGraph, FLOOR_SOCKET, SEAT_PARAMS,
 };
 use sqlx::SqlitePool;
 
@@ -46,6 +47,7 @@ use crate::models::venue_graph::{
 };
 use crate::services::{distribute as distribute_service, fixture_create};
 use crate::sync::triggers::Attribution;
+use crate::sync::venue_files::{VenueFileError, VenueFiles};
 use crate::venue_graph;
 
 /// The step a truss span is quantized to, in metres — the structural module the
@@ -332,6 +334,70 @@ impl<'a> Stage<'a> {
             .insert(&mut access, kind, catalog_ref, label, params, edge)
             .await?;
         self.report(access, &node_id).await
+    }
+
+    /// Stand the GLB `bytes` in the room at `transform`, relative to its root:
+    /// the file becomes the venue's, and a piece names it by its hash. What
+    /// the stage cannot show of the model is a warning on the report.
+    ///
+    /// No command reaches this yet: a transform-placed node syncs only once
+    /// the server takes them.
+    pub async fn place_model(
+        &self,
+        files: &VenueFiles,
+        name: &str,
+        bytes: Vec<u8>,
+        transform: LocalTransform,
+    ) -> Result<PlacementReport> {
+        // Read before it is kept, so the venue never holds a file the stage
+        // cannot draw.
+        let (bytes, model) = tokio::task::spawn_blocking(move || {
+            let model = import::from_slice(&bytes);
+            (bytes, model)
+        })
+        .await
+        .map_err(|error| StageError::Internal(error.to_string()))?;
+        let omitted = model
+            .map_err(|error| StageError::Refused(format!("`{name}` cannot be read: {error:#}")))?
+            .omitted;
+        // The file before what names it: rows sync in the order written.
+        let file = files
+            .import(
+                self.venue_id,
+                name,
+                "model/gltf-binary",
+                std::io::Cursor::new(bytes),
+                self.attribution,
+            )
+            .await
+            .map_err(|error| match error {
+                VenueFileError::Refused(refusal) => refusal.into(),
+                VenueFileError::Invalid(why) => StageError::Refused(why),
+                error => StageError::Internal(error.to_string()),
+            })?;
+
+        let mut access = self.write().await?;
+        let root = venue_graph_db::root_id(&mut access)
+            .await?
+            .ok_or_else(|| StageError::NotFound("this venue has no graph root".into()))?;
+        let catalog_ref = format!("{MODEL_PREFIX}{}", file.hash);
+        let node_id = self
+            .insert(
+                &mut access,
+                NodeKind::Piece.as_str(),
+                Some(&catalog_ref),
+                Some(&file.name),
+                BTreeMap::new(),
+                Edge::free(root, transform),
+            )
+            .await?;
+        let mut report = self.report(access, &node_id).await?;
+        report.warnings.extend(
+            omitted
+                .iter()
+                .map(|omission| format!("`{}` is drawn without {omission}", file.name)),
+        );
+        Ok(report)
     }
 
     /// A **check**, not an edge — it is evaluated after the solve and never

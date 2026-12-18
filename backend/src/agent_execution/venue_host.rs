@@ -1281,6 +1281,8 @@ impl VenueHost {
             // Likewise: a shape is read off a clear picture of it.
             haze: luma_scene::environment::VenueHaze::default(),
             lasers: Default::default(),
+            venue_id: self.venue_id.clone(),
+            models: Default::default(),
         };
         self.shoot(
             geometry,
