@@ -308,8 +308,11 @@ fn a_file_is_weighed_by_its_meshes_and_pixels_once_for_all_its_modes() {
         let second = held(&modes[1], &mut counted);
         let separate = held(&modes[1], &mut BTreeSet::new());
         assert!(second > 0, "the second mode has its own channels");
-        assert!(separate - second >= TRIANGLE.len() * size_of::<luma_scene::mesh::Vertex>());
-        first + second
+        // A texture can add a note to each mode. Isolate the bytes saved
+        // by sharing just the model, in either order.
+        let shared = separate - second;
+        assert_eq!(shared, first - held(&modes[0], &mut counted));
+        shared
     };
     let plain = grey(0.1);
     let mut textured = plain.clone();
