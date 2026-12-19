@@ -628,8 +628,18 @@ class BuildHost:
                              "moves": False, "role": "wash"},
                         ],
                     }
-                ]
+                ],
+                "packages": [
+                    {
+                        "id": "robe/pointe",
+                        "manufacturer": "Robe",
+                        "model": "Pointe",
+                        "modes": [{"name": "Mode 1", "footprint": 24}],
+                    }
+                ],
             }
+        if method == "venue.acquire_fixture":
+            return {"fixtures": [], "limitations": ["Mode 2: not imported"]}
         if method == "venue.describe":
             return {"text": "root  venue\n"}
         if method == "venue.fixtures":
@@ -1214,6 +1224,15 @@ class BuildTests(unittest.TestCase):
         # Printing the page is the whole of reading it.
         self.assertIn("lib:robe/spiider", str(found))
         self.assertIn("39 ch", str(found))
+
+    def test_a_package_is_listed_with_how_to_download_it(self) -> None:
+        found = self.venue.fixture_library("robe")
+        [package] = found.packages
+        self.assertIn("'Mode 1' 24 ch", str(found))
+        self.assertIn(f"acquire_fixture({package.id!r})", str(found))
+        added = self.venue.acquire_fixture(package.id)
+        self.assertEqual(self.host.last("venue.acquire_fixture"), {"id": "robe/pointe"})
+        self.assertEqual(added.limitations, ("Mode 2: not imported",))
 
     def test_a_library_path_is_a_name_distribute_takes(self) -> None:
         """`fixtures()[n].path` is the field every docstring hands a caller, so

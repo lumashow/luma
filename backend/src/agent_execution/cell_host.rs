@@ -247,6 +247,7 @@ fn edit(method: &str, payload: &Value) -> Option<(&'static str, &'static str)> {
         "venue.stamp" => ("stage", "stamp"),
         "venue.patch" => ("patch", "patch"),
         "venue.import_gdtf" => ("patch", "import_gdtf"),
+        "venue.acquire_fixture" => ("patch", "acquire_fixture"),
         "venue.laser_window" if sets() => ("patch", "laser_window"),
         "venue.laser_settings" if sets() => ("patch", "laser_settings"),
         "venue.group" => ("groups", "group"),

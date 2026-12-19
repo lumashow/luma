@@ -1077,3 +1077,41 @@ fn a_mode_luma_cannot_light_is_unsupported() {
     assert!(lit_mode.iter().any(|&b| b > 0));
     assert!(unlit.iter().all(|&b| b == 0));
 }
+
+#[test]
+fn an_index_with_old_or_unreadable_packages_keeps_its_fixtures() {
+    let read = |packages: Option<serde_json::Value>| {
+        let entry = serde_json::json!({
+            "id": "a/b", "manufacturer": "A", "model": "B", "modes": [],
+            "quality": { "geometry": "reviewed" },
+        });
+        let mut index = serde_json::json!({ "version": "2026.01.01", "fixtures": [entry] });
+        if let Some(packages) = packages {
+            index["packages"] = packages;
+        }
+        let index: Index = serde_json::from_value(index).unwrap();
+        assert_eq!(index.fixtures.len(), 1);
+        let ids: Vec<_> = index.packages.into_iter().map(|p| p.id).collect();
+        ids
+    };
+    let package = |id: &str, sha256: &str, bytes: u64| {
+        serde_json::json!({
+            "id": id, "manufacturer": "A", "model": "C",
+            "modes": [{ "name": "1ch", "footprint": 1 }],
+            "gdtf": { "sha256": sha256, "bytes": bytes },
+        })
+    };
+    let hash = "a".repeat(64);
+    for none in [None, Some(serde_json::Value::Null), Some("soon".into())] {
+        assert!(read(none).is_empty());
+    }
+    let packages = serde_json::json!([
+        7,
+        { "id": "no/file" },
+        package("path/hash", "../../secret", 4),
+        package("no/bytes", &hash, 0),
+        package("too/big", &hash, crate::sync::venue_files::MAX_FILE_BYTES + 1),
+        package("a/c", &hash, 4),
+    ]);
+    assert_eq!(read(Some(packages)), ["a/c"]);
+}
