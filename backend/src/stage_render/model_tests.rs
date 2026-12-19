@@ -277,12 +277,15 @@ async fn an_imported_scene_draws_its_models_shared_and_facing_out() {
     // Copies of one symbol are uploaded once; a mirrored one is wound apart.
     assert_eq!(meshes("first"), meshes("second"));
     assert_ne!(meshes("first"), meshes("mirrored"));
-    for uuid in ["first", "mirrored", "second", "unknown"] {
+    for (i, uuid) in ["first", "mirrored", "second", "unknown"]
+        .into_iter()
+        .enumerate()
+    {
         let draws = drawn(uuid);
-        assert!(!draws.is_empty(), "{uuid}");
+        assert!(!draws.is_empty(), "no draws for case {i}");
         assert!(
             draws.iter().all(|draw| volume(&frame, draw) > 0.0),
-            "{uuid}"
+            "inward faces in case {i}"
         );
     }
     // What has nothing to draw is no piece: not a group, nor a missing model.

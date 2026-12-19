@@ -12,7 +12,8 @@ use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 use glam::{Mat4, Vec3, Vec3Swizzles, Vec4};
-use luma_gdtf::{Beam, FixtureType, Note};
+pub use luma_gdtf::Note;
+use luma_gdtf::{Beam, FixtureType};
 use luma_scene::definition::{Imported, Model};
 use luma_scene::mesh::import::{self, Budget, Omission};
 use luma_scene::mesh::Glb;
