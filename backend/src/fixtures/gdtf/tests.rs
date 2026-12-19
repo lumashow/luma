@@ -47,6 +47,7 @@ fn wheels() -> String {
     [
         wheel("Colours", &blue),
         wheel("Uncoloured", ""),
+        wheel("Dark", r#"Color="0.3127,0.3290,0""#),
         wheel("Garbled", r#"Color="0.15,0,7""#),
         wheel("Picture", &format!(r#"{blue} MediaFileName="dots""#)),
         wheel("Filtered", r#"Filter="Dichroic""#),
@@ -637,6 +638,15 @@ fn a_wheel_with_no_dimmer_is_not_driven() {
 }
 
 #[test]
+fn white_stays_open_when_the_file_does_not_number_the_resting_slot() {
+    for open in ["", r#"WheelSlotIndex="0""#] {
+        let wheel = WHEEL.replacen(r#"WheelSlotIndex="1""#, open, 1);
+        let def = read(&(CHANNELS.to_string() + &wheel));
+        assert_eq!(send(&def, asked([1.0; 3], 1.0))[WHEEL_AT], 0);
+    }
+}
+
+#[test]
 fn a_wheel_the_file_does_not_say_enough_about_keeps_its_default() {
     let beside = |attribute: &str| {
         format!(
@@ -651,6 +661,7 @@ fn a_wheel_the_file_does_not_say_enough_about_keeps_its_default() {
         ("a CTO flag", beside("CTO"), 0),
         ("no such wheel", linked("Missing"), 0),
         ("no colour", linked("Uncoloured"), 0),
+        ("unlit slot", linked("Dark"), 0),
         ("no such colour", linked("Garbled"), 0),
         ("a picture", linked("Picture"), 0),
         ("a colour only its filter has", linked("Filtered"), 0),

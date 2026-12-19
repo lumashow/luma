@@ -341,7 +341,7 @@ impl Channel<'_, '_> {
     /// each, when it is all that colours the light and its file says enough:
     /// every slot a stated colour, one of them not white, and a default of 0,
     /// which is what a head that has not been lit yet is sent.
-    fn wheel(&self, all: &[Channel], fixture: Node) -> Option<(Vec<WheelSlot>, Vec<Range>)> {
+    fn wheel(&self, fixture: Node) -> Option<(Vec<WheelSlot>, Vec<Range>)> {
         let main = self.functions.iter().find(|f| selects(f.attribute))?;
         if self.slots.len() > DRIVEN_BYTES
             || self.default().ok()? != 0
@@ -350,7 +350,6 @@ impl Channel<'_, '_> {
                 f.conditional()
                     || !(f.attribute == "NoFeature" || f.attribute.starts_with(main.attribute))
             })
-            || all.iter().any(|c| !std::ptr::eq(c, self) && c.colours())
         {
             return None;
         }
@@ -403,7 +402,8 @@ impl Channel<'_, '_> {
                 });
             }
         }
-        coloured.then_some((slots, ranges))
+        // Never replace an unlabelled open position with a coloured slot.
+        (coloured && ranges.iter().any(|r| r.dmx[0] == 0)).then_some((slots, ranges))
     }
 
     /// The channel sets of `f`, each with its values and physical ends, or `f`
@@ -457,10 +457,10 @@ fn colour_slot(slot: Node) -> Option<WheelSlot> {
         .split(',')
         .map(|v| v.trim().parse().ok())
         .collect::<Option<_>>()?;
-    let [x, y, _] = cie[..] else {
+    let [x, y, luminance] = cie[..] else {
         return None;
     };
-    if !(x >= 0.0 && y > 0.0 && x + y <= 1.0) {
+    if !(x >= 0.0 && y > 0.0 && x + y <= 1.0 && luminance.is_finite() && luminance > 0.0) {
         return None;
     }
     let linear = apply(XYZ_TO_SRGB, [x / y, 1.0, (1.0 - x - y) / y]).map(|v| v.max(0.0));
@@ -508,8 +508,7 @@ fn level(attribute: &str) -> Option<Attr> {
 /// What Luma drives `c` as, with its ranges, or `None` for a channel to hold.
 fn drive(
     c: &Channel,
-    all: &[Channel],
-    fixture: Node,
+    wheel_source: Option<Node>,
     rig: &Rig,
     wheels: &mut BTreeMap<String, Vec<WheelSlot>>,
 ) -> Result<Option<(Attr, Vec<Range>)>, Refused> {
@@ -522,7 +521,7 @@ fn drive(
             .map(|attr| (attr, Vec::new()))
             .or_else(|| Some((Attr::Shutter, c.shutter()?)))
             .or_else(|| {
-                let (slots, ranges) = c.wheel(all, fixture)?;
+                let (slots, ranges) = c.wheel(wheel_source?)?;
                 wheels.insert(WHEEL.into(), slots);
                 Some((Attr::ColourWheel, ranges))
             }),
@@ -578,6 +577,9 @@ pub fn control(
     let mut seen: BTreeMap<(Option<u32>, Attr), u32> = BTreeMap::new();
     let mut driven: Vec<(&Channel, Attr)> = Vec::new();
     let mut wheels = BTreeMap::new();
+    // A wheel can choose the colour only if no other channel contributes to it.
+    let wheel_source =
+        (channels.iter().filter(|c| c.colours()).take(2).count() == 1).then_some(fixture);
     for c in channels {
         if c.slots.is_empty() {
             notes.push(Note::Virtual {
@@ -596,7 +598,7 @@ pub fn control(
             }
             continue;
         }
-        let Some((attr, ranges)) = drive(c, channels, fixture, rig, &mut wheels)?
+        let Some((attr, ranges)) = drive(c, wheel_source, rig, &mut wheels)?
             .filter(|(attr, _)| lit(*attr, channels, tree, rig, part))
         else {
             hold(c, &mut slots, notes)?;
