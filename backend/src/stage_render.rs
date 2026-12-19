@@ -378,14 +378,18 @@ fn scene_models(
     path: &Path,
     objects: &BTreeMap<String, String>,
     budget: &mut Budget,
-) -> Result<Vec<(String, Arc<Glb>)>, String> {
-    let bytes = std::fs::read(path).map_err(|error| error.to_string())?;
-    let mvr = Mvr::read(bytes).map_err(|error| error.to_string())?;
-    let plan = mvr_import::plan(&mvr)?;
-    let scene = mvr_import::meshes::meshes(&mvr, &plan)?;
+) -> Result<Vec<(String, Arc<Glb>)>, &'static str> {
+    // The caller logs this error. Parser diagnostics can include object IDs.
+    let bytes = std::fs::read(path).map_err(|_| "cannot read the file")?;
+    let mvr = Mvr::read(bytes).map_err(|_| "invalid MVR archive")?;
+    let plan = mvr_import::plan(&mvr).map_err(|_| "cannot resolve scene objects")?;
+    let scene =
+        mvr_import::meshes::meshes(&mvr, &plan).map_err(|_| "cannot load scene geometry")?;
     if !scene.missing.is_empty() {
-        let missing = Vec::from_iter(scene.missing.iter().map(String::as_str)).join(", ");
-        log::warn!("[stage] scene {archive} lacks: {missing}");
+        log::warn!(
+            "[stage] scene {archive} lacks {} models",
+            scene.missing.len()
+        );
     }
 
     let wanted = |node: usize| objects.get(&plan.nodes[node].object.uuid);
