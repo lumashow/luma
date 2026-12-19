@@ -173,6 +173,8 @@ commands! {
     fixtures::initialize_fixtures() -> usize;
     fixtures::search_fixtures(query: String, offset: usize, limit: usize, venue_id: Option<String>) -> Vec<FixtureEntry>;
     fixtures::import_gdtf(venue_id: String, path: String) -> GdtfImport;
+    fixtures::search_fixture_packages(query: String, offset: usize, limit: usize) -> Vec<crate::fixtures::library::Package>;
+    fixtures::acquire_fixture_package(venue_id: String, package_id: String) -> GdtfImport;
     fixtures::get_fixture_definition(path: String) -> FixtureDefinition;
     fixtures::set_fixture_address(
         venue_id: String,
