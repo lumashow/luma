@@ -763,7 +763,7 @@ pub(crate) fn unpatch_selection(s: &mut Luma, venue_id: String) {
         } else {
             format!("Unpatch {count} fixtures?")
         },
-        body: "Unpatching removes it from the room as well as from the patch.".into(),
+        body: "Unpatching also removes it from the room, with anything that hangs on it.".into(),
         verb: "Unpatch".into(),
         destructive: true,
         then: Rc::new(move |s, _| run_unpatch(s, venue_id.clone(), ids.clone())),
@@ -771,24 +771,10 @@ pub(crate) fn unpatch_selection(s: &mut Luma, venue_id: String) {
 }
 
 fn run_unpatch(s: &mut Luma, venue_id: String, ids: Vec<String>) {
-    let pending: Vec<_> = ids
-        .iter()
-        .map(|id| s.library.remove_patched_fixture(&venue_id, id))
-        .collect();
-    let all = async move {
-        let mut failure = None;
-        for call in pending {
-            if let Err(error) = call.await {
-                // The first failure is the one worth logging; the rest are
-                // usually the same one about the same venue.
-                failure.get_or_insert(error);
-            }
-        }
-        failure
-    };
-    s.spawn(all, move |s, failure, tx| {
-        if let Some(error) = failure {
-            s.report_failure("Some fixtures were not removed", error);
+    let pending = s.library.remove_patched_fixtures(&venue_id, ids);
+    s.spawn(pending, move |s, result, tx| {
+        if let Err(error) = result {
+            s.report_failure("The fixtures were not removed", error);
         }
         s.emit(Event::VenueWritten { venue: venue_id }, tx);
     });

@@ -590,6 +590,12 @@ impl Build {
             .collect()
     }
 
+    /// The frame what hangs on `node` is measured from. A light is drawn
+    /// turned to its aim, which what it carries does not follow.
+    fn mount(&self, node: &str) -> Option<glam::DMat4> {
+        Some(self.graph.node(node)?.mount(self.room.pose(node)?))
+    }
+
     /// Where a transform-held node hangs from its parent once a drag has left
     /// it `drawn` there; `None` if it has not moved.
     ///
@@ -601,7 +607,7 @@ impl Build {
         let Attachment::Free(stored) = &edge.attachment else {
             return None;
         };
-        let parent = self.room.pose(&edge.parent)?;
+        let parent = self.mount(&edge.parent)?;
         let was = parent * stored.matrix();
         let now = drawn * self.room.pose(node)?.inverse() * was;
         // The drawn pose went through `f32`: a click on a handle is not a move.
@@ -613,7 +619,7 @@ impl Build {
 
     pub(crate) fn gizmo_space(&self, node: &str) -> Option<luma_scene::gizmo::GizmoSpace> {
         let edge = self.graph.edge(node)?;
-        let parent = self.room.pose(&edge.parent)?;
+        let parent = self.mount(&edge.parent)?;
         // The widget's axes: `normal` up, `tangent` across, both in the
         // parent's frame.
         let basis = |tangent: glam::DVec3, normal: glam::DVec3| {
@@ -799,7 +805,7 @@ const UNDO_DEPTH: usize = 64;
 pub(super) mod tests {
     use std::collections::HashMap;
 
-    use luma_scene::venue::{Edge, Node, NodeKind, Params, VenueGraph};
+    use luma_scene::venue::{Edge, LocalTransform, Node, NodeKind, Params, VenueGraph};
 
     use super::{Build, Room};
 
@@ -1001,7 +1007,6 @@ pub(super) mod tests {
     fn a_node_held_by_a_transform_moves_in_its_parents_frame_and_keeps_its_aim() {
         use glam::{DMat4, DQuat, DVec3, Vec3};
         use luma_render::frame::EditorObject;
-        use luma_scene::venue::LocalTransform;
 
         let parent = DMat4::from_rotation_translation(
             DQuat::from_euler(glam::EulerRot::XYZ, 0.3, 0.9, -0.2),
@@ -1059,6 +1064,49 @@ pub(super) mod tests {
             .moved_transform("light", drag * drawn)
             .expect("it moved");
         assert!((parent * moved.matrix()).abs_diff_eq(drag * parent * stored.matrix(), 1e-9));
+    }
+
+    /// What a light carries is measured from its mount, so it is dragged by as
+    /// much as it would be if the light were not aimed.
+    #[test]
+    fn what_an_aimed_light_carries_is_dragged_off_the_lights_mount() {
+        use glam::{DMat4, DQuat, DVec3};
+
+        let mut graph = VenueGraph::new(Node {
+            id: "venue".into(),
+            kind: NodeKind::Venue,
+            catalog_ref: None,
+            label: None,
+            params: Params::default(),
+        });
+        let at = |x, turn| {
+            LocalTransform::new(DVec3::new(x, 2.0, 0.0), DQuat::from_rotation_y(turn)).unwrap()
+        };
+        let mut light = piece("light", 0.0);
+        light.kind = NodeKind::Fixture;
+        light.params = Params::from_iter([("pan".into(), 0.4), ("tilt".into(), 0.9)]);
+        graph.insert_placed(light, Edge::free("venue", at(1.0, 0.7)));
+        graph.insert_placed(piece("flag", 0.0), Edge::free("light", at(0.5, -0.3)));
+        let mut build = build_of(graph);
+        let solved = luma_scene::venue::resolve(&build.graph, &build.sockets);
+        let poses = solved.poses().map(|pose| (pose.node.clone(), pose.world));
+        build.room = Room::new(&build.graph, &build.sockets, poses.collect());
+
+        let drawn = solved.pose("flag").unwrap().world;
+        assert_eq!(build.moved_transform("flag", drawn), None);
+        let drag = DMat4::from_translation(DVec3::new(1.0, -0.5, 2.0));
+        let moved = build.moved_transform("flag", drag * drawn).unwrap();
+        build
+            .graph
+            .insert_placed(piece("flag", 0.0), Edge::free("light", moved));
+        let after = luma_scene::venue::resolve(&build.graph, &build.sockets);
+        assert!(
+            after
+                .pose("flag")
+                .unwrap()
+                .world
+                .abs_diff_eq(drag * drawn, 1e-9)
+        );
     }
 
     pub(in crate::stage) fn edge(parent: &str, mine: &str, theirs: &str, roll: f64) -> Edge {

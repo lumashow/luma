@@ -1,9 +1,11 @@
 use std::io::Write;
 use std::path::Path;
 
-use glam::{DAffine3, DVec3};
+use glam::{DAffine3, DMat4, DVec3};
 use zip::write::SimpleFileOptions;
 use zip::ZipWriter;
+
+use luma_scene::venue::LocalTransform;
 
 use super::*;
 use crate::dispatch::AppServices;
@@ -21,12 +23,21 @@ fn fixture(uuid: &str, x: f64, address: u32, children: &str) -> String {
     )
 }
 
-/// Two patched lights, one with an object hung from it and one with an object
-/// mounted on its head, a light on channels already taken, one with no address,
-/// and a group with a set piece.
+/// Three patched lights, one with an object mounted on its head and one with an
+/// object hung from it that carries the third, turned and with an object of its
+/// own; a light on channels already taken, one with no address, and a group
+/// with a set piece.
 pub(crate) fn rig() -> Vec<u8> {
-    let cube = format!(
-        r#"<ChildList><SceneObject uuid="flag" name="flag">{}</SceneObject></ChildList>"#,
+    let tag = format!(
+        r#"<ChildList><SceneObject uuid="tag" name="tag">{}</SceneObject></ChildList>"#,
+        at(0.0, 100.0, 0.0)
+    );
+    let rider = fixture("rider", 300.0, 101, &tag).replace(
+        "{1,0,0}{0,1,0}{0,0,1}{300",
+        "{0,0.6,0.8}{-1,0,0}{0,-0.8,0.6}{300",
+    );
+    let flag = format!(
+        r#"<ChildList><SceneObject uuid="flag" name="flag">{}<ChildList>{rider}</ChildList></SceneObject></ChildList>"#,
         at(0.0, 0.0, -500.0)
     );
     let hood = format!(
@@ -35,7 +46,7 @@ pub(crate) fn rig() -> Vec<u8> {
     );
     let objects = [
         fixture("left", -1000.0, 1, &hood),
-        fixture("right", 1000.0, 513, &cube),
+        fixture("right", 1000.0, 513, &flag),
         fixture("shared", 0.0, 3, ""),
         fixture("spare", 2000.0, 0, ""),
         format!(
@@ -94,8 +105,8 @@ fn named<'a>(rows: &'a VenueGraphRows, name: &str) -> &'a VenueNode {
     found.unwrap()
 }
 
-/// Where each object of an archive stands in the file's world.
-pub(crate) fn world(mvr: &[u8]) -> HashMap<String, DVec3> {
+/// How each object of an archive stands in the file's world.
+pub(crate) fn world(mvr: &[u8]) -> HashMap<String, DAffine3> {
     let mvr = Mvr::read(mvr.to_vec()).unwrap();
     let mut placed: Vec<DAffine3> = Vec::new();
     let mut world = HashMap::new();
@@ -103,7 +114,7 @@ pub(crate) fn world(mvr: &[u8]) -> HashMap<String, DVec3> {
         let [u, v, w, o] = object.matrix.0.map(DVec3::from_array);
         let parent = object.parent.map_or(DAffine3::IDENTITY, |p| placed[p]);
         placed.push(parent * DAffine3::from_cols(u, v, w, o));
-        world.insert(object.uuid.clone(), placed.last().unwrap().translation);
+        world.insert(object.uuid.clone(), *placed.last().unwrap());
     }
     world
 }
@@ -139,29 +150,40 @@ async fn an_import_patches_what_it_can_and_stands_in_for_the_rest() {
         .map(|row| (row.label.clone().unwrap(), row.universe, row.address))
         .collect();
     addresses.sort();
-    assert_eq!(addresses, [("left".into(), 1, 1), ("right".into(), 2, 1)]);
+    assert_eq!(
+        addresses,
+        [
+            ("left".into(), 1, 1),
+            ("rider".into(), 1, 101),
+            ("right".into(), 2, 1)
+        ]
+    );
     for row in &patch {
         let definition = crate::fixtures::definition(directory.path(), &row.fixture_path).unwrap();
         assert_eq!(definition.model, "Probe");
     }
 
     let archive = FileHash::of(&rig());
-    for name in ["shared", "spare", "set", "riser", "flag", "Layer"] {
+    for name in ["shared", "spare", "set", "riser", "flag", "tag", "Layer"] {
         let node = named(&rows, name);
         assert_eq!(node.kind, "piece", "{name}");
         let uuid = if name == "Layer" { "layer" } else { name };
         assert_eq!(node.catalog_ref, Some(format!("mvr:{archive}/{uuid}")));
     }
-    assert_eq!(
-        named(&rows, "riser").placement.as_ref().unwrap().parent,
-        named(&rows, "set").id
-    );
-    // Nothing hangs from a light.
-    assert_eq!(
-        named(&rows, "flag").placement.as_ref().unwrap().parent,
-        named(&rows, "Layer").id
-    );
+    // Everything hangs on what the file hangs it on, a light or not.
+    for (name, parent) in [
+        ("left", "Layer"),
+        ("riser", "set"),
+        ("flag", "right"),
+        ("rider", "flag"),
+        ("tag", "rider"),
+        ("hood", "left"),
+    ] {
+        let placement = named(&rows, name).placement.as_ref().unwrap();
+        assert_eq!(placement.parent, named(&rows, parent).id, "{name}");
+    }
     for (name, warning) in [
+        ("hood", Warning::ChildPosition("Head".into())),
         ("shared", Warning::Overlap(3)),
         ("spare", Warning::Unpatched),
     ] {
@@ -183,32 +205,42 @@ async fn an_untouched_venue_exports_the_archive_it_came_from() {
     assert!(exported(&services, &venue.id).await.unwrap() == rig());
 }
 
+/// A light takes what hangs on it, and what hangs on that; the file says so in
+/// the one matrix that changed. A light moved on its carrier leaves it there.
 #[tokio::test]
-async fn a_moved_light_is_exported_where_it_stands_and_nothing_else_moves() {
+async fn a_moved_light_is_exported_with_what_it_carries_and_nothing_else_moves() {
     let directory = tempfile::tempdir().unwrap();
     let services = library(directory.path()).await;
     let venue = imported_rig(&services).await.venue;
     let before = held(&services, &venue.id).await.1;
 
     // A metre up in the room, which is a metre of the file's Z.
+    let up = DAffine3::from_translation(DVec3::Z * 1000.0);
+    let check = |out: &[u8], raised: &dyn Fn(&str) -> DAffine3| {
+        let (was, is) = (world(&rig()), world(out));
+        for (uuid, stood) in &was {
+            let (expected, actual) = (raised(uuid) * *stood, is[uuid]);
+            assert!(
+                actual.abs_diff_eq(expected, 1e-6),
+                "{uuid}: {actual:?} != {expected:?}"
+            );
+        }
+    };
     nudge(&services, &venue.id, "right", DVec3::Y).await;
     let out = exported(&services, &venue.id).await.unwrap();
-
-    let (was, is) = (world(&rig()), world(&out));
-    for (uuid, position) in &was {
-        let moved = if uuid == "right" {
-            DVec3::Z * 1000.0
-        } else {
-            DVec3::ZERO
-        };
-        let expected = *position + moved;
-        let actual = is[uuid];
-        assert!(
-            actual.abs_diff_eq(expected, 1e-6),
-            "{actual:?} != {expected:?}"
-        );
-    }
+    check(&out, &|uuid| match uuid {
+        "right" | "flag" | "rider" | "tag" => up,
+        _ => DAffine3::IDENTITY,
+    });
     let (mvr, original) = (Mvr::read(out).unwrap(), Mvr::read(rig()).unwrap());
+    let changed: Vec<&str> = mvr
+        .objects()
+        .iter()
+        .zip(original.objects())
+        .filter(|(is, was)| is.matrix != was.matrix)
+        .map(|(is, _)| is.uuid.as_str())
+        .collect();
+    assert_eq!(changed, ["right"]);
     for name in ["Probe.gdtf", "notes.vendor"] {
         assert_eq!(mvr.file(name).unwrap(), original.file(name).unwrap());
     }
@@ -218,24 +250,58 @@ async fn a_moved_light_is_exported_where_it_stands_and_nothing_else_moves() {
     };
     assert_eq!(patch(&mvr), patch(&original));
     assert_eq!(held(&services, &venue.id).await.1.len(), before.len());
+
+    nudge(&services, &venue.id, "rider", DVec3::Y).await;
+    check(
+        &exported(&services, &venue.id).await.unwrap(),
+        &|uuid| match uuid {
+            "right" | "flag" => up,
+            "rider" | "tag" => up * up,
+            _ => DAffine3::IDENTITY,
+        },
+    );
 }
 
 /// The matrix of an object on a part of its parent is from that part, so one
-/// worked out from the parent would put it somewhere else.
+/// worked out from the parent would put it somewhere else. The light it is on
+/// can move: the object's own matrix is the file's, and still from that part.
 #[tokio::test]
 async fn an_object_on_a_part_of_a_light_is_exported_only_where_the_file_has_it() {
     let directory = tempfile::tempdir().unwrap();
     let services = library(directory.path()).await;
     let venue = imported_rig(&services).await.venue;
 
-    for moved in ["left", "hood"] {
-        nudge(&services, &venue.id, moved, DVec3::Y).await;
-        let refused = exported(&services, &venue.id).await.unwrap_err();
-        assert!(refused.to_string().contains("hood is mounted"), "{refused}");
+    nudge(&services, &venue.id, "hood", DVec3::Y).await;
+    let refused = exported(&services, &venue.id).await.unwrap_err();
+    assert!(refused.to_string().contains("hood is mounted"), "{refused}");
+    nudge(&services, &venue.id, "hood", DVec3::NEG_Y).await;
+    assert!(exported(&services, &venue.id).await.unwrap() == rig());
 
-        nudge(&services, &venue.id, moved, DVec3::NEG_Y).await;
-        assert!(exported(&services, &venue.id).await.unwrap() == rig());
+    nudge(&services, &venue.id, "left", DVec3::Y).await;
+    let moved = Mvr::read(exported(&services, &venue.id).await.unwrap()).unwrap();
+    let original = Mvr::read(rig()).unwrap();
+    for (is, was) in moved.objects().iter().zip(original.objects()) {
+        assert_eq!(is.matrix != was.matrix, was.uuid == "left", "{}", was.uuid);
+        assert_eq!(is.child_position, was.child_position);
     }
+}
+
+/// A child of a light handed to another parent is an edit of the file's tree,
+/// which the export does not make: it is refused, not flattened.
+#[tokio::test]
+async fn a_child_of_a_light_hung_elsewhere_is_not_exported_as_a_move() {
+    let directory = tempfile::tempdir().unwrap();
+    let services = library(directory.path()).await;
+    let venue = imported_rig(&services).await.venue;
+    let (rows, _) = held(&services, &venue.id).await;
+    let resources = crate::resources::source_resources_root().unwrap();
+    let edge = Edge::free(named(&rows, "left").id.as_str(), LocalTransform::IDENTITY);
+    Stage::new(&services.db.0, &resources, &venue.id)
+        .rehang(&named(&rows, "rider").id, edge)
+        .await
+        .unwrap();
+    let refused = exported(&services, &venue.id).await.unwrap_err();
+    assert!(refused.to_string().contains("rider was hung"), "{refused}");
 }
 
 #[tokio::test]
@@ -274,9 +340,9 @@ async fn an_edit_the_archive_cannot_hold_is_refused() {
 async fn an_import_that_fails_part_way_leaves_no_venue() {
     let directory = tempfile::tempdir().unwrap();
     let services = library(directory.path()).await;
-    // The last rows an import writes.
+    // The deepest node of the file, so the last an import writes.
     sqlx::query(
-        "CREATE TRIGGER refuse BEFORE INSERT ON venue_nodes WHEN NEW.kind = 'piece'
+        "CREATE TRIGGER refuse BEFORE INSERT ON venue_nodes WHEN NEW.label = 'tag'
          BEGIN SELECT RAISE(ABORT, 'refused'); END",
     )
     .execute(&services.db.0)

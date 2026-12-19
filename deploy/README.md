@@ -269,7 +269,9 @@ after it. A new migration adds its line here.
   a format 7 build's own table requires the sockets and cannot hold one. To turn
   it on, once both stable and nightly publish `sync_format` 8, add a migration
   that raises `data_format()` to 8, and only then ship anything that writes
-  such a placement
+  such a placement. Both must be builds in which a light can carry nodes: an
+  earlier format 8 nightly reads such a light, but deletes it without the patch
+  rows of the lights on it
 
 `row_model.sql` drops the old sync schema first and builds the row model, so
 the folder starts there and runs on a project that has been reset. On an

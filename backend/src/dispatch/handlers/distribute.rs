@@ -983,8 +983,8 @@ mod tests {
 
         dispatch(
             &services,
-            "remove_patched_fixture",
-            &json!({ "venueId": venue, "id": victim }),
+            "remove_patched_fixtures",
+            &json!({ "venueId": venue, "ids": [victim] }),
         )
         .await
         .expect("the fixture would not delete");

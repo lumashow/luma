@@ -195,6 +195,14 @@ pub struct Node {
 }
 
 impl Node {
+    /// The frame of this node's transform, and what its children hang from,
+    /// when it is drawn at `world`. A light's is where its clamp holds it,
+    /// before its rest aim turns the head. Anything else's is `world`.
+    #[must_use]
+    pub fn mount(&self, world: DMat4) -> DMat4 {
+        mount_of(self.kind, &self.params, world)
+    }
+
     /// Parameters the resolver and this node's geometry actually consume when
     /// it hangs by `edge`. `yaw` is the mate's turn and lives on the edge; a
     /// node placed by a transform has neither it nor a place on a surface.
@@ -257,6 +265,10 @@ pub enum Attachment {
     /// Held at exactly this transform from the parent, through no socket on
     /// either side: what an imported rig states, and how a piece with no
     /// sockets hangs. The node's `u`, `v` and `trim` mean nothing here.
+    ///
+    /// Any node can be the parent but an array. A light carries what hangs on
+    /// it by its mount ([`Node::mount`]), so neither its rest aim nor its show
+    /// moves it: a thing that rides on a moving part has no way to be said.
     Free(LocalTransform),
 }
 
@@ -488,7 +500,7 @@ impl LocalTransform {
     }
 
     /// Where `world` is from `parent`: the transform that keeps a node where
-    /// it stands when it is attached to another parent. A light's `world` is
+    /// it stands when it is attached to another parent. Either one's frame is
     /// its [`NodePose::mount`].
     pub fn between(parent: DMat4, world: DMat4) -> Result<Self, TransformError> {
         Self::from_matrix(parent.inverse() * world)
@@ -588,9 +600,6 @@ pub enum EdgeError {
     /// The parent is an array. Its members are derived at solve time and have
     /// no rows, so there is no copy an edge could name.
     ParentIsArray(String),
-    /// The parent is a light. Nothing hangs from one: it has no socket that
-    /// hosts, and deleting a light takes its patch row and nothing else.
-    ParentIsFixture(String),
     /// The child's catalog entry has no socket by that name.
     MissingSocket { node: String, socket: String },
     /// The parent's catalog entry has no socket by that name.
@@ -610,9 +619,6 @@ impl std::fmt::Display for EdgeError {
                 f,
                 "`{id}` is an array: its members are derived, so nothing can be bolted to it"
             ),
-            EdgeError::ParentIsFixture(id) => {
-                write!(f, "`{id}` is a light, and nothing hangs from a light")
-            }
             EdgeError::Cycle { child, parent } => {
                 write!(f, "`{parent}` is inside `{child}`, so attaching would loop")
             }
@@ -945,9 +951,8 @@ impl VenueGraph {
 
         let mate = match &edge.attachment {
             Attachment::Socket(mate) => mate,
-            Attachment::Free(_) if parent_node.kind == NodeKind::Fixture => {
-                return Err(EdgeError::ParentIsFixture(edge.parent.clone()));
-            }
+            // A transform is from the parent's own frame, which every node has
+            // whatever its geometry: nothing more to ask of either end.
             Attachment::Free(_) => return Ok(()),
         };
 
@@ -998,28 +1003,20 @@ impl VenueGraph {
     /// order, and a chain whose minted ids happened to sort against the tree
     /// copied only its alphabetical prefix.)
     pub fn subtree(&self, id: &str) -> Vec<String> {
-        let mut out = vec![id.to_string()];
-        let mut seen: BTreeSet<String> = BTreeSet::from([id.to_string()]);
-        // BFS over a bounded set: a graph this deep is a few hundred nodes,
-        // and the alternative is a child index that has to be kept true.
-        // Siblings come out in id order so the walk is deterministic.
+        // In id order, as `edges` is, so the walk is deterministic.
+        let mut children: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+        for (child, edge) in &self.edges {
+            children.entry(&edge.parent).or_default().push(child);
+        }
+        let mut out = vec![id];
+        let mut seen = BTreeSet::from([id]);
         let mut cursor = 0;
-        while cursor < out.len() {
-            let parent = out[cursor].clone();
-            let mut grown: Vec<String> = self
-                .edges
-                .iter()
-                .filter(|(child, edge)| edge.parent == parent && !seen.contains(child.as_str()))
-                .map(|(child, _)| child.clone())
-                .collect();
-            grown.sort();
-            for child in grown {
-                seen.insert(child.clone());
-                out.push(child);
-            }
+        while let Some(parent) = out.get(cursor) {
+            let grown = children.remove(parent).unwrap_or_default();
+            out.extend(grown.into_iter().filter(|child| seen.insert(child)));
             cursor += 1;
         }
-        out
+        out.into_iter().map(str::to_string).collect()
     }
 
     fn socket_on<S: NodeSockets + ?Sized>(
@@ -1167,11 +1164,10 @@ pub struct NodePose {
 }
 
 impl NodePose {
-    /// A light's mount frame: where its clamp holds it, before its rest aim
-    /// turns the head. Anything else is its own [`Self::world`].
+    /// [`Node::mount`] of the node posed here.
     #[must_use]
     pub fn mount(&self) -> DMat4 {
-        self.world * head_turn(self.kind, &self.params).inverse()
+        mount_of(self.kind, &self.params, self.world)
     }
 
     /// The stored convention: position in metres and the Euler triple, both in
@@ -1642,8 +1638,8 @@ fn place(out: &mut ResolvedVenue, node: &Node, parent: &str, seat: &Seat) -> (DM
             label: node.label.clone(),
             parent: Some(parent.to_string()),
             // The head's own turn rides on the pose and not on `world`: a
-            // fixture's clamp does not move when its head pans, so anything
-            // ever bolted to one hangs off the mount frame, not off the aim.
+            // fixture's clamp does not move when its head pans, so what it
+            // carries hangs off the mount frame, not off the aim.
             world: world * head_turn(node.kind, &node.params),
             array_index: None,
             params: node.params.clone(),
@@ -1752,6 +1748,10 @@ fn head_turn(kind: NodeKind, params: &Params) -> DMat4 {
     DMat4::from_mat3(crate::coords::swapped_basis(
         fixture_kinematics::articulation_basis_d(pan, tilt),
     ))
+}
+
+fn mount_of(kind: NodeKind, params: &Params, world: DMat4) -> DMat4 {
+    world * head_turn(kind, params).inverse()
 }
 
 /// [`SocketMode::Face`] opposes the two normals (face-to-face contact);

@@ -359,10 +359,10 @@ pub async fn distribute(
         Err(report) => return Ok(report),
     };
     let kept = request.relay.len().min(stations.len());
+    fixture_create::delete(access, &request.relay[kept..])
+        .await
+        .map_err(|e| e.to_string())?;
     for id in &request.relay[kept..] {
-        fixture_create::delete(access, id)
-            .await
-            .map_err(|e| e.to_string())?;
         graph.remove(id);
     }
     let rows = fixtures_db::get_patched_fixtures(access).await?;

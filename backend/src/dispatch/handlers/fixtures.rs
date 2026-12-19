@@ -235,13 +235,16 @@ pub async fn set_address_pinned(
     commit_and_publish(services, access).await
 }
 
-pub async fn remove_patched_fixture(
+/// Take fixtures out of the patch and the room, with whatever hangs on them,
+/// in one write.
+pub async fn remove_patched_fixtures(
     services: &AppServices,
     venue_id: String,
-    id: String,
+    ids: Vec<String>,
 ) -> Result<(), CommandError> {
-    let mut access = fixture_write(services, &venue_id, &id).await?;
-    require_changed(fixture_create::delete(&mut access, &id).await?)?;
+    let venue = VenueResource::Venue(&venue_id);
+    let mut access = VenueAccess::<Write>::write(&services.db.0, venue).await?;
+    fixture_create::delete(&mut access, &ids).await?;
     commit_and_publish(services, access).await
 }
 

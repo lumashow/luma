@@ -79,8 +79,6 @@ pub enum Warning {
     ChildPosition(String),
     /// The scene scales, shears or mirrors it; a fixture is drawn without.
     NotRigid,
-    /// Luma hangs nothing from a fixture.
-    ParentIsFixture,
 }
 
 impl Plan<'_> {
@@ -173,9 +171,6 @@ pub fn plan(mvr: &Mvr) -> Result<Plan<'_>, String> {
         }
         if let Some(geometry) = &object.child_position {
             warnings.push(Warning::ChildPosition(geometry.clone()));
-        }
-        if object.parent.is_some_and(|p| nodes[p].fixture.is_some()) {
-            warnings.push(Warning::ParentIsFixture);
         }
 
         let local = LocalTransform::from_matrix(DMat4::from(parent_pose.inverse() * pose))
