@@ -8,7 +8,7 @@ use super::*;
 /// A moving head written for this test: the yoke 0.1 m under the base plate,
 /// the tilt pivot 0.3 m under that, a lens off the middle 0.2 m further down,
 /// and five channels.
-fn head() -> Vec<u8> {
+pub(crate) fn head() -> Vec<u8> {
     head_with(&["Standard"], None)
 }
 
@@ -86,7 +86,7 @@ fn glb(side: u32) -> Vec<u8> {
     [head, json, word(bin.len()).into(), b"BIN\0".into(), bin].concat()
 }
 
-fn archive(entries: &[(&str, &[u8])]) -> Vec<u8> {
+pub(crate) fn archive(entries: &[(&str, &[u8])]) -> Vec<u8> {
     let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
     for (name, bytes) in entries {
         zip.start_file(*name, SimpleFileOptions::default()).unwrap();

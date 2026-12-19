@@ -231,7 +231,7 @@ impl VenueFiles {
     }
 
     #[cfg(test)]
-    pub(super) fn with_remote(mut self, url: String) -> Self {
+    pub(crate) fn with_remote(mut self, url: String) -> Self {
         self.remote = Storage::new(url, "test-key".into());
         self
     }
@@ -1132,7 +1132,7 @@ mod tests {
         assert_eq!(storage.count("POST"), 0, "uploaded ahead of its row");
 
         alice.rows_uploaded().await;
-        storage.refuse_upload(413);
+        storage.refuse("POST", 413);
         let stats = alice.upload().await;
         assert_eq!((stats.venue_files_uploaded, stats.errors.len()), (0, 1));
         assert_eq!(alice.storage_path(&hash).await, None);
