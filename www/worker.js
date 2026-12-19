@@ -14,7 +14,11 @@ const worker = {
 
     const headers = { "Cache-Control": "no-store" };
     try {
-      const response = await fetch(widget, { signal: AbortSignal.timeout(5000) });
+      // Discord caches the public widget at the edge. Let it rotate the invite.
+      const response = await fetch(widget, {
+        headers: { "User-Agent": "DiscordBot (https://luma.show, 1.0)" },
+        signal: AbortSignal.timeout(5000),
+      });
       if (response.ok) {
         const { instant_invite: invite } = await response.json();
         if (typeof invite === "string" && /^https:\/\/(?:discord\.com\/invite|discord\.gg)\/[\w-]+$/.test(invite)) {
