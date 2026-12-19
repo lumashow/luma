@@ -16,6 +16,7 @@ use crate::mvr_import::{plan, tests::archive, tests::head, Warning as Lost};
 use crate::services::fixture_create::{self, ModelNumbering, Naming, NewFixture};
 use crate::storage::StorageRoot;
 use crate::sync::fake_storage::FakeStorage;
+use crate::sync::triggers::Attribution;
 use crate::test_support::signed_in;
 
 const SPEAKER: &str = "stage_lab/speaker_dbr15.glb";
@@ -53,7 +54,13 @@ fn askew(at: [f64; 3]) -> LocalTransform {
 async fn import(services: &AppServices, venue: &str, media_type: &str, bytes: &[u8]) -> FileHash {
     services
         .venue_files()
-        .import(venue, "file", media_type, Cursor::new(bytes.to_vec()))
+        .import(
+            venue,
+            "file",
+            media_type,
+            Cursor::new(bytes.to_vec()),
+            Attribution::PERSON,
+        )
         .await
         .unwrap()
         .hash

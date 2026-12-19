@@ -3082,7 +3082,13 @@ async fn a_venues_file_reaches_its_members_and_nobody_else() {
 
     // The record first, then the bytes, then where they are.
     let file = owner
-        .import(&venue, "stage.glb", GLB, stage(&mesh))
+        .import(
+            &venue,
+            "stage.glb",
+            GLB,
+            stage(&mesh),
+            crate::sync::triggers::Attribution::PERSON,
+        )
         .await
         .expect("import");
     let rows = count("venue_files", "venue_id", &venue);
@@ -3118,7 +3124,13 @@ async fn a_venues_file_reaches_its_members_and_nobody_else() {
     // A member importing it again has the owner's file, not a second one, and
     // the row still says where its bytes are.
     let again = member
-        .import(&venue, "copy.glb", GLB, stage(&mesh))
+        .import(
+            &venue,
+            "copy.glb",
+            GLB,
+            stage(&mesh),
+            crate::sync::triggers::Attribution::PERSON,
+        )
         .await
         .expect("import again");
     assert_eq!(
@@ -3130,12 +3142,24 @@ async fn a_venues_file_reaches_its_members_and_nobody_else() {
     a.sync.disconnect().await;
     b.sync.disconnect().await;
     let both = owner
-        .import(&venue, "truss.glb", GLB, stage(b"truss"))
+        .import(
+            &venue,
+            "truss.glb",
+            GLB,
+            stage(b"truss"),
+            crate::sync::triggers::Attribution::PERSON,
+        )
         .await
         .expect("the owner's")
         .hash;
     member
-        .import(&venue, "truss (1).glb", GLB, stage(b"truss"))
+        .import(
+            &venue,
+            "truss (1).glb",
+            GLB,
+            stage(b"truss"),
+            crate::sync::triggers::Attribution::PERSON,
+        )
         .await
         .expect("the member's");
     connect(&a, &containers, USER).await;
@@ -3202,7 +3226,13 @@ async fn a_venues_file_reaches_its_members_and_nobody_else() {
     assert!(!reads(USER).await, "a deleted file is still served");
     let uploads = storage.count("POST");
     owner
-        .import(&venue, "stage.glb", GLB, stage(&mesh))
+        .import(
+            &venue,
+            "stage.glb",
+            GLB,
+            stage(&mesh),
+            crate::sync::triggers::Attribution::PERSON,
+        )
         .await
         .expect("import it back");
     wait_for_upload(&a.sql).await;
@@ -3359,7 +3389,13 @@ async fn rows_sent_to_a_build_without_their_table_are_there_after_it_updates() {
         .expect("powersync");
     connect(&b, &containers, USER).await;
     files
-        .import(&venue, "stage.glb", "model/gltf-binary", &b"mesh"[..])
+        .import(
+            &venue,
+            "stage.glb",
+            "model/gltf-binary",
+            &b"mesh"[..],
+            crate::sync::triggers::Attribution::PERSON,
+        )
         .await
         .expect("import");
     let parked = "SELECT COUNT(*) || '' FROM ps_untyped WHERE type = 'venue_files'";
