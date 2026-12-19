@@ -1060,7 +1060,21 @@ pub enum Geometry {
     /// keep true.
     Assembly(String),
     Model(Model),
+    /// A fixture without a definition or a model of its own.
+    MissingFixture {},
 }
+
+/// One orange box shared by the viewport and offscreen renders.
+pub static MISSING_FIXTURE: std::sync::LazyLock<Arc<Glb>> = std::sync::LazyLock::new(|| {
+    use glam::Vec3;
+    use luma_scene::mesh::{box_mesh, Material};
+    let material = Material {
+        base_color: Vec3::new(0.8, 0.25, 0.0),
+        emissive: Vec3::new(0.2, 0.06, 0.0),
+        ..Material::default()
+    };
+    Arc::new(Glb::solid(box_mesh(Vec3::splat(0.3)), material))
+});
 
 /// A venue's own model. The decoded mesh travels with the scene description
 /// rather than through the [`crate::assets::Library`]: only whoever may read the
@@ -1188,6 +1202,7 @@ impl Piece {
     #[must_use]
     pub fn framing_half_extent(&self) -> f32 {
         match &self.geometry {
+            Geometry::MissingFixture {} => self.scale.abs() * 0.15,
             Geometry::MeshPath(_) | Geometry::Model(_) => self.scale.abs().max(0.25),
             Geometry::Procedural(p) => self.scale.abs() * p.half_extent_m(),
             // An assembly's parts are catalog-fixed, so unlike a lone mesh its
@@ -1330,6 +1345,7 @@ fn piece_box(piece: &Piece) -> luma_scene::Aabb {
         {
             return luma_scene::Aabb::EMPTY;
         }
+        Geometry::MissingFixture {} => Some(MISSING_FIXTURE.bounds()),
         Geometry::Model(model) => model.glb.as_ref().map(|glb| glb.bounds()),
         Geometry::MeshPath(_) | Geometry::Assembly(_) => None,
     };

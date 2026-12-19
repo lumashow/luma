@@ -8,8 +8,8 @@
 //!   the archive.
 //!
 //! [`AssetRef::parse`] is the only reader of those spellings and [`ModelRef`]'s
-//! `Display` the only writer of the last two. A light's `catalog_ref` is its
-//! fixture path, which is none of these: see [`AssetRef::of`].
+//! `Display` the only writer of the last two. A light without a definition can
+//! name its own model. A definition path is never a set piece.
 
 use std::fmt;
 use std::str::FromStr;
@@ -47,14 +47,14 @@ impl AssetRef {
         catalog::piece(catalog_ref).map(Self::Catalog)
     }
 
-    /// [`Self::parse`] for a node of this kind. A light names a fixture, which
-    /// is no set piece whatever its path spells.
+    /// A light may name a model in the absence of a fixture definition.
+    /// Its fixture path must never be mistaken for a catalog piece.
     #[must_use]
     pub fn of(kind: NodeKind, catalog_ref: Option<&str>) -> Option<Self> {
-        if kind == NodeKind::Fixture {
-            return None;
+        match Self::parse(catalog_ref?)? {
+            Self::Catalog(_) if kind == NodeKind::Fixture => None,
+            asset => Some(asset),
         }
-        Self::parse(catalog_ref?)
     }
 
     #[must_use]
@@ -241,10 +241,15 @@ mod tests {
     }
 
     #[test]
-    fn a_light_is_no_set_piece_whatever_its_path_spells() {
+    fn only_a_model_can_stand_in_for_a_light() {
         let spelled = Some("truss/straight");
         assert!(AssetRef::of(NodeKind::Piece, spelled).is_some());
         assert!(AssetRef::of(NodeKind::Fixture, spelled).is_none());
         assert!(AssetRef::of(NodeKind::Venue, None).is_none());
+        let model = format!("glb:{}", "a".repeat(64));
+        assert!(matches!(
+            AssetRef::of(NodeKind::Fixture, Some(&model)),
+            Some(AssetRef::Model(ModelRef::File(_)))
+        ));
     }
 }

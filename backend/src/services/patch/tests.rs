@@ -212,7 +212,7 @@ async fn stored(pool: &SqlitePool) -> Vec<(String, i64, i64, bool)> {
         .await
         .expect("patch")
         .into_iter()
-        .map(|row| (row.id, row.universe, row.address, row.address_pinned))
+        .filter_map(|row| Some((row.id, row.universe?, row.address?, row.address_pinned)))
         .collect();
     rows.sort();
     rows
@@ -265,6 +265,100 @@ async fn the_plan_patches_every_row_on_its_run_in_hanging_order() {
                 pair[0].id
             );
         }
+    }
+}
+
+/// Take a light out of the patch, as an import writes one the file gives no
+/// address. `set_mode` reads its definition, so it is made a real one.
+async fn unpatch(pool: &SqlitePool, id: &str) {
+    sqlx::query(
+        "UPDATE fixtures SET universe = NULL, address = NULL,
+             fixture_path = 'lib:chauvet/slimpar-64' WHERE id = ?",
+    )
+    .bind(id)
+    .execute(pool)
+    .await
+    .expect("unpatch");
+}
+
+/// A light nobody has patched holds no channels, so others may have them, and
+/// nothing gives it an address but a hand.
+#[tokio::test]
+async fn a_light_that_is_not_patched_holds_nothing_and_is_given_nothing() {
+    let (_dir, pool) = seeded().await;
+    unpatch(&pool, MOVERS[0]).await;
+    let is_out = |rows: Vec<(String, i64, i64, bool)>| !rows.iter().any(|r| r.0 == MOVERS[0]);
+
+    let mut access = write(&pool).await;
+    auto_patch(&mut access, &resources_root()).await.unwrap();
+    let solved = crate::venue_graph::resolved(&mut access, &resources_root())
+        .await
+        .unwrap();
+    crate::services::distribute::readdress_run(&mut access, &solved, "run-downstage")
+        .await
+        .unwrap();
+    access.commit().await.unwrap();
+    assert!(is_out(stored(&pool).await));
+
+    // The truss is packed as if it were not there.
+    let mut access = read(&pool).await;
+    let rows = fixtures_db::get_patched_fixtures(&mut access)
+        .await
+        .unwrap();
+    let held: i64 = rows
+        .iter()
+        .filter(|row| row.footprint().is_some())
+        .map(|row| row.num_channels)
+        .sum();
+    let mut cells = 0;
+    for universe in universes_in_use(&mut access).await.unwrap() {
+        let cell = universe_occupancy(&mut access, universe).await.unwrap();
+        assert!(cell
+            .iter()
+            .all(|c| c.fixture_id.as_deref() != Some(MOVERS[0])));
+        cells += cell.iter().filter(|c| c.fixture_id.is_some()).count();
+    }
+    assert_eq!(cells as i64, held, "an occupied slot with no light on it");
+    drop(access);
+
+    // A pin is on an address.
+    let mut access = write(&pool).await;
+    assert!(matches!(
+        set_pinned(&mut access, MOVERS[0], true).await,
+        Err(PatchError::Unpatched(_))
+    ));
+    // Another mode is another width, and still no address.
+    let modes = crate::fixtures::definition(&resources_root(), "lib:chauvet/slimpar-64")
+        .unwrap()
+        .modes
+        .clone();
+    for mode in &modes {
+        let row = set_mode(&mut access, &resources_root(), MOVERS[0], &mode.name, true)
+            .await
+            .unwrap();
+        assert_eq!(row.num_channels, mode.channels.len() as i64);
+        assert_eq!((row.universe, row.address), (None, None));
+    }
+
+    let refused = set_address(&mut access, MOVERS[0], 2, 300).await;
+    assert!(matches!(refused, Err(PatchError::Collision { .. })));
+    set_address(&mut access, MOVERS[0], 5, 10).await.unwrap();
+    access.commit().await.unwrap();
+    assert!(stored(&pool)
+        .await
+        .contains(&(MOVERS[0].to_string(), 5, 10, true)));
+}
+
+/// An address is whole or absent, whoever writes the row.
+#[tokio::test]
+async fn the_database_holds_no_half_of_an_address() {
+    let (_dir, pool) = seeded().await;
+    for half in [
+        "UPDATE fixtures SET universe = NULL WHERE id = 'mover-0'",
+        "UPDATE fixtures SET address = NULL WHERE id = 'mover-0'",
+        "UPDATE fixtures SET universe = NULL, address = NULL, address_pinned = 1 WHERE id = 'mover-0'",
+    ] {
+        assert!(sqlx::query(half).execute(&pool).await.is_err(), "{half}");
     }
 }
 
@@ -629,9 +723,9 @@ async fn distributions_and_rebuilds_preserve_other_runs_stored_patch() {
             for (index, row) in after.iter().enumerate() {
                 for other in &after[index + 1..] {
                     assert!(
-                        !footprint_of(row)
+                        !row.footprint()
                             .unwrap()
-                            .overlaps(&footprint_of(other).unwrap()),
+                            .overlaps(&other.footprint().unwrap()),
                         "{} overlaps {} after step {step} on {run}",
                         row.id,
                         other.id
@@ -654,7 +748,7 @@ async fn distributions_and_rebuilds_preserve_other_runs_stored_patch() {
                     .map(|f| after.iter().find(|row| row.id == f.id).unwrap().address)
                     .min()
                     .unwrap();
-                assert!(i64::from(new_last) < old_first);
+                assert!(Some(i64::from(new_last)) < old_first);
             }
             let refused = distribute(&mut access, &resources_root(), request.clone())
                 .await
@@ -738,7 +832,7 @@ async fn every_offered_slot_is_one_admit_accepts_even_before_an_auto_patch() {
         derived.assignments.iter().any(|a| {
             stored
                 .iter()
-                .any(|row| row.id == a.fixture && row.address != i64::from(a.footprint.address()))
+                .any(|row| row.id == a.fixture && row.footprint() != Some(a.footprint))
         }),
         "the rule orders the rig by where it hangs; the rows do not"
     );
@@ -1351,13 +1445,19 @@ async fn patched(pool: &SqlitePool) -> Vec<crate::models::fixtures::PatchedFixtu
 
 fn paperwork(
     rows: &[crate::models::fixtures::PatchedFixture],
-) -> Vec<(String, i64, i64, i64, String, Option<String>, bool)> {
+) -> Vec<(
+    String,
+    Option<(i64, i64)>,
+    i64,
+    String,
+    Option<String>,
+    bool,
+)> {
     rows.iter()
         .map(|row| {
             (
                 row.id.clone(),
-                row.universe,
-                row.address,
+                row.universe.zip(row.address),
                 row.num_channels,
                 row.mode_name.clone(),
                 row.label.clone(),

@@ -7,13 +7,19 @@
 //! places into a copy of the archive, and refuses a venue whose rig differs
 //! from the archive in anything but where things stand.
 //!
-//! A light Luma can patch is a fixture node with its patch row. Every other
-//! object is a piece held by its transform, whose `catalog_ref`,
-//! `mvr:<sha256 of the archive>/<object UUID>`, is no catalog piece: what it
-//! looks like is in the archive.
+//! Every light is a fixture node with its row, whether or not the file says
+//! where DMX reaches it: one with no address, with one that does not fit, or on
+//! channels another light has, is a light that is not patched. A light whose
+//! GDTF Luma cannot use is one too: its row says what the file called it and
+//! names no definition. Every other object is a piece held by its transform.
+//! What a piece or such a light looks like is in the archive, so its node's
+//! `catalog_ref`, `mvr:<sha256 of the archive>/<object UUID>`, is no catalog
+//! piece.
 //!
 //! The server refuses a transform until the data is at format 8
-//! (`supabase/migrations/20261218130000_free_placement.sql`), so nothing a
+//! (`supabase/migrations/20261218130000_free_placement.sql`) and a light with no
+//! address until it is at format 9
+//! (`supabase/migrations/20261219121000_optional_patch.sql`), so nothing a
 //! person can reach imports before then.
 
 use std::collections::hash_map::Entry;
@@ -22,7 +28,6 @@ use std::io::Cursor;
 
 use luma_mvr::{Matrix, Mvr};
 use luma_scene::asset::{ModelRef, SceneObject};
-use luma_scene::patch::Footprint;
 use luma_scene::venue::{Attachment, Edge, NodeKind};
 use sha2::{Digest, Sha256};
 use sqlx::SqlitePool;
@@ -49,8 +54,7 @@ pub struct Imported {
 }
 
 /// A new venue of the signed-in account's holding the rig of `bytes`, with the
-/// archive and the GDTF files its patched lights use. It exists whole or not
-/// at all.
+/// archive and the GDTF files its lights use. It exists whole or not at all.
 pub async fn import(
     pool: &SqlitePool,
     files: &VenueFiles,
@@ -62,10 +66,10 @@ pub async fn import(
     let archive = files.stage(Cursor::new(mvr.bytes().to_vec())).await?;
     let mut gdtfs = HashMap::new();
     for node in &plan.nodes {
-        let (Some(light), Some(spec)) = (light(&plan, node), &node.object.gdtf_spec) else {
+        let (Some(known), Some(spec)) = (known(&plan, node), &node.object.gdtf_spec) else {
             continue;
         };
-        if let Entry::Vacant(slot) = gdtfs.entry(light.gdtf) {
+        if let Entry::Vacant(slot) = gdtfs.entry(known.gdtf) {
             let data = mvr_import::gdtf_file(&mvr, spec).map_err(invalid)?;
             slot.insert((spec, files.stage(Cursor::new(data)).await?));
         }
@@ -156,24 +160,27 @@ async fn read(
     .map_err(|error| CommandError::Internal(error.to_string()))?
 }
 
-/// A planned fixture Luma can patch.
-struct Light<'a> {
+/// What a planned fixture is, when its GDTF says.
+struct Known<'a> {
     definition: &'a FixtureDefinition,
     gdtf: FileHash,
     mode: &'a str,
-    footprint: Footprint,
 }
 
-fn light<'a>(plan: &'a Plan, node: &'a mvr_import::Node) -> Option<Light<'a>> {
-    let fixture = node.fixture.as_ref()?;
-    let id = fixture.definition.as_ref()?;
+fn known<'a>(plan: &'a Plan, node: &'a mvr_import::Node) -> Option<Known<'a>> {
+    let id = node.fixture.as_ref()?.definition.as_ref()?;
     let (gdtf, mode) = id.split_once('/')?;
-    Some(Light {
+    Some(Known {
         definition: &plan.definitions[id],
         gdtf: gdtf.parse().ok()?,
         mode,
-        footprint: fixture.patch?,
     })
+}
+
+/// What the one mode of an imported definition takes.
+fn channels(definition: &FixtureDefinition) -> i64 {
+    let mode = definition.modes.first();
+    mode.map_or(0, |mode| mode.channels.len() as i64)
 }
 
 /// The same venue and object give the same id on every device, and no two
@@ -213,30 +220,45 @@ impl Rig {
             let parent = object.parent.map_or(root, |p| &nodes[p + 1].id);
             let edge = Some(Edge::free(parent, planned.local));
 
-            let Some(light) = light(plan, planned) else {
-                let looks = SceneObject::new(archive.clone(), &object.uuid)
-                    .ok_or_else(|| format!("a {} has an empty UUID", object.kind))?;
-                let catalog_ref = Some(ModelRef::Object(looks).to_string());
-                nodes.push(node(id, NodeKind::Piece, catalog_ref, label, edge));
+            let looks = SceneObject::new(archive.clone(), &object.uuid)
+                .ok_or_else(|| format!("a {} has an empty UUID", object.kind))?;
+            let in_archive = ModelRef::Object(looks).to_string();
+            let Some(fixture) = &planned.fixture else {
+                nodes.push(node(id, NodeKind::Piece, Some(in_archive), label, edge));
                 continue;
             };
-            let path = imported::fixture_path(venue_id, &light.gdtf, light.mode);
-            patch.push(PatchedFixture {
+            let row = PatchedFixture {
                 id: id.clone(),
                 uid: None,
                 venue_id: venue_id.to_owned(),
-                universe: light.footprint.universe().into(),
-                address: light.footprint.address().into(),
-                num_channels: light.footprint.channels().into(),
-                manufacturer: light.definition.manufacturer.clone(),
-                model: light.definition.model.clone(),
-                mode_name: light.mode.to_owned(),
-                fixture_path: path.clone(),
+                universe: fixture.patch.map(|at| at.universe().into()),
+                address: fixture.patch.map(|at| at.address().into()),
+                num_channels: 0,
+                manufacturer: String::new(),
+                model: object.gdtf_spec.clone().unwrap_or_default(),
+                mode_name: object.gdtf_mode.clone().unwrap_or_default(),
+                fixture_path: String::new(),
                 label: label.clone(),
                 // The file's addresses are somebody's choice.
-                address_pinned: true,
-            });
-            nodes.push(node(id, NodeKind::Fixture, Some(path), label, edge));
+                address_pinned: fixture.patch.is_some(),
+            };
+            let (row, looks) = match known(plan, planned) {
+                None => (row, in_archive),
+                Some(known) => {
+                    let path = imported::fixture_path(venue_id, &known.gdtf, known.mode);
+                    let row = PatchedFixture {
+                        num_channels: channels(known.definition),
+                        manufacturer: known.definition.manufacturer.clone(),
+                        model: known.definition.model.clone(),
+                        mode_name: known.mode.to_owned(),
+                        fixture_path: path.clone(),
+                        ..row
+                    };
+                    (row, path)
+                }
+            };
+            nodes.push(node(id, NodeKind::Fixture, Some(looks), label, edge));
+            patch.push(row);
         }
         let rows = VenueGraphRows {
             nodes,

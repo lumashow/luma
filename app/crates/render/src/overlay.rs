@@ -258,6 +258,7 @@ pub(crate) fn build(
                 };
                 (bounds.min.as_vec3(), bounds.max.as_vec3())
             }
+            Geometry::MissingFixture {} => crate::scene_desc::MISSING_FIXTURE.bounds(),
             Geometry::Model(model) => {
                 let Some(glb) = &model.glb else {
                     continue;
@@ -654,6 +655,7 @@ fn footprint_centre(geometry: &Geometry, lib: &mut Library) -> Vec3 {
                 Err(_) => return Vec3::ZERO,
             }
         }
+        Geometry::MissingFixture {} => crate::scene_desc::MISSING_FIXTURE.bounds(),
         Geometry::Model(model) => match &model.glb {
             Some(glb) => glb.bounds(),
             None => return Vec3::ZERO,

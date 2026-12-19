@@ -225,10 +225,8 @@ fn clean_fixture_row(page: &Patch, fixture: &PatchedFixture) -> El {
     line = line.child(label_cell(page, fixture, &name, editing));
 
     if selected_cell_count > 0 && !selected {
-        line = line.child(
-            float::tag(&format!("{selected_cell_count}/{}", cells.len()))
-                .opacity(0.85),
-        );
+        line =
+            line.child(float::tag(&format!("{selected_cell_count}/{}", cells.len())).opacity(0.85));
     } else if multi {
         line = line.child(
             text(format!("{} cells", cells.len()))
@@ -240,7 +238,7 @@ fn clean_fixture_row(page: &Patch, fixture: &PatchedFixture) -> El {
     let line = line
         .child(
             cell(W_MODEL).child(
-                text(format!("{} {}", fixture.manufacturer, fixture.model))
+                text(format!("{} {}", fixture.manufacturer, fixture.model).trim())
                     .truncate()
                     .font(fonts::sans(rpx(11.5), fonts::REGULAR))
                     .color(ladder::foreground_alpha(0.52)),
@@ -286,7 +284,12 @@ fn fixture_cells_panel(
         .border_edges(rule(), glass::hairline(HAIRLINE));
 
     if kinds.len() > 1 {
-        let mut chips = row().w_full().flex_wrap().items_center().gap(rpx(6.0)).pb(rpx(4.0));
+        let mut chips = row()
+            .w_full()
+            .flex_wrap()
+            .items_center()
+            .gap(rpx(6.0))
+            .pb(rpx(4.0));
         for (kind, indices) in &kinds {
             let active = indices
                 .iter()
@@ -366,7 +369,9 @@ fn fixture_cells_panel(
     for cell in cells {
         let head_index = cell.index;
         let selected = page.selected.contains(&fixture.id)
-            || page.selected_heads.contains(&(fixture.id.clone(), head_index));
+            || page
+                .selected_heads
+                .contains(&(fixture.id.clone(), head_index));
         let venue_pick = page.venue_id.clone();
         let venue_payload = page.venue_id.clone();
         let venue_start = page.venue_id.clone();
@@ -401,7 +406,8 @@ fn fixture_cells_panel(
             .on_drag_payload(move |s: &Luma| {
                 let page = crate::rig_ref(s).pages.get(&venue_payload)?;
                 let key = (fid_payload.clone(), head_index);
-                let members = if page.selected_heads.contains(&key) && page.selected_heads.len() > 1 {
+                let members = if page.selected_heads.contains(&key) && page.selected_heads.len() > 1
+                {
                     page.selected_member_specs()
                 } else {
                     vec![format!("{fid_payload}:{head_index}")]
@@ -497,7 +503,7 @@ fn cell_flex() -> El {
 }
 
 fn patch_rows(page: &Patch) -> El {
-    let dmx: Vec<&PatchedFixture> = page.patched().collect();
+    let dmx: Vec<&PatchedFixture> = page.dmx().collect();
     if dmx.is_empty() {
         return float::empty_row("No DMX fixtures in this venue.");
     }
@@ -517,7 +523,6 @@ fn name_of(row: &PatchedFixture) -> String {
 fn patch_row(page: &Patch, fixture: &PatchedFixture) -> El {
     let name = name_of(fixture);
     let selected = page.selected.contains(&fixture.id);
-    let last = fixture.address + fixture.num_channels - 1;
     let editing = page
         .editing
         .as_ref()
@@ -554,20 +559,14 @@ fn patch_row(page: &Patch, fixture: &PatchedFixture) -> El {
     line = line
         .child(label_cell(page, fixture, &name, editing))
         .child(mode_cell(page, fixture, &name));
-    line = if fixture.num_channels == 0 {
-        line.child(reading(W_NUMBER, "–".into()))
-            .child(reading(W_NUMBER, "–".into()))
-            .child(
-                reading(W_RANGE, "–".into())
-                    .agent_node(Role::Text, format!("{name} has no DMX address")),
-            )
-    } else {
+    line = if let Some(at) = fixture.footprint() {
+        let range = format!("{}–{}", at.address(), at.last());
         line.child(number_cell(
             page,
             fixture,
             &name,
             Column::Universe,
-            fixture.universe,
+            at.universe(),
             editing,
         ))
         .child(number_cell(
@@ -575,15 +574,20 @@ fn patch_row(page: &Patch, fixture: &PatchedFixture) -> El {
             fixture,
             &name,
             Column::Address,
-            fixture.address,
+            at.address(),
             editing,
         ))
         .child(
-            reading(W_RANGE, format!("{}–{last}", fixture.address)).agent_node(
-                Role::Text,
-                format!("{name} range = {}–{last}", fixture.address),
-            ),
+            reading(W_RANGE, range.clone())
+                .agent_node(Role::Text, format!("{name} range = {range}")),
         )
+    } else {
+        line.child(reading(W_NUMBER, "–".into()))
+            .child(reading(W_NUMBER, "–".into()))
+            .child(
+                reading(W_RANGE, "–".into())
+                    .agent_node(Role::Text, format!("{name} has no DMX address")),
+            )
     };
     let line = line
         .agent_node(Role::Row, name.clone())
@@ -698,7 +702,7 @@ fn number_cell(
     fixture: &PatchedFixture,
     name: &str,
     column: Column,
-    value: i64,
+    value: u16,
     editing: Option<&page::Editing>,
 ) -> El {
     let word = match column {
@@ -777,35 +781,43 @@ fn mode_cell(page: &Patch, fixture: &PatchedFixture, name: &str) -> El {
 pub(crate) fn row_menu(page: &Patch, fixture: &str, at: (f32, f32)) -> El {
     let count = page.selected.len().max(1);
     let pinned = page.row(fixture).is_some_and(|row| row.address_pinned);
-    let pin_ids = page.selected_in_order();
+    // A pin is on an address, so a light with none has nothing to pin.
+    let pin_ids: Vec<String> = page
+        .selected_in_order()
+        .into_iter()
+        .filter(|id| page.row(id).is_some_and(|row| row.footprint().is_some()))
+        .collect();
     let (pin_venue, cut_venue, closed_venue) = (
         page.venue_id.clone(),
         page.venue_id.clone(),
         page.venue_id.clone(),
     );
-    ContextMenu::<Luma>::new("rig/patch-row-menu", at)
-        .item(
-            if pinned {
-                "Unpin address"
-            } else {
-                "Pin address"
-            },
-            move |s: &mut Luma, _| {
-                for id in &pin_ids {
-                    page::set_pin(s, pin_venue.clone(), id.clone(), !pinned);
-                }
-            },
-        )
-        .separator()
-        .destructive(
-            if count == 1 {
-                "Unpatch".to_string()
-            } else {
-                format!("Unpatch {count} fixtures")
-            },
-            move |s: &mut Luma, _| page::unpatch_selection(s, cut_venue.clone()),
-        )
-        .render(move |s: &mut Luma, _| page::close_menus(s, &closed_venue))
+    let mut menu = ContextMenu::<Luma>::new("rig/patch-row-menu", at);
+    if !pin_ids.is_empty() {
+        menu = menu
+            .item(
+                if pinned {
+                    "Unpin address"
+                } else {
+                    "Pin address"
+                },
+                move |s: &mut Luma, _| {
+                    for id in &pin_ids {
+                        page::set_pin(s, pin_venue.clone(), id.clone(), !pinned);
+                    }
+                },
+            )
+            .separator();
+    }
+    menu.destructive(
+        if count == 1 {
+            "Unpatch".to_string()
+        } else {
+            format!("Unpatch {count} fixtures")
+        },
+        move |s: &mut Luma, _| page::unpatch_selection(s, cut_venue.clone()),
+    )
+    .render(move |s: &mut Luma, _| page::close_menus(s, &closed_venue))
 }
 
 pub(crate) fn mode_menu(page: &Patch, fixture: &str, at: (f32, f32)) -> El {

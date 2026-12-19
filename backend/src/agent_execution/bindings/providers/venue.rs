@@ -40,8 +40,9 @@ struct FixtureBinding {
     manufacturer: String,
     model: String,
     mode: String,
-    universe: i64,
-    address: i64,
+    /// With the address, `None` for a fixture that is not in the patch.
+    universe: Option<u16>,
+    address: Option<u16>,
     num_channels: i64,
     /// Absent only when the solve cannot reach the fixture (a damaged venue).
     at: Option<[f64; 2]>,
@@ -247,6 +248,7 @@ pub(crate) fn fixture_rows(
 ) -> Vec<serde_json::Value> {
     rows.iter()
         .map(|f| {
+            let footprint = f.footprint();
             let placed = venue.pose(&f.id);
             let position = placed.map(|pose| {
                 let (p, _) = pose.data_pose();
@@ -262,8 +264,8 @@ pub(crate) fn fixture_rows(
                 manufacturer: f.manufacturer.clone(),
                 model: f.model.clone(),
                 mode: f.mode_name.clone(),
-                universe: f.universe,
-                address: f.address,
+                universe: footprint.map(|at| at.universe()),
+                address: footprint.map(|at| at.address()),
                 num_channels: f.num_channels,
                 at: position.map(|p| [f64::from(p.x), f64::from(p.y)]),
                 z: position.map(|p| f64::from(p.z)),

@@ -612,7 +612,7 @@ mod tests {
                     rotation: [0.0; 3],
                     facing: [0.0, 0.0, -1.0],
                     array_index: None,
-                    set_piece: true,
+                    drawn_as_piece: true,
                     params: Default::default(),
                 });
             rig

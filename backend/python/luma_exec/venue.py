@@ -1433,7 +1433,8 @@ class Venue:
     @property
     def fixtures(self) -> list[Any]:
         """The patch, read now: every fixture with its id, label, mode,
-        universe, address and where it is. Read again after a change and it
+        universe, address and where it is. `universe` and `address` are `None`
+        for a fixture that is not patched. Read again after a change and it
         shows the change."""
         host_call = object.__getattribute__(self, "_host_call")
         if host_call is None or not object.__getattribute__(self, "_active"):
@@ -1447,8 +1448,9 @@ class Venue:
     ) -> dict[str, Any]:
         """Put `fixture` at a DMX `universe` and `address` (1 to 512) and pin
         it there, so later placements work round it. Either left out keeps
-        where it stands. Refused, with the reason, if it runs off the end of
-        the universe or lands on another fixture."""
+        where it stands, so a fixture that is not patched needs both. Refused,
+        with the reason, if it runs off the end of the universe or lands on
+        another fixture."""
         self._require_active()
         return dict(self._verb("venue.patch", {
             "fixture": _node(fixture),

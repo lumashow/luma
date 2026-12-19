@@ -24,6 +24,7 @@ use luma_scene::venue::Edge;
 use crate::database::local::fixtures as fixtures_db;
 use crate::database::local::venue_access::{VenueAccess, Write};
 use crate::database::local::venue_graph as venue_graph_db;
+use crate::fixtures::built_in;
 use crate::models::fixtures::PatchedFixture;
 use crate::models::venue_graph::VenueNode;
 use crate::services::patch::{PatchError, Patched};
@@ -76,10 +77,16 @@ pub struct NewFixture<'a> {
     pub model: &'a str,
     pub mode_name: &'a str,
     pub fixture_path: &'a str,
+    /// What shape its node is: its definition's path, which the socket supply
+    /// reads the housing off to put the clamp on top of the body instead of at
+    /// its pivot. For a light with no definition, a model or nothing.
+    pub catalog_ref: Option<&'a str>,
+    /// What its mode takes, patched or not.
+    pub channels: u16,
     /// Where it lands, already admitted against the patch by the caller — which
     /// is what makes this function unable to refuse anything. `None` for a
-    /// fixture DMX does not drive (a laser projector): it has no channels,
-    /// takes no address and is not in the patch.
+    /// fixture that is not in the patch: one DMX does not drive (a laser
+    /// projector), or one nobody has patched.
     pub footprint: Option<Footprint>,
     /// Whether a human typed this address, in which case the allocator leaves
     /// it alone.
@@ -110,35 +117,31 @@ pub async fn create(
         Naming::Given(label) => label,
         Naming::Minted(term) => numbering.next(term.unwrap_or(spec.model)),
     };
-    // A row with no channels still has an address column: 1, meaning nothing.
-    let (universe, address, channels) = spec.footprint.map_or((1, 1, 0), |footprint| {
-        (
-            footprint.universe(),
-            footprint.address(),
-            footprint.channels(),
-        )
-    });
+    // Builds that cannot read a row without an address still have to read a
+    // built-in's, so its address is 1, meaning nothing.
+    let (universe, address) = match spec.footprint {
+        Some(footprint) => (Some(footprint.universe()), Some(footprint.address())),
+        None if built_in::PATHS.contains(&spec.fixture_path) => (Some(1), Some(1)),
+        None => (None, None),
+    };
     let fixture = fixtures_db::insert_fixture(
         access,
-        i64::from(universe),
-        i64::from(address),
-        i64::from(channels),
+        universe.map(i64::from),
+        address.map(i64::from),
+        i64::from(spec.channels),
         spec.manufacturer,
         spec.model,
         spec.mode_name,
         spec.fixture_path,
         Some(&label),
-        spec.pinned,
+        spec.pinned && spec.footprint.is_some(),
     )
     .await?;
-    // `catalog_ref` is what says what shape a node is, and for a light that is
-    // its bundle path: the socket supply reads the housing off it to put the
-    // clamp on top of the body instead of at its pivot.
     venue_graph_db::insert_node_with_id(
         access,
         &fixture.id,
         luma_scene::venue::NodeKind::Fixture.as_str(),
-        Some(spec.fixture_path),
+        spec.catalog_ref,
         Some(&label),
         Some(&spec.placement),
     )

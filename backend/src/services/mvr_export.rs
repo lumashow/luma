@@ -23,6 +23,7 @@ use luma_render::materials::ALUMINIUM;
 use luma_scene::asset::{AssetRef, ModelRef};
 use luma_scene::catalog::{node_params, Geometry};
 use luma_scene::mesh::export::glb;
+use luma_scene::patch::UNIVERSE_SIZE;
 use luma_scene::venue::{NodePose, Params, Warning};
 use sha2::{Digest, Sha256};
 use sqlx::SqlitePool;
@@ -135,8 +136,12 @@ pub async fn export(
         });
     };
 
-    // Fixture IDs count through the patch in address order, omitted or not.
-    patch.sort_by(|a, b| (a.universe, a.address, &a.id).cmp(&(b.universe, b.address, &b.id)));
+    // Fixture IDs count through the patch in address order, omitted or not,
+    // then through the lights that are not in it.
+    patch.sort_by_cached_key(|row| {
+        let footprint = row.footprint();
+        (footprint.is_none(), footprint, row.id.clone())
+    });
     for (number, row) in (1..).zip(&patch) {
         let name = row.label.clone().unwrap_or_else(|| row.model.clone());
         let written = match solved.pose(&row.id) {
@@ -235,18 +240,17 @@ impl Assets<'_> {
             .as_ref()
             .and_then(|library| library.import.as_ref())
             .map_or(DVec3::ZERO, |import| import.drawn.base_plate.as_dvec3());
-        // The address of a row with no channels means nothing.
-        let addresses = if row.num_channels == 0 {
-            vec![]
-        } else {
-            let absolute = u32::try_from((row.universe - 1) * 512 + row.address)
-                .ok()
-                .filter(|absolute| *absolute > 0)
-                .ok_or_else(|| Why::Unreadable("its address is not a DMX address".into()))?;
-            vec![Address {
-                dmx_break: 0,
-                absolute,
-            }]
+        let addresses = match row.footprint() {
+            None => vec![],
+            Some(at) => {
+                let universe = u32::from(at.universe())
+                    .checked_sub(1)
+                    .ok_or_else(|| Why::Unreadable("its address is not a DMX address".into()))?;
+                vec![Address {
+                    dmx_break: 0,
+                    absolute: universe * u32::from(UNIVERSE_SIZE) + u32::from(at.address()),
+                }]
+            }
         };
         Ok((
             matrix(pose.world, base_plate),

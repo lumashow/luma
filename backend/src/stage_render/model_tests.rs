@@ -260,7 +260,8 @@ async fn an_imported_scene_draws_its_models_shared_and_facing_out() {
     )
     .await
     .unwrap();
-    let geometry = geometry(&services, &imported.venue.id).await;
+    let venue = imported.venue.id;
+    let geometry = self::geometry(&services, &venue).await;
 
     assert!(
         geometry.venue.warnings().is_empty(),
@@ -301,6 +302,27 @@ async fn an_imported_scene_draws_its_models_shared_and_facing_out() {
     }
     // What has nothing to draw is no piece: not a group, nor a missing model.
     assert_eq!(pieces.len(), 4);
+    // A light with no definition is drawn as the file has it and is a light
+    // all the same: of the patch, and not of the set.
+    let [light] = &geometry.fixtures[..] else {
+        panic!("{:?}", geometry.fixtures);
+    };
+    assert_eq!(light.fixture_path, "");
+    assert_eq!(light.footprint(), None);
+    assert!(pieces.iter().any(|piece| piece.id == light.id));
+    assert!(!geometry.venue.pose(&light.id).unwrap().is_set_piece());
+
+    // Without a model of its own it is drawn as a stand-in.
+    sqlx::query("UPDATE venue_nodes SET catalog_ref = NULL WHERE id = ?")
+        .bind(&light.id)
+        .execute(&services.db.0)
+        .await
+        .unwrap();
+    let geometry = self::geometry(&services, &venue).await;
+    assert_eq!(geometry.pieces().len(), 4);
+    let object = Some(EditorObject::StagePiece(light.id.clone()));
+    let frame = self::frame(&geometry);
+    assert!(frame.draws.iter().any(|draw| draw.editor_object == object));
 }
 
 /// Whether loading the models of the `kept` objects of an imported [`scene`]

@@ -83,6 +83,8 @@ async fn patch(
             model: "Probe",
             mode_name: "Standard",
             fixture_path: path,
+            catalog_ref: Some(path),
+            channels: 5,
             footprint,
             pinned: true,
             name: Naming::Minted(None),

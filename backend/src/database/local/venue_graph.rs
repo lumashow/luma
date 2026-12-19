@@ -146,10 +146,11 @@ pub async fn get_graph(access: &mut impl AuthorizedVenue) -> Result<VenueGraphRo
     // — which the node id already is — so the path is read back off the patch
     // here rather than repaired in place: `venue_nodes` is a table whose
     // triggers refuse a migration-time write, and a row that is rewritten the
-    // next time it is saved needs no repair anyway.
+    // next time it is saved needs no repair anyway. A light with no definition
+    // has no path, and its node says what is drawn for it.
     let nodes = sqlx::query_as::<_, NodeRow>(
         "SELECT node.id, node.venue_id, node.kind,
-                COALESCE(fixture.fixture_path, node.catalog_ref) AS catalog_ref,
+                COALESCE(NULLIF(fixture.fixture_path, ''), node.catalog_ref) AS catalog_ref,
                 node.label, node.parent_id, node.my_socket, node.their_socket, node.roll,
                 node.transform
          FROM venue_nodes node

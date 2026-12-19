@@ -463,6 +463,13 @@ pub(crate) fn piece_draws(
                 editor_object,
             }]
         }
+        Geometry::MissingFixture {} => glb_draws(
+            bank,
+            "missing-fixture",
+            &crate::scene_desc::MISSING_FIXTURE,
+            root,
+            editor_object,
+        ),
         Geometry::Model(model) => model.glb.as_ref().map_or_else(Vec::new, |glb| {
             // Apart from the files of an archive, which are keyed `mvr:` too.
             let asset = format!("model:{}", model.source);

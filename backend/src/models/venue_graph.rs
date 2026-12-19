@@ -198,11 +198,11 @@ pub struct ResolvedNode {
     pub facing: [f64; 3],
     /// Which member of an array this is.
     pub array_index: Option<u32>,
-    /// Whether this pose stands for one physical object the set-piece layer
-    /// draws — [`NodePose::is_set_piece`]. Carried rather than re-derived, so
-    /// the renderer and the agent binding cannot disagree about what is in the
-    /// room.
-    pub set_piece: bool,
+    /// Whether the set-piece layer draws this pose —
+    /// [`NodePose::is_drawn_as_piece`]. Carried rather than re-derived, so the
+    /// live viewport and the offscreen path cannot disagree about what is in
+    /// the room.
+    pub drawn_as_piece: bool,
     pub params: BTreeMap<String, f64>,
 }
 
@@ -221,7 +221,7 @@ impl From<&NodePose> for ResolvedNode {
             // `REST_AXIS` is `-Z`; the basis takes it to the beam.
             facing: (basis * glam::DVec3::NEG_Z).to_array(),
             array_index: pose.array_index,
-            set_piece: pose.is_set_piece(),
+            drawn_as_piece: pose.is_drawn_as_piece(),
             params: pose
                 .params
                 .iter()

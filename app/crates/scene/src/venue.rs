@@ -48,7 +48,7 @@ pub enum NodeKind {
     Tower,
     /// Anything else in the catalog.
     Piece,
-    /// A patched fixture's placement. `catalog_ref` is the `fixtures` row id.
+    /// A light's placement. Its node and fixture row share an id.
     Fixture,
     /// `count` copies of `catalog_ref` spread over `span`. Its children are
     /// derived at solve time, not stored.
@@ -1232,6 +1232,17 @@ impl NodePose {
         self.catalog_ref.is_some()
             && !matches!(self.kind, NodeKind::Venue | NodeKind::Fixture)
             && !(self.kind == NodeKind::Array && self.array_index.is_none())
+    }
+
+    /// Whether the set-piece layer draws this pose: every set piece, and a
+    /// light with no definition to draw it from. That one's `catalog_ref` is a
+    /// model instead of a definition, or is absent. It is still a light, so it
+    /// is no set piece.
+    #[must_use]
+    pub fn is_drawn_as_piece(&self) -> bool {
+        self.is_set_piece()
+            || (self.kind == NodeKind::Fixture
+                && (self.catalog_ref.is_none() || self.asset().is_some()))
     }
 }
 
@@ -3421,7 +3432,7 @@ mod tests {
     #[test]
     fn a_rail_chained_on_either_end_keeps_its_feet_down() {
         use crate::aabb::DAabb;
-        use crate::sockets::{resolve_socket, BboxAnchor, SocketDef, SocketMode, SocketType};
+        use crate::sockets::{BboxAnchor, SocketDef, SocketMode, SocketType, resolve_socket};
         use glam::{DMat4, DVec3};
         let bbox = DAabb {
             min: DVec3::new(-1.05, 0.0, -0.4),
@@ -3464,7 +3475,7 @@ mod tests {
     #[test]
     fn a_rail_on_a_deck_edge_stands_upright_beside_it() {
         use crate::aabb::DAabb;
-        use crate::sockets::{resolve_socket, BboxAnchor, SocketDef, SocketMode, SocketType};
+        use crate::sockets::{BboxAnchor, SocketDef, SocketMode, SocketType, resolve_socket};
         use glam::{DMat4, DVec3};
         let deck = DAabb {
             min: DVec3::new(-1.0, 0.0, -0.5),

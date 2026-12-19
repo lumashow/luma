@@ -28,7 +28,7 @@ use luma_scene::asset::{AssetRef, ModelRef};
 use luma_scene::coords;
 use luma_scene::environment::{VenueEnvironment, VenueHaze};
 use luma_scene::mesh::import::{self, Budget};
-use luma_scene::mesh::{box_mesh, Glb, Material, Placed};
+use luma_scene::mesh::{Glb, Placed};
 use luma_scene::strobe::Slice;
 use luma_scene::venue::ResolvedVenue;
 use luma_scene::{Camera, View, Viewfinder};
@@ -153,7 +153,7 @@ impl VenueGeometry {
         let refs = self
             .venue
             .poses()
-            .filter(|pose| pose.is_set_piece())
+            .filter(|pose| pose.is_drawn_as_piece())
             .filter_map(|pose| match pose.asset()? {
                 AssetRef::Model(model) => Some(model),
                 AssetRef::Catalog(_) => None,
@@ -391,8 +391,8 @@ pub async fn load_models(
 }
 
 /// The models of the `objects` of one archive, by their refs. An object is its
-/// meshes where the file places them. A fixture Luma does not patch and the
-/// file draws nothing for is a box, so that it is not lost. `lost` is set when
+/// meshes where the file places them. A fixture Luma has no definition for and
+/// the file draws nothing for is a box, so that it is not lost. `lost` is set when
 /// something the objects place is not drawn.
 fn scene_models(
     archive: &FileHash,
@@ -482,7 +482,8 @@ fn scene_models(
                 })
             }))
         } else if planned.fixture.is_some() {
-            unsupported_fixture()
+            models.push((source.clone(), scene_desc::MISSING_FIXTURE.clone()));
+            continue;
         } else {
             continue;
         };
@@ -491,23 +492,13 @@ fn scene_models(
     Ok(models)
 }
 
-/// An orange box, lit from within so that a dark room shows it.
-fn unsupported_fixture() -> Glb {
-    let material = Material {
-        base_color: Vec3::new(0.8, 0.25, 0.0),
-        emissive: Vec3::new(0.2, 0.06, 0.0),
-        ..Material::default()
-    };
-    Glb::solid(box_mesh(Vec3::splat(0.3)), material)
-}
-
 /// One solved node as the piece the renderer draws, or `None` when the pose is
-/// a frame rather than an object — the room, a fixture (drawn from
-/// [`scene_desc::Scene::fixtures`]), an array anchor, a node with no geometry
-/// (see [`luma_render::scene_desc::Geometry::of`] for a `catalog_ref` that names
-/// nothing). Which of those it is, is [`luma_scene::venue::NodePose::is_set_piece`]'s
-/// answer, carried across the boundary as [`ResolvedNode::set_piece`] so this
-/// path and the agent binding cannot disagree.
+/// a frame rather than an object — the room, a fixture with a definition (drawn
+/// from [`scene_desc::Scene::fixtures`]), an array anchor, a node with no geometry
+/// (see [`luma_render::scene_desc::Geometry::of`] for a `catalog_ref` the catalog does
+/// not hold). Which of those it is, is
+/// [`luma_scene::venue::NodePose::is_drawn_as_piece`]'s answer, carried across
+/// the boundary as [`ResolvedNode::drawn_as_piece`].
 ///
 /// Takes the wire projection rather than a [`luma_scene::venue::NodePose`]
 /// because the desktop viewport only ever sees a venue from the far side of
@@ -516,19 +507,27 @@ fn unsupported_fixture() -> Glb {
 /// scene *settings* differ between them; the geometry must not.
 #[must_use]
 pub fn piece_of(node: &ResolvedNode) -> Option<scene_desc::Piece> {
-    if !node.set_piece {
+    if !node.drawn_as_piece {
         return None;
     }
-    let asset = AssetRef::parse(node.catalog_ref.as_deref()?)?;
-    let params: luma_scene::venue::Params = node
-        .params
-        .iter()
-        .map(|(key, value)| (key.clone(), *value))
-        .collect();
+    let asset = node.catalog_ref.as_deref().and_then(AssetRef::parse);
+    let kind = catalog_kind(asset.as_ref()).to_string();
+    let geometry = match asset {
+        Some(asset) => {
+            let params = node
+                .params
+                .iter()
+                .map(|(key, value)| (key.clone(), *value))
+                .collect();
+            scene_desc::Geometry::of(asset, &params)
+        }
+        None if node.catalog_ref.is_none() => scene_desc::Geometry::MissingFixture {},
+        None => return None,
+    };
     Some(scene_desc::Piece {
         id: node.id.clone(),
-        kind: catalog_kind(Some(&asset)).to_string(),
-        geometry: scene_desc::Geometry::of(asset, &params),
+        geometry,
+        kind,
         pos: node.position.map(|v| v as f32),
         rot: node.rotation.map(|v| v as f32),
         // Uniform, and the catalog has no scaled variant: a piece that is not
@@ -1199,8 +1198,8 @@ mod tests {
             id: id.into(),
             uid: None,
             venue_id: "venue".into(),
-            universe: 1,
-            address: 1,
+            universe: Some(1),
+            address: Some(1),
             num_channels: 8,
             manufacturer: "test".into(),
             model: "test".into(),
@@ -1314,7 +1313,7 @@ mod tests {
             rotation: [0.0; 3],
             facing: [0.0, 0.0, -1.0],
             array_index: None,
-            set_piece: true,
+            drawn_as_piece: true,
             params: BTreeMap::new(),
         };
         assert!(piece_of(&node("stage_lab/speaker_dbr15.glb")).is_some());

@@ -402,10 +402,15 @@ pub fn generate_dmx(
             None => continue,
         };
         // Only a DMX fixture has channels: any other kind is played by its
-        // own output, and its row's universe and address mean nothing.
+        // own output. One nobody has patched is sent nothing.
         if def.drive() != Drive::Dmx {
             continue;
         }
+        let Some(footprint) = fixture.footprint() else {
+            continue;
+        };
+        let universe = i64::from(footprint.universe());
+        let first = usize::from(footprint.address()) - 1;
 
         let mode = match def.modes.iter().find(|m| m.name == fixture.mode_name) {
             Some(m) => m,
@@ -417,8 +422,8 @@ pub fn generate_dmx(
             .as_ref()
             .and_then(|source| source.light.get(&mode.name))
         {
-            let buffer = buffers.entry(fixture.universe).or_insert([0; 512]);
-            let prev = previous_universe_buffers.and_then(|m| m.get(&fixture.universe));
+            let buffer = buffers.entry(universe).or_insert([0; 512]);
+            let prev = previous_universe_buffers.and_then(|m| m.get(&universe));
             write_library(
                 state,
                 fixture,
@@ -427,6 +432,7 @@ pub fn generate_dmx(
                 light,
                 max_dimmer,
                 frame_time_secs,
+                first,
                 buffer,
                 prev,
             );
@@ -449,8 +455,8 @@ pub fn generate_dmx(
 
         let [pan_max, tilt_max] = def.travel().map(|[lo, hi]| hi - lo);
 
-        let buffer = buffers.entry(fixture.universe).or_insert([0; 512]);
-        let prev = previous_universe_buffers.and_then(|m| m.get(&fixture.universe));
+        let buffer = buffers.entry(universe).or_insert([0; 512]);
+        let prev = previous_universe_buffers.and_then(|m| m.get(&universe));
 
         // Map channel index to head index
         let mut channel_to_head: HashMap<u32, usize> = HashMap::new();
@@ -464,7 +470,7 @@ pub fn generate_dmx(
 
         for mode_channel in &mode.channels {
             let channel_number = mode_channel.number as usize;
-            let dmx_address = (fixture.address - 1) as usize + channel_number;
+            let dmx_address = first + channel_number;
             // Unreachable for an address reason: a patch row's footprint is
             // checked into existence by `luma_scene::patch::Footprint` on the
             // way in and again by the `fixtures_address_fits_universe_*`
@@ -574,6 +580,7 @@ fn write_library(
     light: &ModeLight,
     max_dimmer: f32,
     frame_time_secs: f64,
+    first: usize,
     buffer: &mut [u8; 512],
     prev: Option<&[u8; 512]>,
 ) {
@@ -587,7 +594,7 @@ fn write_library(
     };
     let realized = light.realize(&requests, max_dimmer, slice);
     for mode_channel in &mode.channels {
-        let dmx_address = (fixture.address - 1) as usize + mode_channel.number as usize;
+        let dmx_address = first + mode_channel.number as usize;
         debug_assert!(
             dmx_address < 512,
             "{} channel {} lands at {dmx_address}: mode {} declares more channels than the \
@@ -1043,8 +1050,8 @@ mod tests {
             id: "fx".into(),
             uid: None,
             venue_id: "test-venue".into(),
-            universe: 1,
-            address: 1,
+            universe: Some(1),
+            address: Some(1),
             num_channels: 3,
             manufacturer: "Test".into(),
             model: "Test".into(),
@@ -1109,8 +1116,8 @@ mod tests {
             id: "fx".into(),
             uid: None,
             venue_id: "test-venue".into(),
-            universe: 1,
-            address: 49,
+            universe: Some(1),
+            address: Some(49),
             num_channels: 10,
             manufacturer: "Test".into(),
             model: "Test".into(),
@@ -1241,8 +1248,8 @@ mod tests {
             id: "fx".into(),
             uid: None,
             venue_id: "test-venue".into(),
-            universe: 1,
-            address: 1,
+            universe: Some(1),
+            address: Some(1),
             num_channels: 1,
             manufacturer: "Test".into(),
             model: "Test".into(),
@@ -1345,8 +1352,8 @@ mod tests {
             id: "fx".into(),
             uid: None,
             venue_id: "test-venue".into(),
-            universe: 1,
-            address: 1,
+            universe: Some(1),
+            address: Some(1),
             num_channels: 2,
             manufacturer: "Test".into(),
             model: "Test".into(),
@@ -1471,8 +1478,8 @@ mod tests {
             id: id.into(),
             uid: None,
             venue_id: "v".into(),
-            universe: 1,
-            address,
+            universe: Some(1),
+            address: Some(address),
             num_channels: 16,
             manufacturer: "T".into(),
             model: "T".into(),
@@ -1481,6 +1488,48 @@ mod tests {
             label: None,
             address_pinned: false,
         }
+    }
+
+    /// The same light twice, one of them not patched: it adds no universe and
+    /// writes no slot, whatever it is asked to do.
+    #[test]
+    fn a_light_that_is_not_patched_is_sent_nothing() {
+        let def = FixtureDefinition {
+            library: None,
+            manufacturer: "T".into(),
+            model: "T".into(),
+            type_: "Color Changer".into(),
+            physical: None,
+            channels: vec![dim_ch("Dimmer")],
+            modes: vec![Mode {
+                name: "M".into(),
+                channels: vec![crate::models::fixtures::ModeChannel {
+                    number: 0,
+                    name: "Dimmer".into(),
+                }],
+                heads: vec![],
+            }],
+        };
+        let definitions = HashMap::from([("lib:t/t".to_string(), def)]);
+        let lit = prim(1.0, 1.0, 1.0, 1.0, 0.0);
+        let state = UniverseState {
+            primitives: HashMap::from([("on".into(), lit.clone()), ("off".into(), lit)]),
+            lasers: Vec::new(),
+        };
+        let patched = fixture_at("on", 7);
+        let unpatched = PatchedFixture {
+            universe: None,
+            address: None,
+            ..fixture_at("off", 1)
+        };
+        let sent = |fixtures: &[PatchedFixture]| {
+            generate_dmx(&state, fixtures, &definitions, None, 1.0, 0.0)
+        };
+
+        assert!(sent(std::slice::from_ref(&unpatched)).is_empty());
+        let alone = sent(std::slice::from_ref(&patched));
+        assert_eq!(alone[&1].iter().filter(|slot| **slot > 0).count(), 1);
+        assert_eq!(sent(&[patched, unpatched]), alone);
     }
 
     /// Single-head fixture (no <Head> entries) with master Dimmer + Shutter.
