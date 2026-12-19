@@ -110,6 +110,7 @@ impl Visualizer {
             // Until the library names it, the id stands in for the name.
             venue_name: venue_id.to_string(),
             models: BTreeMap::new(),
+            told_lost: Vec::new(),
             subject,
             lit: None,
             bass: None,
@@ -417,9 +418,15 @@ impl Visualizer {
         wanted
     }
 
-    fn models_landed(&mut self, asked: Vec<String>, landed: VenueModels) {
+    /// Whether to tell the person that this batch lost geometry.
+    fn models_landed(&mut self, asked: Vec<String>, landed: VenueModels, lost: bool) -> bool {
         if !self.models.keys().eq(asked.iter()) {
-            return; // A different set of pieces is already on stage.
+            return false; // A different set of pieces is already on stage.
+        }
+        // A batch that lost a download is asked for again after the next edit.
+        let tell = lost && self.told_lost != asked;
+        if tell {
+            self.told_lost = asked;
         }
         self.models = landed;
         // A view nobody has moved is fitted again to what is now in the room.
@@ -427,7 +434,7 @@ impl Visualizer {
         let mut stage = self.stage.borrow_mut();
         let stage = &mut *stage;
         let Some(scene) = stage.scene.as_mut() else {
-            return;
+            return tell;
         };
         draw_models(scene, &self.models);
         self.framing = scene.framing(&stage.definitions);
@@ -435,6 +442,7 @@ impl Visualizer {
         if untouched {
             self.camera = self.opening_pose();
         }
+        tell
     }
 
     /// GPU acquisition itself happens on that worker. A failure is returned as
@@ -477,8 +485,15 @@ pub(crate) fn load_models(s: &mut Luma, venue: String, wanted: BTreeMap<String, 
     let (hashes, refs): (Vec<_>, Vec<_>) = wanted.into_iter().unzip();
     let pending = s.library.venue_models(&venue, refs);
     s.spawn(pending, move |s, landed, _| {
-        if let Some(state) = crate::visualizer_mut(s).filter(|it| it.venue_id == venue) {
-            state.models_landed(hashes, landed.unwrap_or_default());
+        let (models, lost) = landed.unwrap_or_else(|error| {
+            log::warn!("could not load the models: {error}");
+            (VenueModels::new(), true)
+        });
+        let tell = crate::visualizer_mut(s)
+            .filter(|it| it.venue_id == venue)
+            .is_some_and(|state| state.models_landed(hashes, models, lost));
+        if tell {
+            s.report("Some 3D models could not be drawn");
         }
     });
 }
@@ -613,12 +628,18 @@ mod tests {
             "already being read"
         );
 
-        state.models_landed(vec![hash.clone()], BTreeMap::new());
+        let asked = || vec![hash.clone()];
+        assert!(state.models_landed(asked(), BTreeMap::new(), true));
         assert_eq!(
             state.rig_reloaded(Ok(rig())),
             wanted,
             "one not had is retried"
         );
+        assert!(
+            !state.models_landed(asked(), BTreeMap::new(), true),
+            "the retry is not told of again"
+        );
+        assert_eq!(state.rig_reloaded(Ok(rig())), wanted);
 
         let deck = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../../resources/meshes/stage_lab/stage_praticavel_2x1x1.glb");
@@ -627,6 +648,7 @@ mod tests {
         state.models_landed(
             vec![hash.clone()],
             BTreeMap::from([(hash.clone(), Some(deck))]),
+            false,
         );
         let framed = state.framing.bounds();
         assert_ne!(framed, stand_in, "framed by the model's own box");
@@ -676,8 +698,12 @@ mod tests {
         state.models_landed(
             batch.into_keys().collect(),
             BTreeMap::from([(object.clone(), None), (group.clone(), None)]),
+            false,
         );
-        state.models_landed(vec![hash], BTreeMap::new());
+        assert!(
+            !state.models_landed(vec![hash], BTreeMap::new(), true),
+            "a superseded batch is nobody's news"
+        );
         assert!(
             state.rig_reloaded(Ok(imported())).is_empty(),
             "an empty group must not reload the archive on every move"

@@ -102,6 +102,8 @@ pub struct Visualizer {
     venue_name: String,
     /// Only the current rig's models. `None` while loading or for an empty group.
     models: VenueModels,
+    /// The last batch of `models` the person was told had lost geometry.
+    told_lost: Vec<String>,
     /// Compared alongside [`Self::venue_id`] so moving between scores — of one
     /// track or of two — re-composites instead of tearing the stage down.
     subject: Option<Lit>,
