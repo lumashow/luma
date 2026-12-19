@@ -242,6 +242,12 @@ impl Mvr {
         )
     }
 
+    /// The archive's entries by name, without unpacking any.
+    pub fn file_names(&self) -> Result<Vec<String>, Error> {
+        let zip = ZipArchive::new(Cursor::new(self.bytes.as_slice()))?;
+        Ok(zip.file_names().map(str::to_owned).collect())
+    }
+
     /// The entries `wanted` picks by name, uncompressed, at most `limit`
     /// bytes in all. The archive is opened once, however many there are.
     pub fn files(

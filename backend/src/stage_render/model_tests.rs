@@ -185,11 +185,12 @@ async fn a_placed_model_survives_a_reload_with_its_hierarchy_and_materials() {
 }
 
 /// An MVR placing [`two_boxes`] through a symbol three times, once mirrored,
-/// beside a fixture nothing describes, a model the archive lacks and a group.
-fn scene() -> Vec<u8> {
+/// beside a fixture nothing describes, a model the archive lacks, a group and
+/// a copy scaled out of reach. `boxes` is the file the symbol names.
+fn scene(boxes: Vec<u8>) -> Vec<u8> {
     let at =
-        |x: i32, mm: i32| format!("<Matrix>{{{x},0,0}}{{0,1,0}}{{0,0,1}}{{{mm},0,0}}</Matrix>");
-    let object = |uuid: &str, x: i32, mm: i32, geometry: &str| {
+        |x: i64, mm: i32| format!("<Matrix>{{{x},0,0}}{{0,1,0}}{{0,0,1}}{{{mm},0,0}}</Matrix>");
+    let object = |uuid: &str, x: i64, mm: i32, geometry: &str| {
         let at = at(x, mm);
         format!(
             r#"<SceneObject uuid="{uuid}">{at}<Geometries>{geometry}</Geometries></SceneObject>"#
@@ -203,6 +204,7 @@ fn scene() -> Vec<u8> {
         object("absent", 1, 9000, r#"<Geometry3D fileName="gone.glb"/>"#),
         format!(r#"<Fixture uuid="unknown">{}</Fixture>"#, at(1, 12000)),
         r#"<GroupObject uuid="group"><ChildList/></GroupObject>"#.into(),
+        object("huge", 10_000_000_000, 15000, symbol),
     ]
     .concat();
     let xml = format!(
@@ -213,7 +215,7 @@ fn scene() -> Vec<u8> {
     let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
     for (name, bytes) in [
         ("GeneralSceneDescription.xml", xml.into_bytes()),
-        ("boxes.glb", two_boxes()),
+        ("boxes.glb", boxes),
     ] {
         zip.start_file(name, zip::write::SimpleFileOptions::default())
             .unwrap();
@@ -246,7 +248,7 @@ async fn an_imported_scene_draws_its_models_shared_and_facing_out() {
         &services.db.0,
         services.venue_files(),
         "scene",
-        scene(),
+        scene(two_boxes()),
     )
     .await
     .unwrap();
@@ -287,6 +289,48 @@ async fn an_imported_scene_draws_its_models_shared_and_facing_out() {
     }
     // What has nothing to draw is no piece: not a group, nor a missing model.
     assert_eq!(pieces.len(), 4);
+}
+
+/// Whether loading the models of the `kept` objects of an imported [`scene`]
+/// says that geometry was lost.
+async fn lost(boxes: Vec<u8>, kept: &[&str]) -> bool {
+    let directory = tempfile::tempdir().unwrap();
+    let services = signed_in(directory.path(), resources()).await;
+    let imported = crate::services::mvr_venue::import(
+        &services.db.0,
+        services.venue_files(),
+        "scene",
+        scene(boxes),
+    )
+    .await
+    .unwrap();
+    let geometry = geometry(&services, &imported.venue.id).await;
+    let refs: Vec<String> = geometry
+        .venue
+        .poses()
+        .filter_map(|pose| pose.catalog_ref.clone())
+        .filter(|at| kept.iter().any(|uuid| at.ends_with(&format!("/{uuid}"))))
+        .collect();
+    assert_eq!(refs.len(), kept.len());
+    load_models(services.venue_files(), &imported.venue.id, refs)
+        .await
+        .1
+}
+
+#[tokio::test]
+async fn a_batch_says_when_it_loses_geometry() {
+    let whole = ["first", "mirrored", "unknown", "group"];
+    assert!(!lost(two_boxes(), &whole).await);
+    assert!(lost(two_boxes(), &["first", "absent"]).await, "lacked");
+    assert!(lost(two_boxes(), &["first", "huge"]).await, "out of reach");
+    assert!(lost(b"not a model".to_vec(), &["first"]).await, "corrupt");
+
+    let directory = tempfile::tempdir().unwrap();
+    let services = signed_in(directory.path(), resources()).await;
+    let venue = create_venue(&services, "Room".into(), None).await.unwrap();
+    let gone = format!("glb:{}", "0".repeat(64));
+    let (_, gone) = load_models(services.venue_files(), &venue.id, vec![gone]).await;
+    assert!(gone, "no file");
 }
 
 #[tokio::test]

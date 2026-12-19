@@ -73,14 +73,15 @@ impl Library {
     }
 
     /// The models `refs` name among the venue's pieces, by hash, downloading
-    /// what this device lacks. One that cannot be had is left out.
+    /// what this device lacks. One that cannot be had is left out, and the
+    /// flag says so.
     ///
     /// Apart from [`Self::venue_rig`], so a rig is never held up by a download.
     pub fn venue_models(
         &self,
         venue_id: &str,
         refs: Vec<String>,
-    ) -> impl Future<Output = Result<VenueModels, LibraryError>> + use<> {
+    ) -> impl Future<Output = Result<(VenueModels, bool), LibraryError>> + use<> {
         let venue_id = venue_id.to_owned();
         self.call("load_models", |services| async move {
             Ok(luma_lib::stage_render::load_models(services.venue_files(), &venue_id, refs).await)

@@ -110,6 +110,8 @@ impl Visualizer {
             // Until the library names it, the id stands in for the name.
             venue_name: venue_id.to_string(),
             models: BTreeMap::new(),
+            model_batch: Arc::new(()),
+            told_lost: Vec::new(),
             subject,
             lit: None,
             bass: None,
@@ -409,6 +411,7 @@ impl Visualizer {
         if self.models.keys().eq(wanted.keys()) {
             return BTreeMap::new();
         }
+        self.model_batch = Arc::new(());
         // Keep existing pieces visible while the replacement batch loads.
         self.models = wanted
             .keys()
@@ -417,9 +420,15 @@ impl Visualizer {
         wanted
     }
 
-    fn models_landed(&mut self, asked: Vec<String>, landed: VenueModels) {
-        if !self.models.keys().eq(asked.iter()) {
-            return; // A different set of pieces is already on stage.
+    /// Whether to tell the person that this batch lost geometry.
+    fn models_landed(&mut self, batch: &Arc<()>, landed: VenueModels, lost: bool) -> bool {
+        if !Arc::ptr_eq(batch, &self.model_batch) {
+            return false;
+        }
+        // A batch that lost a download is asked for again after the next edit.
+        let tell = lost && !self.models.keys().eq(&self.told_lost);
+        if tell {
+            self.told_lost = self.models.keys().cloned().collect();
         }
         self.models = landed;
         // A view nobody has moved is fitted again to what is now in the room.
@@ -427,7 +436,7 @@ impl Visualizer {
         let mut stage = self.stage.borrow_mut();
         let stage = &mut *stage;
         let Some(scene) = stage.scene.as_mut() else {
-            return;
+            return tell;
         };
         draw_models(scene, &self.models);
         self.framing = scene.framing(&stage.definitions);
@@ -435,6 +444,7 @@ impl Visualizer {
         if untouched {
             self.camera = self.opening_pose();
         }
+        tell
     }
 
     /// GPU acquisition itself happens on that worker. A failure is returned as
@@ -474,11 +484,21 @@ pub(crate) fn load_models(s: &mut Luma, venue: String, wanted: BTreeMap<String, 
     if wanted.is_empty() {
         return;
     }
-    let (hashes, refs): (Vec<_>, Vec<_>) = wanted.into_iter().unzip();
+    let Some(state) = crate::visualizer_mut(s) else {
+        return;
+    };
+    let batch = state.model_batch.clone();
+    let refs = wanted.into_values().collect();
     let pending = s.library.venue_models(&venue, refs);
     s.spawn(pending, move |s, landed, _| {
-        if let Some(state) = crate::visualizer_mut(s).filter(|it| it.venue_id == venue) {
-            state.models_landed(hashes, landed.unwrap_or_default());
+        let (models, lost) = landed.unwrap_or_else(|error| {
+            log::warn!("could not load the models: {error}");
+            (VenueModels::new(), true)
+        });
+        let tell =
+            crate::visualizer_mut(s).is_some_and(|state| state.models_landed(&batch, models, lost));
+        if tell {
+            s.report("Some 3D models could not be drawn");
         }
     });
 }
@@ -613,20 +633,34 @@ mod tests {
             "already being read"
         );
 
-        state.models_landed(vec![hash.clone()], BTreeMap::new());
+        let first = state.model_batch.clone();
+        state.rig_reloaded(Ok(empty_rig()));
+        assert_eq!(state.rig_reloaded(Ok(rig())), wanted);
+        assert!(
+            !state.models_landed(&first, BTreeMap::new(), true),
+            "an older failure cannot replace a new load of the same model"
+        );
+        assert!(state.rig_reloaded(Ok(rig())).is_empty(), "still loading");
+        assert!(state.models_landed(&state.model_batch.clone(), BTreeMap::new(), true));
         assert_eq!(
             state.rig_reloaded(Ok(rig())),
             wanted,
             "one not had is retried"
         );
+        assert!(
+            !state.models_landed(&state.model_batch.clone(), BTreeMap::new(), true),
+            "the retry is not told of again"
+        );
+        assert_eq!(state.rig_reloaded(Ok(rig())), wanted);
 
         let deck = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../../resources/meshes/stage_lab/stage_praticavel_2x1x1.glb");
         let deck = Arc::new(luma_scene::mesh::load(&deck).unwrap());
         let stand_in = state.framing.bounds();
         state.models_landed(
-            vec![hash.clone()],
+            &state.model_batch.clone(),
             BTreeMap::from([(hash.clone(), Some(deck))]),
+            false,
         );
         let framed = state.framing.bounds();
         assert_ne!(framed, stand_in, "framed by the model's own box");
@@ -674,10 +708,14 @@ mod tests {
         let batch = state.rig_reloaded(Ok(imported()));
         assert_eq!(batch.len(), 2);
         state.models_landed(
-            batch.into_keys().collect(),
+            &state.model_batch.clone(),
             BTreeMap::from([(object.clone(), None), (group.clone(), None)]),
+            false,
         );
-        state.models_landed(vec![hash], BTreeMap::new());
+        assert!(
+            !state.models_landed(&first, BTreeMap::new(), true),
+            "a superseded batch is nobody's news"
+        );
         assert!(
             state.rig_reloaded(Ok(imported())).is_empty(),
             "an empty group must not reload the archive on every move"

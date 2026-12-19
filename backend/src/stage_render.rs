@@ -157,7 +157,7 @@ impl VenueGeometry {
             .filter(|pose| pose.is_set_piece())
             .filter_map(|pose| pose.catalog_ref.clone())
             .collect();
-        self.models = load_models(files, &self.venue_id, refs).await;
+        self.models = load_models(files, &self.venue_id, refs).await.0;
     }
 
     #[must_use]
@@ -307,8 +307,13 @@ pub type VenueModels = BTreeMap<String, Option<Arc<Glb>>>;
 
 /// The models `refs` name, by [`scene_desc::Model::hash`]: the hash of a
 /// `glb:` ref, or the whole of an `mvr:` one. Other refs are passed over. What
-/// this device lacks is downloaded; what cannot be had is logged and absent.
-pub async fn load_models(files: &VenueFiles, venue_id: &str, refs: Vec<String>) -> VenueModels {
+/// this device lacks is downloaded; what cannot be had is logged and absent,
+/// and the flag says that some geometry was lost that way.
+pub async fn load_models(
+    files: &VenueFiles,
+    venue_id: &str,
+    refs: Vec<String>,
+) -> (VenueModels, bool) {
     let mut hashes = BTreeSet::new();
     // Per archive, the ref of each object wanted of it, by UUID.
     let mut scenes: BTreeMap<FileHash, BTreeMap<String, String>> = BTreeMap::new();
@@ -326,18 +331,25 @@ pub async fn load_models(files: &VenueFiles, venue_id: &str, refs: Vec<String>) 
         }
     }
 
+    let mut lost = false;
     let mut paths = Vec::new();
     for hash in hashes {
         match files.fetch(venue_id, &hash).await {
             Ok(path) => paths.push((hash, path)),
-            Err(error) => log::warn!("[stage] model {hash} is not drawn: {error}"),
+            Err(error) => {
+                lost = true;
+                log::warn!("[stage] model {hash} is not drawn: {error}");
+            }
         }
     }
     let mut archives = Vec::new();
     for (archive, objects) in scenes {
         match files.fetch(venue_id, &archive).await {
             Ok(path) => archives.push((archive, path, objects)),
-            Err(error) => log::warn!("[stage] scene {archive} is not drawn: {error}"),
+            Err(error) => {
+                lost = true;
+                log::warn!("[stage] scene {archive} is not drawn: {error}");
+            }
         }
     }
     tokio::task::spawn_blocking(move || {
@@ -350,10 +362,11 @@ pub async fn load_models(files: &VenueFiles, venue_id: &str, refs: Vec<String>) 
                 .and_then(|file| import::read(file, &mut budget).map_err(|e| format!("{e:#}")));
             let model =
                 model.map_err(|error| log::warn!("[stage] model {hash} is not drawn: {error}"));
+            lost |= model.is_err();
             models.insert(hash.to_string(), model.ok().map(|m| Arc::new(m.glb)));
         }
         for (archive, path, objects) in archives {
-            let result = scene_models(&archive, &path, &objects, &mut budget);
+            let result = scene_models(&archive, &path, &objects, &mut budget, &mut lost);
             // A failed download can be retried. Decoding the same archive
             // on each pose edit cannot make it fit the budget.
             models.extend(objects.into_values().map(|key| (key, None)));
@@ -361,26 +374,31 @@ pub async fn load_models(files: &VenueFiles, venue_id: &str, refs: Vec<String>) 
                 Ok(found) => {
                     models.extend(found.into_iter().map(|(key, model)| (key, Some(model))))
                 }
-                Err(error) => log::warn!("[stage] scene {archive} is not drawn: {error}"),
+                Err(error) => {
+                    lost = true;
+                    log::warn!("[stage] scene {archive} is not drawn: {error}");
+                }
             }
         }
-        models
+        (models, lost)
     })
     .await
     .unwrap_or_else(|error| {
         log::warn!("[stage] venue models are not drawn: {error}");
-        BTreeMap::new()
+        (BTreeMap::new(), true)
     })
 }
 
 /// The models of the `objects` of one archive, by their refs. An object is its
 /// meshes where the file places them. A fixture Luma does not patch and the
-/// file draws nothing for is a box, so that it is not lost.
+/// file draws nothing for is a box, so that it is not lost. `lost` is set when
+/// something the objects place is not drawn.
 fn scene_models(
     archive: &FileHash,
     path: &Path,
     objects: &BTreeMap<String, String>,
     budget: &mut Budget,
+    lost: &mut bool,
 ) -> Result<Vec<(String, Arc<Glb>)>, &'static str> {
     // The caller logs this error. Parser diagnostics can include object IDs.
     let bytes = std::fs::read(path).map_err(|_| "cannot read the file")?;
@@ -388,14 +406,16 @@ fn scene_models(
     let plan = mvr_import::plan(&mvr).map_err(|_| "cannot resolve scene objects")?;
     let scene =
         mvr_import::meshes::meshes(&mvr, &plan).map_err(|_| "cannot load scene geometry")?;
-    if !scene.missing.is_empty() {
-        log::warn!(
-            "[stage] scene {archive} lacks {} models",
-            scene.missing.len()
-        );
-    }
-
     let wanted = |node: usize| objects.get(&plan.nodes[node].object.uuid);
+    // The archive may lack models of objects no longer in the venue.
+    if !scene.missing.is_empty() {
+        let missing = mvr_import::meshes::missing(&mvr, &plan, |node| wanted(node).is_some())
+            .map_err(|_| "cannot resolve scene geometry")?;
+        if !missing.is_empty() {
+            *lost = true;
+            log::warn!("[stage] scene {archive} lacks {} models", missing.len());
+        }
+    }
     // By file and whether mirrored: each file is decoded once, and wound the
     // other way at most once.
     type Source = (usize, bool);
@@ -428,6 +448,7 @@ fn scene_models(
         }
         let key = (file, mirrored);
         let Some((_, glb)) = &decoded[&key] else {
+            *lost = true;
             continue;
         };
         match budget.draw(glb, at) {
@@ -441,6 +462,7 @@ fn scene_models(
         }
     }
     if skipped > 0 {
+        *lost = true;
         log::warn!("[stage] scene {archive} skipped {skipped} model instances");
     }
 

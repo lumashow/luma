@@ -25,6 +25,8 @@ pub(super) fn visualizer(build: Option<crate::stage::Build>, pick: PickSnapshot)
         venue_id: "venue".into(),
         venue_name: "Venue".into(),
         models: Default::default(),
+        model_batch: Arc::new(()),
+        told_lost: Vec::new(),
         subject: None,
         lit: None,
         bass: None,
