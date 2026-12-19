@@ -192,9 +192,16 @@ struct Row {
 
 const COLUMNS: &str = "venue_id, sha256, byte_size, name, media_type, storage_path";
 
+/// A hashed copy of a file that no venue has yet. Dropped unused, it is gone.
+pub(crate) struct Staged {
+    temp: NamedTempFile,
+    pub hash: FileHash,
+    byte_size: u64,
+}
+
 pub struct VenueFiles {
     pool: SqlitePool,
-    state_pool: SqlitePool,
+    state_pool: Option<SqlitePool>,
     disk: Disk,
     remote: Storage,
     transfers: SingleFlight,
@@ -203,10 +210,19 @@ pub struct VenueFiles {
 
 impl VenueFiles {
     pub(crate) fn new(pool: SqlitePool, state_pool: SqlitePool, storage: &StorageRoot) -> Self {
+        Self {
+            state_pool: Some(state_pool),
+            ..Self::local(pool, storage)
+        }
+    }
+
+    /// Use the files already beside a library, without opening a session,
+    /// downloading remote files or moving orphans back into place.
+    pub fn local(pool: SqlitePool, storage: &StorageRoot) -> Self {
         crate::fixtures::imported::read_from(storage.venue_files_dir());
         Self {
             pool,
-            state_pool,
+            state_pool: None,
             disk: Disk(storage.venue_files_dir()),
             remote: Storage::from_config(),
             transfers: SingleFlight::default(),
@@ -215,7 +231,7 @@ impl VenueFiles {
     }
 
     #[cfg(test)]
-    pub(super) fn with_remote(mut self, url: String) -> Self {
+    pub(crate) fn with_remote(mut self, url: String) -> Self {
         self.remote = Storage::new(url, "test-key".into());
         self
     }
@@ -245,8 +261,11 @@ impl VenueFiles {
             )));
         }
 
-        let disk = self.disk.clone();
-        let (temp, hash, byte_size) = blocking(move || disk.stage(source)).await?;
+        let Staged {
+            temp,
+            hash,
+            byte_size,
+        } = self.stage(source).await?;
         let key = row_id(venue_id, &hash);
         let _transfer = self.transfers.enter(&key).await;
         // Importing a file again is also how a damaged one is replaced, so
@@ -266,21 +285,7 @@ impl VenueFiles {
             self.place(venue_id, &hash, temp).await?;
         }
 
-        // The bytes are in place first, so a row this device wrote always has
-        // them. If the write below fails they are an orphan, and swept.
-        sqlx::query(
-            "INSERT INTO venue_files (id, uid, venue_id, sha256, byte_size, name, media_type)
-             VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT (id) DO NOTHING",
-        )
-        .bind(&key)
-        .bind(principal)
-        .bind(venue_id)
-        .bind(hash.as_str())
-        .bind(byte_size as i64)
-        .bind(plain_name(name))
-        .bind(media_type)
-        .execute(venue.connection())
-        .await?;
+        record(&mut venue, &hash, byte_size, name, media_type).await?;
         let row = row(venue.connection(), &key).await?;
         venue.commit().await?;
         self.described(row).await
@@ -294,6 +299,33 @@ impl VenueFiles {
             return Err(Refusal::NotFound.into());
         }
         Ok(venue.principal().to_owned())
+    }
+
+    pub(crate) async fn stage(
+        &self,
+        source: impl std::io::Read + Send + 'static,
+    ) -> Result<Staged, VenueFileError> {
+        let disk = self.disk.clone();
+        let (temp, hash, byte_size) = blocking(move || disk.stage(source)).await?;
+        Ok(Staged {
+            temp,
+            hash,
+            byte_size,
+        })
+    }
+
+    /// Give `venue` a staged file in the transaction `venue` holds, which is
+    /// how a venue is created with its files.
+    pub(crate) async fn add(
+        &self,
+        venue: &mut VenueAccess<'_, Write>,
+        staged: Staged,
+        name: &str,
+        media_type: &str,
+    ) -> Result<(), VenueFileError> {
+        self.place(venue.venue_id(), &staged.hash, staged.temp)
+            .await?;
+        record(venue, &staged.hash, staged.byte_size, name, media_type).await
     }
 
     /// What this account's copy of the venue says about a file, and where its
@@ -339,7 +371,8 @@ impl VenueFiles {
             Availability::Pending => return Err(VenueFileError::Pending),
             Availability::Remote => {}
         }
-        let session = auth::get_current_auth(&self.state_pool)
+        let state = self.state_pool.as_ref().ok_or(SyncError::AuthRequired)?;
+        let session = auth::get_current_auth(state)
             .await
             .map_err(SyncError::from)?
             .filter(|session| session.principal.user_id == principal)
@@ -417,8 +450,12 @@ impl VenueFiles {
     ) -> Result<Option<PathBuf>, VenueFileError> {
         let path = self.disk.path(venue_id, hash);
         let hash = hash.clone();
+        let restore = self.state_pool.is_some();
         blocking(move || {
             if !path.is_file() {
+                if !restore {
+                    return Ok(None);
+                }
                 // Back in the venue before its orphan was swept.
                 match std::fs::rename(path.with_extension(ORPHAN), &path) {
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -715,6 +752,34 @@ impl VenueFiles {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
+}
+
+/// The row that says the venue has a file. Its bytes are placed first, so a
+/// row this device wrote always has them; if the transaction is lost they are
+/// an orphan, and swept.
+async fn record(
+    venue: &mut VenueAccess<'_, Write>,
+    hash: &FileHash,
+    byte_size: u64,
+    name: &str,
+    media_type: &str,
+) -> Result<(), VenueFileError> {
+    let venue_id = venue.venue_id().to_owned();
+    let principal = venue.principal().to_owned();
+    sqlx::query(
+        "INSERT INTO venue_files (id, uid, venue_id, sha256, byte_size, name, media_type)
+         VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT (id) DO NOTHING",
+    )
+    .bind(row_id(&venue_id, hash))
+    .bind(principal)
+    .bind(venue_id)
+    .bind(hash.as_str())
+    .bind(byte_size as i64)
+    .bind(plain_name(name))
+    .bind(media_type)
+    .execute(venue.connection())
+    .await?;
+    Ok(())
 }
 
 async fn row(connection: &mut sqlx::SqliteConnection, id: &str) -> Result<Row, VenueFileError> {
@@ -1067,7 +1132,7 @@ mod tests {
         assert_eq!(storage.count("POST"), 0, "uploaded ahead of its row");
 
         alice.rows_uploaded().await;
-        storage.refuse_upload(413);
+        storage.refuse("POST", 413);
         let stats = alice.upload().await;
         assert_eq!((stats.venue_files_uploaded, stats.errors.len()), (0, 1));
         assert_eq!(alice.storage_path(&hash).await, None);
@@ -1123,7 +1188,7 @@ mod tests {
         ))
         .await;
         storage.put(&format!("{BUCKET}/room/{digest}"), &bytes);
-        auth::install_test_session(&bob.files.state_pool, "bob").await;
+        auth::install_test_session(bob.files.state_pool.as_ref().unwrap(), "bob").await;
 
         let path = imported::fixture_path("room", &digest, "Only");
         let resources = Path::new("");
@@ -1206,16 +1271,24 @@ mod tests {
         let file = bob.files.resolve("room", &hash).await.unwrap();
         assert_eq!(file.availability, Availability::Remote);
 
+        let root = StorageRoot::from_path(bob._directory.path().to_owned());
+        let local =
+            VenueFiles::local(bob.files.pool.clone(), &root).with_remote(storage.url.clone());
+        assert!(local.fetch("room", &hash).await.is_err());
+        assert_eq!(storage.count("GET"), 0);
+
         let (stage, export) = tokio::join!(
             bob.files.fetch("room", &hash),
             bob.files.fetch("room", &hash)
         );
-        assert_eq!(stage.unwrap(), export.unwrap());
+        let path = stage.unwrap();
+        assert_eq!(path, export.unwrap());
+        assert_eq!(local.fetch("room", &hash).await.unwrap(), path);
         assert_eq!(storage.count("GET"), 1);
 
         drop(storage);
         sqlx::query("DELETE FROM auth_session")
-            .execute(&bob.files.state_pool)
+            .execute(bob.files.state_pool.as_ref().unwrap())
             .await
             .unwrap();
         let path = bob.files.fetch("room", &hash).await.unwrap();

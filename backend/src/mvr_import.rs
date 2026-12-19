@@ -1,5 +1,6 @@
 //! What an MVR scene would be on Luma's stage, worked out from the file alone:
-//! nothing is stored, and the scene's own geometry stays in the [`Mvr`].
+//! nothing is stored, and the scene's own geometry stays in the [`Mvr`], where
+//! [`meshes`] finds what each node draws.
 //!
 //! MVR is right-handed, Z-up and in millimetres; the stage is Y-up and in
 //! metres, and `(x, y, z)` of one is `(-x, z, y) / 1000` of the other. A node's
@@ -18,6 +19,8 @@ use sha2::{Digest, Sha256};
 
 use crate::fixtures::gdtf;
 use crate::models::fixtures::FixtureDefinition;
+
+pub mod meshes;
 
 /// GDTF files read for one scene. A big show has a few dozen.
 const MAX_GDTFS: usize = 256;
@@ -190,7 +193,7 @@ pub fn plan(mvr: &Mvr) -> Result<Plan<'_>, String> {
 }
 
 /// The stage from the file's world.
-fn stage_from_mvr() -> DAffine3 {
+pub(crate) fn stage_from_mvr() -> DAffine3 {
     DAffine3::from_cols(
         DVec3::NEG_X / 1000.0,
         DVec3::Z / 1000.0,
@@ -338,4 +341,4 @@ fn patch(
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

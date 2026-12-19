@@ -895,6 +895,48 @@ async fn deleting_a_truss_deletes_its_lights_and_undo_restores_them() {
     );
 }
 
+/// Lights that return together are held to the rule among themselves too, and
+/// to a light patched where one of them was; a refusal brings none of them back.
+#[tokio::test]
+async fn undo_brings_back_no_light_onto_taken_channels() {
+    let (_directory, pool) = seeded().await;
+    let mut access = write(&pool).await;
+    auto_patch(&mut access, &resources_root())
+        .await
+        .expect("auto");
+    access.commit().await.expect("commit");
+    let fixtures = resources_root();
+    let stage = crate::services::stage_ops::Stage::new(&pool, &fixtures, VENUE);
+    let snapshot = stage.rows().await.unwrap();
+    let patch = patched(&pool).await;
+    let place = |id: &str| {
+        let row = patch.iter().find(|row| row.id == id).unwrap();
+        (row.universe, row.address)
+    };
+    stage
+        .delete_subtrees(&["run-downstage".to_string()])
+        .await
+        .unwrap();
+    let left = patched(&pool).await;
+    assert!(MOVERS.iter().all(|id| !left.iter().any(|r| r.id == *id)));
+
+    for taken in [MOVERS[0], left[0].id.as_str()] {
+        let mut overlapping = patch.clone();
+        let last = overlapping.iter_mut().find(|row| row.id == MOVERS[5]);
+        let last = last.unwrap();
+        (last.universe, last.address) = place(taken);
+        let refused = stage.restore(&snapshot, &overlapping).await.unwrap_err();
+        assert!(
+            matches!(refused, crate::services::stage_ops::StageError::Refused(_)),
+            "{refused}"
+        );
+        assert_eq!(paperwork(&patched(&pool).await), paperwork(&left));
+    }
+
+    stage.restore(&snapshot, &patch).await.unwrap();
+    assert_eq!(paperwork(&patched(&pool).await), paperwork(&patch));
+}
+
 /// A truss of lights taken off the floor and held by a transform, through the
 /// database and back: it stands where it stood, its lights still hang on it,
 /// and it follows its new parent. Undo puts the joint back.

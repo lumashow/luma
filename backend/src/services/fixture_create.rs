@@ -26,7 +26,7 @@ use crate::database::local::venue_access::{VenueAccess, Write};
 use crate::database::local::venue_graph as venue_graph_db;
 use crate::models::fixtures::PatchedFixture;
 use crate::models::venue_graph::VenueNode;
-use crate::services::patch::PatchError;
+use crate::services::patch::{PatchError, Patched};
 
 /// A counter rather than a function of the row list, because a batch writes
 /// several rows before any of them are read back: each call consumes its
@@ -145,23 +145,15 @@ pub async fn create(
     Ok(fixture)
 }
 
-/// The address is admitted against the patch as it is now, because something
-/// may have been patched into the gap since.
+/// `patched` is the patch as it is now, because something may have been patched
+/// into the gap since.
 pub async fn restore(
     access: &mut VenueAccess<'_, Write>,
+    patched: &mut Patched,
     row: &PatchedFixture,
     node: &VenueNode,
 ) -> Result<(), PatchError> {
-    if row.num_channels > 0 {
-        let patched = crate::services::patch::occupancy(access).await?;
-        let narrow = |value: i64| u16::try_from(value).unwrap_or(u16::MAX);
-        patched.admit(
-            None,
-            narrow(row.universe),
-            narrow(row.address),
-            narrow(row.num_channels),
-        )?;
-    }
+    patched.readmit(row)?;
     fixtures_db::insert_fixture_row(access, row).await?;
     venue_graph_db::insert_node_with_id(
         access,
