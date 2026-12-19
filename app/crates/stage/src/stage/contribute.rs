@@ -38,8 +38,8 @@ pub(crate) enum Event {
 }
 
 /// The one effect is sending the sources it returns, and they leave only from
-/// a review the person agreed to. A request in flight cannot be closed: its
-/// answer is the only word of what was published.
+/// a review the person agreed to. Only signing out can dismiss a pending
+/// request, since the answer tells us whether publication succeeded.
 pub(crate) fn step(state: &mut State, event: Event) -> Effects<Sources> {
     let next = match (std::mem::take(state), event) {
         (_, Event::SignedOut) => State::Closed,

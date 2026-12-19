@@ -72,10 +72,13 @@ fn read_text(path: &Path) -> Result<String, String> {
     if text.trim().is_empty() {
         return Err(format!("{name} is empty"));
     }
-    if text
-        .chars()
-        .any(|c| c.is_control() && !"\n\r\t".contains(c))
-    {
+    // Reject invisible formatting and direction controls in the source review.
+    if text.chars().any(|c| {
+        (c.is_control() && !"\n\r\t".contains(c))
+            || matches!(c, '\u{ad}' | '\u{61c}' | '\u{200b}'..='\u{200f}' |
+                '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}' |
+                '\u{e0000}'..='\u{e007f}')
+    }) {
         return Err(format!("{name} has characters that cannot be shown"));
     }
     Ok(text)
@@ -107,9 +110,11 @@ async fn post(
     token: &str,
     sources: &Sources,
 ) -> Result<String, String> {
+    const UNCERTAIN: &str =
+        "Publication unconfirmed. Check github.com/lumashow/fixtures/pulls before trying again";
     let unanswered = |error: reqwest::Error| {
         log::warn!("contribution: {error}");
-        "No answer. Check github.com/lumashow/fixtures/pulls before trying again".to_string()
+        UNCERTAIN.to_string()
     };
     let response = client
         // A redirect would carry the sources to an address nobody agreed to.
@@ -125,13 +130,11 @@ async fn post(
         .await
         .map_err(unanswered)?;
     let status = response.status();
-    let answer: serde_json::Value = match response.json().await {
-        // It may have published: only the pull request's address was lost.
-        Err(error) if status.is_success() => return Err(unanswered(error)),
-        answer => answer.unwrap_or_default(),
-    };
+    let answer: serde_json::Value = response.json().await.unwrap_or_default();
     match answer["url"].as_str() {
         Some(url) if status == reqwest::StatusCode::OK && is_pull_request(url) => Ok(url.into()),
+        // The service may already have published the files.
+        _ if status.is_success() => Err(UNCERTAIN.into()),
         _ => Err(answer["error"].as_str().map_or_else(
             || format!("The contribution service answered {status}"),
             |error| error.chars().take(200).collect(),
@@ -172,6 +175,9 @@ mod tests {
         for refused in [
             &[0xff][..],
             b"a\0b",
+            "a\u{200b}b".as_bytes(),
+            "a\u{202e}b".as_bytes(),
+            "a\u{e0061}b".as_bytes(),
             b" \n",
             &[b'x'; MAX_BODY + 1],
             big.as_bytes(),
@@ -233,17 +239,22 @@ mod tests {
             json!({ "fixture": sources().fixture, "model": sources().model, "consent": true })
         );
 
-        for url in [
-            "https://github.com/someone/else/pull/7",
-            &format!("{pull}/../../x"),
-            PULLS,
-        ] {
-            assert!(exchange(ok(url)).await.1.is_err(), "{url}");
-        }
-        // Published, but the answer was cut short or is no JSON.
+        // Even an incomplete or unexpected success can mean a PR already exists.
         let cut = "HTTP/1.1 200 OK\r\ncontent-length: 99\r\nconnection: close\r\n\r\n{\"url\"";
-        for unreadable in [cut.into(), response("200 OK", "<html>")] {
-            let said = exchange(unreadable).await.1.unwrap_err();
+        for uncertain in [
+            cut.into(),
+            response("200 OK", "<html>"),
+            response("200 OK", "{}"),
+            response("201 Created", &json!({ "url": pull }).to_string()),
+            ok("https://github.com/someone/else/pull/7"),
+            ok(&format!("{pull}/../../x")),
+            ok(PULLS),
+        ] {
+            let said = exchange(uncertain).await.1.unwrap_err();
+            assert!(
+                said.contains("Check github.com/lumashow/fixtures/pulls"),
+                "{said}"
+            );
             assert!(said.contains("before trying again"), "{said}");
         }
         let refused = response("409 Conflict", r#"{"error":"already proposed"}"#);
