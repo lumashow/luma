@@ -76,6 +76,7 @@ pub(crate) fn reload_venue(
     let pending = s.library.venue_rig(&venue);
     s.spawn(pending, move |s, loaded, tx| {
         let (env_now, haze_now) = crate::area(s).saves.unsettled_room(&venue);
+        let mut wanted = Default::default();
         if let Some(state) = crate::visualizer_mut(s)
             .filter(|state| state.venue_id == venue && state.rig_generation == generation)
         {
@@ -85,8 +86,9 @@ pub(crate) fn reload_venue(
             if haze_was_clear && haze_now.is_none() {
                 state.haze_edited = false;
             }
-            state.rig_reloaded(loaded);
+            wanted = state.rig_reloaded(loaded);
         }
+        crate::visualizer::load_models(s, venue, wanted);
         then(s, tx);
     });
 }

@@ -24,6 +24,7 @@ pub(super) fn visualizer(build: Option<crate::stage::Build>, pick: PickSnapshot)
     Visualizer {
         venue_id: "venue".into(),
         venue_name: "Venue".into(),
+        models: Default::default(),
         subject: None,
         lit: None,
         bass: None,

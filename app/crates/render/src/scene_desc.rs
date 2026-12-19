@@ -1256,6 +1256,7 @@ impl Scene {
             .iter()
             .filter(|piece| !piece.is_floor())
             .map(piece_box)
+            .filter(|bounds| !bounds.is_empty())
             .collect()
     }
 
@@ -1300,6 +1301,12 @@ fn piece_box(piece: &Piece) -> luma_scene::Aabb {
         Geometry::Procedural(params) => {
             let bounds = luma_scene::catalog::procedural_bounds(*params);
             Some((bounds.min.as_vec3(), bounds.max.as_vec3()))
+        }
+        // An MVR group has a pose but no model. Its origin can be far from the rig.
+        Geometry::Model(model)
+            if model.glb.is_none() && luma_scene::catalog::mvr_object(&model.hash).is_some() =>
+        {
+            return luma_scene::Aabb::EMPTY;
         }
         Geometry::Model(model) => model.glb.as_ref().map(|glb| glb.bounds()),
         Geometry::MeshPath(_) | Geometry::Assembly(_) => None,
@@ -1537,6 +1544,28 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn an_empty_mvr_group_does_not_enlarge_the_room_or_camera_frame() {
+        let mut rig = scene();
+        let room = rig.room_bounds();
+        let frame = rig.framing(&BTreeMap::new()).bounds();
+        let obstacles = rig.obstacles();
+        rig.pieces.push(Piece {
+            id: "group".into(),
+            geometry: Geometry::Model(Model {
+                hash: format!("mvr:{}/group", "a".repeat(64)),
+                glb: None,
+            }),
+            kind: "group".into(),
+            pos: [500.0; 3],
+            rot: [0.0; 3],
+            scale: 1.0,
+        });
+        assert_eq!(rig.room_bounds(), room);
+        assert_eq!(rig.framing(&BTreeMap::new()).bounds(), frame);
+        assert_eq!(rig.obstacles(), obstacles);
     }
 
     #[test]

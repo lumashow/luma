@@ -94,7 +94,7 @@ pub struct VenueGeometry {
     pub venue_id: String,
     /// The venue's imported models, by [`scene_desc::Model::hash`], once
     /// [`Self::load_models`] has read them.
-    pub models: BTreeMap<String, Arc<Glb>>,
+    pub models: VenueModels,
 }
 
 impl VenueGeometry {
@@ -288,7 +288,7 @@ impl VenueGeometry {
             .filter_map(|pose| piece_of(&ResolvedNode::from(pose)))
             .filter_map(|mut piece| {
                 if let scene_desc::Geometry::Model(model) = &mut piece.geometry {
-                    model.glb = self.models.get(&model.hash).cloned();
+                    model.glb = self.models.get(&model.hash).cloned().flatten();
                     // A group in an imported scene is no object: without this
                     // the camera and the house lights would make room for it.
                     if model.glb.is_none() && mvr_object(&model.hash).is_some() {
@@ -301,14 +301,14 @@ impl VenueGeometry {
     }
 }
 
+/// A missing key can be retried. A present key with no mesh is settled,
+/// even when an entire archive contains only groups and patched lights.
+pub type VenueModels = BTreeMap<String, Option<Arc<Glb>>>;
+
 /// The models `refs` name, by [`scene_desc::Model::hash`]: the hash of a
 /// `glb:` ref, or the whole of an `mvr:` one. Other refs are passed over. What
 /// this device lacks is downloaded; what cannot be had is logged and absent.
-pub async fn load_models(
-    files: &VenueFiles,
-    venue_id: &str,
-    refs: Vec<String>,
-) -> BTreeMap<String, Arc<Glb>> {
+pub async fn load_models(files: &VenueFiles, venue_id: &str, refs: Vec<String>) -> VenueModels {
     let mut hashes = BTreeSet::new();
     // Per archive, the ref of each object wanted of it, by UUID.
     let mut scenes: BTreeMap<FileHash, BTreeMap<String, String>> = BTreeMap::new();
@@ -348,16 +348,19 @@ pub async fn load_models(
             let model = std::fs::File::open(path)
                 .map_err(|e| e.to_string())
                 .and_then(|file| import::read(file, &mut budget).map_err(|e| format!("{e:#}")));
-            match model {
-                Ok(model) => {
-                    models.insert(hash.to_string(), Arc::new(model.glb));
-                }
-                Err(error) => log::warn!("[stage] model {hash} is not drawn: {error:#}"),
-            }
+            let model =
+                model.map_err(|error| log::warn!("[stage] model {hash} is not drawn: {error}"));
+            models.insert(hash.to_string(), model.ok().map(|m| Arc::new(m.glb)));
         }
         for (archive, path, objects) in archives {
-            match scene_models(&archive, &path, &objects, &mut budget) {
-                Ok(found) => models.extend(found),
+            let result = scene_models(&archive, &path, &objects, &mut budget);
+            // A failed download can be retried. Decoding the same archive
+            // on each pose edit cannot make it fit the budget.
+            models.extend(objects.into_values().map(|key| (key, None)));
+            match result {
+                Ok(found) => {
+                    models.extend(found.into_iter().map(|(key, model)| (key, Some(model))))
+                }
                 Err(error) => log::warn!("[stage] scene {archive} is not drawn: {error}"),
             }
         }

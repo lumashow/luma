@@ -252,6 +252,10 @@ async fn an_imported_scene_draws_its_models_shared_and_facing_out() {
     .unwrap();
     let geometry = geometry(&services, &imported.venue.id).await;
 
+    assert!(geometry
+        .models
+        .iter()
+        .any(|(key, model)| key.ends_with("/group") && model.is_none()));
     let pieces = geometry.pieces();
     let frame = frame(&geometry);
     let drawn = |uuid: &str| {

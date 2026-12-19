@@ -431,13 +431,14 @@ fn reload_current(s: &mut Luma) {
     super::edit::reload_venue(s, venue, |_, _| {});
 }
 
-/// Only tables `Library::venue_rig` reads: agent transcript rows and clip
-/// edits also pass through `ReplicaChanged` and have nothing for the stage to
-/// rebuild.
+/// Only tables `Library::venue_rig` and `Library::venue_models` read: agent
+/// transcript rows and clip edits also pass through `ReplicaChanged` and have
+/// nothing for the stage to rebuild.
 fn affects_stage(tables: &[String]) -> bool {
     tables.iter().any(|table| {
         let name = table.as_str();
         name == "venues"
+            || name == "venue_files"
             || name == "laser_limits"
             || luma_lib::database::local::venue_graph::RIG_TABLES.contains(&name)
     })
@@ -486,6 +487,7 @@ mod tests {
             "venue_nodes",
             "venue_node_params",
             "venue_constraints",
+            "venue_files",
             "laser_limits",
         ] {
             assert!(
