@@ -302,7 +302,6 @@ async fn lost(boxes: Vec<u8>, kept: &[&str]) -> bool {
     let imported = crate::services::mvr_venue::import(
         &services.db.0,
         services.venue_files(),
-        crate::test_support::TEST_OWNER,
         "scene",
         scene(boxes),
     )
