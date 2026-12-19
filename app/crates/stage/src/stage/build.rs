@@ -400,13 +400,15 @@ impl Build {
     /// had just typed in would be restating a constant.
     pub(crate) fn relation_of(&self, node: &str) -> Option<String> {
         let edge = self.graph.edge(node)?;
-        let (label, host) = (self.label_of(node), self.label_of(&edge.parent));
+        let host = self.label_of(&edge.parent);
         Some(match edge.mate() {
             Some(mate) => format!(
-                "Edge: {label} {} on {host} {}",
-                mate.my_socket, mate.their_socket
+                "Edge: {} {} on {host} {}",
+                self.label_of(node),
+                mate.my_socket,
+                mate.their_socket
             ),
-            None => format!("Edge: {label} placed from {host}"),
+            None => format!("Relative to {host}"),
         })
     }
 
