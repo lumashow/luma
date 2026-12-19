@@ -1,11 +1,14 @@
-// luma.show on Cloudflare: the static build in `out/`, with no Worker code.
+// luma.show on Cloudflare: static pages in `out/` and a Discord invite.
 // `bun run build`, then `bunx wrangler deploy`.
 {
   "$schema": "node_modules/wrangler/config-schema.json",
   "name": "luma-www",
+  "main": "worker.js",
   "compatibility_date": "2026-11-01",
   "assets": {
     "directory": "./out",
+    "binding": "ASSETS",
+    "run_worker_first": ["/discord", "/discord/"],
     "not_found_handling": "404-page"
   },
   // Branch and pull request builds deploy with `wrangler preview`, which

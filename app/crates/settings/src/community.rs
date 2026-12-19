@@ -12,7 +12,7 @@ use rune::{El, Tx, col, row, text};
 use crate::{me, me_mut};
 
 const SEEN: &str = "discord-invite-seen";
-const INVITE: &str = "https://discord.gg/AQZ59emkvg";
+const INVITE: &str = "https://luma.show/discord";
 
 #[derive(Default, PartialEq)]
 pub(crate) enum State {
