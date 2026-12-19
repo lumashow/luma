@@ -1033,7 +1033,14 @@ fn push_plate(vertices: &mut Vec<Vertex>, indices: &mut Vec<u32>, frame: EndFram
                     tangent: edge.extend(1.0).to_array(),
                 });
             }
-            indices.extend([base, base + 1, base + 2, base, base + 2, base + 3]);
+            // `a, b, b - back` faces away from `edge x normal`, which is out
+            // of the slab only on the aperture's edge.
+            let order = if outward < 0.0 {
+                [0, 1, 2, 0, 2, 3]
+            } else {
+                [0, 2, 1, 0, 3, 2]
+            };
+            indices.extend(order.map(|i| base + i));
         }
     }
 }
@@ -1261,6 +1268,27 @@ mod tests {
             // The ripped 12" block spends 18 144 on itself alone.
             assert!(triangles < 5_000, "{what} spends {triangles}");
             println!("{what}: {triangles} triangles");
+        }
+    }
+
+    /// The renderer culls back faces, and so may whoever reads an export.
+    #[test]
+    fn every_triangle_is_wound_to_face_the_way_its_normals_do() {
+        let meshes = [
+            ("run", Truss::new(1.0).mesh()),
+            ("straight box", Corner::new(FaceSet::THROUGH).mesh()),
+            ("six-way", Corner::new(FaceSet::ALL).mesh()),
+            ("hinge", Hinge::new(135.0).mesh()),
+        ];
+        for (what, mesh) in meshes {
+            for triangle in mesh.indices.as_chunks::<3>().0 {
+                let [a, b, c] = [0, 1, 2].map(|i| mesh.vertices[triangle[i] as usize]);
+                let [at_a, at_b, at_c] = [a, b, c].map(|v| Vec3::from(v.position));
+                let face = (at_b - at_a).cross(at_c - at_a);
+                for v in [a, b, c] {
+                    assert!(face.dot(Vec3::from(v.normal)) > 0.0, "{what}: {triangle:?}");
+                }
+            }
         }
     }
 
