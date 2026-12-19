@@ -127,6 +127,12 @@ impl Fixture {
                 false,
             )),
             controls,
+            // Importing never asks who is signed in, so any pool does for state.
+            venue_files: Arc::new(crate::sync::venue_files::VenueFiles::new(
+                pool.clone(),
+                pool.clone(),
+                &storage,
+            )),
             usage: crate::usage::Usage::off(),
             import: crate::agent_execution::library_host::ImportHandles {
                 workers: crate::preprocessing::worker_environment::WorkerEnvironment::new(
@@ -983,6 +989,101 @@ luma.views.arrange.open(tracks[0])
             .await
             .unwrap();
     assert_eq!(&opened, score_id);
+    f.service.shutdown_all();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_python_program_imports_the_gdtf_it_wrote_and_patches_it_as_its_turn() {
+    let Some(f) = Fixture::new("venue import").await else {
+        return;
+    };
+    let (venue_id, thread) = f.empty_venue().await;
+    // The upload queue on every pooled connection, over one shared table.
+    sqlx::query(
+        "CREATE TABLE powersync_crud
+             (seq INTEGER PRIMARY KEY AUTOINCREMENT, op TEXT, id TEXT, type TEXT, data TEXT,
+              metadata TEXT)",
+    )
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    let mut connections = Vec::new();
+    for _ in 0..4 {
+        let mut connection = f.pool.acquire().await.unwrap();
+        crate::sync::triggers::install(&mut connection)
+            .await
+            .unwrap();
+        connections.push(connection);
+    }
+    drop(connections);
+
+    let out = f
+        .run_in_venue(
+            &thread,
+            &venue_id,
+            r#"
+import zipfile
+
+def mode(name, geometry):
+    channels = "".join(
+        f'<DMXChannel Offset="{slot}" Geometry="Beam"><LogicalChannel Attribute="{a}">'
+        f'<ChannelFunction Attribute="{a}" Default="0/1"/></LogicalChannel></DMXChannel>'
+        for slot, a in enumerate(["Dimmer", "Mystery"], 1))
+    return f'<DMXMode Name="{name}" Geometry="{geometry}"><DMXChannels>{channels}</DMXChannels></DMXMode>'
+
+with zipfile.ZipFile("probe.gdtf", "w") as archive:
+    archive.writestr("description.xml",
+        '<GDTF DataVersion="1.2"><FixtureType Name="Probe" Manufacturer="Synthetic">'
+        '<Geometries><Geometry Name="Base"><Beam Name="Beam" BeamAngle="20"/></Geometry></Geometries>'
+        f'<DMXModes>{mode("Two/2", "Base")}{mode("Broken", "Missing")}</DMXModes></FixtureType></GDTF>')
+
+v = luma.venue
+assert not v.fixture_library("synthetic probe")
+added = v.import_gdtf("probe.gdtf")
+print(added)
+found = v.fixture_library("synthetic probe")[0]
+beam = v.place("truss", at=(0.0, 2.0), length=4, direction=(1, 0, 0), trim=4.0)
+row = v.distribute(found.path, 2, on=beam, face=(0, 0, -1))
+shot = v.render(highlight=row.fixtures, focus=row.fixtures)
+side = v.render(highlight=row.fixtures, camera=shot.camera.orbit(right=90))
+try:
+    v.import_gdtf("missing.gdtf")
+    refused = False
+except Exception as error:
+    refused = "missing.gdtf" in str(error)
+(found.path == added[0].path, [m.name for m in found.modes],
+ [(f.mode, f.num_channels) for f in v.fixtures], shot.width > 0 and side.width > 0, refused)
+"#,
+        )
+        .await;
+    expect_ok(&out, "import a fixture");
+    assert_eq!(
+        out.repr.as_deref(),
+        Some("(True, ['Two/2'], [('Two/2', 2), ('Two/2', 2)], True, True)"),
+        "{}",
+        out.stdout
+    );
+    assert!(
+        out.stdout.contains("Broken: not imported"),
+        "{}",
+        out.stdout
+    );
+    assert!(out.stdout.contains("Two/2: "), "{}", out.stdout);
+
+    let kept: Vec<String> = sqlx::query_scalar("SELECT venue_id FROM venue_files")
+        .fetch_all(&f.pool)
+        .await
+        .unwrap();
+    assert_eq!(kept, [venue_id]);
+    let uploads = |table| crate::sync::triggers::installed::attributions(&f.pool, table);
+    let file = uploads("venue_files").await;
+    let patched = uploads("fixtures").await;
+    assert_eq!(patched.len(), 2);
+    assert_eq!(file.len(), 1);
+    let turn = file[0].1.as_ref().expect("an attributed upload");
+    assert_eq!(turn["thread"], thread);
+    assert_eq!(turn["message"], session_turn(&thread));
+    assert!(patched.iter().all(|(_, by)| by.as_ref() == Some(turn)));
     f.service.shutdown_all();
 }
 
