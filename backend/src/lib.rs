@@ -26,6 +26,7 @@ pub mod headless_host;
 pub mod host_audio;
 pub mod models;
 pub mod motors;
+pub mod mvr_import;
 mod output;
 mod perform;
 mod preprocessing;

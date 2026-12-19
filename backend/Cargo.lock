@@ -2478,6 +2478,7 @@ dependencies = [
  "log",
  "luma-fixture",
  "luma-gdtf",
+ "luma-mvr",
  "luma-patterns",
  "luma-render",
  "luma-scene",
