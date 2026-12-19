@@ -33,7 +33,7 @@ fn field(label: &'static str, control: El) -> El {
     float::inline_field_row(label, control).key(label)
 }
 
-pub(crate) fn selection_controls(s: &Luma, build: &Build) -> Option<El> {
+pub(crate) fn selection_controls(s: &Luma, build: &Build) -> Option<(&'static str, El)> {
     if !matches!(build.hand, Hand::Idle) {
         return None;
     }
@@ -125,11 +125,14 @@ pub(crate) fn selection_controls(s: &Luma, build: &Build) -> Option<El> {
         }
         card = card.child(field("Layout", track));
     }
-    if let Some(edge) = build.graph.edge(&selected.node)
+    let title = if let Some(edge) = build.graph.edge(&selected.node)
         && let Attachment::Free(pose) = &edge.attachment
     {
         card = card.child(placement_fields(s, &selected.node, *pose));
-    }
+        "Transform"
+    } else {
+        "Placement"
+    };
     let height = build
         .graph
         .edge(&selected.node)
@@ -285,10 +288,11 @@ pub(crate) fn selection_controls(s: &Luma, build: &Build) -> Option<El> {
     if let Some(constraint) = selected.constraint.clone() {
         card = card.child(note("constraint", constraint));
     }
-    Some(
+    Some((
+        title,
         card.child(actions.key("actions"))
             .agent_node(Role::Card, "Selection card"),
-    )
+    ))
 }
 
 #[derive(Clone, Copy)]
@@ -329,47 +333,55 @@ impl Coordinate {
 }
 
 fn placement_fields(s: &Luma, node: &str, pose: LocalTransform) -> El {
-    const WIDTH: f32 = 102.0;
-    let line = || row().items_center().gap(8.0);
-    let header = line()
-        .pl(22.0)
-        .child(note("position", "Position".into()).w(WIDTH))
-        .child(note("rotation", "Rotation".into()).w(WIDTH));
-    let mut grid = col().key("placement-fields").gap(5.0).child(header);
-    let position = coords::world_from_three_d(pose.translation());
-    let rotation = angles(pose);
+    let line = |label: &'static str| {
+        row().key(label).items_center().gap(5.0).child(
+            note("label", label.into())
+                .w(49.0)
+                .color(ladder::foreground_alpha(0.75)),
+        )
+    };
+    let mut position = line("Position");
+    let mut rotation = line("Rotation");
+    let metres = coords::world_from_three_d(pose.translation());
+    let degrees = angles(pose);
     for (i, axis) in ["X", "Y", "Z"].into_iter().enumerate() {
         let control = |coordinate: Coordinate| {
             let (name, value, limit, step, unit) = match coordinate {
-                Coordinate::Position(axis) => ("position", position[axis], MAX_OFFSET_M, 0.01, "m"),
-                Coordinate::Rotation(axis) => ("rotation", rotation[axis], 360.0, 0.5, "°"),
+                Coordinate::Position(axis) => ("position", metres[axis], MAX_OFFSET_M, 0.01, "m"),
+                Coordinate::Rotation(axis) => ("rotation", degrees[axis], 360.0, 0.5, "°"),
             };
             let id = node.to_owned();
             let edit = move |s: &mut Luma, value, preview| {
                 super::edit::edit_free(s, &id, |pose| coordinate.change(pose, value), preview);
             };
             let preview = edit.clone();
-            ScrubNumber::new(
+            let number = ScrubNumber::new(
                 format!("{name}-{axis}-{node}"),
                 value,
                 -limit..=limit,
                 step,
-                WIDTH,
+                47.0,
                 unit,
                 move |s: &mut Luma, value, _| edit(s, value, false),
             )
+            .compact()
             .on_preview(move |s, value, _| preview(s, value, true))
-            .build(&page(s).scrubs, |s| &mut page_mut(s).scrubs)
-        };
-        grid = grid.child(
-            line()
+            .build(&page(s).scrubs, |s| &mut page_mut(s).scrubs);
+            row()
+                .items_center()
                 .key(axis)
-                .child(note(axis, axis.into()).w(14.0))
-                .child(control(Coordinate::Position(i)))
-                .child(control(Coordinate::Rotation(i))),
-        );
+                .gap(2.0)
+                .child(note(axis, axis.into()).w(8.0))
+                .child(number)
+        };
+        position = position.child(control(Coordinate::Position(i)));
+        rotation = rotation.child(control(Coordinate::Rotation(i)));
     }
-    grid
+    col()
+        .key("placement-fields")
+        .gap(4.0)
+        .child(position)
+        .child(rotation)
 }
 
 #[cfg(test)]

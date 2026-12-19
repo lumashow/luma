@@ -65,6 +65,7 @@ pub struct ScrubNumber<S> {
     step: f64,
     width: f32,
     unit: String,
+    compact: bool,
     change: Change<S>,
     preview: Option<Change<S>>,
 }
@@ -87,9 +88,16 @@ impl<S: 'static> ScrubNumber<S> {
             step,
             width,
             unit: unit.into(),
+            compact: false,
             change: Rc::new(change),
             preview: None,
         }
+    }
+
+    /// Slim fields for adjacent axes. Keep units in the accessible label.
+    pub fn compact(mut self) -> Self {
+        self.compact = true;
+        self
     }
 
     /// Preview transient changes without recording history or persisting them.
@@ -104,10 +112,12 @@ impl<S: 'static> ScrubNumber<S> {
         lens: impl for<'a> Fn(&'a mut S) -> &'a mut Scrubs + 'static,
     ) -> El {
         let lens: Lens<S> = Rc::new(lens);
-        if let Some(Scrub::Editing { input, .. }) = scrubs.by_id.get(&self.id) {
-            return self.editing(input, lens);
-        }
-        self.reading(scrubs, lens)
+        let compact = self.compact;
+        let control = match scrubs.by_id.get(&self.id) {
+            Some(Scrub::Editing { input, .. }) => self.editing(input, lens),
+            _ => self.reading(scrubs, lens),
+        };
+        if compact { control.px(3.0) } else { control }
     }
 
     fn editing(self, input: &TextInput, lens: Lens<S>) -> El {
@@ -174,22 +184,29 @@ impl<S: 'static> ScrubNumber<S> {
             step,
             width,
             unit,
+            compact,
             change,
             preview,
         } = self;
         let shown = scrubs.shown(&id, value);
-        let reading = format!("{} {unit}", format_step(shown, step))
-            .trim_end()
-            .to_owned();
+        let digits = reading_digits(shown, step, compact);
+        let reading = format!("{digits} {unit}").trim_end().to_owned();
         let label = format!("{id} = {reading}");
-        let style = fonts::mono(TEXT_SIZE, fonts::REGULAR);
+        let value_text = if compact {
+            let size = if digits.len() > 6 { 10.0 } else { 11.5 };
+            text(digits)
+                .font(fonts::sans(size, fonts::REGULAR))
+                .truncate()
+        } else {
+            text(reading).font(fonts::mono(TEXT_SIZE, fonts::REGULAR))
+        };
         field()
             .key(id.clone())
             .w(width)
             .hit()
             .cursor(Cursor::ResizeEw)
             .agent_node(Role::Slider, label)
-            .child(text(reading).font(style).color(ladder::foreground()))
+            .child(value_text.color(ladder::foreground()))
             .on_drag(move |s: &mut S, drag, tx| {
                 let scrubs = lens(s);
                 match drag.phase {
@@ -245,7 +262,10 @@ impl<S: 'static> ScrubNumber<S> {
                             }
                         } else {
                             let mut draft = TextInput::search("");
-                            draft.set_text(format_step(current, step));
+                            draft.set_text(reading_digits(current, step, compact));
+                            if compact {
+                                draft.set_text_size(TEXT_SIZE);
+                            }
                             draft.focus();
                             scrubs.by_id.insert(
                                 id.clone(),
@@ -261,9 +281,32 @@ impl<S: 'static> ScrubNumber<S> {
     }
 }
 
+fn reading_digits(value: f64, step: f64, compact: bool) -> String {
+    let mut digits = format_step(value, step);
+    if compact && digits.contains('.') {
+        digits.truncate(digits.trim_end_matches('0').trim_end_matches('.').len());
+    }
+    digits
+}
+
 fn scrub_value(original: f64, travel: f64, step: f64, min: f64, max: f64) -> f64 {
     ((original + travel * step / POINTS_PER_STEP) / step)
         .round()
         .mul_add(step, 0.0)
         .clamp(min, max)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compact_digits_keep_the_sign_and_whole_number_zeros() {
+        assert_eq!(reading_digits(0.0, 0.01, true), "0");
+        assert_eq!(reading_digits(-120.0, 0.5, true), "-120");
+        assert_eq!(reading_digits(120.0, 1.0, true), "120");
+        assert_eq!(reading_digits(1.5, 0.01, true), "1.5");
+        assert_eq!(reading_digits(-39.99, 0.01, true), "-39.99");
+        assert_eq!(reading_digits(1.5, 0.01, false), "1.50");
+    }
 }
