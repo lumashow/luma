@@ -1030,14 +1030,23 @@ class LibraryFixture:
 
 
 class Library(tuple):
-    """The page of fixtures a search answered with, printable as it stands."""
+    """The page of fixtures a search answered with, printable as it stands.
 
-    __slots__ = ()
+    `.packages` are matches to download with `acquire_fixture(id)` before they
+    can be placed.
+    """
+
+    packages: tuple[Any, ...] = ()
 
     def __str__(self) -> str:
-        if not self:
-            return "no fixture in the library matches that"
-        return "\n".join(str(entry) for entry in self)
+        lines = [str(entry) for entry in self]
+        for package in self.packages:
+            modes = ", ".join(f"{m['name']!r} {m['footprint']} ch" for m in package.modes)
+            lines.append(
+                f"{package.manufacturer} {package.model}: {modes}"
+                f"  (download: acquire_fixture({package.id!r}))"
+            )
+        return "\n".join(lines) or "no fixture in the library matches that"
 
 
 class GdtfImport(Library):
@@ -1747,7 +1756,25 @@ class Venue:
                 "limit": max(1, int(limit)),
             },
         )
-        return Library(LibraryFixture(row) for row in response["fixtures"])
+        from .bindings import LumaRecord
+
+        found = Library(LibraryFixture(row) for row in response["fixtures"])
+        found.packages = tuple(
+            LumaRecord(row, f"fixture_library.packages[{i}]")
+            for i, row in enumerate(response["packages"])
+        )
+        return found
+
+    def acquire_fixture(self, id: str) -> GdtfImport:
+        """Download one of `fixture_library(...).packages` into this venue.
+
+        Returns what `import_gdtf` does. A file the venue already has is not
+        downloaded again.
+
+            spot = v.fixture_library("spot").packages[0]
+            head = v.acquire_fixture(spot.id)[0]
+        """
+        return self._gdtf_import("venue.acquire_fixture", {"id": str(id)})
 
     def import_gdtf(self, path: str | Path) -> GdtfImport:
         """Import a `.gdtf` file you made or were given into this venue.
@@ -1763,9 +1790,12 @@ class Venue:
             shot = v.render(highlight=par, focus=par)
             v.render(highlight=par, camera=shot.camera.orbit(right=90))
         """
-        response = self._verb(
+        return self._gdtf_import(
             "venue.import_gdtf", {"path": str(Path(path).expanduser().resolve())}
         )
+
+    def _gdtf_import(self, method: str, request: Mapping[str, Any]) -> GdtfImport:
+        response = self._verb(method, request)
         added = GdtfImport(LibraryFixture(row) for row in response["fixtures"])
         added.limitations = tuple(response["limitations"])
         return added
