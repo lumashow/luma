@@ -36,6 +36,8 @@ pub(crate) struct Page {
     pub(crate) scrubs: Scrubs,
     pub(crate) previews: std::cell::RefCell<super::chooser::Previews>,
     pub(crate) polling: bool,
+    pub(crate) contribute: super::contribute::State,
+    pub(crate) sign_outs: u32,
 }
 
 impl Default for Page {
@@ -46,6 +48,8 @@ impl Default for Page {
             scrubs: Scrubs::default(),
             previews: Default::default(),
             polling: false,
+            contribute: Default::default(),
+            sign_outs: 0,
         }
     }
 }
@@ -214,7 +218,9 @@ pub(crate) fn controls(s: &Luma, cx: &mut Cx<Luma>) -> Option<El> {
         return Some(el());
     };
     let view = stage_view(build);
-    if let Some(choosing) = view.choosing {
+    if let Some(dialog) = super::contribute::dialog(s, cx) {
+        float::mount(dialog);
+    } else if let Some(choosing) = view.choosing {
         float::mount(super::chooser::chooser(page(s), choosing, cx));
     }
     if let Some(row) = view.configuring.as_ref() {
@@ -413,6 +419,7 @@ pub(crate) fn on_event(s: &mut Luma, event: &Event, tx: &mut Tx) {
                 build.remember(step);
             }
         }
+        Event::SignedOut => super::contribute::signed_out(s),
         Event::OpenStageChooser => super::chooser::open_chooser_focused(tx),
         Event::LightsSelected { venue, fixtures } => highlight_lights(s, venue, fixtures),
         _ => {}

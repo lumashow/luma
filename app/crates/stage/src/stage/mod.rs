@@ -26,6 +26,7 @@
 
 mod build;
 mod chooser;
+mod contribute;
 mod edit;
 mod fixture_library;
 pub(crate) mod hand;

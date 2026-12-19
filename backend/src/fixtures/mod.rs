@@ -1,4 +1,5 @@
 pub mod built_in;
+pub mod contribute;
 pub mod engine;
 pub mod gdtf;
 pub mod imported;
