@@ -331,7 +331,7 @@ fn moving_head(fixture: Node, mode: Node) -> Result<MovingHead, Refused> {
     } else {
         geometry::Rig::fixed(&tree)?
     };
-    let patch = dmx::control(mode, &channels, &tree, &rig, &mut notes)?;
+    let patch = dmx::control(fixture, mode, &channels, &tree, &rig, &mut notes)?;
     let (built, base_plate) = rig.build(&tree, patch.travel);
     tree.note_models(&mut notes);
     Ok(MovingHead {

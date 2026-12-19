@@ -48,7 +48,11 @@ pub(crate) fn held(definition: &FixtureDefinition, counted: &mut BTreeSet<*const
     let import = source.import.as_ref().expect("an imported fixture");
     let built = &source.built;
     let records = 1
-        + definition.channels.len()
+        + definition
+            .channels
+            .iter()
+            .map(|c| 1 + c.capabilities.len())
+            .sum::<usize>()
         + built.nodes.len()
         + built.cells.len()
         + built.sources.len()

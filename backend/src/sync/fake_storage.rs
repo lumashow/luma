@@ -15,11 +15,11 @@ struct State {
     objects: BTreeMap<String, Vec<u8>>,
     /// `METHOD bucket/name`, in order.
     requests: Vec<String>,
-    refusals: VecDeque<u16>,
+    refusals: VecDeque<(&'static str, u16)>,
 }
 
-pub(super) struct FakeStorage {
-    pub(super) url: String,
+pub(crate) struct FakeStorage {
+    pub(crate) url: String,
     state: Arc<Mutex<State>>,
     task: tokio::task::JoinHandle<()>,
 }
@@ -32,7 +32,7 @@ impl Drop for FakeStorage {
 
 impl FakeStorage {
     /// Admits everyone, or whoever the policies in `postgres` admit.
-    pub(super) async fn start(postgres: Option<sqlx::PgPool>) -> Self {
+    pub(crate) async fn start(postgres: Option<sqlx::PgPool>) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let state = Arc::new(Mutex::new(State::default()));
@@ -46,7 +46,7 @@ impl FakeStorage {
         Self { url, state, task }
     }
 
-    pub(super) fn put(&self, object: &str, bytes: &[u8]) {
+    pub(crate) fn put(&self, object: &str, bytes: &[u8]) {
         let mut state = self.state.lock().unwrap();
         state.objects.insert(object.into(), bytes.into());
     }
@@ -55,9 +55,10 @@ impl FakeStorage {
         self.state.lock().unwrap().objects.get(object).cloned()
     }
 
-    /// Answer the next upload with `status`, its bytes not kept.
-    pub(super) fn refuse_upload(&self, status: u16) {
-        self.state.lock().unwrap().refusals.push_back(status);
+    /// Answer the next `method` request with `status`, and do nothing it asks.
+    pub(crate) fn refuse(&self, method: &'static str, status: u16) {
+        let mut state = self.state.lock().unwrap();
+        state.refusals.push_back((method, status));
     }
 
     pub(super) fn count(&self, method: &str) -> usize {
@@ -99,15 +100,14 @@ async fn answer(socket: TcpStream, state: Arc<Mutex<State>>, postgres: Option<sq
     let refused = {
         let mut state = state.lock().unwrap();
         state.requests.push(format!("{method} {object}"));
-        (method == "POST")
-            .then(|| state.refusals.pop_front())
-            .flatten()
+        let next = state.refusals.iter().position(|(m, _)| *m == method);
+        next.and_then(|at| state.refusals.remove(at))
     };
     let error = |code: &str| {
         let body = format!(r#"{{"statusCode":"{code}","message":"refused"}}"#);
         (400, body.into_bytes())
     };
-    let (status, reply) = if let Some(status) = refused {
+    let (status, reply) = if let Some((_, status)) = refused {
         (status, b"refused".to_vec())
     } else if method == "POST" {
         assert_ne!(
