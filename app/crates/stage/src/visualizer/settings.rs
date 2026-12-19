@@ -123,9 +123,9 @@ pub(crate) fn environment_panel(s: &Luma, state: &Visualizer) -> El {
         .build
         .as_ref()
         .and_then(|build| crate::stage::selection_controls(s, build));
-    if let Some(controls) = selection {
+    if let Some((title, controls)) = selection {
         return column(
-            "Placement",
+            title,
             col()
                 .key("scene-object-controls")
                 .grow(1.)

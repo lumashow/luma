@@ -787,6 +787,9 @@ fn pointer(s: &mut Luma, drag: &mut rune::Drag, tx: &mut Tx) {
                     s.emit(luma_core::Event::LightsSelected { venue, fixtures }, tx);
                 }
                 match place {
+                    Some(ReleaseAct::Reveal(id)) => {
+                        tx.scroll_into_view(format!("venue-element-{id}"))
+                    }
                     Some(ReleaseAct::Place(at)) => crate::stage::click_room(s, at, tx),
                     Some(ReleaseAct::CommitPose(pieces)) => {
                         crate::stage::commit_pose(s, pieces, tx)

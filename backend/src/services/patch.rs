@@ -57,6 +57,9 @@ pub enum PatchError {
     #[error("{0} has no DMX channels, so it takes no address")]
     NoFootprint(String),
 
+    #[error("{0} has no DMX address to pin")]
+    Unpatched(String),
+
     #[error("{0}")]
     Database(String),
 }
@@ -70,7 +73,8 @@ impl From<PatchError> for crate::error::CommandError {
         match error {
             PatchError::OutOfRange { .. }
             | PatchError::Collision { .. }
-            | PatchError::NoFootprint(_) => Self::Invalid(message),
+            | PatchError::NoFootprint(_)
+            | PatchError::Unpatched(_) => Self::Invalid(message),
             PatchError::Database(_) => Self::Internal(message),
         }
     }
@@ -82,11 +86,9 @@ impl From<String> for PatchError {
     }
 }
 
-/// A channel count wider than a universe cannot exist: the
-/// `fixtures_address_fits_universe_*` triggers test
-/// `address + num_channels - 1 > 512` with `address >= 1`, which no width over
-/// 512 can pass at any address, and the rows written before them were clamped
-/// by the migration that added them. So the conversion here is total, not a decision.
+/// The patch as the allocator takes it: the rows that are in it. A light with
+/// no address is not among them, so nothing that re-derives addresses gives it
+/// one. Only [`set_address`] does.
 ///
 /// The row's *stored* footprint is carried across whether or not it is pinned:
 /// it is what a new address has to avoid colliding with, and dropping it here
@@ -94,29 +96,19 @@ impl From<String> for PatchError {
 /// are free.
 pub(crate) fn inputs(rows: &[PatchedFixture]) -> Vec<Fixture> {
     rows.iter()
-        .filter(|row| row.num_channels > 0)
-        .map(|row| {
-            let channels = u16::try_from(row.num_channels).unwrap_or(u16::MAX);
-            let address = match (footprint_of(row), row.address_pinned) {
-                (Some(footprint), true) => Address::Pinned(footprint),
-                (Some(footprint), false) => Address::Derived(footprint),
-                (None, _) => Address::Unset,
-            };
-            Fixture {
+        .filter_map(|row| {
+            let footprint = row.footprint()?;
+            Some(Fixture {
                 id: row.id.clone(),
-                channels,
-                address,
-            }
+                channels: footprint.channels(),
+                address: if row.address_pinned {
+                    Address::Pinned(footprint)
+                } else {
+                    Address::Derived(footprint)
+                },
+            })
         })
         .collect()
-}
-
-fn footprint_of(row: &PatchedFixture) -> Option<Footprint> {
-    Footprint::new(
-        u16::try_from(row.universe).ok()?,
-        u16::try_from(row.address).ok()?,
-        u16::try_from(row.num_channels).ok()?,
-    )
 }
 
 pub async fn plan(
@@ -142,16 +134,20 @@ pub async fn auto_patch(
 
     let mut moved = 0;
     for assignment in &allocation.assignments {
-        let universe = i64::from(assignment.footprint.universe());
-        let address = i64::from(assignment.footprint.address());
         let unchanged = before.iter().any(|row| {
-            row.id == assignment.fixture && row.universe == universe && row.address == address
+            row.id == assignment.fixture && row.footprint() == Some(assignment.footprint)
         });
         if unchanged {
             continue;
         }
-        fixtures_db::update_fixture_address(access, &assignment.fixture, universe, address, false)
-            .await?;
+        fixtures_db::update_fixture_address(
+            access,
+            &assignment.fixture,
+            i64::from(assignment.footprint.universe()),
+            i64::from(assignment.footprint.address()),
+            false,
+        )
+        .await?;
         moved += 1;
     }
 
@@ -198,7 +194,7 @@ impl Patched {
         Self {
             occupancy: Occupancy::of(
                 rows.iter()
-                    .filter_map(|row| footprint_of(row).map(|f| (f, row.id.clone()))),
+                    .filter_map(|row| row.footprint().map(|f| (f, row.id.clone()))),
             ),
             names: rows
                 .iter()
@@ -239,16 +235,17 @@ impl Patched {
     }
 
     /// Admit a returning fixture where `row` has it, and hold its channels
-    /// against the next one. A row with no channels holds none.
+    /// against the next one. A row with no channels or no address holds none.
     pub(crate) fn readmit(&mut self, row: &PatchedFixture) -> Result<(), PatchError> {
-        if row.num_channels <= 0 {
+        let (Some(universe), Some(address), 1..) = (row.universe, row.address, row.num_channels)
+        else {
             return Ok(());
-        }
+        };
         let narrow = |value: i64| u16::try_from(value).unwrap_or(u16::MAX);
         let footprint = self.admit(
             None,
-            narrow(row.universe),
-            narrow(row.address),
+            narrow(universe),
+            narrow(address),
             narrow(row.num_channels),
         )?;
         self.occupancy.claim(footprint, &row.id);
@@ -316,6 +313,11 @@ pub async fn set_pinned(
     id: &str,
     pinned: bool,
 ) -> Result<(), PatchError> {
+    let rows = fixtures_db::get_patched_fixtures(access).await?;
+    let unpatched = |row: &&PatchedFixture| row.id == id && row.address.is_none();
+    if let Some(row) = rows.iter().find(unpatched) {
+        return Err(PatchError::Unpatched(display_name(row)));
+    }
     match fixtures_db::update_fixture_pin(access, id, pinned).await? {
         1 => Ok(()),
         _ => Err(PatchError::Database(format!(
@@ -331,6 +333,7 @@ pub async fn set_pinned(
 /// off, shows the refusal, and calls again with it on if the human says yes.
 /// There is no separate dry run, because a refusal *is* the dry run's answer
 /// and a second entry point would be a second chance to disagree with this one.
+/// A light with no address has nothing to decide, and still has none after.
 pub async fn set_mode(
     access: &mut VenueAccess<'_, Write>,
     resources_root: &Path,
@@ -358,21 +361,27 @@ pub async fn set_mode(
         })?;
     let channels = u16::try_from(mode.channels.len()).unwrap_or(u16::MAX);
 
-    let universe = u16::try_from(row.universe).unwrap_or(u16::MAX);
-    let address = u16::try_from(row.address).unwrap_or(u16::MAX);
-    let footprint = match Patched::of(&rows).admit(Some(id), universe, address, channels) {
-        Ok(footprint) => footprint,
-        Err(refusal) if !allow_move => return Err(refusal),
-        // The allocator, not a local scan: `next_addresses` is the one place
-        // that answers "where is there room".
-        Err(_) => *next_addresses(access, resources_root, None, channels, 1)
-            .await?
-            .first()
-            .ok_or_else(|| PatchError::OutOfRange {
-                universe,
-                address,
-                channels,
-            })?,
+    let footprint = if let (Some(universe), Some(address)) = (row.universe, row.address) {
+        let universe = u16::try_from(universe).unwrap_or(u16::MAX);
+        let address = u16::try_from(address).unwrap_or(u16::MAX);
+        Some(
+            match Patched::of(&rows).admit(Some(id), universe, address, channels) {
+                Ok(footprint) => footprint,
+                Err(refusal) if !allow_move => return Err(refusal),
+                // The allocator, not a local scan: `next_addresses` is the one
+                // place that answers "where is there room".
+                Err(_) => *next_addresses(access, resources_root, None, channels, 1)
+                    .await?
+                    .first()
+                    .ok_or(PatchError::OutOfRange {
+                        universe,
+                        address,
+                        channels,
+                    })?,
+            },
+        )
+    } else {
+        None
     };
 
     fixtures_db::update_fixture_mode(
@@ -380,8 +389,8 @@ pub async fn set_mode(
         id,
         mode_name,
         i64::from(channels),
-        i64::from(footprint.universe()),
-        i64::from(footprint.address()),
+        footprint.map(|f| f.universe().into()),
+        footprint.map(|f| f.address().into()),
     )
     .await?;
     fixtures_db::get_patched_fixtures(access)

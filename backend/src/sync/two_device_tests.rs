@@ -3256,12 +3256,13 @@ async fn a_venues_file_reaches_its_members_and_nobody_else() {
     b.close().await;
 }
 
-/// The other account has never seen the original path. After downloading,
-/// even an offline edit must export there and reach the owner on reconnect.
+/// The other account has never seen the original file, and no device keeps it.
+/// After downloading what the venue holds, even an offline edit must export
+/// there and reach the owner on reconnect.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs the PowerSync test containers; see deploy/test-stack/run.py"]
 async fn an_mvr_round_trips_through_another_members_device() {
-    use crate::services::{mvr_venue, stage_ops::Stage};
+    use crate::services::{mvr_export, mvr_venue, stage_ops::Stage};
     use luma_scene::venue::LocalTransform;
 
     let containers = Containers::from_env().expect("test stack environment");
@@ -3272,23 +3273,41 @@ async fn an_mvr_round_trips_through_another_members_device() {
     let storage = FakeStorage::start(Some(server.clone())).await;
     let owner = venue_files(&a, &at_a, USER, &storage).await;
     let source = mvr_venue::tests::rig();
-    let made = mvr_venue::import(&a.sql, &owner, "Rig", source.clone())
+    let made = mvr_venue::import(&a.sql, &owner, USER, "Rig", source.clone())
         .await
         .unwrap();
     let venue = made.venue.id;
+    let resources = crate::resources::source_resources_root().unwrap();
+    let export = async |pool: &SqlitePool, files: &VenueFiles| {
+        mvr_export::export(pool, files, &resources, &venue, false)
+            .await
+            .unwrap()
+            .mvr
+            .bytes()
+            .to_vec()
+    };
     let format: i32 = sqlx::query_scalar("select public.data_format()")
         .fetch_one(&server)
         .await
         .unwrap();
-    if format < 8 {
-        // Until free placement is enabled the entire import must be refused.
+    if format < 9 {
+        // Until a transform and a light with no address are enabled the entire
+        // import must be refused.
         drained(&a.sql).await;
         let refusals = not_saved(&a.sql).await;
         assert!(
-            refusals.iter().any(|r| r.contains("requires sync format 8")),
+            refusals.iter().any(|r| r.contains("requires sync format")),
             "{refusals:?}"
         );
-        eprintln!("Skipping the offline round trip until server format 8");
+        if format == 8 {
+            assert!(
+                refusals
+                    .iter()
+                    .any(|r| r.contains("requires sync format 9")),
+                "{refusals:?}"
+            );
+        }
+        eprintln!("Skipping the offline round trip until server format 9");
         let saved: bool =
             sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM public.venues WHERE id = $1)")
                 .bind(&venue)
@@ -3308,7 +3327,7 @@ async fn an_mvr_round_trips_through_another_members_device() {
         .await
         .unwrap();
     wait_for_upload(&a.sql).await;
-    assert_eq!(upload_files(&owner, &containers, USER).await, 2);
+    assert_eq!(upload_files(&owner, &containers, USER).await, 4);
     wait_for_upload(&a.sql).await;
     assert_eq!(rpc_join(&containers, OTHER, &code).await, venue);
     let b = device(&at_b, &containers, OTHER).await;
@@ -3316,12 +3335,14 @@ async fn an_mvr_round_trips_through_another_members_device() {
     settles(
         &b.sql,
         &count("venue_files", "venue_id", &venue),
-        "2",
-        "the archive and GDTF",
+        "4",
+        "the GDTFs and the models",
     )
     .await;
-    let export = mvr_venue::export(&b.sql, &member, &venue).await.unwrap();
-    assert!(export == source);
+    let before = export(&b.sql, &member).await;
+    let tree = mvr_venue::tests::hierarchy(&source);
+    assert_eq!(tree, mvr_venue::tests::hierarchy(&before));
+    assert!(before == export(&a.sql, &owner).await);
 
     b.sync.disconnect().await;
     drop(storage);
@@ -3334,14 +3355,15 @@ async fn an_mvr_round_trips_through_another_members_device() {
     .unwrap();
     let from: LocalTransform = serde_json::from_str(&pose).unwrap();
     let to = glam::DMat4::from_translation(glam::DVec3::Y) * from.matrix();
-    let resources = crate::resources::source_resources_root().unwrap();
     Stage::new(&b.sql, &resources, &venue)
         .move_free(&[(id.clone(), LocalTransform::from_matrix(to).unwrap())])
         .await
         .unwrap();
-    let moved = mvr_venue::export(&b.sql, &member, &venue).await.unwrap();
-    let delta = mvr_venue::tests::world(&moved)["right"] - mvr_venue::tests::world(&source)["right"];
-    assert!(delta.abs_diff_eq(glam::DVec3::Z * 1000.0, 1e-6));
+    let moved = export(&b.sql, &member).await;
+    assert_eq!(tree, mvr_venue::tests::hierarchy(&moved));
+    let right = |mvr: &[u8]| mvr_venue::tests::said(mvr)["right"].at.translation;
+    let delta = right(&moved) - right(&source);
+    assert!(delta.abs_diff_eq(glam::DVec3::Z, 1e-9));
 
     connect(&b, &containers, OTHER).await;
     wait_for_upload(&b.sql).await;
@@ -3353,7 +3375,46 @@ async fn an_mvr_round_trips_through_another_members_device() {
         |value| value != pose,
     )
     .await;
-    assert!(mvr_venue::export(&a.sql, &owner, &venue).await.unwrap() == moved);
+    assert!(export(&a.sql, &owner).await == moved);
+
+    // A member deletes a carrier, including a second patched light below it,
+    // then undoes the edit. Both transactions must also work on the server.
+    use crate::database::local::venue_access::{Read, VenueAccess, VenueResource};
+    let stage = Stage::new(&b.sql, &resources, &venue);
+    let rows = stage.rows().await.unwrap();
+    let patch = {
+        let mut access = VenueAccess::<Read>::read(&b.sql, VenueResource::Venue(&venue))
+            .await
+            .unwrap();
+        crate::database::local::fixtures::get_patched_fixtures(&mut access)
+            .await
+            .unwrap()
+    };
+    let unpatched = patch
+        .iter()
+        .filter(|row| row.address.is_none() && row.universe.is_none());
+    assert_eq!(unpatched.count(), 4);
+    let lost = patch
+        .iter()
+        .find(|row| row.label.as_deref() == Some("undriven"))
+        .unwrap();
+    assert!(crate::fixtures::imported::parse(&lost.fixture_path).is_some());
+    assert_eq!(lost.num_channels, 0);
+    let rider = patch
+        .iter()
+        .find(|f| f.label.as_deref() == Some("rider"))
+        .unwrap();
+    let light = count("fixtures", "id", &rider.id);
+    let place = count("venue_nodes", "id", &rider.id);
+    stage.delete_subtrees(&[id]).await.unwrap();
+    wait_for_upload(&b.sql).await;
+    settles(&a.sql, &light, "0", "the carried light's patch removal").await;
+    settles(&a.sql, &place, "0", "the carried light's removal").await;
+    stage.restore(&rows, &patch).await.unwrap();
+    wait_for_upload(&b.sql).await;
+    settles(&a.sql, &light, "1", "the carried light's patch restored").await;
+    settles(&a.sql, &place, "1", "the carried light restored").await;
+    assert!(export(&a.sql, &owner).await == moved);
     a.close().await;
     b.close().await;
 }

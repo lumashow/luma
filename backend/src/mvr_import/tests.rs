@@ -1,6 +1,7 @@
+use std::collections::HashSet;
 use std::io::{Cursor, Write};
 
-use glam::{DQuat, DVec3};
+use glam::DVec3;
 use zip::{write::SimpleFileOptions, ZipWriter};
 
 use super::*;
@@ -160,9 +161,11 @@ fn fixtures_stand_and_point_where_the_scene_has_them() {
     );
     let at = [1000.0, 2000.0, 5000.0];
     let mvr = scene(&format!(
-        "{group}{}{}{}{}",
-        fixture("b", &matrix(QUARTER_ABOUT_X, at), "Standard", 0),
-        fixture("c", &matrix(QUARTER_ABOUT_Y, at), "Standard", 510),
+        "{group}{}{}{}{}{}{}",
+        fixture("b", &matrix(QUARTER_ABOUT_X, at), "Standard", 101),
+        fixture("c", &matrix(QUARTER_ABOUT_Y, at), "Standard", 201),
+        fixture("f", &matrix(STRAIGHT, at), "Standard", 0),
+        fixture("g", &matrix(STRAIGHT, at), "Standard", 510),
         fixture("d", &matrix(STRAIGHT, at), "Missing", 1),
         fixture("e", &matrix(STRAIGHT, at), "Standard", 1).replace("Probe<", "Absent<"),
     ));
@@ -199,8 +202,13 @@ fn fixtures_stand_and_point_where_the_scene_has_them() {
         )
     };
     assert_eq!(patched("a"), (Some((2, 1)), [].as_slice()));
-    assert_eq!(patched("b"), (None, [Warning::Unpatched].as_slice()));
-    assert_eq!(patched("c"), (None, [Warning::BadAddress(510)].as_slice()));
+    assert_eq!(patched("b").0, Some((1, 101)));
+    assert_eq!(patched("f"), (None, [Warning::Unpatched].as_slice()));
+    assert_eq!(patched("g"), (None, [Warning::BadAddress(510)].as_slice()));
+    // A missing or conflicting address does not move a light in its housing.
+    for uuid in ["f", "g"] {
+        near(pose(&plan, uuid).translation, [-1.0, 4.6, 2.0]);
+    }
     for uuid in ["d", "e"] {
         let (patch, warnings) = patched(uuid);
         assert_eq!(patch, None);
@@ -210,7 +218,7 @@ fn fixtures_stand_and_point_where_the_scene_has_them() {
 }
 
 #[test]
-fn scale_and_mirroring_stay_out_of_the_stage_and_in_the_meshes() {
+fn scale_and_mirroring_stay_out_of_the_stage_and_in_the_models() {
     let mvr = scene(&format!(
         r#"<GroupObject uuid="group">{}<ChildList><SceneObject uuid="set">{}</SceneObject>{}</ChildList></GroupObject>"#,
         matrix("{2,0,0}{0,-1,0}{0,0,1}", [0.0, 0.0, 1000.0]),
@@ -230,135 +238,11 @@ fn scale_and_mirroring_stay_out_of_the_stage_and_in_the_meshes() {
         pose(&before, "a").transform_vector3(DVec3::NEG_Y),
         [0.0, -1.0, 0.0],
     );
-    for uuid in ["group", "set", "a"] {
+    // Only the light is drawn without: the others take it into their models.
+    for (uuid, warned) in [("group", false), ("set", false), ("a", true)] {
         let warnings = &before.nodes[index(&before, uuid)].warnings;
-        assert!(warnings.contains(&Warning::NotRigid), "{warnings:?}");
+        assert_eq!(warnings.contains(&Warning::NotRigid), warned);
     }
-
-    // Turning the group and the object in it leaves each its own shape.
-    let turn = DQuat::from_rotation_y(0.7) * DQuat::from_rotation_x(0.3);
-    let moves: Vec<_> = ["group", "set"]
-        .map(|uuid| {
-            let i = index(&before, uuid);
-            let local = before.nodes[i].local;
-            let to = LocalTransform::new(local.translation() + DVec3::ONE, turn * local.rotation())
-                .unwrap();
-            (i, to)
-        })
-        .into();
-    let matrices: Vec<_> = moves
-        .iter()
-        .map(|&(i, to)| {
-            let uuid = before.nodes[i].object.uuid.as_str();
-            (uuid, before.matrix(i, to).unwrap())
-        })
-        .collect();
-    let edited = mvr.with_matrices(&matrices).unwrap();
-    let after = plan(&edited).unwrap();
-    for (i, to) in moves {
-        assert!(after.nodes[i].local.matrix().abs_diff_eq(to.matrix(), 1e-9));
-        assert!(after.nodes[i]
-            .from_mvr
-            .abs_diff_eq(before.nodes[i].from_mvr, 1e-9));
-    }
-}
-
-#[test]
-fn a_moved_node_writes_the_matrix_that_puts_it_there() {
-    let mvr = scene(&format!(
-        r#"<GroupObject uuid="group">{}<ChildList>{}</ChildList></GroupObject>"#,
-        matrix(QUARTER_ABOUT_Z, [0.0, 2000.0, 5000.0]),
-        fixture("a", &matrix(STRAIGHT, [1000.0, 0.0, 0.0]), "Standard", 1),
-    ));
-    let before = plan(&mvr).unwrap();
-
-    let unmoved: Vec<_> = before
-        .nodes
-        .iter()
-        .enumerate()
-        .filter(|(_, n)| n.object.parent.is_some())
-        .map(|(i, n)| (n.object.uuid.as_str(), before.matrix(i, n.local).unwrap()))
-        .collect();
-    assert!(mvr.with_matrices(&unmoved).unwrap().bytes() == mvr.bytes());
-
-    // A metre up and a quarter turn about the vertical.
-    let a = index(&before, "a");
-    let local = before.nodes[a].local;
-    let to = LocalTransform::new(
-        local.translation() + DVec3::Y,
-        DQuat::from_rotation_y(std::f64::consts::FRAC_PI_2) * local.rotation(),
-    )
-    .unwrap();
-    let written = before.matrix(a, to).unwrap();
-    let want = [
-        [0., 1., 0.],
-        [-1., 0., 0.],
-        [0., 0., 1.],
-        [1000., 0., 1000.],
-    ];
-    for (got, want) in written.0.into_iter().zip(want) {
-        near(DVec3::from(got), want);
-    }
-
-    // There and back, through the file each time, lands where it began.
-    let mut current = mvr.clone();
-    for step in 0..20 {
-        let plan = plan(&current).unwrap();
-        let target = if step % 2 == 0 { to } else { local };
-        let moved = plan.matrix(a, target).unwrap();
-        current = current.with_matrices(&[("a", moved)]).unwrap();
-    }
-    let end = current.objects()[a].matrix;
-    for (got, want) in end.0.into_iter().zip(mvr.objects()[a].matrix.0) {
-        near(DVec3::from(got), want);
-    }
-}
-
-#[test]
-fn a_flat_piece_can_turn_but_its_children_cannot_move_out_of_its_plane() {
-    for axes in [
-        "{0,0,0}{0,1,0}{0,0,1}",
-        "{1,0,0}{0,0,0}{0,0,1}",
-        "{1,0,0}{0,1,0}{0,0,0}",
-    ] {
-        let flat = matrix(axes, [0.; 3]);
-        let mvr = scene(&format!(
-            r#"<GroupObject uuid="flat">{flat}<ChildList><SceneObject uuid="child">{}</SceneObject></ChildList></GroupObject>"#,
-            matrix(STRAIGHT, [0.; 3]),
-        ));
-        let before = plan(&mvr).unwrap();
-        let turn = LocalTransform::new(DVec3::ZERO, DQuat::from_rotation_x(0.5)).unwrap();
-        let i = index(&before, "flat");
-        let matrix = before.matrix(i, turn).unwrap();
-        let edited = mvr.with_matrices(&[("flat", matrix)]).unwrap();
-        let after = plan(&edited).unwrap();
-        assert!(after.nodes[i]
-            .local
-            .matrix()
-            .abs_diff_eq(turn.matrix(), 1e-9));
-        let child = index(&after, "child");
-        let away = LocalTransform::new(DVec3::Y, DQuat::IDENTITY).unwrap();
-        assert_eq!(after.matrix(child, away), None);
-        assert_eq!(
-            after.matrix(child, after.nodes[child].local),
-            Some(after.nodes[child].object.matrix)
-        );
-    }
-}
-
-#[test]
-fn storing_a_rotated_rig_does_not_mark_it_as_edited() {
-    let (s, c) = 30_f64.to_radians().sin_cos();
-    let axes = format!("{{{c},{s},0}}{{-{s},{c},0}}{{0,0,1}}");
-    let mvr = scene(&format!(
-        r#"<GroupObject uuid="bar">{}</GroupObject>"#,
-        matrix(&axes, [1., 2., 3.]),
-    ));
-    let plan = plan(&mvr).unwrap();
-    let i = index(&plan, "bar");
-    let stored = serde_json::json!(plan.nodes[i].local).to_string();
-    let read = serde_json::from_str(&stored).unwrap();
-    assert_eq!(plan.matrix(i, read), Some(mvr.objects()[i].matrix));
 }
 
 /// A GLB written for this test: one triangle whose texture is another file.
@@ -429,6 +313,60 @@ fn object(uuid: &str, matrix: &str, geometry: &str) -> String {
     )
 }
 
+/// The corners of every triangle the node draws, on the stage.
+fn corners(plan: &Plan, models: &models::Models, uuid: &str) -> Vec<DVec3> {
+    let Some(file) = models.of[index(plan, uuid)] else {
+        return Vec::new();
+    };
+    let glb = luma_scene::mesh::import::from_slice(&models.files[file].data)
+        .unwrap()
+        .glb;
+    let worlds = glb.world_matrices(glam::Mat4::IDENTITY, &HashMap::new());
+    let stands = pose(plan, uuid);
+    let mut corners = Vec::new();
+    for (node, world) in glb.nodes.iter().zip(worlds) {
+        for primitive in node.primitives.iter().map(|&p| &glb.primitives[p]) {
+            let vertices = primitive.vertices.iter();
+            corners.extend(vertices.map(|v| {
+                let at = world.transform_point3(v.position.into());
+                stands.transform_point3(at.as_dvec3())
+            }));
+        }
+    }
+    corners
+}
+
+fn paint() -> Vec<u8> {
+    let mut paint = Cursor::new(Vec::new());
+    image::RgbaImage::from_pixel(1, 1, image::Rgba([200, 100, 50, 255]))
+        .write_to(&mut paint, image::ImageFormat::Png)
+        .unwrap();
+    paint.into_inner()
+}
+
+/// [`triangle`]'s corners where MVR's `(x, y, z)` millimetres have them, through
+/// `place`, on the stage.
+fn placed(place: impl Fn(DVec3) -> DVec3) -> Vec<DVec3> {
+    // Y-up metres (1, 0, 0) and (0, 1, 0) are MVR's X and Z.
+    [DVec3::ZERO, DVec3::X, DVec3::Z]
+        .map(|corner| {
+            let at = place(corner * 1000.0) / 1000.0;
+            DVec3::new(-at.x, at.z, at.y)
+        })
+        .into()
+}
+
+#[track_caller]
+fn all_near(got: &[DVec3], want: &[DVec3]) {
+    assert_eq!(got.len(), want.len(), "{got:?} for {want:?}");
+    for want in want {
+        assert!(
+            got.iter().any(|got| got.distance(*want) < 1e-4),
+            "{got:?} for {want:?}"
+        );
+    }
+}
+
 #[test]
 fn models_stand_where_the_file_has_them() {
     let symdefs = [
@@ -436,7 +374,10 @@ fn models_stand_where_the_file_has_them() {
         symdef(
             "OUTER",
             &[
-                model("leg", &matrix("{-1,0,0}{0,1,0}{0,0,1}", [100.0, 0.0, 0.0])),
+                model(
+                    "box.glb",
+                    &matrix("{-1,0,0}{0,1,0}{0,0,1}", [100.0, 0.0, 0.0]),
+                ),
                 symbol("inner", &matrix(STRAIGHT, [0.0, 0.0, 1000.0])),
             ]
             .concat(),
@@ -450,7 +391,7 @@ fn models_stand_where_the_file_has_them() {
     let geometry = [
         model("box.glb", &matrix(STRAIGHT, [0.0, 0.0, 300.0])),
         symbol("outer", &matrix("{2,0,0}{0,1,0}{0,0,1}", [0.0, 500.0, 0.0])),
-        model("gone.3ds", ""),
+        model("gone", ""),
         symbol("nowhere", ""),
     ]
     .concat();
@@ -459,112 +400,142 @@ fn models_stand_where_the_file_has_them() {
         matrix(QUARTER_ABOUT_Z, [0.0, 2000.0, 5000.0]),
         object("set", &matrix(STRAIGHT, [1000.0, 0.0, 0.0]), &geometry),
     );
-    let glb = triangle();
-    let mut paint = std::io::Cursor::new(Vec::new());
-    image::RgbaImage::from_pixel(1, 1, image::Rgba([200, 100, 50, 255]))
-        .write_to(&mut paint, image::ImageFormat::Png)
-        .unwrap();
-    let paint = paint.into_inner();
     let mvr = drawn(
         &symdefs,
         &group,
         &[
-            ("box.glb", &glb),
-            ("leg.3ds", b"leg"),
-            ("paint.png", &paint),
+            ("box.glb", &triangle()),
+            ("paint.png", &paint()),
             ("notes/photo.jpg", b"unused"),
             ("unused.glb", b"unused"),
         ],
     );
     let plan = plan(&mvr).unwrap();
-    let meshes = meshes::meshes(&mvr, &plan).unwrap();
+    let models = models::models(&mvr, &plan).unwrap();
 
-    let names: Vec<_> = meshes.files.iter().map(|f| f.name.as_str()).collect();
-    assert_eq!(names, ["box.glb", "leg.3ds"]);
-    assert_eq!(meshes.files[1].data, b"leg");
-    assert_eq!(
-        meshes.missing.iter().collect::<Vec<_>>(),
-        ["gone.3ds", "nowhere"]
-    );
-    let missing = |of: fn(usize) -> bool| meshes::missing(&mvr, &plan, of).unwrap();
-    assert_eq!(missing(|_| true), meshes.missing);
-    assert!(missing(|_| false).is_empty());
+    let set = |v: DVec3| {
+        // The object in the group, and the group's quarter turn about Z.
+        let v = v + DVec3::X * 1000.0;
+        DVec3::new(-v.y, v.x + 2000.0, v.z + 5000.0)
+    };
+    let outer = |v: DVec3| set(DVec3::new(v.x * 2.0, v.y + 500.0, v.z));
+    let want = [
+        placed(|v| set(v + DVec3::Z * 300.0)),
+        placed(|v| outer(DVec3::new(100.0 - v.x, v.y, v.z))),
+        // A quarter turn about X takes Y to Z and Z to -Y.
+        placed(|v| outer(DVec3::new(v.x, -v.z, v.y + 1000.0))),
+    ]
+    .concat();
+    all_near(&corners(&plan, &models, "set"), &want);
 
-    // One point of a model, Y-up in metres: (100, -300, 200) mm in MVR.
-    let point = DVec3::new(0.1, 0.2, 0.3);
-    let got: Vec<_> = meshes
-        .instances
-        .iter()
-        .map(|i| {
-            let uuid = plan.nodes[i.node].object.uuid.as_str();
-            let at = (pose(&plan, uuid) * i.transform).transform_point3(point);
-            (i.file, at)
+    assert_eq!(models.files.len(), 1, "one object, one model");
+    let made = luma_scene::mesh::import::from_slice(&models.files[0].data).unwrap();
+    assert_eq!(&*made.glb.images[0].rgba, [200, 100, 50, 255]);
+    let lost = models.lost.iter();
+    let lacks = lost.filter(|(why, _)| why.contains("lacks"));
+    let lacks: Vec<_> = lacks.map(|(_, what)| what.as_str()).collect();
+    assert_eq!(lacks, ["gone.3ds", "nowhere"]);
+    let used = HashSet::from(["box.glb", "paint.png"].map(str::to_owned));
+    assert_eq!(models.used, used);
+    assert_eq!(models.of[index(&plan, "group")], None);
+}
+
+/// Programs write a turned object's axes to six digits, so no two objects of
+/// one model come out quite alike.
+#[test]
+fn objects_that_only_stand_and_turn_share_their_models_own_bytes() {
+    let alone = glb(1);
+    let turned = |degrees: f64| {
+        let (s, c) = degrees.to_radians().sin_cos();
+        let axes = format!(
+            "{{{c:.6},{s:.6},0.000000}}{{{:.6},{c:.6},0.000000}}{{0,0,1}}",
+            -s
+        );
+        matrix(&axes, [degrees * 100.0, 250.0, 33.3])
+    };
+    let objects: String = (0..40)
+        .map(|n| {
+            object(
+                &n.to_string(),
+                &turned(f64::from(n) * 9.1),
+                &model("a.glb", ""),
+            )
         })
         .collect();
-    assert_eq!(got.len(), 3);
-    for ((file, at), (want_file, want)) in got.into_iter().zip([
-        (0, [-0.3, 5.5, 3.1]),
-        (1, [0.2, 5.2, 3.0]),
-        (0, [0.3, 5.7, 3.2]),
-    ]) {
-        assert_eq!(file, want_file);
-        near(at, want);
-    }
-
-    assert_eq!(meshes.textures.len(), 1);
-    let glb = meshes.decode(0, &mut Default::default()).unwrap();
-    assert_eq!(&*glb.images[0].rgba, [200, 100, 50, 255]);
+    let scaled = object(
+        "big",
+        &matrix("{2,0,0}{0,2,0}{0,0,2}", [0.0; 3]),
+        &model("a.glb", ""),
+    );
+    let mvr = drawn("", &[objects, scaled].concat(), &[("a.glb", &alone)]);
+    let plan = plan(&mvr).unwrap();
+    let models = models::models(&mvr, &plan).unwrap();
+    assert_eq!(models.files.len(), 2);
+    let shared = models.of[index(&plan, "0")].unwrap();
+    assert!(models.files[shared].data == alone);
+    assert!((0..40).all(|n| models.of[index(&plan, &n.to_string())] == Some(shared)));
+    assert_ne!(models.of[index(&plan, "big")], Some(shared));
 }
 
 #[test]
-fn only_glbs_need_images_and_placements_must_fit_the_renderer() {
-    let rig = |at: &str| {
-        drawn(
+fn a_model_that_cannot_be_drawn_is_named_and_one_out_of_reach_refused() {
+    let rig = |at: &str, data: &[u8]| {
+        let mvr = drawn(
             "",
             &object("truss", "", &model("leg.3ds", at)),
-            &[("site.jpg", b"unused")],
-        )
+            &[("leg.3ds", data)],
+        );
+        let plan = plan(&mvr).unwrap();
+        models::models(&mvr, &plan).map(|models| (models.of, models.lost))
     };
-    let mvr = rig("");
-    assert!(meshes::meshes(&mvr, &plan(&mvr).unwrap())
-        .unwrap()
-        .textures
-        .is_empty());
-    let far = rig(&matrix(STRAIGHT, [1e60, 0.0, 0.0]));
-    assert!(meshes::meshes(&far, &plan(&far).unwrap()).is_err());
+    let (of, lost) = rig("", b"not a model").unwrap();
+    assert!(of.iter().all(Option::is_none));
+    let [(why, name)] = &Vec::from_iter(lost)[..] else {
+        panic!("one line")
+    };
+    assert!(why.contains("cannot be read") && name == "leg.3ds", "{why}");
+    assert!(rig(&matrix(STRAIGHT, [1e60, 0.0, 0.0]), b"").is_err());
 }
 
+/// A light is drawn from its GDTF. One without a definition is drawn as the
+/// scene draws it, or it would be missing from the room.
 #[test]
-fn a_fixtures_model_does_not_move_with_its_definition() {
+fn a_light_without_a_definition_uses_its_scene_model_if_present() {
     let at = matrix(QUARTER_ABOUT_X, [1000.0, 2000.0, 5000.0]);
-    let with_model = |uuid: &str, spec: &str| {
-        fixture(uuid, &at, "Standard", 1)
-            .replace("Probe<", &format!("{spec}<"))
-            .replace(
-                "</Fixture>",
-                &format!("<Geometries>{}</Geometries></Fixture>", model("a.glb", "")),
-            )
+    let with_model = |uuid: &str, address: u32, geometry: &str| {
+        fixture(uuid, &at, "Standard", address).replace(
+            "</Fixture>",
+            &format!("<Geometries>{geometry}</Geometries></Fixture>"),
+        )
     };
+    let body = model("a.glb", "");
     let mvr = drawn(
         "",
         &[
-            with_model("known", "Probe"),
-            with_model("unknown", "Absent"),
+            with_model("patched", 1, &body),
+            with_model("spare", 0, &body).replace("Probe<", "Missing<"),
+            with_model("known", 0, &body),
+            with_model("bare", 0, ""),
         ]
         .concat(),
-        &[("Probe.gdtf", &head()), ("a.glb", b"a")],
+        &[
+            ("Probe.gdtf", &head()),
+            ("a.glb", &triangle()),
+            ("paint.png", &paint()),
+        ],
     );
     let plan = plan(&mvr).unwrap();
-    let meshes = meshes::meshes(&mvr, &plan).unwrap();
-    for i in &meshes.instances {
-        let uuid = plan.nodes[i.node].object.uuid.as_str();
-        // (100, -300, 200) mm, a quarter turn about X, then moved.
-        near(
-            (pose(&plan, uuid) * i.transform).transform_point3(DVec3::new(0.1, 0.2, 0.3)),
-            [-1.1, 4.7, 1.8],
-        );
-    }
-    assert_eq!((meshes.instances.len(), meshes.files.len()), (2, 1));
+    let models = models::models(&mvr, &plan).unwrap();
+    assert_eq!(models.of[index(&plan, "patched")], None);
+    // A quarter turn about X takes Y to Z and Z to -Y. That its GDTF says where
+    // a housing sits does not move the scene's model.
+    let want = placed(|v| DVec3::new(v.x + 1000.0, 2000.0 - v.z, v.y + 5000.0));
+    all_near(&corners(&plan, &models, "spare"), &want);
+    assert_eq!(models.of[index(&plan, "bare")], None);
+    assert_eq!(models.of[index(&plan, "known")], None);
+    assert!(plan.nodes[index(&plan, "patched")]
+        .warnings
+        .contains(&Warning::Ignored("Geometries".into())));
 }
 
 #[test]
@@ -572,7 +543,7 @@ fn symbols_cannot_place_without_end() {
     let twice = |of: &str| symbol(of, "").repeat(2);
     let refused = |symdefs: String| {
         let mvr = drawn(&symdefs, &object("a", "", &symbol("0", "")), &[]);
-        meshes::meshes(&mvr, &plan(&mvr).unwrap()).err().unwrap()
+        models::models(&mvr, &plan(&mvr).unwrap()).err().unwrap()
     };
     assert!(refused(symdef("0", &twice("0"))).contains("nested"));
     // No cycle, and nothing at the bottom: a million visits all the same.
@@ -637,9 +608,11 @@ fn a_scene_holds_only_so_much_whatever_its_files_ask_for() {
     let pixels = 256 * 256 * 4;
 
     let one = scene_with(&modes.map(|m| named("w", m)).concat(), &[("w.gdtf", &file)]);
-    let (definitions, ids) = define(&one, 2 * pixels);
+    let Definitions {
+        definitions, ids, ..
+    } = define(&one, 2 * pixels).unwrap();
     assert_eq!(definitions.len(), 4);
-    assert!(ids.values().all(Result::is_ok));
+    assert!(ids.values().all(|m| m.definition.is_ok()));
 
     // Each a little larger than the last, so that no two are one file.
     let files = ["w", "x", "y", "z"];
@@ -655,10 +628,12 @@ fn a_scene_holds_only_so_much_whatever_its_files_ask_for() {
         .map(|(n, f)| (&**n, &**f))
         .collect();
     let four = scene_with(&files.map(|f| named(f, "a")).concat(), &entries);
-    let (definitions, ids) = define(&four, 2 * pixels);
+    let Definitions {
+        definitions, ids, ..
+    } = define(&four, 2 * pixels).unwrap();
     assert_eq!(definitions.len(), 1);
-    assert!(ids[&("w", "a")].is_ok() && ids[&("z", "a")].is_err());
-    assert_eq!(define(&four, MAX_HELD).0.len(), 4);
+    assert!(ids[&("w", "a")].definition.is_ok() && ids[&("z", "a")].definition.is_err());
+    assert_eq!(define(&four, MAX_HELD).unwrap().definitions.len(), 4);
 }
 
 #[test]

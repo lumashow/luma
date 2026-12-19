@@ -72,6 +72,7 @@ struct NodeRow {
     their_socket: Option<String>,
     roll: Option<f64>,
     transform: Option<String>,
+    sibling_order: Option<u32>,
 }
 
 impl TryFrom<NodeRow> for VenueNode {
@@ -83,6 +84,7 @@ impl TryFrom<NodeRow> for VenueNode {
         };
         let columns = EdgeColumns {
             parent: row.parent_id,
+            sibling_order: row.sibling_order,
             my_socket: row.my_socket,
             their_socket: row.their_socket,
             roll: row.roll,
@@ -112,7 +114,7 @@ impl TryFrom<NodeRow> for VenueNode {
 }
 
 /// The placement columns a write binds, in the order every statement here
-/// names them: parent, the two sockets, roll, transform. All NULL for the
+/// names them: parent, the two sockets, roll, transform, order. All NULL for the
 /// root.
 type PlacementBinds = (
     Option<String>,
@@ -120,6 +122,7 @@ type PlacementBinds = (
     Option<String>,
     Option<f64>,
     Option<String>,
+    Option<u32>,
 );
 
 fn placement_binds(placement: Option<&Edge>) -> PlacementBinds {
@@ -135,23 +138,23 @@ fn placement_binds(placement: Option<&Edge>) -> PlacementBinds {
         columns
             .transform
             .map(|transform| serde_json::json!(transform).to_string()),
+        columns.sibling_order,
     )
 }
 
 pub async fn get_graph(access: &mut impl AuthorizedVenue) -> Result<VenueGraphRows, String> {
     let venue_id = access.venue_id().to_string();
 
-    // `catalog_ref` names a node's geometry, and for a light that is its
-    // bundle path. Venues written before that was true stored the patch-row id
-    // — which the node id already is — so the path is read back off the patch
-    // here rather than repaired in place: `venue_nodes` is a table whose
-    // triggers refuse a migration-time write, and a row that is rewritten the
-    // next time it is saved needs no repair anyway.
+    // Socketed lights have always taken their shape from the fixture row.
+    // Their node may have a stale path, the fixture id or nothing. Free lights
+    // can instead have their own model when the GDTF cannot be drawn.
     let nodes = sqlx::query_as::<_, NodeRow>(
         "SELECT node.id, node.venue_id, node.kind,
-                COALESCE(fixture.fixture_path, node.catalog_ref) AS catalog_ref,
+                CASE WHEN node.transform IS NULL OR node.catalog_ref = fixture.id
+                     THEN COALESCE(fixture.fixture_path, node.catalog_ref)
+                     ELSE node.catalog_ref END AS catalog_ref,
                 node.label, node.parent_id, node.my_socket, node.their_socket, node.roll,
-                node.transform
+                node.transform, node.sibling_order
          FROM venue_nodes node
          LEFT JOIN fixtures fixture
                 ON fixture.id = node.id AND node.kind = 'fixture'
@@ -235,12 +238,13 @@ pub async fn insert_node_with_id(
 ) -> Result<(), String> {
     let venue_id = access.venue_id().to_string();
     let principal = access.principal().to_owned();
-    let (parent, my_socket, their_socket, roll, transform) = placement_binds(placement);
+    let (parent, my_socket, their_socket, roll, transform, sibling_order) =
+        placement_binds(placement);
     sqlx::query(
         "INSERT INTO venue_nodes
              (id, uid, venue_id, kind, catalog_ref, label,
-              parent_id, my_socket, their_socket, roll, transform)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+              parent_id, my_socket, their_socket, roll, transform, sibling_order)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(id)
     .bind(principal)
@@ -253,6 +257,7 @@ pub async fn insert_node_with_id(
     .bind(their_socket)
     .bind(roll)
     .bind(transform)
+    .bind(sibling_order)
     .execute(&mut *access.connection())
     .await
     .map_err(|e| format!("Failed to insert venue node: {e}"))?;
@@ -267,12 +272,12 @@ pub async fn update_node(
     node: &VenueNode,
 ) -> Result<(), String> {
     let venue_id = access.venue_id().to_string();
-    let (parent, my_socket, their_socket, roll, transform) =
+    let (parent, my_socket, their_socket, roll, transform, sibling_order) =
         placement_binds(node.placement.as_ref());
     sqlx::query(
         "UPDATE venue_nodes
          SET kind = ?, catalog_ref = ?, label = ?,
-             parent_id = ?, my_socket = ?, their_socket = ?, roll = ?, transform = ?
+             parent_id = ?, my_socket = ?, their_socket = ?, roll = ?, transform = ?, sibling_order = ?
          WHERE id = ? AND venue_id = ?",
     )
     .bind(&node.kind)
@@ -283,6 +288,7 @@ pub async fn update_node(
     .bind(their_socket)
     .bind(roll)
     .bind(transform)
+    .bind(sibling_order)
     .bind(&node.id)
     .bind(venue_id)
     .execute(&mut *access.connection())
@@ -317,10 +323,11 @@ pub async fn set_placement(
     placement: &Edge,
 ) -> Result<(), String> {
     let venue_id = access.venue_id().to_owned();
-    let (parent, my_socket, their_socket, roll, transform) = placement_binds(Some(placement));
+    let (parent, my_socket, their_socket, roll, transform, sibling_order) =
+        placement_binds(Some(placement));
     sqlx::query(
         "UPDATE venue_nodes
-         SET parent_id = ?, my_socket = ?, their_socket = ?, roll = ?, transform = ?
+         SET parent_id = ?, my_socket = ?, their_socket = ?, roll = ?, transform = ?, sibling_order = ?
          WHERE id = ? AND venue_id = ?",
     )
     .bind(parent)
@@ -328,6 +335,7 @@ pub async fn set_placement(
     .bind(their_socket)
     .bind(roll)
     .bind(transform)
+    .bind(sibling_order)
     .bind(node_id)
     .bind(venue_id)
     .execute(&mut *access.connection())

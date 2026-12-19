@@ -1,10 +1,13 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use luma_lib::models::venue_graph::ResolvedVenue;
-use luma_scene::catalog::{VenueSockets, mvr_object};
+use luma_scene::asset::AssetRef;
+use luma_scene::catalog::VenueSockets;
 use luma_scene::coords;
 use luma_scene::sockets::ResolvedSocket;
-use luma_scene::venue::{Attachment, Edge, LocalTransform, NodeKind, NodeSockets as _, VenueGraph};
+use luma_scene::venue::{
+    Attachment, Edge, LocalTransform, Node, NodeKind, NodeSockets as _, VenueGraph,
+};
 
 use luma_core::library::Rig;
 use luma_render::frame::EditorObject;
@@ -23,6 +26,8 @@ pub(crate) struct Build {
     pub(super) sockets: VenueSockets,
     /// The selected node — a venue-graph id, not a render object.
     pub(crate) selected: Option<String>,
+    /// Disclosure is local to this visit to the venue, independent of undo.
+    pub(super) folded: HashSet<String>,
     /// The distribution the selection belongs to: every fixture of the same
     /// model chained on the same host face, ordered along it. Filled by the
     /// click that selected a member, emptied with the selection — the card
@@ -101,6 +106,7 @@ impl Build {
             hand: Hand::default(),
             sockets,
             selected: None,
+            folded: Default::default(),
             distribution: Vec::new(),
             distribution_layout: luma_scene::distribute::Layout::Even,
             rows: rig.rows.clone(),
@@ -122,6 +128,7 @@ impl Build {
             return;
         };
         self.room = Room::new(&graph, &self.sockets, poses(&rig.venue));
+        self.folded.retain(|id| graph.node(id).is_some());
         self.graph = graph;
         self.solved = rig.venue.clone();
         self.rows = rig.rows.clone();
@@ -207,9 +214,13 @@ impl Build {
         }
     }
 
-    /// What a person reads for a node. An imported object nobody named is
-    /// told apart by the start of its id: its `catalog_ref` opens with the
-    /// archive's hash, which every object of one file shares.
+    /// Duplicate lands the copy by its existing socket on a new host.
+    pub(super) fn can_duplicate(&self, id: &str) -> bool {
+        self.graph.edge(id).and_then(|edge| edge.mate()).is_some()
+    }
+
+    /// What a person reads for a node. A group nobody named, or a model, is
+    /// told from the others by the start of its id.
     pub(crate) fn label_of(&self, id: &str) -> String {
         let Some(node) = self.graph.node(id) else {
             return id.to_string();
@@ -217,13 +228,19 @@ impl Build {
         if node.kind == NodeKind::Venue {
             return "venue".to_string();
         }
-        match (&node.label, node.catalog_ref.as_deref()) {
-            (Some(label), _) => label.clone(),
-            (None, Some(catalog_ref)) if mvr_object(catalog_ref).is_some() => {
-                format!("MVR object {}", id.chars().take(8).collect::<String>())
-            }
-            (None, catalog_ref) => catalog_ref.unwrap_or(id).to_string(),
+        if let Some(label) = &node.label {
+            return label.clone();
         }
+        let what = match (node.kind, node.catalog_ref.as_deref()) {
+            (NodeKind::Fixture, _) => "Fixture",
+            (NodeKind::Layer, _) => "Layer",
+            (_, None) => "Group",
+            (_, Some(name)) if !matches!(node.asset(), Some(AssetRef::Model(_))) => {
+                return name.to_owned();
+            }
+            _ => "Model",
+        };
+        format!("{what} {}", id.chars().take(8).collect::<String>())
     }
 
     pub(crate) fn held_sockets(&self) -> Vec<luma_scene::sockets::ResolvedSocket> {
@@ -447,6 +464,9 @@ impl Build {
     }
 
     pub(crate) fn select(&mut self, node: Option<String>) {
+        if let Some(id) = node.as_deref() {
+            self.reveal(id);
+        }
         if self.selected == node {
             return;
         }
@@ -462,8 +482,7 @@ impl Build {
         let family = self
             .graph
             .node(node)
-            .and_then(|n| n.catalog_ref.as_deref())
-            .and_then(luma_scene::catalog::piece)
+            .and_then(Node::piece)
             .and_then(|piece| match piece.geometry {
                 luma_scene::catalog::Geometry::Procedural(family) => Some(family),
                 luma_scene::catalog::Geometry::Mesh { .. }
@@ -590,6 +609,12 @@ impl Build {
             .collect()
     }
 
+    /// The frame what hangs on `node` is measured from. A light is drawn
+    /// turned to its aim, which what it carries does not follow.
+    pub(super) fn mount(&self, node: &str) -> Option<glam::DMat4> {
+        Some(self.graph.node(node)?.mount(self.room.pose(node)?))
+    }
+
     /// Where a transform-held node hangs from its parent once a drag has left
     /// it `drawn` there; `None` if it has not moved.
     ///
@@ -601,7 +626,7 @@ impl Build {
         let Attachment::Free(stored) = &edge.attachment else {
             return None;
         };
-        let parent = self.room.pose(&edge.parent)?;
+        let parent = self.mount(&edge.parent)?;
         let was = parent * stored.matrix();
         let now = drawn * self.room.pose(node)?.inverse() * was;
         // The drawn pose went through `f32`: a click on a handle is not a move.
@@ -613,7 +638,7 @@ impl Build {
 
     pub(crate) fn gizmo_space(&self, node: &str) -> Option<luma_scene::gizmo::GizmoSpace> {
         let edge = self.graph.edge(node)?;
-        let parent = self.room.pose(&edge.parent)?;
+        let parent = self.mount(&edge.parent)?;
         // The widget's axes: `normal` up, `tangent` across, both in the
         // parent's frame.
         let basis = |tangent: glam::DVec3, normal: glam::DVec3| {
@@ -643,8 +668,7 @@ impl Build {
         let procedural = self
             .graph
             .node(node)
-            .and_then(|node| node.catalog_ref.as_deref())
-            .and_then(luma_scene::catalog::piece)
+            .and_then(Node::piece)
             .is_some_and(|piece| {
                 matches!(piece.geometry, luma_scene::catalog::Geometry::Procedural(_))
             });
@@ -799,7 +823,7 @@ const UNDO_DEPTH: usize = 64;
 pub(super) mod tests {
     use std::collections::HashMap;
 
-    use luma_scene::venue::{Edge, Node, NodeKind, Params, VenueGraph};
+    use luma_scene::venue::{Edge, LocalTransform, Node, NodeKind, Params, VenueGraph};
 
     use super::{Build, Room};
 
@@ -823,6 +847,7 @@ pub(super) mod tests {
             hand: super::Hand::Idle,
             sockets,
             selected: None,
+            folded: Default::default(),
             distribution: Vec::new(),
             distribution_layout: luma_scene::distribute::Layout::Even,
             committing: false,
@@ -833,7 +858,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn unnamed_imported_objects_are_told_apart_and_other_names_are_kept() {
+    fn unnamed_groups_and_models_are_told_apart_and_other_names_are_kept() {
         use luma_scene::venue::LocalTransform;
 
         let mut graph = VenueGraph::new(Node {
@@ -843,8 +868,9 @@ pub(super) mod tests {
             label: None,
             params: Params::default(),
         });
-        let imported = |id: &str, label: Option<&str>| Node {
-            catalog_ref: Some(format!("mvr:{}/{id}", "a".repeat(64))),
+        let model = format!("glb:{}", "a".repeat(64));
+        let imported = |id: &str, catalog_ref: Option<&String>, label: Option<&str>| Node {
+            catalog_ref: catalog_ref.cloned(),
             label: label.map(str::to_owned),
             ..piece(id, 0.0)
         };
@@ -853,9 +879,10 @@ pub(super) mod tests {
             "57d0d4eb-836f-8c62-b641-d22f6c2f7b21",
         );
         for node in [
-            imported(first, None),
-            imported(second, None),
-            imported("named", Some("Truss Lights")),
+            imported(first, Some(&model), None),
+            imported(second, Some(&model), None),
+            imported("group-one", None, None),
+            imported("named", None, Some("Truss Lights")),
             piece("native", 0.0),
         ] {
             graph.insert_placed(node, Edge::free("venue", LocalTransform::IDENTITY));
@@ -863,7 +890,8 @@ pub(super) mod tests {
         let build = build_of(graph);
 
         assert_ne!(build.label_of(first), build.label_of(second));
-        assert!(!build.label_of(first).contains("mvr:"));
+        assert!(!build.label_of(first).contains("glb:"));
+        assert!(build.label_of("group-one").starts_with("Group "));
         assert_eq!(build.label_of("named"), "Truss Lights");
         assert_eq!(build.label_of("native"), "truss.straight");
     }
@@ -1001,7 +1029,6 @@ pub(super) mod tests {
     fn a_node_held_by_a_transform_moves_in_its_parents_frame_and_keeps_its_aim() {
         use glam::{DMat4, DQuat, DVec3, Vec3};
         use luma_render::frame::EditorObject;
-        use luma_scene::venue::LocalTransform;
 
         let parent = DMat4::from_rotation_translation(
             DQuat::from_euler(glam::EulerRot::XYZ, 0.3, 0.9, -0.2),
@@ -1037,6 +1064,7 @@ pub(super) mod tests {
             ]),
         );
 
+        assert!(!build.can_duplicate("light"));
         let space = build.gizmo_space("light").expect("movable");
         assert_eq!(space.translation, [true; 3]);
         assert_eq!(space.rotation, [true; 3]);
@@ -1059,6 +1087,49 @@ pub(super) mod tests {
             .moved_transform("light", drag * drawn)
             .expect("it moved");
         assert!((parent * moved.matrix()).abs_diff_eq(drag * parent * stored.matrix(), 1e-9));
+    }
+
+    /// What a light carries is measured from its mount, so it is dragged by as
+    /// much as it would be if the light were not aimed.
+    #[test]
+    fn what_an_aimed_light_carries_is_dragged_off_the_lights_mount() {
+        use glam::{DMat4, DQuat, DVec3};
+
+        let mut graph = VenueGraph::new(Node {
+            id: "venue".into(),
+            kind: NodeKind::Venue,
+            catalog_ref: None,
+            label: None,
+            params: Params::default(),
+        });
+        let at = |x, turn| {
+            LocalTransform::new(DVec3::new(x, 2.0, 0.0), DQuat::from_rotation_y(turn)).unwrap()
+        };
+        let mut light = piece("light", 0.0);
+        light.kind = NodeKind::Fixture;
+        light.params = Params::from_iter([("pan".into(), 0.4), ("tilt".into(), 0.9)]);
+        graph.insert_placed(light, Edge::free("venue", at(1.0, 0.7)));
+        graph.insert_placed(piece("flag", 0.0), Edge::free("light", at(0.5, -0.3)));
+        let mut build = build_of(graph);
+        let solved = luma_scene::venue::resolve(&build.graph, &build.sockets);
+        let poses = solved.poses().map(|pose| (pose.node.clone(), pose.world));
+        build.room = Room::new(&build.graph, &build.sockets, poses.collect());
+
+        let drawn = solved.pose("flag").unwrap().world;
+        assert_eq!(build.moved_transform("flag", drawn), None);
+        let drag = DMat4::from_translation(DVec3::new(1.0, -0.5, 2.0));
+        let moved = build.moved_transform("flag", drag * drawn).unwrap();
+        build
+            .graph
+            .insert_placed(piece("flag", 0.0), Edge::free("light", moved));
+        let after = luma_scene::venue::resolve(&build.graph, &build.sockets);
+        assert!(
+            after
+                .pose("flag")
+                .unwrap()
+                .world
+                .abs_diff_eq(drag * drawn, 1e-9)
+        );
     }
 
     pub(in crate::stage) fn edge(parent: &str, mine: &str, theirs: &str, roll: f64) -> Edge {

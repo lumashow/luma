@@ -183,7 +183,7 @@ fn universe_row(page: &Patch, view: &OutputStatus, universe: i64) -> El {
 
     let fixtures = page
         .patched()
-        .filter(|row| row.universe == universe)
+        .filter(|(_, at)| i64::from(at.universe()) == universe)
         .count();
     let used = u16::try_from(universe)
         .ok()

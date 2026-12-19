@@ -266,10 +266,21 @@ after it. A new migration adds its line here.
   `transform` column and is refused without it. The sync rules do not change:
   they select whole rows. No row changes and no format bump. The server
   refuses a placement by transform while `data_format()` is under 8, because
-  a format 7 build's own table requires the sockets and cannot hold one. To turn
-  it on, once both stable and nightly publish `sync_format` 8, add a migration
-  that raises `data_format()` to 8, and only then ship anything that writes
-  such a placement
+  a format 7 build's own table requires the sockets and cannot hold one. Enable
+  these placements with format 9 below. An earlier format 8 nightly can
+  read a light carrying other lights but leaves their fixture rows behind
+  when it deletes the carrier.
+- `20261219121000_optional_patch.sql` — any time before `data_format()` reaches
+  9. The sync rules do not change and no row does. It lets a fixture have no
+  universe and address, and refuses such a row while `data_format()` is under
+  9, because builds of format 8 were published that cannot hold one. To turn it
+  on, publish a build with `SYNC_FORMAT = 9` to both stable and nightly.
+  Then raise `data_format()` directly from 7 to 9 in a separate migration.
+  Only then enable imports that write free placements or unpatched lights.
+- `20261219160000_venue_layers.sql` — before deploying the format 9 client,
+  which uploads `sibling_order` with placement. The existing sync rules select
+  whole rows. Layers, groups and ordered placements stay gated until the same
+  separate format 9 cutover. Existing venues retain their node id order.
 
 `row_model.sql` drops the old sync schema first and builds the row model, so
 the folder starts there and runs on a project that has been reset. On an

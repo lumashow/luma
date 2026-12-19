@@ -1,3 +1,4 @@
+use luma_scene::patch::Footprint;
 use serde::{Deserialize, Serialize};
 use sqlx::FromRow;
 
@@ -449,14 +450,20 @@ pub struct SkippedMode {
     pub reason: String,
 }
 
+/// A light of the venue: what it is, and where DMX reaches it if anything
+/// does. It is in the room whether or not it is patched.
 #[derive(Debug, Serialize, Deserialize, Clone, FromRow)]
 #[serde(rename_all = "camelCase")]
 pub struct PatchedFixture {
     pub id: String,
     pub uid: Option<String>,
     pub venue_id: String,
-    pub universe: i64,
-    pub address: i64,
+    /// With [`Self::address`], `None` for a light nobody has patched. Read the
+    /// two through [`Self::footprint`]: the row of a light DMX does not drive
+    /// has numbers here that mean nothing.
+    pub universe: Option<i64>,
+    pub address: Option<i64>,
+    /// What its mode takes, patched or not.
     pub num_channels: i64,
     pub manufacturer: String,
     pub model: String,
@@ -466,6 +473,19 @@ pub struct PatchedFixture {
     /// The address was set by hand, so auto-patch derives around it rather than
     /// over it. Local-only.
     pub address_pinned: bool,
+}
+
+impl PatchedFixture {
+    /// The DMX channels the light is on. `None` for one that is not patched,
+    /// and for one DMX does not drive, which has no channels.
+    #[must_use]
+    pub fn footprint(&self) -> Option<Footprint> {
+        Footprint::new(
+            u16::try_from(self.universe?).ok()?,
+            u16::try_from(self.address?).ok()?,
+            u16::try_from(self.num_channels).ok()?,
+        )
+    }
 }
 
 /// The subset of a definition the renderer reads.

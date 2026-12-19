@@ -36,6 +36,7 @@
 //! socket frame and needs no conversion.
 
 use crate::aabb::{Aabb, DAabb};
+use crate::asset::AssetRef;
 use crate::definition::Definition;
 use crate::luminaire::{is_procedural, model_kind, ModelKind};
 use crate::mesh::MeshBounds;
@@ -1254,77 +1255,55 @@ pub fn clamp_standoff(def: &Definition, mesh: impl Fn(ModelKind) -> Option<DAabb
     bbox.max.y / extent * f64::from(dims[1])
 }
 
-/// The catalog ref of a piece that is a venue file, a GLB, named by the
-/// SHA-256 of its bytes: `glb:<hash>`. It has no catalog entry, sockets or
-/// measured box here, because its bytes are the venue's and not the app's.
-pub const MODEL_PREFIX: &str = "glb:";
-
-/// The hash a [`MODEL_PREFIX`] ref names, or `None` for any other ref. The ref
-/// is a synced row's, so only a well-formed hash counts.
-#[must_use]
-pub fn model_hash(catalog_ref: &str) -> Option<&str> {
-    sha256(catalog_ref.strip_prefix(MODEL_PREFIX)?)
-}
-
-fn sha256(hash: &str) -> Option<&str> {
-    let hex = |b| matches!(b, b'0'..=b'9' | b'a'..=b'f');
-    (hash.len() == 64 && hash.bytes().all(hex)).then_some(hash)
-}
-
-/// The archive hash and object UUID of an `mvr:<sha256>/<uuid>` ref: a thing
-/// of an imported scene, whose looks are in the archive.
-#[must_use]
-pub fn mvr_object(catalog_ref: &str) -> Option<(&str, &str)> {
-    let (hash, object) = catalog_ref.strip_prefix("mvr:")?.split_once('/')?;
-    sha256(hash).map(|hash| (hash, object))
-}
-
 impl NodeSockets for VenueSockets {
     /// `None` for a fixture (its housing is the definition's business, not
-    /// the solver's) and for a `catalog_ref` the catalog has dropped — the
+    /// the solver's), for a venue's own model, whose bytes are not read here,
+    /// and for a `catalog_ref` the catalog has dropped — the
     /// authoring layer treats "unknown" as "cannot say whether it is in the
     /// way", which is the honest answer and the one a guessed box would hide.
     fn bounds(&self, node: &Node) -> Option<DAabb> {
-        let catalog_ref = node.catalog_ref.as_deref()?;
-        if node.kind == NodeKind::Fixture {
-            return None;
-        }
-        match piece(catalog_ref).map(|p| p.geometry) {
-            Some(Geometry::Procedural(family)) => {
+        let piece = node.piece()?;
+        match piece.geometry {
+            Geometry::Procedural(family) => {
                 Some(procedural_bounds(node_params(family, &node.params)))
             }
-            Some(Geometry::Mesh { .. } | Geometry::Assembly(_)) => self.catalog.bounds(catalog_ref),
-            None => None,
+            Geometry::Mesh { .. } | Geometry::Assembly(_) => self.catalog.bounds(piece.id),
         }
     }
 
     fn is_known(&self, node: &Node) -> bool {
-        // A fixture names a patch row, which was never a catalog entry.
-        node.kind == NodeKind::Fixture
-            || node
-                .catalog_ref
-                .as_deref()
-                .is_some_and(|id| piece(id).is_some() || model_hash(id).is_some())
+        // A fixture can be placed even without a definition.
+        node.kind == NodeKind::Fixture || node.catalog_ref.is_none() || node.asset().is_some()
     }
 
     fn sockets(&self, node: &Node) -> Vec<ResolvedSocket> {
+        // A fixture's `catalog_ref` is its definition's path, not a piece: it
+        // hangs off its host's socket and needs only one of its own to hang by.
+        // One with no definition hangs by its origin.
+        if node.kind == NodeKind::Fixture {
+            let path = node
+                .catalog_ref
+                .as_deref()
+                .filter(|_| node.asset().is_none());
+            let standoff = path.map_or(0.0, |path| self.housings.standoff(path));
+            return vec![fixture_clamp(standoff)];
+        }
         let Some(catalog_ref) = node.catalog_ref.as_deref() else {
             return Vec::new();
         };
-        // A fixture's `catalog_ref` is a `fixtures` row id, not a piece: it
-        // hangs off its host's socket and needs only one of its own to hang by.
-        if node.kind == NodeKind::Fixture {
-            return vec![fixture_clamp(self.housings.standoff(catalog_ref))];
-        }
-        match piece(catalog_ref).map(|p| p.geometry) {
-            Some(Geometry::Procedural(family)) => {
-                procedural_sockets(node_params(family, &node.params))
-            }
-            // Both measured: an assembly's authored sockets resolve against
-            // its union box exactly as a lone mesh's resolve against its own.
-            Some(Geometry::Mesh { .. } | Geometry::Assembly(_)) => {
-                self.catalog.sockets(catalog_ref).to_vec()
-            }
+        match AssetRef::parse(catalog_ref) {
+            Some(AssetRef::Catalog(piece)) => match piece.geometry {
+                Geometry::Procedural(family) => {
+                    procedural_sockets(node_params(family, &node.params))
+                }
+                // Both measured: an assembly's authored sockets resolve against
+                // its union box exactly as a lone mesh's resolve against its own.
+                Geometry::Mesh { .. } | Geometry::Assembly(_) => {
+                    self.catalog.sockets(piece.id).to_vec()
+                }
+            },
+            // Nothing has authored a venue's own model any sockets.
+            Some(AssetRef::Model(_)) => vec![origin_mount()],
             // A venue outlives a catalog: the four ripped truss GLBs left the
             // palette, and rows naming them did not. Such a piece keeps an
             // origin to hang by, so its pose survives; the resolver reports it

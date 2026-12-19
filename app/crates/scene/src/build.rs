@@ -504,11 +504,7 @@ impl<'a, S: NodeSockets + ?Sized> Scene<'a, S> {
         if row.kind == NodeKind::Venue {
             return format!("the room itself (`{node}`)");
         }
-        let piece = row
-            .catalog_ref
-            .as_deref()
-            .and_then(crate::catalog::find)
-            .map(|p| p.short);
+        let piece = row.piece().map(|p| p.short);
         match (row.label.as_deref(), piece) {
             (Some(label), Some(piece)) => format!("`{node}` (\"{label}\", a {piece})"),
             (Some(label), None) => format!("`{node}` (\"{label}\")"),
@@ -523,8 +519,7 @@ impl<'a, S: NodeSockets + ?Sized> Scene<'a, S> {
             hint: self
                 .graph
                 .node(node)
-                .and_then(|row| row.catalog_ref.as_deref())
-                .and_then(crate::catalog::find)
+                .and_then(Node::piece)
                 .and_then(|piece| hosts_nothing_because(piece).map(str::to_string)),
             offered: faces
                 .iter()
@@ -828,6 +823,7 @@ impl Plan {
     pub fn edge(&self) -> Edge {
         Edge {
             parent: self.parent.clone(),
+            sibling_order: None,
             attachment: Attachment::Socket(self.mate.clone()),
         }
     }
@@ -1123,7 +1119,7 @@ fn run_axis<S: NodeSockets + ?Sized>(scene: &Scene<'_, S>, probe: &Node) -> Opti
 /// placement takes.
 #[must_use]
 pub fn resting_footprint<S: NodeSockets + ?Sized>(sockets: &S, node: &Node) -> Option<Footprint> {
-    let piece = crate::catalog::find(node.catalog_ref.as_deref()?)?;
+    let piece = node.piece()?;
     let bounds = sockets.bounds(node)?;
     let floor = crate::venue::root_sockets(&crate::venue::Params::default())
         .into_iter()
@@ -1684,11 +1680,7 @@ fn exit_roll<S: NodeSockets + ?Sized>(
         .graph
         .node(node)
         .ok_or_else(|| Refusal::UnknownNode(node.to_string()))?;
-    let is_turn = row
-        .catalog_ref
-        .as_deref()
-        .and_then(crate::catalog::find)
-        .is_some_and(is_corner);
+    let is_turn = row.piece().is_some_and(is_corner);
     if !is_turn {
         return Ok(None);
     }
@@ -1882,9 +1874,7 @@ fn leftover_tip<S: NodeSockets + ?Sized>(
         .collect();
     let run = three_from_facade(DVec3::from(plan.run)).normalize_or_zero();
     let corner_exit = probe
-        .catalog_ref
-        .as_deref()
-        .and_then(crate::catalog::find)
+        .piece()
         .is_some_and(is_corner)
         .then(|| free.iter().position(|s| s.name == CORNER_EXIT))
         .flatten();
@@ -2042,7 +2032,7 @@ mod tests {
 
     impl NodeSockets for Meshes {
         fn sockets(&self, node: &Node) -> Vec<ResolvedSocket> {
-            let Some(piece) = node.catalog_ref.as_deref().and_then(crate::catalog::find) else {
+            let Some(piece) = node.piece() else {
                 return Vec::new();
             };
             let Some(bounds) = self.bounds(node) else {

@@ -93,7 +93,7 @@ fn root_placement(synced: &super::schema::SyncedTable, column: &str) -> bool {
     synced.name == "venue_nodes"
         && matches!(
             column,
-            "parent_id" | "my_socket" | "their_socket" | "roll" | "transform"
+            "parent_id" | "my_socket" | "their_socket" | "roll" | "transform" | "sibling_order"
         )
 }
 
@@ -264,11 +264,11 @@ async fn a_placement_uploads_whole_whichever_part_of_it_changed() {
     let far = "[11.0,0.0,0.0,0.0,0.0,0.0,1.0]";
     let mated = |parent: &str, roll: f64| {
         json!({"parent_id": parent, "my_socket": "bottom", "their_socket": "top",
-               "roll": roll, "transform": null})
+               "roll": roll, "transform": null, "sibling_order": null})
     };
     let free = |parent: &str, transform: &str| {
         json!({"parent_id": parent, "my_socket": null, "their_socket": null,
-               "roll": null, "transform": transform})
+               "roll": null, "transform": transform, "sibling_order": null})
     };
     for (edit, uploaded) in [
         ("label = 'Deck'".to_owned(), json!({"label": "Deck"})),
@@ -444,6 +444,55 @@ async fn an_uploaded_boolean_is_a_json_boolean() {
         serde_json::Value::Bool(true),
         "a PATCH keeps the JSON boolean through re-aggregation"
     );
+}
+
+/// A light with no address arrives as one, and one that leaves the patch is
+/// sent as one: a NULL is neither a zero nor a column left out.
+#[tokio::test]
+async fn an_absent_address_is_absent_on_both_sides() {
+    let (_directory, pool) = database("unpatched.db").await;
+    let mut connection = writer(&pool).await;
+    let fixtures = table("fixtures").expect("fixtures is synced");
+    let (put, _) = statements(fixtures);
+    let held = "SELECT universe, address FROM fixtures WHERE id = 'fixture-1'";
+    for sent in [Some("2"), None, Some("3")] {
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(put.clone()));
+        for column in fixtures.columns {
+            query = query.bind(match *column {
+                "id" => Some("fixture-1"),
+                "universe" | "address" => sent,
+                "address_pinned" => Some("false"),
+                "num_channels" => Some("4"),
+                _ => Some("x"),
+            });
+        }
+        query.execute(&mut *connection).await.expect("put");
+        let stored: (Option<i64>, Option<i64>) = sqlx::query_as(held)
+            .fetch_one(&mut *connection)
+            .await
+            .expect("read");
+        let sent = sent.map(|sent| sent.parse().unwrap());
+        assert_eq!(stored, (sent, sent));
+    }
+
+    sqlx::raw_sql("DELETE FROM powersync_crud")
+        .execute(&mut *connection)
+        .await
+        .expect("drain");
+    sqlx::query("UPDATE fixtures SET universe = NULL, address = NULL WHERE id = 'fixture-1'")
+        .execute(&mut *connection)
+        .await
+        .expect("unpatch");
+    let entries = queue(&mut connection, "fixtures").await;
+    let patch: serde_json::Value =
+        serde_json::from_str(entries[0].3.as_deref().expect("patch")).expect("json");
+    for column in ["universe", "address"] {
+        assert_eq!(
+            patch.get(column),
+            Some(&serde_json::Value::Null),
+            "{column}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -735,7 +784,8 @@ fn value(
         return sampled.map(ToOwned::to_owned);
     }
     if BOOLEAN_COLUMNS.contains(&column) {
-        return Some(if round == 1 { "false" } else { "true" }.to_owned());
+        // False in the round that leaves the address empty: a pin is on one.
+        return Some(if round == 1 { "true" } else { "false" }.to_owned());
     }
     // The last round leaves every column the schema lets go empty, empty.
     if round == 2 && nullable.iter().any(|name| name == column) && !synced.key().contains(&column) {

@@ -16,6 +16,7 @@ use std::rc::Rc;
 use luma_core::Luma;
 use luma_lib::models::fixtures::PatchedFixture;
 use luma_lib::models::patch::UniverseCell;
+use luma_scene::patch::Footprint;
 use luma_ui::float;
 use luma_ui::node::{AgentNode as _, Role};
 use luma_ui::{fonts, ladder, rpx};
@@ -139,9 +140,9 @@ fn fills(page: &Patch, universe: u16, cells: &[UniverseCell]) -> Vec<Color> {
         }
     };
     let lifted = page.drag.as_ref().map(|drag| drag.fixture.as_str());
-    for (index, row) in page
+    for (index, (row, at)) in page
         .patched()
-        .filter(|row| row.universe == i64::from(universe))
+        .filter(|(_, at)| at.universe() == universe)
         .enumerate()
     {
         let colour = if lifted == Some(row.id.as_str()) {
@@ -155,7 +156,7 @@ fn fills(page: &Patch, universe: u16, cells: &[UniverseCell]) -> Vec<Color> {
             // are told apart without a name on every cell.
             ladder::foreground_alpha(0.26)
         };
-        paint(row.address, row.num_channels, colour);
+        paint(at.address().into(), at.channels().into(), colour);
     }
     for (start, end) in collisions(cells) {
         paint(
@@ -221,10 +222,10 @@ fn grid(
 
     let venue = page.venue_id.clone();
     let grids = grids.clone();
-    let holders: Vec<(String, i64, i64)> = page
+    let holders: Vec<(String, Footprint)> = page
         .patched()
-        .filter(|row| row.universe == i64::from(universe))
-        .map(|row| (row.id.clone(), row.address, row.num_channels))
+        .filter(|(_, at)| at.universe() == universe)
+        .map(|(row, at)| (row.id.clone(), at))
         .collect();
     #[allow(clippy::cast_precision_loss)]
     let mut cells_area = el()
@@ -235,10 +236,8 @@ fn grid(
         .on_drag(move |s: &mut Luma, drag: &mut Drag, tx| match drag.phase {
             Phase::Down => {
                 let address = channel_at([drag.w, drag.h], [drag.x, drag.y], columns);
-                let held = holders.iter().find(|(_, start, width)| {
-                    (*start..*start + *width).contains(&i64::from(address))
-                });
-                if let Some((fixture, _, _)) = held {
+                let held = holders.iter().find(|(_, at)| at.covers(universe, address));
+                if let Some((fixture, _)) = held {
                     page::grab_strip(s, &venue, fixture.clone(), universe, address, tx);
                 }
             }
@@ -252,11 +251,8 @@ fn grid(
         })
         .agent_node(Role::Card, format!("Universe {universe} channels"));
     if let Some(size) = size {
-        for row in page
-            .patched()
-            .filter(|row| row.universe == i64::from(universe))
-        {
-            cells_area = cells_area.children(run(page, universe, row, size));
+        for (row, at) in page.patched().filter(|(_, at)| at.universe() == universe) {
+            cells_area = cells_area.children(run(page, row, at, size));
         }
     }
 
@@ -294,19 +290,19 @@ fn over(grids: &[(u16, [f32; 4])], universe: u16, drag: &Drag, columns: i64) -> 
 }
 
 /// The cells under it are what is drawn; this is what is read and found.
-fn run(page: &Patch, universe: u16, fixture: &PatchedFixture, [w, h]: [f32; 2]) -> Vec<El> {
+fn run(page: &Patch, fixture: &PatchedFixture, at: Footprint, [w, h]: [f32; 2]) -> Vec<El> {
     let name = fixture
         .label
         .clone()
         .unwrap_or_else(|| fixture.model.clone());
     let selected = page.selected.contains(&fixture.id);
-    let last = fixture.address + fixture.num_channels - 1;
+    let (universe, address, last) = (at.universe(), at.address(), at.last());
     let columns = page.grid_columns();
     let rows = CELLS / columns;
     #[allow(clippy::cast_precision_loss)]
     let (cell_w, cell_h) = (w / columns as f32, h / rows as f32);
 
-    pieces(fixture.address, fixture.num_channels, columns)
+    pieces(address.into(), at.channels().into(), columns)
         .into_iter()
         .enumerate()
         .map(|(index, (line, column, width))| {
@@ -346,7 +342,7 @@ fn run(page: &Patch, universe: u16, fixture: &PatchedFixture, [w, h]: [f32; 2]) 
             )
             .agent_node(
                 Role::Button,
-                format!("{name} at {universe}:{}–{last}", fixture.address),
+                format!("{name} at {universe}:{address}–{last}"),
             )
             .agent_focused(selected)
         })

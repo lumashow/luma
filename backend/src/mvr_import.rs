@@ -1,12 +1,13 @@
 //! What an MVR scene would be on Luma's stage, worked out from the file alone:
 //! nothing is stored, and the scene's own geometry stays in the [`Mvr`], where
-//! [`meshes`] finds what each node draws.
+//! [`models`] makes of it what each node draws.
 //!
 //! MVR is right-handed, Z-up and in millimetres; the stage is Y-up and in
-//! metres, and `(x, y, z)` of one is `(-x, z, y) / 1000` of the other. A node's
-//! frame is its object's frame in those axes, so an object the scene does not
-//! turn is not turned. A fixture's is its housing's ([`luma_fixture`]) instead:
-//! half a turn about the vertical from that, at the point the housing is built
+//! metres, and `(x, y, z)` of one is `(-x, z, y) / 1000` of the other. A group's
+//! frame is its object's frame in those axes, so a group the scene does not
+//! turn is not turned. What has a body is half a turn about the vertical from
+//! that, which is how a model stands in a piece and a housing in a fixture
+//! ([`luma_fixture`]). A light's frame is also at the point its housing is built
 //! around, which is not the base plate MVR places.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -20,10 +21,12 @@ use sha2::{Digest, Sha256};
 use crate::fixtures::gdtf;
 use crate::models::fixtures::FixtureDefinition;
 
-pub mod meshes;
+pub mod models;
 
 /// GDTF files read for one scene. A big show has a few dozen.
 const MAX_GDTFS: usize = 256;
+/// The files themselves, uncompressed from the MVR.
+const MAX_GDTF_BYTES: u64 = 512 << 20;
 /// Bytes one scene's definitions may hold together, models included.
 const MAX_HELD: usize = 1 << 30;
 
@@ -34,6 +37,8 @@ pub struct Plan<'a> {
     /// `<sha256 of the GDTF>/<mode>`. What of it Luma does not act on is in
     /// its import's notes.
     pub definitions: BTreeMap<String, FixtureDefinition>,
+    /// Original bytes of each readable GDTF, including unsupported modes.
+    pub files: BTreeMap<String, Vec<u8>>,
 }
 
 pub struct Node<'a> {
@@ -41,7 +46,7 @@ pub struct Node<'a> {
     /// From the parent's frame, or from the venue's for an object with none.
     pub local: LocalTransform,
     /// The object's own space as the file has it (Z-up, millimetres) in this
-    /// node's frame. Its meshes are drawn through this: it holds whatever
+    /// node's frame. Its models are made through this: it holds whatever
     /// scale, shear or mirror the scene gives the object and its parents,
     /// none of which `local` can.
     pub from_mvr: DAffine3,
@@ -51,10 +56,10 @@ pub struct Node<'a> {
 }
 
 pub struct Fixture {
-    /// The id in [`Plan::definitions`]. `None` leaves the node at the base
-    /// plate, there being no housing to say where it sits from there.
+    /// The id in [`Plan::definitions`].
     pub definition: Option<String>,
-    /// `None` without a definition, and for the reasons warned of.
+    /// Slots reserved even for a fixture Luma cannot drive.
+    pub channels: Option<usize>,
     pub patch: Option<Footprint>,
 }
 
@@ -77,47 +82,31 @@ pub enum Warning {
     /// Mounted on this geometry of its parent's GDTF, and placed as if from
     /// the parent itself.
     ChildPosition(String),
-    /// The scene scales, shears or mirrors it; a fixture is drawn without.
+    /// The scene scales, shears or mirrors it; a light is drawn without.
     NotRigid,
-    /// Luma hangs nothing from a fixture.
-    ParentIsFixture,
+    /// An object of this kind, which is scenery like any other here.
+    Scenery(String),
+    /// Its id in the file is not a UUID, so it goes by another from here on.
+    NewId,
+    /// What the file says of it under this name has no place in a venue.
+    Ignored(String),
 }
 
-impl Plan<'_> {
-    /// The matrix that puts node `index` at `local`, for
-    /// [`Mvr::with_matrices`]. Its scale, shear and mirroring are kept, and a
-    /// node left where it was gets the file's own numbers back.
-    ///
-    /// `None` when its parent is scaled flat, since its inverse is undefined.
+impl Node<'_> {
+    /// Only a fixture with a definition draws its housing from the GDTF.
+    pub fn has_definition(&self) -> bool {
+        self.fixture
+            .as_ref()
+            .is_some_and(|f| f.definition.is_some())
+    }
+
+    /// What to call it to a person.
     #[must_use]
-    pub fn matrix(&self, index: usize, local: LocalTransform) -> Option<Matrix> {
-        let node = &self.nodes[index];
-        // A JSON round trip can change the last digit of a quaternion.
-        // Preserve the source matrix for poses equal to a nanometre and a nanoradian.
-        let local = local.matrix();
-        if local.abs_diff_eq(node.local.matrix(), 1e-9) {
-            return Some(node.object.matrix);
+    pub fn name(&self) -> String {
+        match self.object.name.as_str() {
+            "" => format!("unnamed {}", self.object.kind),
+            name => name.to_owned(),
         }
-        let parent = node
-            .object
-            .parent
-            .map_or_else(stage_from_mvr, |p| self.nodes[p].from_mvr);
-        let target = DAffine3::from_mat4(local) * node.from_mvr;
-        if parent.matrix3.determinant() == 0.0 {
-            return None;
-        }
-        let m = parent.inverse() * target;
-        // A rotated, flattened parent can have a finite but unusable inverse.
-        if !(parent * m).abs_diff_eq(target, 1e-9) {
-            return None;
-        }
-        let columns = [
-            m.matrix3.x_axis,
-            m.matrix3.y_axis,
-            m.matrix3.z_axis,
-            m.translation,
-        ];
-        m.is_finite().then(|| Matrix(columns.map(|c| c.to_array())))
     }
 }
 
@@ -127,7 +116,11 @@ impl Plan<'_> {
 /// # Errors
 /// An object lands too far from its parent to be placed.
 pub fn plan(mvr: &Mvr) -> Result<Plan<'_>, String> {
-    let (definitions, ids) = define(mvr, MAX_HELD);
+    let Definitions {
+        definitions,
+        ids,
+        files,
+    } = define(mvr, MAX_HELD)?;
     let mut nodes: Vec<Node> = Vec::new();
     let mut patched = Occupancy::of([]);
     // Each node's placement in the file's world and on the stage.
@@ -141,42 +134,59 @@ pub fn plan(mvr: &Mvr) -> Result<Plan<'_>, String> {
         let world = parent_world * affine(&object.matrix);
 
         let turn = rotation(world.matrix3);
-        if !(turn.transpose() * world.matrix3).abs_diff_eq(DMat3::IDENTITY, 1e-3) {
-            warnings.push(Warning::NotRigid);
-        }
         let axes = stage_from_mvr();
         let unit_axes = axes.matrix3 * 1000.0;
         let mut pose = DAffine3::from_mat3_translation(
             unit_axes * turn * unit_axes.transpose(),
             axes.transform_point3(world.translation),
         );
+        let is_fixture = object.kind == "Fixture";
+        if is_fixture || !object.geometry.is_empty() {
+            pose *= DAffine3::from_mat3(HALF_TURN);
+        }
 
-        let fixture = (object.kind == "Fixture").then(|| {
-            let definition = named(object)
-                .and_then(|name| ids[&name].clone())
+        let fixture = is_fixture.then(|| {
+            let mode = named(object).map(|name| &ids[&name]);
+            let channels = mode.as_ref().ok().and_then(|m| m.channels);
+            let definition = mode
+                .and_then(|m| m.definition.clone())
                 .map_err(|why| warnings.push(Warning::Unresolved(why)))
                 .ok();
             let found = definition.as_ref().map(|id| &definitions[id]);
-            let base_plate = found
-                .and_then(|d| d.library.as_ref()?.import.as_ref())
-                .map_or(DVec3::ZERO, |import| import.drawn.base_plate.as_dvec3());
-            pose = pose
-                * DAffine3::from_mat3(DMat3::from_diagonal(DVec3::new(-1.0, 1.0, -1.0)))
-                * DAffine3::from_translation(-base_plate);
-            let channels = found.and_then(|d| Some(d.modes.first()?.channels.len()));
             let patch = patch(object, channels, &mut patched, &mut warnings);
-            Fixture { definition, patch }
+            if found.is_some() {
+                let base_plate = found
+                    .and_then(|d| d.library.as_ref()?.import.as_ref())
+                    .map_or(DVec3::ZERO, |import| import.drawn.base_plate.as_dvec3());
+                pose *= DAffine3::from_translation(-base_plate);
+            }
+            Fixture {
+                definition,
+                channels,
+                patch,
+            }
         });
 
+        let has_definition = fixture
+            .as_ref()
+            .is_some_and(|f: &Fixture| f.definition.is_some());
+        let rigid = (turn.transpose() * world.matrix3).abs_diff_eq(DMat3::IDENTITY, 1e-3);
+        if has_definition && !rigid {
+            warnings.push(Warning::NotRigid);
+        }
         if object.invert_pan || object.invert_tilt {
             warnings.push(Warning::Inverted);
         }
         if let Some(geometry) = &object.child_position {
             warnings.push(Warning::ChildPosition(geometry.clone()));
         }
-        if object.parent.is_some_and(|p| nodes[p].fixture.is_some()) {
-            warnings.push(Warning::ParentIsFixture);
+        if !matches!(
+            object.kind.as_str(),
+            "Layer" | "GroupObject" | "SceneObject" | "Fixture"
+        ) {
+            warnings.push(Warning::Scenery(object.kind.clone()));
         }
+        warnings.extend(ignored(object, has_definition).map(Warning::Ignored));
 
         let local = LocalTransform::from_matrix(DMat4::from(parent_pose.inverse() * pose))
             .map_err(|why| format!("{} {}: {why}", object.kind, object.uuid))?;
@@ -189,8 +199,32 @@ pub fn plan(mvr: &Mvr) -> Result<Plan<'_>, String> {
             warnings,
         });
     }
-    Ok(Plan { nodes, definitions })
+    Ok(Plan {
+        nodes,
+        definitions,
+        files,
+    })
 }
+
+/// What `object` says that a venue has no place for, by the file's names.
+fn ignored(object: &Object, has_definition: bool) -> impl Iterator<Item = String> + '_ {
+    let more = [
+        ("FixtureID", object.fixture_id.is_some()),
+        ("Position", object.position.is_some()),
+        // A light is drawn from its GDTF.
+        ("Geometries", has_definition && !object.geometry.is_empty()),
+        (
+            "GDTFSpec",
+            object.kind != "Fixture" && object.gdtf_spec.is_some(),
+        ),
+    ];
+    let more = more.into_iter().filter(|(_, says)| *says);
+    let more = more.map(|(name, _)| name.to_owned());
+    object.ignored.iter().cloned().chain(more)
+}
+
+/// Between an MVR object's frame and the model or housing that stands in it.
+pub(crate) const HALF_TURN: DMat3 = DMat3::from_cols(DVec3::NEG_X, DVec3::Y, DVec3::NEG_Z);
 
 /// The stage from the file's world.
 pub(crate) fn stage_from_mvr() -> DAffine3 {
@@ -210,9 +244,6 @@ fn affine(matrix: &Matrix) -> DAffine3 {
 /// The rotation in what `linear` does: its Z exactly, which a fixture's beam
 /// leaves along, then its X as nearly as that allows. Scale, shear and mirror
 /// are what is left over.
-///
-/// Turning `linear` turns the result with it, so a moved node's leftover is the
-/// one it had, however often it is moved.
 fn rotation(linear: DMat3) -> DMat3 {
     let z = linear
         .z_axis
@@ -232,12 +263,6 @@ fn rotation(linear: DMat3) -> DMat3 {
     DMat3::from_cols(x, z.cross(x), z)
 }
 
-/// The archive entry a fixture's `GDTFSpec` names.
-pub(crate) fn gdtf_file(mvr: &Mvr, spec: &str) -> Result<Vec<u8>, luma_mvr::Error> {
-    mvr.file(spec)
-        .or_else(|e| mvr.file(&format!("{spec}.gdtf")).map_err(|_| e))
-}
-
 /// The GDTF and the mode in it that a fixture names.
 fn named(object: &Object) -> Result<(&str, &str), String> {
     let spec = object.gdtf_spec.as_deref().ok_or("it names no GDTF")?;
@@ -245,28 +270,58 @@ fn named(object: &Object) -> Result<(&str, &str), String> {
     Ok((spec, mode))
 }
 
-/// The id of each named mode's definition, or why it has none.
-type Ids<'a> = HashMap<(&'a str, &'a str), Result<String, String>>;
+struct Mode {
+    definition: Result<String, String>,
+    channels: Option<usize>,
+}
 
-/// The definitions of the modes the fixtures name, holding about `left` bytes
-/// together. One GDTF is open at a time, since it holds every mode it has.
-fn define(mvr: &Mvr, mut left: usize) -> (BTreeMap<String, FixtureDefinition>, Ids<'_>) {
+#[derive(Default)]
+struct Definitions<'a> {
+    definitions: BTreeMap<String, FixtureDefinition>,
+    ids: HashMap<(&'a str, &'a str), Mode>,
+    files: BTreeMap<String, Vec<u8>>,
+}
+
+/// Resolve the file name once. Some writers leave off the extension.
+/// Bound the raw files together and decode one at a time.
+fn define(mvr: &Mvr, mut left: usize) -> Result<Definitions<'_>, String> {
+    let names = mvr.file_names().map_err(|e| e.to_string())?;
+    let names: BTreeSet<_> = names.iter().map(String::as_str).collect();
     let mut wanted = BTreeMap::<_, BTreeSet<_>>::new();
-    let fixtures = mvr.objects().iter().filter(|o| o.kind == "Fixture");
-    for (spec, mode) in fixtures.filter_map(|o| named(o).ok()) {
-        wanted.entry(spec).or_default().insert(mode);
+    for fixture in mvr.objects().iter().filter(|o| o.kind == "Fixture") {
+        let Some(spec) = fixture.gdtf_spec.as_deref() else {
+            continue;
+        };
+        let name = if names.contains(spec) {
+            spec.to_owned()
+        } else {
+            format!("{spec}.gdtf")
+        };
+        let modes = wanted.entry(name).or_default();
+        if let Some(mode) = fixture.gdtf_mode.as_deref() {
+            modes.insert((spec, mode));
+        }
     }
+    let mut raw = mvr
+        .files(|name| wanted.contains_key(name), MAX_GDTF_BYTES)
+        .map_err(|e| e.to_string())?;
     let full = || "the scene's fixture types are too many or too large".to_string();
-    let mut definitions = BTreeMap::new();
-    let mut ids = Ids::new();
-    for (i, (spec, modes)) in wanted.into_iter().enumerate() {
-        let mut file = if i < MAX_GDTFS && left > 0 {
-            open(mvr, spec).map_err(|why| format!("{spec}: {why}"))
+    let mut out = Definitions::default();
+    for (i, (name, modes)) in wanted.into_iter().enumerate() {
+        let mut file = if i < MAX_GDTFS {
+            raw.remove(&name)
+                .ok_or_else(|| format!("{name} is missing"))
+                .and_then(|bytes| {
+                    let file = gdtf::File::read(&bytes).map_err(|why| format!("{name}: {why}"))?;
+                    let hash = format!("{:x}", Sha256::digest(&bytes));
+                    out.files.insert(name, bytes);
+                    Ok((hash, file))
+                })
         } else {
             Err(full())
         };
         let mut counted = BTreeSet::new();
-        for mode in modes {
+        for (spec, mode) in modes {
             let id = file
                 .as_mut()
                 .map_err(|why| why.clone())
@@ -280,22 +335,25 @@ fn define(mvr: &Mvr, mut left: usize) -> (BTreeMap<String, FixtureDefinition>, I
                         return Err(full());
                     }
                     let id = format!("{hash}/{mode}");
-                    definitions.insert(id.clone(), definition);
+                    out.definitions.insert(id.clone(), definition);
                     Ok(id)
                 });
             // Every fixture in the mode repeats it, and it quotes the file.
             let id = id.map_err(|why| why.chars().take(200).collect());
-            ids.insert((spec, mode), id);
+            let channels = file
+                .as_ref()
+                .ok()
+                .and_then(|(_, file)| file.mode(mode).ok()?.footprint);
+            out.ids.insert(
+                (spec, mode),
+                Mode {
+                    definition: id,
+                    channels,
+                },
+            );
         }
     }
-    (definitions, ids)
-}
-
-/// The hash of a GDTF in the archive, and what it holds.
-fn open(mvr: &Mvr, spec: &str) -> Result<(String, gdtf::File), String> {
-    let data = gdtf_file(mvr, spec).map_err(|e| e.to_string())?;
-    let file = gdtf::File::read(&data)?;
-    Ok((format!("{:x}", Sha256::digest(&data)), file))
+    Ok(out)
 }
 
 fn patch(

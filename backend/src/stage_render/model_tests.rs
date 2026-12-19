@@ -2,6 +2,7 @@
 
 use glam::DVec3;
 use luma_render::frame::EditorObject;
+use luma_scene::asset::FileHash;
 use luma_scene::venue::LocalTransform;
 use sha2::{Digest, Sha256};
 
@@ -193,7 +194,7 @@ fn scene(boxes: Vec<u8>) -> Vec<u8> {
     let object = |uuid: &str, x: i64, mm: i32, geometry: &str| {
         let at = at(x, mm);
         format!(
-            r#"<SceneObject uuid="{uuid}">{at}<Geometries>{geometry}</Geometries></SceneObject>"#
+            r#"<SceneObject uuid="{uuid}" name="{uuid}">{at}<Geometries>{geometry}</Geometries></SceneObject>"#
         )
     };
     let symbol = r#"<Symbol uuid="use" symdef="boxes"/>"#;
@@ -202,7 +203,10 @@ fn scene(boxes: Vec<u8>) -> Vec<u8> {
         object("mirrored", -1, 3000, symbol),
         object("second", 1, 6000, symbol),
         object("absent", 1, 9000, r#"<Geometry3D fileName="gone.glb"/>"#),
-        format!(r#"<Fixture uuid="unknown">{}</Fixture>"#, at(1, 12000)),
+        format!(
+            r#"<Fixture uuid="unknown" name="unknown">{}</Fixture>"#,
+            at(1, 12000)
+        ),
         r#"<GroupObject uuid="group"><ChildList/></GroupObject>"#.into(),
         object("huge", 10_000_000_000, 15000, symbol),
     ]
@@ -244,93 +248,92 @@ fn volume(frame: &luma_render::frame::Frame, draw: &luma_render::frame::Draw) ->
 async fn an_imported_scene_draws_its_models_shared_and_facing_out() {
     let directory = tempfile::tempdir().unwrap();
     let services = signed_in(directory.path(), resources()).await;
-    let imported = crate::services::mvr_venue::import(
-        &services.db.0,
-        services.venue_files(),
-        "scene",
-        scene(two_boxes()),
-    )
-    .await
-    .unwrap();
-    let geometry = geometry(&services, &imported.venue.id).await;
+    let imported = import_scene(&services, scene(two_boxes())).await;
+    drop(services);
 
-    assert!(geometry
-        .models
-        .iter()
-        .any(|(key, model)| key.ends_with("/group") && model.is_none()));
+    // Opened again, with nothing left of the file it came from.
+    let services = signed_in(directory.path(), resources()).await;
+    let geometry = geometry(&services, &imported.venue.id).await;
+    assert!(geometry.venue.warnings().is_empty());
     let pieces = geometry.pieces();
     let frame = frame(&geometry);
-    let drawn = |uuid: &str| {
-        let piece = pieces.iter().find(|piece| {
-            matches!(&piece.geometry, scene_desc::Geometry::Model(model)
-                if model.hash.ends_with(&format!("/{uuid}")))
-        });
-        piece.map_or_else(Vec::new, |piece| {
-            let object = Some(EditorObject::StagePiece(piece.id.clone()));
-            let draws = frame.draws.iter();
-            draws.filter(|draw| draw.editor_object == object).collect()
-        })
+    let drawn = |name: &str| {
+        let mut poses = geometry.venue.poses();
+        let pose = poses.find(|pose| pose.label.as_deref() == Some(name));
+        let object = Some(EditorObject::StagePiece(pose.unwrap().node.clone()));
+        let draws = frame.draws.iter();
+        let draws = draws.filter(|draw| draw.editor_object == object);
+        draws.collect::<Vec<_>>()
     };
-    let meshes = |uuid| -> Vec<usize> { drawn(uuid).iter().map(|draw| draw.mesh).collect() };
+    let meshes = |name| -> Vec<usize> { drawn(name).iter().map(|draw| draw.mesh).collect() };
     assert_eq!(meshes("first").len(), 2);
     // Copies of one symbol are uploaded once; a mirrored one is wound apart.
     assert_eq!(meshes("first"), meshes("second"));
     assert_ne!(meshes("first"), meshes("mirrored"));
-    for (i, uuid) in ["first", "mirrored", "second", "unknown"]
-        .into_iter()
-        .enumerate()
-    {
-        let draws = drawn(uuid);
-        assert!(!draws.is_empty(), "no draws for case {i}");
+    for name in ["first", "mirrored", "second", "unknown"] {
+        let draws = drawn(name);
+        assert!(!draws.is_empty(), "no draws for {name}");
         assert!(
             draws.iter().all(|draw| volume(&frame, draw) > 0.0),
-            "inward faces in case {i}"
+            "inward faces in {name}"
         );
     }
-    // What has nothing to draw is no piece: not a group, nor a missing model.
+    // Three metres along the file's X, which is the room's other way.
+    let x = |name| drawn(name)[0].model.w_axis.x;
+    assert!((x("second") - x("first") + 6.0).abs() < 1e-4);
+    // What has nothing to draw is no piece: not a group, nor a missing model,
+    // nor one put out of reach. The import says which.
     assert_eq!(pieces.len(), 4);
+    let lost = &imported.left_out.models;
+    let why = |name: &str| {
+        lost.iter()
+            .find(|(_, what)| what == name)
+            .map(|(why, _)| why)
+    };
+    assert!(why("gone.glb").unwrap().contains("lacks"), "{lost:?}");
+    assert!(why("huge").unwrap().contains("out of reach"), "{lost:?}");
 }
 
-/// Whether loading the models of the `kept` objects of an imported [`scene`]
-/// says that geometry was lost.
-async fn lost(boxes: Vec<u8>, kept: &[&str]) -> bool {
-    let directory = tempfile::tempdir().unwrap();
-    let services = signed_in(directory.path(), resources()).await;
-    let imported = crate::services::mvr_venue::import(
+async fn import_scene(
+    services: &AppServices,
+    mvr: Vec<u8>,
+) -> crate::services::mvr_venue::Imported {
+    crate::services::mvr_venue::import(
         &services.db.0,
         services.venue_files(),
+        crate::test_support::TEST_OWNER,
         "scene",
-        scene(boxes),
+        mvr,
     )
     .await
-    .unwrap();
+    .unwrap()
+}
+
+/// Models that cannot be read are left out of the venue and said to be, so the
+/// stage never finds one there.
+#[tokio::test]
+async fn a_scene_whose_model_is_broken_comes_in_without_it() {
+    let directory = tempfile::tempdir().unwrap();
+    let services = signed_in(directory.path(), resources()).await;
+    let imported = import_scene(&services, scene(b"not a model".to_vec())).await;
+    let lost = &imported.left_out.models;
+    assert!(lost.iter().any(|(_, what)| what == "boxes.glb"), "{lost:?}");
     let geometry = geometry(&services, &imported.venue.id).await;
-    let refs: Vec<String> = geometry
-        .venue
-        .poses()
-        .filter_map(|pose| pose.catalog_ref.clone())
-        .filter(|at| kept.iter().any(|uuid| at.ends_with(&format!("/{uuid}"))))
-        .collect();
-    assert_eq!(refs.len(), kept.len());
-    load_models(services.venue_files(), &imported.venue.id, refs)
-        .await
-        .1
+    // The box that stands for the fixture nothing describes.
+    assert_eq!(geometry.pieces().len(), 1);
 }
 
 #[tokio::test]
 async fn a_batch_says_when_it_loses_geometry() {
-    let whole = ["first", "mirrored", "unknown", "group"];
-    assert!(!lost(two_boxes(), &whole).await);
-    assert!(lost(two_boxes(), &["first", "absent"]).await, "lacked");
-    assert!(lost(two_boxes(), &["first", "huge"]).await, "out of reach");
-    assert!(lost(b"not a model".to_vec(), &["first"]).await, "corrupt");
-
     let directory = tempfile::tempdir().unwrap();
-    let services = signed_in(directory.path(), resources()).await;
-    let venue = create_venue(&services, "Room".into(), None).await.unwrap();
-    let gone = format!("glb:{}", "0".repeat(64));
-    let (_, gone) = load_models(services.venue_files(), &venue.id, vec![gone]).await;
-    assert!(gone, "no file");
+    let (services, venue, _) = reopened(directory.path()).await;
+    let own = ModelRef(FileHash::of(&two_boxes()));
+    let gone = ModelRef(FileHash::of(b"never imported"));
+    let load = |refs| load_models(services.venue_files(), &venue, refs);
+    assert!(!load(vec![own.clone()]).await.1);
+    let (models, lost) = load(vec![own, gone]).await;
+    assert!(lost, "no file");
+    assert_eq!(models.len(), 1);
 }
 
 #[tokio::test]

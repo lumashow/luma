@@ -666,7 +666,8 @@ impl VenueHost {
 
     /// Set one fixture's DMX universe and address by hand, and pin it there.
     /// Either left out keeps where the fixture stands. Refused, with the
-    /// reason, when it runs off the universe or lands on another fixture.
+    /// reason, when it runs off the universe or lands on another fixture, or
+    /// keeps the address of a fixture that has none.
     async fn patch(&self, request: PatchRequest) -> Result<Value, HostCallError> {
         let invalid = |error: String| HostCallError::new("invalid_patch", error);
         let mut access = self.write_access().await.map_err(invalid)?;
@@ -677,12 +678,16 @@ impl VenueHost {
             .iter()
             .find(|row| row.id == request.fixture)
             .ok_or_else(|| invalid(format!("no fixture `{}` in this venue", request.fixture)))?;
-        let universe = request
-            .universe
-            .unwrap_or(u16::try_from(row.universe).unwrap_or(1));
-        let address = request
-            .address
-            .unwrap_or(u16::try_from(row.address).unwrap_or(1));
+        let stands = row.footprint();
+        let (Some(universe), Some(address)) = (
+            request.universe.or(stands.map(|at| at.universe())),
+            request.address.or(stands.map(|at| at.address())),
+        ) else {
+            return Err(invalid(format!(
+                "`{}` has no DMX address yet, so name both a universe and an address",
+                request.fixture
+            )));
+        };
         crate::services::patch::set_address(&mut access, &request.fixture, universe, address)
             .await
             .map_err(|error| invalid(error.to_string()))?;

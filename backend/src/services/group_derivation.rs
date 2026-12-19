@@ -203,6 +203,7 @@ impl Patched {
 
 #[derive(Debug, Clone)]
 pub struct FixturePlacement {
+    /// The nearest thing up its chain of parents that is not a light.
     pub parent: String,
     /// Resolved position, data space (`+X` stage right, `+Y` upstage, `+Z` up),
     /// metres.
@@ -803,12 +804,22 @@ pub fn facts_from<S: NodeSockets + ?Sized>(
         ..VenueFacts::default()
     };
 
+    // A light is not structure: one carried by another is in the row of
+    // whatever carries them both.
+    let structure_of = |id: &str| {
+        let mut carrier = solved.pose(solved.pose(id)?.parent.as_deref()?)?;
+        while carrier.kind == NodeKind::Fixture {
+            carrier = solved.pose(carrier.parent.as_deref()?)?;
+        }
+        Some(carrier.node.clone())
+    };
+
     // A fixture the solve cannot reach (a damaged venue) has nowhere to be
     // grouped by, so it is left out rather than filed under a made-up class.
     for identity in fixtures {
         let Some(placement) = solved.pose(&identity.id).and_then(|pose| {
             Some(FixturePlacement {
-                parent: pose.parent.clone()?,
+                parent: structure_of(&identity.id)?,
                 position: pose.data_pose().0,
             })
         }) else {
@@ -1977,6 +1988,29 @@ mod seeded_venues {
             }
         }
         venue
+    }
+
+    /// A light carried by another is in the row it would be in on its own, and
+    /// the light that carries it makes no row.
+    #[test]
+    fn a_light_on_a_light_is_in_its_carriers_row() {
+        use luma_scene::venue::LocalTransform;
+
+        let alone = spot_wings(1.0);
+        let mut venue = spot_wings(1.0);
+        let solved = resolve(&venue.graph, catalog());
+        for (id, carrier) in [("spot_2", "spot_1"), ("spot_4", "spot_3")] {
+            let [held, mount] = [id, carrier].map(|id| solved.pose(id).unwrap().mount());
+            let edge = Edge::free(carrier, LocalTransform::between(mount, held).unwrap());
+            venue.graph.attach(id, edge, catalog()).unwrap();
+        }
+        assert_eq!(venue.sets(), alone.sets());
+        assert!(venue
+            .tree()
+            .0
+            .structures
+            .iter()
+            .all(|s| s.node.starts_with("wing_")));
     }
 
     /// The pair of rows in a wing separates further in depth than in height, so

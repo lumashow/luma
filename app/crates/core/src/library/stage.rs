@@ -9,6 +9,7 @@ use luma_lib::models::distribute::{DistributeLayout, DistributeReport};
 use luma_lib::models::fixtures::{FixtureDefinition, FixtureEntry, GdtfImport, PatchedFixture};
 use luma_lib::models::venue_graph::{PlacementReport, Reach, ResolvedVenue, VenueGraphRows};
 use luma_lib::stage_render::VenueModels;
+use luma_scene::asset::ModelRef;
 use luma_scene::environment::{VenueEnvironment, VenueHaze};
 use luma_scene::venue::LocalTransform;
 
@@ -72,15 +73,14 @@ impl Library {
         })
     }
 
-    /// The models `refs` name among the venue's pieces, by hash, downloading
-    /// what this device lacks. One that cannot be had is left out, and the
-    /// flag says so.
+    /// The models `refs` name among the venue's pieces, downloading what this
+    /// device lacks. One that cannot be had is left out, and the flag says so.
     ///
     /// Apart from [`Self::venue_rig`], so a rig is never held up by a download.
     pub fn venue_models(
         &self,
         venue_id: &str,
-        refs: Vec<String>,
+        refs: Vec<ModelRef>,
     ) -> impl Future<Output = Result<(VenueModels, bool), LibraryError>> + use<> {
         let venue_id = venue_id.to_owned();
         self.call("load_models", |services| async move {

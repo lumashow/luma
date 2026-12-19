@@ -26,7 +26,7 @@ use luma_scene::venue::{
 pub struct VenueNode {
     pub id: String,
     pub venue_id: String,
-    /// `venue` | `stage` | `run` | `tower` | `piece` | `fixture` | `array`.
+    /// `venue` | `layer` | `group` | `stage` | `run` | `tower` | `piece` | `fixture` | `array`.
     pub kind: String,
     /// What says what shape this node is: a catalog piece id, or a fixture's
     /// bundle path. Read back off the patch for a fixture node written before
@@ -198,11 +198,11 @@ pub struct ResolvedNode {
     pub facing: [f64; 3],
     /// Which member of an array this is.
     pub array_index: Option<u32>,
-    /// Whether this pose stands for one physical object the set-piece layer
-    /// draws — [`NodePose::is_set_piece`]. Carried rather than re-derived, so
-    /// the renderer and the agent binding cannot disagree about what is in the
-    /// room.
-    pub set_piece: bool,
+    /// Whether the set-piece layer draws this pose —
+    /// [`NodePose::is_drawn_as_piece`]. Carried rather than re-derived, so the
+    /// live viewport and the offscreen path cannot disagree about what is in
+    /// the room.
+    pub drawn_as_piece: bool,
     pub params: BTreeMap<String, f64>,
 }
 
@@ -221,7 +221,7 @@ impl From<&NodePose> for ResolvedNode {
             // `REST_AXIS` is `-Z`; the basis takes it to the beam.
             facing: (basis * glam::DVec3::NEG_Z).to_array(),
             array_index: pose.array_index,
-            set_piece: pose.is_set_piece(),
+            drawn_as_piece: pose.is_drawn_as_piece(),
             params: pose
                 .params
                 .iter()
@@ -267,7 +267,7 @@ impl From<&DanglingSocket> for ResolvedDangling {
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct ResolvedVenue {
-    /// Depth-first from the root, children in id order. Deterministic.
+    /// Depth-first from the root, children in sibling order. Deterministic.
     pub nodes: Vec<ResolvedNode>,
     pub constraints: Vec<ResolvedConstraint>,
     pub dangling: Vec<ResolvedDangling>,
@@ -543,7 +543,7 @@ impl StageCatalog {
         Self {
             kinds: NodeKind::ALL
                 .iter()
-                .filter(|kind| **kind != NodeKind::Venue)
+                .filter(|kind| !matches!(kind, NodeKind::Venue | NodeKind::Layer | NodeKind::Group))
                 .map(|kind| kind.as_str().to_string())
                 .collect(),
             root_sockets: vec![

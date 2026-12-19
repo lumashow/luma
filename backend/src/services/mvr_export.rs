@@ -1,18 +1,23 @@
-//! A venue's native rig as a new MVR scene: what stands in the room where the
-//! solved venue has it, with its patch. It places things so that
-//! [`crate::mvr_import::plan`] puts them back where they were.
+//! A venue as a new MVR scene: what stands in the room where the solved venue
+//! has it, with its patch. It places things so that [`super::mvr_venue`] puts
+//! them back where they were, and it is the same for a venue that came from an
+//! MVR as for one that did not.
 //!
-//! Every object is directly in the layer, placed in the venue's frame: some
-//! readers ignore the matrix of a group or parent when placing a fixture.
+//! Something held by its transform is written under what it is held to, which
+//! keeps the tree of an imported scene. Something mated to a socket is written
+//! beside its host: the mate is Luma's, and some readers ignore the matrix of a
+//! parent when they place a fixture. Anything outside a layer goes into a
+//! layer named after the venue.
 //!
 //! Written: fixtures imported from GDTF, with the file's own bytes; pieces
 //! that are one GLB, which is a venue file (`glb:<sha256>`) or a catalog mesh;
-//! and generated truss, as a GLB of the mesh the stage draws. Anything else in the room is [`Omitted`], and a file without it is made
-//! only for a caller that asks for one.
+//! generated truss, as a GLB of the mesh the stage draws; and pieces with no
+//! shape, as groups. Anything else in the room is [`Omitted`], and a file
+//! without it is made only for a caller that asks for one.
 //!
 //! The scene holds placements and patch, so what Luma keeps beside those is
-//! not listed: groups, what hangs from what, the room and its surroundings,
-//! and Luma's own materials on catalog meshes. A fixture's rest aim is part of its pose.
+//! not listed: selection groups, the room and its surroundings, and Luma's own
+//! materials on catalog meshes. A fixture's rest aim is part of its pose.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -20,18 +25,20 @@ use std::path::{Path, PathBuf};
 use glam::{DAffine3, DMat3, DMat4, DVec3};
 use luma_mvr::{Address, Content, Fixture, Layer, Matrix, Mvr, SceneNode};
 use luma_render::materials::ALUMINIUM;
-use luma_scene::catalog::{node_params, piece, Geometry};
+use luma_scene::asset::{AssetRef, ModelRef};
+use luma_scene::catalog::{node_params, Geometry};
 use luma_scene::mesh::export::glb;
-use luma_scene::venue::{NodePose, Params, Warning};
-use sha2::{Digest, Sha256};
+use luma_scene::venue::{Attachment, NodeKind, NodePose, Params, Warning};
 use sqlx::SqlitePool;
-use uuid::Uuid;
 
 use crate::database::local::venue_access::{Read, VenueAccess, VenueResource};
-use crate::database::local::{fixtures as fixtures_db, venues as venues_db};
+use crate::database::local::{
+    fixtures as fixtures_db, venue_graph as venue_graph_db, venues as venues_db,
+};
 use crate::fixtures::imported::{self, Modes};
 use crate::models::fixtures::PatchedFixture;
-use crate::mvr_import::stage_from_mvr;
+use crate::mvr_import::{stage_from_mvr, HALF_TURN};
+use crate::services::mvr_venue::across;
 use crate::sync::venue_files::{FileHash, VenueFiles};
 use crate::venue_graph;
 
@@ -101,6 +108,7 @@ pub async fn export(
         venue_id,
         meshes: crate::resources::meshes_root(Some(resources_root)),
         archive: BTreeMap::new(),
+        named: HashMap::new(),
         modes: HashMap::new(),
     };
 
@@ -121,10 +129,11 @@ pub async fn export(
     let mut access = open().await?;
     let venue = venues_db::get_venue(&mut access).await?;
     let solved = venue_graph::resolved(&mut access, resources_root).await?;
+    let rows = venue_graph_db::get_graph(&mut access).await?;
     let mut patch = fixtures_db::get_patched_fixtures(&mut access).await?;
     drop(access);
 
-    let mut nodes = Vec::new();
+    let mut written = Vec::new();
     let mut omitted = Vec::new();
     let mut omit = |node: &str, name: String, why| {
         omitted.push(Omitted {
@@ -136,37 +145,80 @@ pub async fn export(
 
     // Fixture IDs count through the patch in address order, omitted or not.
     patch.sort_by(|a, b| (a.universe, a.address, &a.id).cmp(&(b.universe, b.address, &b.id)));
-    for (number, row) in (1..).zip(&patch) {
-        let name = row.label.clone().unwrap_or_else(|| row.model.clone());
-        let written = match solved.pose(&row.id) {
-            Some(pose) => assets.fixture(row, pose, number),
-            None => Err(Why::NotInRoom),
-        };
-        match written {
-            Ok((matrix, content)) => nodes.push(SceneNode {
-                uuid: uuid(&row.id),
-                name,
-                matrix,
-                content,
-            }),
-            Err(why) => omit(&row.id, name, why),
+    let lights: HashMap<&str, (u32, &PatchedFixture)> = (1..)
+        .zip(&patch)
+        .map(|(number, row)| (row.id.as_str(), (number, row)))
+        .collect();
+    for row in &patch {
+        if solved.pose(&row.id).is_none() {
+            let name = row.label.clone().unwrap_or_else(|| row.model.clone());
+            omit(&row.id, name, Why::NotInRoom);
         }
     }
+    let free: HashSet<&str> = rows
+        .nodes
+        .iter()
+        .filter(|node| {
+            let held = node.placement.as_ref().map(|edge| &edge.attachment);
+            matches!(held, Some(Attachment::Free(_)))
+        })
+        .map(|node| node.id.as_str())
+        .collect();
 
-    for pose in solved.poses().filter(|pose| pose.is_set_piece()) {
+    // Each pose so far, as the item of `written` that what is beside it is in
+    // and the one that what is held to it is in. Neither for the room's own.
+    let mut within: HashMap<&str, (Option<usize>, Option<usize>)> = HashMap::new();
+    for pose in solved.poses() {
+        let array = pose.array_index.and(pose.node.rsplit_once('#'));
+        let host = array.map_or(pose.parent.as_deref(), |(array, _)| Some(array));
+        let (beside, held) = host
+            .and_then(|host| within.get(host))
+            .copied()
+            .unwrap_or_default();
+        let parent = match free.contains(pose.node.as_str()) {
+            true => held,
+            false => beside,
+        };
+        let light = lights.get(pose.node.as_str());
         let catalog_ref = pose.catalog_ref.as_deref().unwrap_or_default();
-        let name = pose.label.clone().unwrap_or_else(|| {
-            piece(catalog_ref).map_or_else(|| catalog_ref.to_owned(), |p| p.display_name.to_owned())
-        });
-        match assets.model(catalog_ref, &pose.params).await {
-            Ok(file) => nodes.push(SceneNode {
-                uuid: uuid(&pose.node),
-                name,
-                matrix: matrix(pose.world, DVec3::ZERO),
-                content: Content::SceneObject(vec![file]),
-            }),
-            Err(why) => omit(&pose.node, name, why),
-        }
+        let (name, made) = if let Some((number, row)) = light {
+            (row.label.clone(), assets.fixture(row, *number, pose).await)
+        } else if pose.is_set_piece() {
+            let name = pose.label.clone();
+            let name = name.or_else(|| Some(pose.asset()?.piece()?.display_name.to_owned()));
+            let file = assets.model(pose.asset(), &pose.params).await;
+            let made = file.map(|file| (Content::SceneObject(vec![file]), DVec3::ZERO));
+            (name, made)
+        } else if is_group(pose) {
+            (pose.label.clone(), Ok((Content::Group, DVec3::ZERO)))
+        } else {
+            within.insert(&pose.node, (parent, parent));
+            continue;
+        };
+        let item = match made {
+            Ok((content, origin)) => {
+                let world = match content {
+                    // A group has no body to turn.
+                    Content::Group => frame(pose.world, DMat3::IDENTITY, origin),
+                    _ => frame(pose.world, HALF_TURN, origin),
+                };
+                written.push(Written {
+                    is_layer: pose.kind == NodeKind::Layer,
+                    uuid: across(venue_id, &pose.node),
+                    name: name.unwrap_or_default(),
+                    world,
+                    content,
+                    parent,
+                });
+                Some(written.len() - 1)
+            }
+            Err(why) => {
+                let fallback = light.map_or(catalog_ref, |(_, row)| &row.model);
+                omit(&pose.node, name.unwrap_or_else(|| fallback.to_owned()), why);
+                None
+            }
+        };
+        within.insert(&pose.node, (parent, item.or(parent)));
     }
 
     // Rows the solve could not place have no pose to be found by above.
@@ -184,13 +236,9 @@ pub async fn export(
     if !allow_omissions && !omitted.is_empty() {
         return Err(ExportError::Omits(omitted));
     }
-    let layer = Layer {
-        uuid: uuid(venue_id),
-        name: venue.name,
-        children: nodes,
-    };
+    let layers = layers(written, venue_id, venue.name);
     let archive = assets.archive;
-    let mvr = tokio::task::spawn_blocking(move || Mvr::new(&layer, &archive))
+    let mvr = tokio::task::spawn_blocking(move || Mvr::new(&layers, &archive))
         .await
         .map_err(|error| error.to_string())?
         .map_err(|error| error.to_string())?;
@@ -203,17 +251,20 @@ struct Assets<'a> {
     venue_id: &'a str,
     meshes: PathBuf,
     archive: BTreeMap<String, Vec<u8>>,
+    /// What each file is called in the archive, by what it is.
+    named: HashMap<String, String>,
     /// Each GDTF of the venue, read once.
     modes: HashMap<FileHash, Result<Modes, String>>,
 }
 
 impl Assets<'_> {
-    fn fixture(
-        &self,
+    /// The fixture, and where in its housing's frame MVR places it by.
+    async fn fixture(
+        &mut self,
         row: &PatchedFixture,
-        pose: &NodePose,
         number: u32,
-    ) -> Result<(Matrix, Content), Why> {
+        pose: &NodePose,
+    ) -> Result<(Content, DVec3), Why> {
         let named = imported::parse(&row.fixture_path).ok_or(Why::NoGdtf)?;
         let modes = self
             .modes
@@ -221,90 +272,211 @@ impl Assets<'_> {
             .ok_or_else(|| Why::Unreadable("it was patched during the export".into()))?
             .as_ref()
             .map_err(|why| Why::Unreadable(why.clone()))?;
-        let definition = modes
-            .get(named.mode)
-            .ok_or_else(|| Why::Unreadable("the file has no such mode".into()))?
-            .as_ref()
-            .map_err(|why| Why::Unreadable(why.clone()))?;
-        let base_plate = definition
-            .library
-            .as_ref()
-            .and_then(|library| library.import.as_ref())
-            .map_or(DVec3::ZERO, |import| import.drawn.base_plate.as_dvec3());
-        // The address of a row with no channels means nothing.
-        let addresses = if row.num_channels == 0 {
-            vec![]
+        // An unresolved housing stands at its mount, with the scene's own
+        // model if it has one. Its file and mode still belong to the light.
+        if named.mode.trim().is_empty() {
+            return Err(Why::Unreadable("the fixture has no mode".into()));
+        }
+        let base_plate = if pose.is_drawn_as_piece() {
+            DVec3::ZERO
         } else {
-            let absolute = u32::try_from((row.universe - 1) * 512 + row.address)
-                .ok()
-                .filter(|absolute| *absolute > 0)
-                .ok_or_else(|| Why::Unreadable("its address is not a DMX address".into()))?;
-            vec![Address {
-                dmx_break: 0,
-                absolute,
-            }]
+            let definition = modes
+                .get(named.mode)
+                .ok_or_else(|| Why::Unreadable("the file has no such mode".into()))?
+                .as_ref()
+                .map_err(|why| Why::Unreadable(why.clone()))?;
+            definition
+                .library
+                .as_ref()
+                .and_then(|library| library.import.as_ref())
+                .map_or(DVec3::ZERO, |import| import.drawn.base_plate.as_dvec3())
         };
+        let addresses = row
+            .footprint()
+            .map(|at| Address {
+                dmx_break: 0,
+                absolute: (u32::from(at.universe()) - 1) * 512 + u32::from(at.address()),
+            })
+            .into_iter()
+            .collect();
+        let geometry = if let Some(asset) = pose.asset() {
+            Some(self.model(Some(asset), &pose.params).await?)
+        } else {
+            None
+        };
+        let gdtf = self.named.get(named.hash.as_str()).ok_or(Why::NoGdtf)?;
         Ok((
-            matrix(pose.world, base_plate),
             Content::Fixture(Fixture {
-                gdtf: gdtf_name(&named.hash),
+                gdtf: gdtf.clone(),
+                geometry,
                 mode: named.mode.to_owned(),
                 fixture_id: number.to_string(),
                 addresses,
             }),
+            base_plate,
         ))
     }
 
     /// Puts the venue's GDTF in the archive, and reads its modes.
     async fn gdtf(&mut self, hash: &FileHash) -> Result<Modes, String> {
-        let bytes = read(self.venue_file(hash).await?).await?;
+        let (name, path) = self.venue_file(hash).await?;
+        let bytes = read(path).await?;
         let modes = imported::lower(&bytes, hash)?;
-        self.archive.insert(gdtf_name(hash), bytes);
+        self.put(hash.as_str(), &name, "gdtf", bytes);
         Ok(modes)
     }
 
-    /// The archive's name for the one GLB `catalog_ref` draws.
-    async fn model(&mut self, catalog_ref: &str, params: &Params) -> Result<String, Why> {
-        let (name, path) = if let Some(hash) = luma_scene::catalog::model_hash(catalog_ref) {
-            let hash: FileHash = hash.parse().map_err(|_| Why::NoModel)?;
-            let path = self.venue_file(&hash).await.map_err(Why::Unreadable)?;
-            (format!("{hash}.glb"), path)
-        } else {
-            match piece(catalog_ref).map(|p| p.geometry) {
-                Some(Geometry::Mesh { path }) => {
-                    let name = path.rsplit('/').next().unwrap_or(path);
-                    (name.to_owned(), self.meshes.join(path))
+    /// The archive's name for the one GLB an asset draws.
+    async fn model(&mut self, asset: Option<AssetRef>, params: &Params) -> Result<String, Why> {
+        let piece = match asset.ok_or(Why::NoModel)? {
+            AssetRef::Model(ModelRef(hash)) => {
+                if let Some(name) = self.named.get(hash.as_str()) {
+                    return Ok(name.clone());
                 }
-                Some(Geometry::Procedural(family)) => {
-                    let part = node_params(family, params);
-                    // Pieces built alike share the key, and so the file.
-                    let name = format!("{}.glb", part.mesh_key().replace('/', "_"));
-                    self.archive
-                        .entry(name.clone())
-                        .or_insert_with(|| glb(&part.mesh(), &ALUMINIUM));
-                    return Ok(name);
-                }
-                _ => return Err(Why::NoModel),
+                let (name, path) = self.venue_file(&hash).await.map_err(Why::Unreadable)?;
+                let bytes = read(path).await.map_err(Why::Unreadable)?;
+                return Ok(self.put(hash.as_str(), &name, "glb", bytes));
             }
+            AssetRef::Catalog(piece) => piece,
         };
-        if !self.archive.contains_key(&name) {
-            let bytes = read(path).await.map_err(Why::Unreadable)?;
-            self.archive.insert(name.clone(), bytes);
+        match piece.geometry {
+            Geometry::Mesh { path } => {
+                if let Some(name) = self.named.get(path) {
+                    return Ok(name.clone());
+                }
+                let bytes = read(self.meshes.join(path))
+                    .await
+                    .map_err(Why::Unreadable)?;
+                Ok(self.put(path, path, "glb", bytes))
+            }
+            Geometry::Procedural(family) => {
+                let part = node_params(family, params);
+                // Pieces built alike share the key, and so the file.
+                let key = part.mesh_key();
+                if let Some(name) = self.named.get(&key) {
+                    return Ok(name.clone());
+                }
+                let bytes = glb(&part.mesh(), &ALUMINIUM);
+                Ok(self.put(&key, &key.replace('/', "_"), "glb", bytes))
+            }
+            _ => Err(Why::NoModel),
         }
-        Ok(name)
     }
 
-    /// Where the venue's file is on this device.
-    async fn venue_file(&self, hash: &FileHash) -> Result<PathBuf, String> {
-        self.files
-            .fetch(self.venue_id, hash)
-            .await
-            .map_err(|error| error.to_string())
+    /// Puts the file `key` in the archive, called what it was called or as near
+    /// as an archive allows. Returns that.
+    fn put(&mut self, key: &str, called: &str, kind: &str, bytes: Vec<u8>) -> String {
+        let called = called.rsplit('/').next().unwrap_or(called);
+        let stem = match called.rsplit_once('.') {
+            Some((stem, end)) if end.eq_ignore_ascii_case(kind) => stem,
+            _ => called,
+        };
+        // What FAT32 and NTFS can hold, short enough for a number and an end.
+        let stem: String = stem
+            .chars()
+            .map(|c| match c {
+                c if c.is_control() || "<>:\"/\\|?*".contains(c) => '_',
+                c => c,
+            })
+            .scan(0, |length, c| {
+                *length += c.len_utf8();
+                (*length <= 200).then_some(c)
+            })
+            .collect();
+        let stem = match stem.trim() {
+            "" => "file",
+            stem => stem,
+        };
+        let taken = |name: &str| {
+            let name = name.to_lowercase();
+            self.archive.keys().any(|held| held.to_lowercase() == name)
+        };
+        let name = std::iter::once(format!("{stem}.{kind}"))
+            .chain((2..).map(|n| format!("{stem} {n}.{kind}")))
+            .find(|name| !taken(name))
+            .expect("there is always another number");
+        self.archive.insert(name.clone(), bytes);
+        self.named.insert(key.to_owned(), name.clone());
+        name
+    }
+
+    /// What the venue's file is called, and where it is on this device.
+    async fn venue_file(&self, hash: &FileHash) -> Result<(String, PathBuf), String> {
+        let file = self.files.resolve(self.venue_id, hash).await;
+        let name = file.map_err(|error| error.to_string())?.name;
+        let path = self.files.fetch(self.venue_id, hash).await;
+        Ok((name, path.map_err(|error| error.to_string())?))
     }
 }
 
-fn gdtf_name(hash: &FileHash) -> String {
-    format!("{hash}.gdtf")
+/// Something the file will have, before it is known what is in it.
+struct Written {
+    is_layer: bool,
+    uuid: String,
+    name: String,
+    /// Where it stands in the file's world.
+    world: DAffine3,
+    content: Content,
+    /// The one before it that it is in.
+    parent: Option<usize>,
+}
+
+/// Only explicit layers become layers. A loose group stays a group.
+fn layers(written: Vec<Written>, venue_id: &str, venue: String) -> Vec<Layer> {
+    let worlds: Vec<DAffine3> = written.iter().map(|item| item.world).collect();
+    let mut children: Vec<Vec<SceneNode>> = written.iter().map(|_| Vec::new()).collect();
+    let mut layers = Vec::new();
+    let mut loose = Vec::new();
+    // Last first, so that each has all its children by the time it is put in
+    // its parent.
+    for (index, item) in written.into_iter().enumerate().rev() {
+        let mut inside = std::mem::take(&mut children[index]);
+        inside.reverse();
+        let from = item.parent.map_or(DAffine3::IDENTITY, |p| worlds[p]);
+        let matrix = matrix(from.inverse() * item.world);
+        let node = match (item.is_layer, item.content) {
+            (true, Content::Group) => {
+                layers.push(Layer {
+                    uuid: item.uuid,
+                    name: item.name,
+                    matrix,
+                    children: inside,
+                });
+                continue;
+            }
+            (_, content) => SceneNode {
+                uuid: item.uuid,
+                name: item.name,
+                matrix,
+                content,
+                children: inside,
+            },
+        };
+        match item.parent {
+            Some(parent) => children[parent].push(node),
+            None => loose.push(node),
+        }
+    }
+    layers.reverse();
+    if layers.is_empty() || !loose.is_empty() {
+        loose.reverse();
+        layers.push(Layer {
+            uuid: venue_id.to_owned(),
+            name: venue,
+            matrix: Matrix::default(),
+            children: loose,
+        });
+    }
+    layers
+}
+
+/// A frame with nothing of its own to write, that others may hang from.
+fn is_group(pose: &NodePose) -> bool {
+    pose.catalog_ref.is_none()
+        && !matches!(
+            pose.kind,
+            NodeKind::Venue | NodeKind::Fixture | NodeKind::Array
+        )
 }
 
 async fn read(path: PathBuf) -> Result<Vec<u8>, String> {
@@ -313,34 +485,30 @@ async fn read(path: PathBuf) -> Result<Vec<u8>, String> {
         .map_err(|error| error.to_string())
 }
 
-/// The MVR placement of what stands at `world` on the stage, with its MVR
-/// origin at `origin` in its own frame. MVR's object is half a turn about the
-/// vertical from a Luma fixture's housing or GLB piece.
-fn matrix(world: DMat4, origin: DVec3) -> Matrix {
-    let half_turn = DMat3::from_diagonal(DVec3::new(-1.0, 1.0, -1.0));
+/// Where in the file's world an object stands that Luma has at `world`, with
+/// its MVR origin at `origin` in its own frame and `turn` between the two.
+fn frame(world: DMat4, turn: DMat3, origin: DVec3) -> DAffine3 {
     let axes = stage_from_mvr();
-    let placed =
-        DAffine3::from_mat4(world) * DAffine3::from_mat3_translation(half_turn, origin) * axes;
-    let m = axes.inverse() * placed;
-    let columns = [
-        m.matrix3.x_axis,
-        m.matrix3.y_axis,
-        m.matrix3.z_axis,
-        m.translation,
-    ];
-    Matrix(columns.map(|c| c.to_array()))
+    axes.inverse()
+        * DAffine3::from_mat4(world)
+        * DAffine3::from_mat3_translation(turn, origin)
+        * axes
 }
 
-/// A node's id is a UUID, except an array member's (`<array>#<index>`), which
-/// is hashed into one.
-fn uuid(id: &str) -> String {
-    Uuid::try_parse(id)
-        .unwrap_or_else(|_| {
-            let mut bytes = [0; 16];
-            bytes.copy_from_slice(&Sha256::digest(id)[..16]);
-            Uuid::from_bytes(bytes)
-        })
-        .to_string()
+/// `local` without the noise of working it out, so that a file made from a
+/// venue made from a file says the same as the first.
+fn matrix(local: DAffine3) -> Matrix {
+    // Adding zero makes one zero of the two.
+    let round = |v: DVec3, per_step: f64| {
+        v.to_array()
+            .map(|v| (v * per_step).round() / per_step + 0.0)
+    };
+    Matrix([
+        round(local.matrix3.x_axis, 1e12),
+        round(local.matrix3.y_axis, 1e12),
+        round(local.matrix3.z_axis, 1e12),
+        round(local.translation, 1e7),
+    ])
 }
 
 #[cfg(test)]

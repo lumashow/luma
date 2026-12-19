@@ -634,6 +634,8 @@ pub(crate) fn load_display_settings(s: &mut Luma) {
     s.spawn(pending, |s, result, tx| {
         if let Ok(values) = result {
             apply_display_settings(s, &values, tx);
+            let channel = crate::update::followed(s, values.update_channel.as_deref());
+            crate::community::load(s, channel);
         }
     });
 }
@@ -1498,15 +1500,26 @@ fn about(s: &Luma, values: &AppSettings) -> Vec<Section> {
         ),
         section(
             "Help",
-            vec![setting(
-                "Report a problem",
-                Some("Tell us what went wrong, with the recent log if you like."),
-                luma_ui::button("Report…", Enabled::Yes)
-                    .key("settings/report-problem")
-                    .on_press(|s: &mut Luma| crate::report::open(s, ""))
-                    .agent_node(Role::Button, "Report a problem")
-                    .el(),
-            )],
+            vec![
+                setting(
+                    "Luma community",
+                    Some("Share shows, ask questions and meet other Luma users."),
+                    luma_ui::button("Join Discord", Enabled::Yes)
+                        .key("settings/discord")
+                        .on_press_tx(crate::community::join)
+                        .agent_node(Role::Button, "Join Discord")
+                        .el(),
+                ),
+                setting(
+                    "Report a problem",
+                    Some("Tell us what went wrong, with the recent log if you like."),
+                    luma_ui::button("Report…", Enabled::Yes)
+                        .key("settings/report-problem")
+                        .on_press(|s: &mut Luma| crate::report::open(s, ""))
+                        .agent_node(Role::Button, "Report a problem")
+                        .el(),
+                ),
+            ],
             None,
         ),
     ]

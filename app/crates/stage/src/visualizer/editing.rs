@@ -2,6 +2,7 @@ use super::*;
 
 pub(crate) enum ReleaseAct {
     Place(Vec2),
+    Reveal(String),
     CommitPose(Vec<String>),
 }
 
@@ -371,6 +372,7 @@ impl Visualizer {
             });
             build.select(primary);
             build.distribution = expanded;
+            return build.selected.clone().map(ReleaseAct::Reveal);
         }
         None
     }
@@ -390,19 +392,28 @@ impl Visualizer {
         stage.idle = None;
     }
 
-    /// Update only transient scene positions; the builder owns persistence on release.
-    pub(crate) fn preview_stage_positions(&mut self, positions: &[(String, [f64; 3])]) {
+    /// Update only transient scene poses. The builder persists on release.
+    pub(crate) fn preview_stage_poses(
+        &mut self,
+        poses: &std::collections::HashMap<String, glam::DMat4>,
+    ) {
         let mut stage = self.stage.borrow_mut();
         let Some(scene) = stage.scene.as_mut() else {
             return;
         };
-        for (id, position) in positions {
-            let position = position.map(|value| value as f32);
-            if let Some(piece) = scene.pieces.iter_mut().find(|piece| &piece.id == id) {
-                piece.pos = position;
-            }
-            if let Some(fixture) = scene.fixtures.iter_mut().find(|fixture| &fixture.id == id) {
-                fixture.pos = position;
+        let pieces = scene
+            .pieces
+            .iter_mut()
+            .map(|p| (&p.id, &mut p.pos, &mut p.rot));
+        let fixtures = scene
+            .fixtures
+            .iter_mut()
+            .map(|f| (&f.id, &mut f.pos, &mut f.rot));
+        for (id, pos, rot) in pieces.chain(fixtures) {
+            if let Some(pose) = poses.get(id) {
+                let (p, r) = coords::data_pose_of_d(*pose);
+                *pos = p.map(|v| v as f32);
+                *rot = r.map(|v| v as f32);
             }
         }
         // Position changes are intentionally absent from IdleKey. Numeric drags
@@ -766,16 +777,19 @@ mod tests {
         for height in [0.1, 0.2, 0.3] {
             view.stage.borrow_mut().idle = Some((key(), 0));
             assert!(view.editor_drag.is_none() && view.drag.is_none());
-            view.preview_stage_positions(&[
-                ("deck".into(), [0.0, 0.0, height]),
-                ("child".into(), [0.0, 0.0, height + 1.0]),
-            ]);
+            let pose = |z| coords::three_pose_from_data_d([0.0, 0.0, z], [0.0, 0.0, 0.5]);
+            view.preview_stage_poses(&std::collections::HashMap::from([
+                ("deck".into(), pose(height)),
+                ("child".into(), pose(height + 1.0)),
+            ]));
             let stage = view.stage.borrow();
             assert!(
                 stage.idle.is_none(),
                 "preview reused the image from before the drag"
             );
             let scene = stage.scene.as_ref().unwrap();
+            assert_eq!(scene.pieces[0].rot[2], 0.5);
+            assert_eq!(scene.fixtures[0].rot[2], 0.5);
             assert_eq!(scene.pieces[0].pos[2], height as f32);
             assert_eq!(scene.fixtures[0].pos[2], (height + 1.0) as f32);
         }

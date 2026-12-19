@@ -1,5 +1,4 @@
-//! Writes a new MVR 1.6 archive. Editing one that was read is
-//! [`Mvr::with_matrices`](crate::Mvr::with_matrices).
+//! Writes a new MVR 1.6 archive.
 
 use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write as _;
@@ -10,12 +9,13 @@ use zip::{CompressionMethod, DateTime, ZipWriter};
 
 use crate::{error, Address, Error, Matrix, Mvr, MAX_DEPTH, MAX_ENTRIES, MAX_FILE, SCENE};
 
-/// The layer a new scene is in. Every UUID is the caller's, so that exporting
-/// the same thing again names it the same.
+/// A layer of a new scene. Every UUID is the caller's, so that exporting the
+/// same thing again names it the same.
 #[derive(Debug, Clone)]
 pub struct Layer {
     pub uuid: String,
     pub name: String,
+    pub matrix: Matrix,
     pub children: Vec<SceneNode>,
 }
 
@@ -26,11 +26,12 @@ pub struct SceneNode {
     /// In MVR space, relative to the parent. See [`Matrix`].
     pub matrix: Matrix,
     pub content: Content,
+    pub children: Vec<SceneNode>,
 }
 
 #[derive(Debug, Clone)]
 pub enum Content {
-    Group(Vec<SceneNode>),
+    Group,
     /// A `SceneObject` of these `.glb` files, each at the object's origin.
     SceneObject(Vec<String>),
     Fixture(Fixture),
@@ -40,6 +41,8 @@ pub enum Content {
 pub struct Fixture {
     /// The `.gdtf` file that describes it.
     pub gdtf: String,
+    /// An explicit model for a light whose housing is unavailable.
+    pub geometry: Option<String>,
     /// The name of a DMX mode in that file.
     pub mode: String,
     pub fixture_id: String,
@@ -51,20 +54,28 @@ impl Mvr {
     /// A new archive: the scene, and `files` by the names its objects use for
     /// them. The same input gives the same bytes. The files are stored as they
     /// are; whether a GDTF has the mode named is not checked.
-    pub fn new(layer: &Layer, files: &BTreeMap<String, Vec<u8>>) -> Result<Self, Error> {
+    pub fn new(layers: &[Layer], files: &BTreeMap<String, Vec<u8>>) -> Result<Self, Error> {
         check_files(files)?;
         let mut xml = format!(
             "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
              <GeneralSceneDescription verMajor=\"1\" verMinor=\"6\" provider=\"Luma\" \
-             providerVersion=\"{}\"><Scene><Layers><Layer uuid=\"{}\" name=\"{}\"><ChildList>",
+             providerVersion=\"{}\"><Scene><Layers>",
             env!("CARGO_PKG_VERSION"),
-            guid(&layer.uuid)?,
-            escape(&layer.name)?,
         );
-        for node in &layer.children {
-            write_node(&mut xml, node, files, 1)?;
+        for layer in layers {
+            let _ = write!(
+                xml,
+                "<Layer uuid=\"{}\" name=\"{}\">",
+                guid(&layer.uuid)?,
+                escape(&layer.name)?,
+            );
+            if layer.matrix != Matrix::default() {
+                let _ = write!(xml, "<Matrix>{}</Matrix>", layer.matrix);
+            }
+            write_children(&mut xml, &layer.children, files, 1)?;
+            xml.push_str("</Layer>");
         }
-        xml.push_str("</ChildList></Layer></Layers></Scene></GeneralSceneDescription>\n");
+        xml.push_str("</Layers></Scene></GeneralSceneDescription>\n");
 
         // Fixed, so that the clock is not in the output.
         let options = SimpleFileOptions::default()
@@ -109,6 +120,20 @@ fn check_files(files: &BTreeMap<String, Vec<u8>>) -> Result<(), Error> {
     Ok(())
 }
 
+fn write_children(
+    xml: &mut String,
+    children: &[SceneNode],
+    files: &BTreeMap<String, Vec<u8>>,
+    depth: usize,
+) -> Result<(), Error> {
+    xml.push_str("<ChildList>");
+    for child in children {
+        write_node(xml, child, files, depth)?;
+    }
+    xml.push_str("</ChildList>");
+    Ok(())
+}
+
 fn write_node(
     xml: &mut String,
     node: &SceneNode,
@@ -131,7 +156,7 @@ fn write_node(
         }
     };
     let tag = match node.content {
-        Content::Group(_) => "GroupObject",
+        Content::Group => "GroupObject",
         Content::SceneObject(_) => "SceneObject",
         Content::Fixture(_) => "Fixture",
     };
@@ -144,13 +169,7 @@ fn write_node(
         node.matrix,
     );
     match &node.content {
-        Content::Group(children) => {
-            xml.push_str("<ChildList>");
-            for child in children {
-                write_node(xml, child, files, depth + 1)?;
-            }
-            xml.push_str("</ChildList>");
-        }
+        Content::Group => {}
         Content::SceneObject(geometry) => {
             xml.push_str("<Geometries>");
             for name in geometry {
@@ -159,6 +178,13 @@ fn write_node(
             xml.push_str("</Geometries><FixtureID/><FixtureIDNumeric>0</FixtureIDNumeric>");
         }
         Content::Fixture(fixture) => {
+            if let Some(model) = &fixture.geometry {
+                let _ = write!(
+                    xml,
+                    r#"<Geometries><Geometry3D fileName="{}"/></Geometries>"#,
+                    file(model, ".glb")?
+                );
+            }
             if fixture.mode.trim().is_empty() || fixture.fixture_id.trim().is_empty() {
                 return error(format!("{:?} needs a mode and a fixture ID", node.name));
             }
@@ -194,6 +220,10 @@ fn write_node(
                 number.parse::<u32>().unwrap_or(0),
             );
         }
+    }
+    // A group is nothing but its list, so one with none in it still has one.
+    if !node.children.is_empty() || matches!(node.content, Content::Group) {
+        write_children(xml, &node.children, files, depth + 1)?;
     }
     let _ = write!(xml, "</{tag}>");
     Ok(())

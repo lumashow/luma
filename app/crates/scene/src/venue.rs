@@ -20,7 +20,7 @@
 //!
 //! # Determinism
 //!
-//! Depth-first, children sorted by node id. Two solves of the same graph
+//! Depth-first, children in sibling order. Two solves of the same graph
 //! produce byte-identical poses.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -28,6 +28,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use glam::{DMat3, DMat4, DQuat, DVec3};
 use serde::{Deserialize, Serialize};
 
+use crate::asset::AssetRef;
+use crate::catalog::{Geometry, Piece};
 use crate::coords;
 use crate::sockets::{ResolvedSocket, RollFreedom, SocketKind, SocketMode, SocketType};
 
@@ -38,6 +40,10 @@ pub enum NodeKind {
     /// The root: the venue floor plus the audience direction. Exactly one per
     /// venue, and the only node with no parent.
     Venue,
+    /// A top-level frame in the venue.
+    Layer,
+    /// A transform that can hold children without a model of its own.
+    Group,
     /// A deck or riser — a surface other things stand on.
     Stage,
     /// Truss segments carrying one `along(t)` over their total length.
@@ -46,7 +52,7 @@ pub enum NodeKind {
     Tower,
     /// Anything else in the catalog.
     Piece,
-    /// A patched fixture's placement. `catalog_ref` is the `fixtures` row id.
+    /// A light's placement. Its node and fixture row share an id.
     Fixture,
     /// `count` copies of `catalog_ref` spread over `span`. Its children are
     /// derived at solve time, not stored.
@@ -54,8 +60,10 @@ pub enum NodeKind {
 }
 
 impl NodeKind {
-    pub const ALL: [NodeKind; 7] = [
+    pub const ALL: [NodeKind; 9] = [
         NodeKind::Venue,
+        NodeKind::Layer,
+        NodeKind::Group,
         NodeKind::Stage,
         NodeKind::Run,
         NodeKind::Tower,
@@ -69,6 +77,8 @@ impl NodeKind {
     pub fn as_str(self) -> &'static str {
         match self {
             NodeKind::Venue => "venue",
+            NodeKind::Layer => "layer",
+            NodeKind::Group => "group",
             NodeKind::Stage => "stage",
             NodeKind::Run => "run",
             NodeKind::Tower => "tower",
@@ -195,13 +205,31 @@ pub struct Node {
 }
 
 impl Node {
+    /// What this node looks like. `None` for a light, for a node with no
+    /// geometry, and for a ref that names nothing.
+    #[must_use]
+    pub fn asset(&self) -> Option<AssetRef> {
+        AssetRef::of(self.kind, self.catalog_ref.as_deref())
+    }
+
+    #[must_use]
+    pub fn piece(&self) -> Option<&'static Piece> {
+        self.asset()?.piece()
+    }
+
+    /// The frame of this node's transform, and what its children hang from,
+    /// when it is drawn at `world`. A light's is where its clamp holds it,
+    /// before its rest aim turns the head. Anything else's is `world`.
+    #[must_use]
+    pub fn mount(&self, world: DMat4) -> DMat4 {
+        mount_of(self.kind, &self.params, world)
+    }
+
     /// Parameters the resolver and this node's geometry actually consume when
     /// it hangs by `edge`. `yaw` is the mate's turn and lives on the edge; a
     /// node placed by a transform has neither it nor a place on a surface.
     #[must_use]
     pub fn parameter_names(&self, edge: Option<&Edge>) -> Vec<&'static str> {
-        use crate::catalog::{self, Geometry};
-
         // The room is not placed on anything: all it has is its size.
         if self.kind == NodeKind::Venue {
             return ROOM_PARAMS.into_iter().chain([WALL_SHADE_PARAM]).collect();
@@ -217,12 +245,7 @@ impl Node {
             NodeKind::Array => names.extend(["count", "span"]),
             _ => {}
         }
-        if let Some(Geometry::Procedural(family)) = self
-            .catalog_ref
-            .as_deref()
-            .and_then(catalog::piece)
-            .map(|piece| piece.geometry)
-        {
+        if let Some(Geometry::Procedural(family)) = self.piece().map(|piece| piece.geometry) {
             if !names.contains(&family.param()) {
                 names.push(family.param());
             }
@@ -245,6 +268,8 @@ impl Node {
 pub struct Edge {
     pub parent: String,
     pub attachment: Attachment,
+    /// Position among this parent's children. Unordered nodes follow ordered ones.
+    pub sibling_order: Option<u32>,
 }
 
 /// How a node is held to its parent. Either way it is one relation to the
@@ -257,6 +282,10 @@ pub enum Attachment {
     /// Held at exactly this transform from the parent, through no socket on
     /// either side: what an imported rig states, and how a piece with no
     /// sockets hangs. The node's `u`, `v` and `trim` mean nothing here.
+    ///
+    /// Any node can be the parent but an array. A light carries what hangs on
+    /// it by its mount ([`Node::mount`]), so neither its rest aim nor its show
+    /// moves it: a thing that rides on a moving part has no way to be said.
     Free(LocalTransform),
 }
 
@@ -281,6 +310,7 @@ impl Edge {
     ) -> Self {
         Self {
             parent: parent.into(),
+            sibling_order: None,
             attachment: Attachment::Socket(Mate {
                 my_socket: my_socket.into(),
                 their_socket: their_socket.into(),
@@ -292,6 +322,7 @@ impl Edge {
     pub fn free(parent: impl Into<String>, transform: LocalTransform) -> Self {
         Self {
             parent: parent.into(),
+            sibling_order: None,
             attachment: Attachment::Free(transform),
         }
     }
@@ -326,6 +357,8 @@ impl Edge {
 pub struct EdgeColumns {
     pub parent: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sibling_order: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub my_socket: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub their_socket: Option<String>,
@@ -351,23 +384,27 @@ impl TryFrom<EdgeColumns> for Edge {
     type Error = MixedPlacement;
 
     fn try_from(columns: EdgeColumns) -> Result<Self, MixedPlacement> {
-        match columns {
+        let mut edge = match columns {
             EdgeColumns {
                 parent: Some(parent),
                 my_socket: Some(my_socket),
                 their_socket: Some(their_socket),
                 roll: Some(roll),
                 transform: None,
-            } => Ok(Edge::mated(parent, my_socket, their_socket, roll)),
+                ..
+            } => Edge::mated(parent, my_socket, their_socket, roll),
             EdgeColumns {
                 parent: Some(parent),
                 my_socket: None,
                 their_socket: None,
                 roll: None,
                 transform: Some(transform),
-            } => Ok(Edge::free(parent, transform)),
-            _ => Err(MixedPlacement),
-        }
+                ..
+            } => Edge::free(parent, transform),
+            _ => return Err(MixedPlacement),
+        };
+        edge.sibling_order = columns.sibling_order;
+        Ok(edge)
     }
 }
 
@@ -375,6 +412,7 @@ impl From<Edge> for EdgeColumns {
     fn from(edge: Edge) -> Self {
         let columns = EdgeColumns {
             parent: Some(edge.parent),
+            sibling_order: edge.sibling_order,
             ..EdgeColumns::default()
         };
         match edge.attachment {
@@ -488,7 +526,7 @@ impl LocalTransform {
     }
 
     /// Where `world` is from `parent`: the transform that keeps a node where
-    /// it stands when it is attached to another parent. A light's `world` is
+    /// it stands when it is attached to another parent. Either one's frame is
     /// its [`NodePose::mount`].
     pub fn between(parent: DMat4, world: DMat4) -> Result<Self, TransformError> {
         Self::from_matrix(parent.inverse() * world)
@@ -583,21 +621,31 @@ pub enum EdgeError {
     UnknownParent(String),
     /// The root is the venue frame and has no parent.
     RootHasNoParent,
+    LayerOutsideVenue,
     /// The parent is the child, or one of its descendants.
-    Cycle { child: String, parent: String },
+    Cycle {
+        child: String,
+        parent: String,
+    },
     /// The parent is an array. Its members are derived at solve time and have
     /// no rows, so there is no copy an edge could name.
     ParentIsArray(String),
-    /// The parent is a light. Nothing hangs from one: it has no socket that
-    /// hosts, and deleting a light takes its patch row and nothing else.
-    ParentIsFixture(String),
     /// The child's catalog entry has no socket by that name.
-    MissingSocket { node: String, socket: String },
+    MissingSocket {
+        node: String,
+        socket: String,
+    },
     /// The parent's catalog entry has no socket by that name.
-    MissingHostSocket { node: String, socket: String },
+    MissingHostSocket {
+        node: String,
+        socket: String,
+    },
     /// The pair exists but cannot mate: different joint kinds, or the wrong
     /// halves (see [`crate::sockets::Polarity`]).
-    Polarity { held: SocketType, host: SocketType },
+    Polarity {
+        held: SocketType,
+        host: SocketType,
+    },
 }
 
 impl std::fmt::Display for EdgeError {
@@ -605,14 +653,14 @@ impl std::fmt::Display for EdgeError {
         match self {
             EdgeError::UnknownNode(id) => write!(f, "no node `{id}` in this venue"),
             EdgeError::UnknownParent(id) => write!(f, "no parent `{id}` in this venue"),
+            EdgeError::LayerOutsideVenue => {
+                f.write_str("a layer must hang directly from the venue")
+            }
             EdgeError::RootHasNoParent => f.write_str("the venue root cannot be attached"),
             EdgeError::ParentIsArray(id) => write!(
                 f,
                 "`{id}` is an array: its members are derived, so nothing can be bolted to it"
             ),
-            EdgeError::ParentIsFixture(id) => {
-                write!(f, "`{id}` is a light, and nothing hangs from a light")
-            }
             EdgeError::Cycle { child, parent } => {
                 write!(f, "`{parent}` is inside `{child}`, so attaching would loop")
             }
@@ -885,6 +933,22 @@ impl VenueGraph {
             .filter_map(|(child, edge)| Some((self.nodes.get(child)?, edge)))
     }
 
+    /// Shared by the solver and Stage tree. Stable sort retains node id order
+    /// for equal positions (including concurrent edits) and old venues.
+    pub fn children(&self) -> BTreeMap<&str, Vec<(&Node, &Edge)>> {
+        let mut children: BTreeMap<&str, Vec<(&Node, &Edge)>> = BTreeMap::new();
+        for (child, edge) in self.relations() {
+            children
+                .entry(&edge.parent)
+                .or_default()
+                .push((child, edge));
+        }
+        for siblings in children.values_mut() {
+            siblings.sort_by_key(|(_, edge)| (edge.sibling_order.is_none(), edge.sibling_order));
+        }
+        children
+    }
+
     /// A row can be dropped before the graph exists — a `kind` outside the
     /// alphabet has no variant to become — and the caller reads one channel for
     /// "what did this venue have to decide for me", not two.
@@ -912,6 +976,10 @@ impl VenueGraph {
             .nodes
             .get(&edge.parent)
             .ok_or_else(|| EdgeError::UnknownParent(edge.parent.clone()))?;
+
+        if child_node.kind == NodeKind::Layer && edge.parent != self.root {
+            return Err(EdgeError::LayerOutsideVenue);
+        }
 
         // Invariant 5: an array is not a host. Its members are derived at
         // solve time and hold no rows, so an edge naming the anchor would seat
@@ -945,9 +1013,8 @@ impl VenueGraph {
 
         let mate = match &edge.attachment {
             Attachment::Socket(mate) => mate,
-            Attachment::Free(_) if parent_node.kind == NodeKind::Fixture => {
-                return Err(EdgeError::ParentIsFixture(edge.parent.clone()));
-            }
+            // A transform is from the parent's own frame, which every node has
+            // whatever its geometry: nothing more to ask of either end.
             Attachment::Free(_) => return Ok(()),
         };
 
@@ -998,25 +1065,28 @@ impl VenueGraph {
     /// order, and a chain whose minted ids happened to sort against the tree
     /// copied only its alphabetical prefix.)
     pub fn subtree(&self, id: &str) -> Vec<String> {
-        let mut out = vec![id.to_string()];
-        let mut seen: BTreeSet<String> = BTreeSet::from([id.to_string()]);
-        // BFS over a bounded set: a graph this deep is a few hundred nodes,
-        // and the alternative is a child index that has to be kept true.
-        // Siblings come out in id order so the walk is deterministic.
+        self.walk_from([id])
+            .into_iter()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// Visit the starting nodes, then everything they carry, once each.
+    /// Starting with both a child and a parent keeps the given order. Use
+    /// [`Self::subtree`] from the room root for parent-first ordering.
+    #[must_use]
+    pub fn walk_from<'a>(&'a self, ids: impl IntoIterator<Item = &'a str>) -> Vec<&'a str> {
+        // In id order, as `edges` is, so the walk is deterministic.
+        let mut children: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+        for (child, edge) in &self.edges {
+            children.entry(&edge.parent).or_default().push(child);
+        }
+        let mut seen = BTreeSet::new();
+        let mut out: Vec<_> = ids.into_iter().filter(|id| seen.insert(*id)).collect();
         let mut cursor = 0;
-        while cursor < out.len() {
-            let parent = out[cursor].clone();
-            let mut grown: Vec<String> = self
-                .edges
-                .iter()
-                .filter(|(child, edge)| edge.parent == parent && !seen.contains(child.as_str()))
-                .map(|(child, _)| child.clone())
-                .collect();
-            grown.sort();
-            for child in grown {
-                seen.insert(child.clone());
-                out.push(child);
-            }
+        while let Some(parent) = out.get(cursor) {
+            let grown = children.remove(parent).unwrap_or_default();
+            out.extend(grown.into_iter().filter(|child| seen.insert(child)));
             cursor += 1;
         }
         out
@@ -1167,11 +1237,16 @@ pub struct NodePose {
 }
 
 impl NodePose {
-    /// A light's mount frame: where its clamp holds it, before its rest aim
-    /// turns the head. Anything else is its own [`Self::world`].
+    /// [`Node::asset`] of the node this pose is of.
+    #[must_use]
+    pub fn asset(&self) -> Option<AssetRef> {
+        AssetRef::of(self.kind, self.catalog_ref.as_deref())
+    }
+
+    /// [`Node::mount`] of the node posed here.
     #[must_use]
     pub fn mount(&self) -> DMat4 {
-        self.world * head_turn(self.kind, &self.params).inverse()
+        mount_of(self.kind, &self.params, self.world)
     }
 
     /// The stored convention: position in metres and the Euler triple, both in
@@ -1212,6 +1287,17 @@ impl NodePose {
         self.catalog_ref.is_some()
             && !matches!(self.kind, NodeKind::Venue | NodeKind::Fixture)
             && !(self.kind == NodeKind::Array && self.array_index.is_none())
+    }
+
+    /// Whether the set-piece layer draws this pose: every set piece, and a
+    /// light with no definition to draw it from. That one's `catalog_ref` is a
+    /// model instead of a definition, or is absent. It is still a light, so it
+    /// is no set piece.
+    #[must_use]
+    pub fn is_drawn_as_piece(&self) -> bool {
+        self.is_set_piece()
+            || (self.kind == NodeKind::Fixture
+                && (self.catalog_ref.is_none() || self.asset().is_some()))
     }
 }
 
@@ -1262,9 +1348,10 @@ pub enum Warning {
     /// and nothing it was carrying is placed. Held rather than fatal: one
     /// unreadable row is not a reason to lose the rig around it.
     UnknownKind(String),
-    /// The node's `catalog_ref` resolves to nothing, so it has no geometry and
-    /// no sockets. Left at its parent's mate point rather than dropped: a piece
-    /// in the wrong place is debuggable, a piece that vanished is not.
+    /// The node's `catalog_ref` names nothing, as [`AssetRef::parse`] reads it,
+    /// so it has no geometry and no sockets. Left at its parent's mate point
+    /// rather than dropped: a piece in the wrong place is debuggable, a piece
+    /// that vanished is not.
     UnknownCatalogRef(String),
     /// The edge names a socket the geometry does not have. Same treatment.
     MissingSocket(String),
@@ -1300,7 +1387,7 @@ pub struct ResolvedVenue {
 }
 
 impl ResolvedVenue {
-    /// Every placed node, depth-first with children in id order. An array
+    /// Every placed node, depth-first with children in sibling order. An array
     /// node is followed by its derived members, which name it as their parent.
     pub fn poses(&self) -> impl Iterator<Item = &NodePose> {
         self.poses.iter()
@@ -1379,21 +1466,12 @@ pub struct Placement {
     pub constraints: Vec<ConstraintReport>,
 }
 
-/// Depth-first from the root with children in id order, so the output is
+/// Depth-first from the root with children in sibling order, so the output is
 /// byte-identical across runs. A node the walk cannot reach is absent rather
 /// than placed at the origin, and warned about as [`Warning::Unreachable`].
 #[must_use]
 pub fn resolve<S: NodeSockets + ?Sized>(graph: &VenueGraph, sockets: &S) -> ResolvedVenue {
-    // Children by parent, each list already in id order because `edges` is a
-    // `BTreeMap`. Built once: the alternative is a scan per node, which is the
-    // difference between linear and quadratic on a 500-node rig.
-    let mut children: BTreeMap<&str, Vec<(&Node, &Edge)>> = BTreeMap::new();
-    for (child, edge) in graph.relations() {
-        children
-            .entry(edge.parent.as_str())
-            .or_default()
-            .push((child, edge));
-    }
+    let children = graph.children();
 
     // What the loader decided, first: it happened first, and a row that never
     // became a node has no other way to be heard.
@@ -1642,8 +1720,8 @@ fn place(out: &mut ResolvedVenue, node: &Node, parent: &str, seat: &Seat) -> (DM
             label: node.label.clone(),
             parent: Some(parent.to_string()),
             // The head's own turn rides on the pose and not on `world`: a
-            // fixture's clamp does not move when its head pans, so anything
-            // ever bolted to one hangs off the mount frame, not off the aim.
+            // fixture's clamp does not move when its head pans, so what it
+            // carries hangs off the mount frame, not off the aim.
             world: world * head_turn(node.kind, &node.params),
             array_index: None,
             params: node.params.clone(),
@@ -1752,6 +1830,10 @@ fn head_turn(kind: NodeKind, params: &Params) -> DMat4 {
     DMat4::from_mat3(crate::coords::swapped_basis(
         fixture_kinematics::articulation_basis_d(pan, tilt),
     ))
+}
+
+fn mount_of(kind: NodeKind, params: &Params, world: DMat4) -> DMat4 {
+    world * head_turn(kind, params).inverse()
 }
 
 /// [`SocketMode::Face`] opposes the two normals (face-to-face contact);
@@ -3362,6 +3444,7 @@ mod tests {
         }
         assert_eq!(graph.subtree("a"), ["a", "b", "c"]);
         assert_eq!(graph.subtree("c"), ["c"]);
+        assert_eq!(graph.walk_from(["c", "a", "c"]), ["c", "a", "b"]);
     }
 
     /// Parents precede children whatever the ids sort as — `duplicate` replays
@@ -3395,7 +3478,7 @@ mod tests {
     #[test]
     fn a_rail_chained_on_either_end_keeps_its_feet_down() {
         use crate::aabb::DAabb;
-        use crate::sockets::{resolve_socket, BboxAnchor, SocketDef, SocketMode, SocketType};
+        use crate::sockets::{BboxAnchor, SocketDef, SocketMode, SocketType, resolve_socket};
         use glam::{DMat4, DVec3};
         let bbox = DAabb {
             min: DVec3::new(-1.05, 0.0, -0.4),
@@ -3438,7 +3521,7 @@ mod tests {
     #[test]
     fn a_rail_on_a_deck_edge_stands_upright_beside_it() {
         use crate::aabb::DAabb;
-        use crate::sockets::{resolve_socket, BboxAnchor, SocketDef, SocketMode, SocketType};
+        use crate::sockets::{BboxAnchor, SocketDef, SocketMode, SocketType, resolve_socket};
         use glam::{DMat4, DVec3};
         let deck = DAabb {
             min: DVec3::new(-1.0, 0.0, -0.5),

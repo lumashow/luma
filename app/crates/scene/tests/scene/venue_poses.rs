@@ -14,8 +14,8 @@ use luma_scene::catalog::{VenueSockets, FIXTURE_CLAMP_SOCKET};
 use luma_scene::snap::WORLD_UP;
 use luma_scene::sockets::{Polarity, ResolvedSocket};
 use luma_scene::venue::{
-    resolve, sockets_of, ConstraintStatus, Edge, Node, NodeKind, Params, ResolvedVenue, VenueGraph,
-    CONSTRAINT_TOLERANCE_M, FLOOR_SOCKET, RIG_SOCKET,
+    resolve, sockets_of, ConstraintStatus, Edge, LocalTransform, Node, NodeKind, Params,
+    ResolvedVenue, VenueGraph, Warning, CONSTRAINT_TOLERANCE_M, FLOOR_SOCKET, RIG_SOCKET,
 };
 use luma_scene::venue_tiles::TileMap;
 
@@ -600,6 +600,41 @@ fn a_fixture_hangs_off_its_host_by_its_housing() {
     assert!(beam.y < -0.99, "a flown light still fires down: {}", beam.y);
 }
 
+/// A light nothing is known about still hangs where it was hung: it has no
+/// housing to measure, so it hangs by its own origin.
+#[test]
+fn a_light_without_a_definition_still_hangs() {
+    let mut graph = venue();
+    let unknown = Node {
+        catalog_ref: None,
+        ..node(
+            "unknown",
+            NodeKind::Fixture,
+            "",
+            &[("u", -1.0), ("v", 3.0), ("trim", 6.5)],
+        )
+    };
+    graph.insert(unknown);
+    graph
+        .attach(
+            "unknown",
+            Edge::mated("venue", FIXTURE_CLAMP_SOCKET, RIG_SOCKET, 0.0),
+            catalog(),
+        )
+        .expect("a light with no definition can be hung");
+    let solved = resolve(&graph, catalog());
+    let at = |id: &str| {
+        let pose = solved.poses().find(|pose| pose.node == id);
+        pose.unwrap_or_else(|| panic!("{id} is placed")).world
+    };
+    // `flown` hangs from the same spot, a housing lower.
+    let offset = at("unknown").w_axis - at("flown").w_axis;
+    assert!(
+        (offset.truncate() - DVec3::Y * standoff()).length() < 1e-9,
+        "it hangs by its origin from the point it was clamped to: {offset}"
+    );
+}
+
 /// This room's tile map at `cell_m`.
 fn tiles(cell_m: f64) -> String {
     TileMap {
@@ -768,4 +803,77 @@ fn a_metre_upstage_is_two_rows_up() {
         separation(&after).0 - separation(&before).0,
         -2 * upstage.round() as i64
     );
+}
+
+/// A venue's own models are known by the shape of their refs, because their
+/// bytes are not the solver's to read. Everything else that is not in the
+/// catalog is reported, as itself and once.
+#[test]
+fn only_a_ref_that_names_nothing_is_reported_unknown() {
+    let hash = "a".repeat(64);
+    let model = format!("glb:{hash}");
+    let nothing = [
+        ("dropped", "stage_lab/truss_q30_1.22m.glb"),
+        ("no_hash", "glb:deck"),
+    ];
+
+    let mut graph = VenueGraph::new(Node {
+        catalog_ref: None,
+        ..node("venue", NodeKind::Venue, "", &[])
+    });
+    let free = |at| Edge::free(at, LocalTransform::IDENTITY);
+    graph.insert_placed(
+        Node {
+            catalog_ref: None,
+            ..node("group", NodeKind::Piece, "", &[])
+        },
+        free("venue"),
+    );
+    for (id, parent, stored) in [
+        ("piece", "venue", "truss/straight"),
+        ("model", "group", &model),
+    ]
+    .into_iter()
+    .chain(nothing.map(|(id, stored)| (id, "venue", stored)))
+    {
+        graph.insert_placed(node(id, NodeKind::Piece, stored, &[]), free(parent));
+    }
+
+    let solved = resolve(&graph, catalog());
+    let mut warned: Vec<(&str, Warning)> = solved
+        .warnings()
+        .iter()
+        .map(|w| (w.node.as_str(), w.warning.clone()))
+        .collect();
+    warned.sort_by_key(|(id, _)| *id);
+    let mut expected =
+        nothing.map(|(id, stored)| (id, Warning::UnknownCatalogRef(stored.to_string())));
+    expected.sort_by_key(|(id, _)| *id);
+    assert_eq!(warned, expected);
+    for (id, _) in nothing {
+        assert!(solved.pose(id).is_some(), "{id} keeps a place");
+    }
+}
+
+#[test]
+fn the_map_distinguishes_venue_models_from_missing_pieces() {
+    let model = format!("glb:{}", "a".repeat(64));
+    for (asset, name) in [
+        (model.as_str(), "venue model"),
+        ("missing/piece", "unknown piece"),
+        ("assembly/dj_booth", "DJ booth"),
+    ] {
+        let mut graph = VenueGraph::new(Node {
+            catalog_ref: None,
+            ..node("venue", NodeKind::Venue, "", &[])
+        });
+        graph.insert_placed(
+            node("piece", NodeKind::Piece, asset, &[]),
+            Edge::free("venue", LocalTransform::IDENTITY),
+        );
+        let map = TileMap::default().draw(&resolve(&graph, catalog()), catalog().0.catalog());
+        let legend = map.lines().nth(2).unwrap();
+        assert!(legend.contains(name), "{asset} missing from legend:\n{map}");
+        assert_eq!(drawn(&map).concat().contains('?'), name == "unknown piece");
+    }
 }

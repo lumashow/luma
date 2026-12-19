@@ -17,11 +17,20 @@ fn node(n: u32, name: &str, content: Content) -> SceneNode {
             [f64::from(n), 0.1 + 0.2, -1e-9],
         ]),
         content,
+        children: vec![],
+    }
+}
+
+fn group(n: u32, name: &str, children: Vec<SceneNode>) -> SceneNode {
+    SceneNode {
+        children,
+        ..node(n, name, Content::Group)
     }
 }
 
 fn fixture(addresses: &[(u32, u32)]) -> Fixture {
     Fixture {
+        geometry: None,
         gdtf: "Maker@Spot & co.gdtf".into(),
         mode: "Wide <16\u{a0}bit>".into(),
         fixture_id: "A101".into(),
@@ -39,6 +48,7 @@ fn layer(children: Vec<SceneNode>) -> Layer {
     Layer {
         uuid: uuid(1),
         name: "Rig".into(),
+        matrix: Matrix::default(),
         children,
     }
 }
@@ -53,30 +63,45 @@ fn files() -> BTreeMap<String, Vec<u8>> {
 #[test]
 fn what_is_written_reads_back() {
     let name = "Spot \"<1>\" & co\t\r\nend ]]>";
-    let input = layer(vec![node(
+    let deck = SceneNode {
+        children: vec![node(
+            7,
+            "Case",
+            Content::SceneObject(vec!["deck.glb".into()]),
+        )],
+        ..node(6, "Deck", Content::SceneObject(vec!["deck.glb".into()]))
+    };
+    let bar = group(
         2,
         "Bar",
-        Content::Group(vec![
-            node(
+        vec![
+            group(
                 3,
                 "Inner",
-                Content::Group(vec![node(
+                vec![node(
                     4,
                     name,
                     Content::Fixture(fixture(&[(0, 1), (1, 613)])),
-                )]),
+                )],
             ),
             node(5, "Spare", Content::Fixture(fixture(&[]))),
-            node(6, "Deck", Content::SceneObject(vec!["deck.glb".into()])),
-        ]),
-    )]);
+            deck,
+        ],
+    );
+    let shifted = Layer {
+        uuid: uuid(8),
+        name: "Empty".into(),
+        matrix: node(8, "", Content::Group).matrix,
+        children: vec![],
+    };
+    let input = [layer(vec![bar]), shifted.clone()];
     let mvr = Mvr::new(&input, &files()).unwrap();
 
-    let [root, bar, inner, spot, spare, deck] = mvr.objects() else {
+    let [root, bar, inner, spot, spare, deck, case, empty] = mvr.objects() else {
         panic!("{:?}", mvr.objects());
     };
     assert_eq!(
-        [root, bar, inner, spot, spare, deck].map(|o| (o.kind.as_str(), o.parent)),
+        [root, bar, inner, spot, spare, deck, case, empty].map(|o| (o.kind.as_str(), o.parent)),
         [
             ("Layer", None),
             ("GroupObject", Some(0)),
@@ -84,10 +109,17 @@ fn what_is_written_reads_back() {
             ("Fixture", Some(2)),
             ("Fixture", Some(1)),
             ("SceneObject", Some(1)),
+            ("SceneObject", Some(5)),
+            ("Layer", None),
         ]
     );
+    assert_eq!(root.matrix, Matrix::default());
+    assert_eq!(empty.matrix, shifted.matrix);
+    // Nothing is written that its own reader does not know.
+    assert!(mvr.objects().iter().all(|o| o.ignored.is_empty()));
+    assert!(mvr.ignored().is_empty());
     assert_eq!((spot.uuid.clone(), spot.name.as_str()), (uuid(4), name));
-    assert_eq!(spot.matrix, node(4, "", Content::Group(vec![])).matrix);
+    assert_eq!(spot.matrix, node(4, "", Content::Group).matrix);
     let given = fixture(&[(0, 1), (1, 613)]);
     assert_eq!(spot.gdtf_spec.as_deref(), Some(given.gdtf.as_str()));
     assert_eq!(spot.gdtf_mode.as_deref(), Some(given.mode.as_str()));
@@ -112,14 +144,12 @@ fn what_is_written_reads_back() {
     }
 
     assert_eq!(Mvr::new(&input, &files()).unwrap().bytes(), mvr.bytes());
-    let moved = mvr.with_matrices(&[(&uuid(5), Matrix::default())]).unwrap();
-    assert_eq!(moved.objects()[4].matrix, Matrix::default());
 }
 
 #[test]
 fn refuses_what_would_lose_or_garble_something() {
     let refused = |children, files: &BTreeMap<String, Vec<u8>>| {
-        Mvr::new(&layer(children), files).unwrap_err().to_string()
+        Mvr::new(&[layer(children)], files).unwrap_err().to_string()
     };
     let one = |content| refused(vec![node(2, "a", content)], &files());
     let patched = |edit: fn(&mut Fixture)| {
@@ -137,7 +167,7 @@ fn refuses_what_would_lose_or_garble_something() {
     assert!(patched(|f| f.addresses[0].absolute = 0).contains("address"));
     assert!(patched(|f| f.addresses.push(f.addresses[0])).contains("address"));
 
-    let group = |n| node(n, "g", Content::Group(vec![]));
+    let group = |n| group(n, "g", vec![]);
     let mut bad = group(2);
     bad.uuid = "GROUP".into();
     assert!(refused(vec![bad], &files()).contains("UUID"));
@@ -170,8 +200,9 @@ fn refuses_what_would_lose_or_garble_something() {
     let twice = BTreeMap::from([("a.glb".into(), vec![]), ("A.glb".into(), vec![])]);
     assert!(refused(vec![], &twice).contains("but for case"));
 
-    let deep = (2..200).fold(group(200), |inside, n| {
-        node(n, "g", Content::Group(vec![inside]))
+    let deep = (2..200).fold(group(200), |inside, n| SceneNode {
+        children: vec![inside],
+        ..group(n)
     });
     assert!(refused(vec![deep], &files()).contains("deeply"));
 }

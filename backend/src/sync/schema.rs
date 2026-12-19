@@ -258,6 +258,7 @@ pub const SYNCED_TABLES: &[SyncedTable] = &[
             "their_socket",
             "roll",
             "transform",
+            "sibling_order",
             "created_at",
             "updated_at"
         ]
@@ -269,6 +270,7 @@ pub const SYNCED_TABLES: &[SyncedTable] = &[
         "their_socket",
         "roll",
         "transform",
+        "sibling_order",
     ]),
     table!(
         "venue_node_params",

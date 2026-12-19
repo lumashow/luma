@@ -14,6 +14,7 @@ use luma_core::shell::Confirm;
 use luma_core::{Event, LibraryError, Luma};
 use luma_lib::models::fixtures::PatchedFixture;
 use luma_lib::models::patch::{DmxRoute, OutputDevice, OutputPort};
+use luma_scene::patch::Footprint;
 use luma_ui::Borders as _;
 use luma_ui::arg::number::DraftedNumber;
 use luma_ui::node::{AgentNode as _, Role};
@@ -216,9 +217,19 @@ impl Patch {
         vec![View::Fixtures, View::Stage]
     }
 
-    /// A laser projector has no channels and is not among them.
-    pub(crate) fn patched(&self) -> impl Iterator<Item = &PatchedFixture> {
-        self.rows().iter().filter(|row| row.num_channels > 0)
+    /// The lights in the patch, with the channels each is on.
+    pub(crate) fn patched(&self) -> impl Iterator<Item = (&PatchedFixture, Footprint)> {
+        self.rows()
+            .iter()
+            .filter_map(|row| Some((row, row.footprint()?)))
+    }
+
+    /// The lights DMX could drive: those in the patch and those nobody has
+    /// patched. A laser projector is neither.
+    pub(crate) fn dmx(&self) -> impl Iterator<Item = &PatchedFixture> {
+        self.rows()
+            .iter()
+            .filter(|row| row.num_channels > 0 || row.address.is_none())
     }
 
     pub(crate) fn rows(&self) -> &[PatchedFixture] {
@@ -423,8 +434,15 @@ impl Patch {
                 // is a uuid and therefore an arbitrary order that changes as
                 // fixtures are added. Sorting here is presentation — the stored
                 // order is nobody's business.
-                data.fixtures
-                    .sort_by_key(|row| (row.universe, row.address, row.id.clone()));
+                // Lights that are not in the patch come after it.
+                data.fixtures.sort_by_cached_key(|row| {
+                    (
+                        row.address.is_none(),
+                        row.universe,
+                        row.address,
+                        row.id.clone(),
+                    )
+                });
                 if self.drag.as_ref().is_some_and(|drag| drag.dropped) {
                     self.drag = None;
                 }
@@ -559,10 +577,12 @@ pub(crate) fn edit_cell(s: &mut Luma, venue: &str, fixture: &str, column: Column
             cell_key(fixture, column)
         }
         Column::Universe | Column::Address => {
-            #[allow(clippy::cast_precision_loss)]
+            let Some(at) = row.footprint() else {
+                return;
+            };
             let (value, max, suffix) = match column {
-                Column::Universe => (row.universe as f64, 32767.0, "universe"),
-                _ => (row.address as f64, 512.0, "address"),
+                Column::Universe => (f64::from(at.universe()), 32767.0, "universe"),
+                _ => (f64::from(at.address()), 512.0, "address"),
             };
             let id = format!("{name} {suffix}");
             page.number = Some(DraftedNumber::new(
@@ -627,14 +647,14 @@ pub(crate) fn commit_number(
     let Some(page) = page_mut(s, venue_id) else {
         return;
     };
-    let Some(row) = page.row(fixture).cloned() else {
+    let Some(at) = page.row(fixture).and_then(PatchedFixture::footprint) else {
         return;
     };
     #[allow(clippy::cast_possible_truncation)]
     let typed = value.round() as i64;
     let (universe, address) = match column {
-        Column::Universe => (typed, row.address),
-        _ => (row.universe, typed),
+        Column::Universe => (typed, i64::from(at.address())),
+        _ => (i64::from(at.universe()), typed),
     };
     let venue = venue_id.to_string();
     let id = fixture.to_string();
@@ -746,8 +766,7 @@ pub(crate) fn set_pin(s: &mut Luma, venue_id: String, fixture: String, pinned: b
     s.spawn(pending, move |s, _, _| reload(s, venue_id));
 }
 
-/// Ask before unpatching: every light stands in the room.
-pub(crate) fn unpatch_selection(s: &mut Luma, venue_id: String) {
+pub(crate) fn remove_selection(s: &mut Luma, venue_id: String) {
     let Some(page) = page_mut(s, &venue_id) else {
         return;
     };
@@ -759,36 +778,22 @@ pub(crate) fn unpatch_selection(s: &mut Luma, venue_id: String) {
     let count = ids.len();
     s.ask(Confirm {
         title: if count == 1 {
-            "Unpatch this fixture?".into()
+            "Remove this fixture?".into()
         } else {
-            format!("Unpatch {count} fixtures?")
+            format!("Remove {count} fixtures?")
         },
-        body: "Unpatching removes it from the room as well as from the patch.".into(),
-        verb: "Unpatch".into(),
+        body: "Anything hanging from the selected fixtures will also be removed.".into(),
+        verb: "Remove".into(),
         destructive: true,
-        then: Rc::new(move |s, _| run_unpatch(s, venue_id.clone(), ids.clone())),
+        then: Rc::new(move |s, _| run_remove(s, venue_id.clone(), ids.clone())),
     });
 }
 
-fn run_unpatch(s: &mut Luma, venue_id: String, ids: Vec<String>) {
-    let pending: Vec<_> = ids
-        .iter()
-        .map(|id| s.library.remove_patched_fixture(&venue_id, id))
-        .collect();
-    let all = async move {
-        let mut failure = None;
-        for call in pending {
-            if let Err(error) = call.await {
-                // The first failure is the one worth logging; the rest are
-                // usually the same one about the same venue.
-                failure.get_or_insert(error);
-            }
-        }
-        failure
-    };
-    s.spawn(all, move |s, failure, tx| {
-        if let Some(error) = failure {
-            s.report_failure("Some fixtures were not removed", error);
+fn run_remove(s: &mut Luma, venue_id: String, ids: Vec<String>) {
+    let pending = s.library.remove_patched_fixtures(&venue_id, ids);
+    s.spawn(pending, move |s, result, tx| {
+        if let Err(error) = result {
+            s.report_failure("The fixtures were not removed", error);
         }
         s.emit(Event::VenueWritten { venue: venue_id }, tx);
     });
@@ -1072,12 +1077,12 @@ pub(crate) fn grab_strip(
         return;
     };
     page.strip_refusal = None;
-    let Some(row) = page.row(&fixture) else {
+    let Some(held) = page.row(&fixture).and_then(PatchedFixture::footprint) else {
         return;
     };
-    let grabbed_channel = u16::try_from(i64::from(address) - row.address)
-        .unwrap_or(0)
-        .min(u16::try_from(row.num_channels - 1).unwrap_or(0));
+    let grabbed_channel = address
+        .saturating_sub(held.address())
+        .min(held.channels() - 1);
     page.selected.clear();
     page.selected.insert(fixture.clone());
     page.anchor = Some(fixture.clone());
@@ -1125,7 +1130,8 @@ pub(crate) fn drop_strip(s: &mut Luma, venue_id: String) {
     let fixture = drag.fixture.clone();
     if page
         .row(&fixture)
-        .is_some_and(|row| row.universe == universe && row.address == start)
+        .and_then(PatchedFixture::footprint)
+        .is_some_and(|at| at.universe() == strip && i64::from(at.address()) == start)
     {
         page.drag = None;
         return;

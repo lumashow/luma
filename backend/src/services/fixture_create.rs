@@ -16,7 +16,7 @@
 //! is made: what a light is called is a fact about the row, not something a
 //! solve recomputes.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use luma_scene::patch::Footprint;
 use luma_scene::venue::Edge;
@@ -27,6 +27,7 @@ use crate::database::local::venue_graph as venue_graph_db;
 use crate::models::fixtures::PatchedFixture;
 use crate::models::venue_graph::VenueNode;
 use crate::services::patch::{PatchError, Patched};
+use crate::venue_graph;
 
 /// A counter rather than a function of the row list, because a batch writes
 /// several rows before any of them are read back: each call consumes its
@@ -75,10 +76,16 @@ pub struct NewFixture<'a> {
     pub model: &'a str,
     pub mode_name: &'a str,
     pub fixture_path: &'a str,
+    /// What shape its node is: its definition's path, which the socket supply
+    /// reads the housing off to put the clamp on top of the body instead of at
+    /// its pivot. For a light with no definition, a model or nothing.
+    pub catalog_ref: Option<&'a str>,
+    /// What its mode takes, patched or not.
+    pub channels: u16,
     /// Where it lands, already admitted against the patch by the caller — which
     /// is what makes this function unable to refuse anything. `None` for a
-    /// fixture DMX does not drive (a laser projector): it has no channels,
-    /// takes no address and is not in the patch.
+    /// fixture that is not in the patch: one DMX does not drive (a laser
+    /// projector), or one nobody has patched.
     pub footprint: Option<Footprint>,
     /// Whether a human typed this address, in which case the allocator leaves
     /// it alone.
@@ -109,35 +116,31 @@ pub async fn create(
         Naming::Given(label) => label,
         Naming::Minted(term) => numbering.next(term.unwrap_or(spec.model)),
     };
-    // A row with no channels still has an address column: 1, meaning nothing.
-    let (universe, address, channels) = spec.footprint.map_or((1, 1, 0), |footprint| {
-        (
-            footprint.universe(),
-            footprint.address(),
-            footprint.channels(),
-        )
-    });
+    // A zero-channel mode has no footprint. Keep its legacy 1/1 sentinel
+    // until all readers can store a missing address, including for GDTFs.
+    let (universe, address) = match spec.footprint {
+        Some(footprint) => (Some(footprint.universe()), Some(footprint.address())),
+        None if spec.channels == 0 => (Some(1), Some(1)),
+        None => (None, None),
+    };
     let fixture = fixtures_db::insert_fixture(
         access,
-        i64::from(universe),
-        i64::from(address),
-        i64::from(channels),
+        universe.map(i64::from),
+        address.map(i64::from),
+        i64::from(spec.channels),
         spec.manufacturer,
         spec.model,
         spec.mode_name,
         spec.fixture_path,
         Some(&label),
-        spec.pinned,
+        spec.pinned && spec.footprint.is_some(),
     )
     .await?;
-    // `catalog_ref` is what says what shape a node is, and for a light that is
-    // its bundle path: the socket supply reads the housing off it to put the
-    // clamp on top of the body instead of at its pivot.
     venue_graph_db::insert_node_with_id(
         access,
         &fixture.id,
         luma_scene::venue::NodeKind::Fixture.as_str(),
-        Some(spec.fixture_path),
+        spec.catalog_ref,
         Some(&label),
         Some(&spec.placement),
     )
@@ -167,13 +170,19 @@ pub async fn restore(
     Ok(())
 }
 
-/// The dual of [`create`], and the only door out. Every caller — the patch
-/// page's `remove_patched_fixture`, `delete_subtrees`, a re-distribution and an
-/// undo — comes through here, which is what makes "the row is gone but the
-/// resolver still poses it" unrepresentable rather than merely unlikely. The
-/// node's params and any constraint naming it go with it.
+/// Delete nodes and everything that hangs on them, at any depth: the dual of
+/// [`create`], and the only door out. The patch page, `delete_subtrees` and a
+/// re-distribution come through here, which is what makes "the row is gone but
+/// the resolver still poses it" unrepresentable rather than merely unlikely. A
+/// light can carry a light, so the walk is the same whatever is named: every
+/// light in it takes its patch row. The nodes' params and any constraint
+/// naming them go too.
 ///
-/// The node is dropped through [`venue_graph_db::delete_nodes`] rather than
+/// An id this venue does not hold is satisfied: a list taken before a delete
+/// names nodes that went with their parent. One with a patch row and no node
+/// loses the row. The root is the room itself and stays.
+///
+/// The nodes are dropped through [`venue_graph_db::delete_nodes`] rather than
 /// with a `DELETE` of its own, because that module owns the promise that a
 /// graph write drops the derived-group cache.
 ///
@@ -187,12 +196,30 @@ pub async fn restore(
 /// by a `BEFORE DELETE` write-admission trigger, so SQL that runs outside an
 /// armed, accepting session — a migration, a repair script — is refused rather
 /// than trusted. This function is the door, and it is the only one.
-///
-/// Returns the number of `fixtures` rows removed, so a caller can tell a real
-/// delete from a stale id.
-pub async fn delete(access: &mut VenueAccess<'_, Write>, id: &str) -> Result<u64, PatchError> {
-    venue_graph_db::delete_nodes(access, &[id.to_string()]).await?;
-    Ok(fixtures_db::delete_fixture(access, id).await?)
+pub async fn delete(access: &mut VenueAccess<'_, Write>, ids: &[String]) -> Result<(), PatchError> {
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let present = venue_graph_db::nodes_in_venue(access, ids).await?;
+    let graph = venue_graph::graph(access).await?;
+    let starts = present
+        .iter()
+        .map(String::as_str)
+        .filter(|id| *id != graph.root());
+    let mut doomed: BTreeSet<_> = graph.walk_from(starts).into_iter().collect();
+    // Delete a patch even if its node has not synced yet.
+    let mut patches = doomed.clone();
+    patches.extend(ids.iter().map(String::as_str));
+    for id in patches {
+        fixtures_db::delete_fixture(access, id).await?;
+    }
+    // Order overlapping selections by the room's walk, then include any
+    // detached nodes that the walk could not reach.
+    let mut nodes = graph.subtree(graph.root());
+    nodes.retain(|id| doomed.remove(id.as_str()));
+    nodes.extend(doomed.into_iter().map(str::to_owned));
+    venue_graph_db::delete_nodes(access, &nodes).await?;
+    Ok(())
 }
 
 pub async fn numbering(access: &mut VenueAccess<'_, Write>) -> Result<ModelNumbering, PatchError> {

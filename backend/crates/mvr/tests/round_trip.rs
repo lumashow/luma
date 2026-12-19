@@ -1,13 +1,13 @@
-use std::io::{Cursor, Read, Write};
+use std::collections::BTreeSet;
+use std::io::{Cursor, Write};
 
 use luma_mvr::{Address, Matrix, Mvr, Source};
 use zip::write::SimpleFileOptions;
-use zip::{CompressionMethod, ZipArchive, ZipWriter};
+use zip::{CompressionMethod, ZipWriter};
 
 const SCENE: &str = "GeneralSceneDescription.xml";
 
-/// A byte order mark, a comment, a vendor's namespace, CDATA and odd spacing:
-/// what a rewrite through a model would lose.
+/// A byte order mark, a comment, a vendor's namespace, CDATA and odd spacing.
 const XML: &str = "\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r
 <!-- written by hand -->
 <GeneralSceneDescription verMajor=\"1\" verMinor=\"6\">
@@ -36,7 +36,6 @@ const XML: &str = "\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r
 
 fn archive(entries: &[(&str, &[u8])]) -> Vec<u8> {
     let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
-    zip.set_comment("made for a test").unwrap();
     for (index, (name, data)) in entries.iter().enumerate() {
         let method = if index % 2 == 0 {
             CompressionMethod::Deflated
@@ -59,26 +58,8 @@ fn sample(xml: &str) -> Vec<u8> {
     ])
 }
 
-/// Name, method and compressed bytes of each entry, in order.
-fn packed(mvr: &[u8]) -> Vec<(String, CompressionMethod, Vec<u8>)> {
-    let mut zip = ZipArchive::new(Cursor::new(mvr)).unwrap();
-    assert_eq!(zip.comment(), b"made for a test");
-    (0..zip.len())
-        .map(|i| {
-            let mut entry = zip.by_index_raw(i).unwrap();
-            let mut data = Vec::new();
-            entry.read_to_end(&mut data).unwrap();
-            (entry.name().to_owned(), entry.compression(), data)
-        })
-        .collect()
-}
-
 fn at(x: f64, y: f64, z: f64) -> Matrix {
     Matrix([[1., 0., 0.], [0., 1., 0.], [0., 0., 1.], [x, y, z]])
-}
-
-fn scene(mvr: &Mvr) -> String {
-    String::from_utf8(mvr.file(SCENE).unwrap()).unwrap()
 }
 
 #[test]
@@ -115,84 +96,39 @@ fn reads_the_tree_patch_and_file_references() {
 }
 
 #[test]
-fn an_unmoved_archive_is_the_same_bytes() {
-    let bytes = sample(XML);
-    let mvr = Mvr::read(bytes.clone()).unwrap();
-    assert_eq!(mvr.bytes(), bytes);
-    assert_eq!(mvr.with_matrices(&[]).unwrap().bytes(), bytes);
-    // Where it already is, however the file spelled it.
-    let still = mvr
-        .with_matrices(&[("spot-1", at(-1500., 0., 0.))])
-        .unwrap();
-    assert_eq!(still.bytes(), bytes);
-}
-
-#[test]
-fn a_move_rewrites_that_matrix_and_nothing_else() {
-    let bytes = sample(XML);
-    let mvr = Mvr::read(bytes.clone()).unwrap();
-    let to = at(-1250.5, 0.1 + 0.2, 1e-9);
-    let moved = mvr.with_matrices(&[("SPOT-1", to)]).unwrap();
-
-    let before = "<Matrix> {1,0,0} {0,1,0} {0,0,1} {-1500.000000,0,0} </Matrix>";
-    assert_eq!(
-        scene(&moved),
-        XML.replace(before, &format!("<Matrix>{to}</Matrix>"))
-    );
-    assert_eq!(moved.objects()[2].matrix, to);
-    for (old, new) in packed(&bytes).into_iter().zip(packed(moved.bytes())) {
-        assert_eq!((&old.0, old.1), (&new.0, new.1));
-        assert_eq!(old.2 == new.2, old.0 != SCENE, "{}", old.0);
-    }
-}
-
-#[test]
-fn repeated_and_multiple_moves_do_not_drift() {
+fn what_no_field_holds_is_named() {
     let mvr = Mvr::read(sample(XML)).unwrap();
-    let spot = ("SPOT-1", at(1. / 3., -2.5e7, 4.));
-    // The truss has no matrix of its own yet.
-    let truss = ("TRUSS", at(0., 0., 250.));
+    let names = |set: &BTreeSet<String>| set.iter().cloned().collect::<Vec<_>>();
+    let [_, group, spot, truss] = mvr.objects() else {
+        panic!("{:?}", mvr.objects());
+    };
+    assert_eq!(names(&spot.ignored), ["Rig", "UnitNumber", "vendor"]);
+    assert!(group.ignored.is_empty() && truss.ignored.is_empty());
+    assert_eq!(names(mvr.ignored()), ["UserData"]);
 
-    let together = mvr.with_matrices(&[spot, truss]).unwrap();
-    let apart = mvr
-        .with_matrices(&[truss])
-        .and_then(|m| m.with_matrices(&[spot]))
-        .unwrap();
-    assert_eq!(together.bytes(), apart.bytes());
-
-    let mut again = together.clone();
-    for _ in 0..3 {
-        again = Mvr::read(again.bytes().to_vec()).unwrap();
-        again = again.with_matrices(&[spot, truss]).unwrap();
-        assert_eq!(again.bytes(), together.bytes());
-    }
-    assert_eq!(again.objects()[2].matrix, spot.1);
-    assert_eq!(again.objects()[3].matrix, truss.1);
-
-    let moved_again = again.with_matrices(&[("TRUSS", at(5., 0., 0.))]).unwrap();
-    assert_eq!(moved_again.objects()[3].matrix, at(5., 0., 0.));
-    assert_eq!(scene(&moved_again).matches("<Matrix>").count(), 4);
+    let quiet = XML
+        .replace(">1</UnitNumber>", ">0</UnitNumber>")
+        .replace("<AUXData>", "<AUXData><Class uuid=\"C\" name=\"Stage\"/>");
+    let mvr = Mvr::read(sample(&quiet)).unwrap();
+    assert_eq!(names(&mvr.objects()[2].ignored), ["Rig", "vendor"]);
+    assert_eq!(names(mvr.ignored()), ["Class", "UserData"]);
 }
 
 #[test]
-fn refuses_moves_it_cannot_make() {
-    let mvr = Mvr::read(sample(XML)).unwrap();
-    assert!(mvr.with_matrices(&[("nobody", at(0., 0., 0.))]).is_err());
-    assert!(mvr.with_matrices(&[("LAYER", at(0., 0., 1.))]).is_err());
-    assert!(mvr
-        .with_matrices(&[("SPOT-1", at(f64::NAN, 0., 0.))])
-        .is_err());
-}
-
-#[test]
-fn unpatched_addresses_survive_an_edit() {
+fn a_blank_address_is_unpatched() {
     for blank in ["", "0", "0.0"] {
-        let xml = XML.replace("2.101", blank);
-        let mvr = Mvr::read(sample(&xml)).unwrap();
-        let moved = mvr.with_matrices(&[("SPOT-1", at(1., 2., 3.))]).unwrap();
-        let spot = moved.objects().iter().find(|o| o.uuid == "SPOT-1").unwrap();
-        assert_eq!(spot.addresses[1].absolute, 0);
+        let mvr = Mvr::read(sample(&XML.replace("2.101", blank))).unwrap();
+        assert_eq!(mvr.objects()[2].addresses[1].absolute, 0);
     }
+}
+
+#[test]
+fn a_prefix_does_not_hide_an_object() {
+    let prefixed = r#"<m:GeneralSceneDescription xmlns:m="urn:mvr" verMajor="1">
+        <m:Scene><m:Layers><m:Layer uuid="L"/></m:Layers></m:Scene>
+        </m:GeneralSceneDescription>"#;
+    let mvr = Mvr::read(sample(prefixed)).unwrap();
+    assert_eq!(mvr.objects()[0].kind, "Layer");
 }
 
 #[test]
@@ -206,10 +142,6 @@ fn refuses_hostile_and_ambiguous_files() {
 
     let bindings = r#"<a xmlns:p="urn:test"/>"#.repeat(12_000);
     assert!(with("opaque", &bindings).contains("namespace"));
-    let prefixed = r#"<m:GeneralSceneDescription xmlns:m="urn:mvr" verMajor="1">
-        <m:Scene><m:Layers><m:Layer uuid="L"/></m:Layers></m:Scene>
-        </m:GeneralSceneDescription>"#;
-    assert!(refused(sample(prefixed)).contains("prefixed"));
     refused(b"not a zip".to_vec());
     refused(archive(&[("cube.glb", b"")]));
     assert!(with("verMajor=\"1\"", "verMajor=\"2\"").contains("1.x"));

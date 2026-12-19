@@ -28,8 +28,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 
 use glam::{DMat4, DVec3};
+use luma_scene::asset::ModelRef;
 use luma_scene::build;
-use luma_scene::catalog::{VenueSockets, MODEL_PREFIX};
+use luma_scene::catalog::VenueSockets;
 use luma_scene::mesh::import;
 use luma_scene::sockets::{ResolvedSocket, SocketType};
 use luma_scene::venue::{
@@ -43,12 +44,15 @@ use crate::database::local::venue_graph as venue_graph_db;
 use crate::models::distribute::{DistributeLayout, DistributeRefusal, DistributeReport};
 use crate::models::fixtures::PatchedFixture;
 use crate::models::venue_graph::{
-    PlacementReport, Reach, ResolvedVenue, StageCatalog, VenueGraphRows,
+    PlacementReport, Reach, ResolvedVenue, StageCatalog, VenueGraphRows, VenueNode,
 };
 use crate::services::{distribute as distribute_service, fixture_create, patch as patch_service};
 use crate::sync::triggers::Attribution;
 use crate::sync::venue_files::{VenueFileError, VenueFiles};
 use crate::venue_graph;
+
+/// What a venue file holding a GLB is kept as.
+pub(crate) const MODEL_MEDIA_TYPE: &str = "model/gltf-binary";
 
 /// The step a truss span is quantized to, in metres — the structural module the
 /// whole authoring surface is on, named once in [`luma_scene::build`].
@@ -145,7 +149,8 @@ impl From<crate::services::patch::PatchError> for StageError {
         match error {
             PatchError::OutOfRange { .. }
             | PatchError::Collision { .. }
-            | PatchError::NoFootprint(_) => StageError::Refused(message),
+            | PatchError::NoFootprint(_)
+            | PatchError::Unpatched(_) => StageError::Refused(message),
             PatchError::Database(_) => StageError::Internal(message),
         }
     }
@@ -365,7 +370,7 @@ impl<'a> Stage<'a> {
             .import(
                 self.venue_id,
                 name,
-                "model/gltf-binary",
+                MODEL_MEDIA_TYPE,
                 std::io::Cursor::new(bytes),
                 self.attribution,
             )
@@ -380,7 +385,7 @@ impl<'a> Stage<'a> {
         let root = venue_graph_db::root_id(&mut access)
             .await?
             .ok_or_else(|| StageError::NotFound("this venue has no graph root".into()))?;
-        let catalog_ref = format!("{MODEL_PREFIX}{}", file.hash);
+        let catalog_ref = ModelRef(file.hash).to_string();
         let node_id = self
             .insert(
                 &mut access,
@@ -541,39 +546,22 @@ impl<'a> Stage<'a> {
     /// solve, one commit, so a viewer sees the whole selection go at once.
     ///
     /// A light never exists without a place, so pulling a truss down takes its
-    /// lights with it: every fixture in the subtrees goes through
-    /// [`fixture_create::delete`], the one door that takes the patch row with
-    /// the node. Undo is [`Self::restore`], which brings both back.
+    /// lights with it: [`fixture_create::delete`] is the one door that takes
+    /// the patch row with the node. Undo is [`Self::restore`], which brings
+    /// both back.
     ///
     /// An id this venue does not hold is satisfied rather than refused: a list
     /// taken before a delete names nodes that went with their parent, and
     /// passing over another venue's node deletes nothing of it.
     pub async fn delete_subtrees(&self, node_ids: &[String]) -> Result<ResolvedVenue> {
         let mut access = self.write().await?;
-        let present = venue_graph_db::nodes_in_venue(&mut access, node_ids).await?;
-        let graph = venue_graph::graph(&mut access).await?;
-        if present.iter().any(|id| id == graph.root()) {
+        let root = venue_graph_db::root_id(&mut access).await?;
+        if root.is_some_and(|root| node_ids.contains(&root)) {
             return Err(StageError::Refused(
                 "the venue root is the room itself and cannot be deleted".into(),
             ));
         }
-        let doomed: BTreeSet<String> = present.iter().flat_map(|id| graph.subtree(id)).collect();
-        if doomed.is_empty() {
-            let solved = venue_graph::resolved(&mut access, self.resources_root).await?;
-            return Ok(ResolvedVenue::from(&solved));
-        }
-        // In the root's walk order, parents before children, as one subtree's
-        // walk is: `delete_nodes` takes the rows out leaves first.
-        let (fixtures, structure): (Vec<String>, Vec<String>) = graph
-            .subtree(graph.root())
-            .into_iter()
-            .filter(|id| doomed.contains(id))
-            .partition(|id| graph.node(id).is_some_and(|n| n.kind == NodeKind::Fixture));
-        drop(graph);
-        for fixture in &fixtures {
-            fixture_create::delete(&mut access, fixture).await?;
-        }
-        venue_graph_db::delete_nodes(&mut access, &structure).await?;
+        fixture_create::delete(&mut access, node_ids).await?;
         let solved = venue_graph::resolved(&mut access, self.resources_root).await?;
         let out = ResolvedVenue::from(&solved);
         venue_graph::commit_graph(access).await?;
@@ -701,6 +689,7 @@ impl<'a> Stage<'a> {
             };
             let edge = Edge {
                 parent,
+                sibling_order: step.sibling_order,
                 attachment: step.attachment,
             };
             let copy = if step.kind == NodeKind::Fixture {
@@ -711,7 +700,14 @@ impl<'a> Stage<'a> {
                         StageError::Internal(format!("light `{}` has no patch row", step.source))
                     })?;
                 let (copy, run) = self
-                    .insert_light(&mut access, &mut numbering, source, step.params, edge)
+                    .insert_light(
+                        &mut access,
+                        &mut numbering,
+                        source,
+                        step.catalog_ref.as_deref(),
+                        step.params,
+                        edge,
+                    )
                     .await?;
                 runs.extend(run);
                 copy
@@ -903,13 +899,14 @@ impl<'a> Stage<'a> {
     /// said about the surface it hung on goes with that surface: on a socket it
     /// lands flush. A light keeps its rest aim, which is off its own mount.
     ///
-    /// The server refuses a transform until the data is at format 8
-    /// (`supabase/migrations/20261218130000_free_placement.sql`), so nothing a
-    /// person can reach calls this before then.
-    pub async fn rehang(&self, node_id: &str, edge: Edge) -> Result<PlacementReport> {
+    /// A change of attachment on the same host keeps its sibling position.
+    pub async fn rehang(&self, node_id: &str, mut edge: Edge) -> Result<PlacementReport> {
         let mut access = self.write().await?;
         require_in_venue(&mut access, &[node_id, &edge.parent]).await?;
         let graph = venue_graph::graph(&mut access).await?;
+        if let Some(old) = graph.edge(node_id).filter(|old| old.parent == edge.parent) {
+            edge.sibling_order = old.sibling_order;
+        }
         let mut node = graph
             .node(node_id)
             .cloned()
@@ -946,7 +943,8 @@ impl<'a> Stage<'a> {
                     "`{node_id}` is not held by a transform"
                 )));
             };
-            let edge = Edge::free(edge.parent.clone(), *transform);
+            let mut edge = edge.clone();
+            edge.attachment = Attachment::Free(*transform);
             venue_graph_db::set_placement(&mut access, node_id, &edge).await?;
         }
         let Some(last) = ids.last() else {
@@ -1241,12 +1239,14 @@ impl<'a> Stage<'a> {
     ///
     /// Addressed as [`distribute_service::distribute`] addresses a new row:
     /// [`distribute_service::offer`] now, and the caller re-derives the run
-    /// it returns once every copy exists.
+    /// it returns once every copy exists. A copy of a light that is not
+    /// patched is not patched either.
     async fn insert_light(
         &self,
         access: &mut VenueAccess<'_, Write>,
         numbering: &mut fixture_create::ModelNumbering,
         source: &PatchedFixture,
+        catalog_ref: Option<&str>,
         params: BTreeMap<String, f64>,
         edge: Edge,
     ) -> Result<(String, Option<String>)> {
@@ -1255,7 +1255,7 @@ impl<'a> Stage<'a> {
         let run = distribute_service::run_of(&solved, &edge.parent);
         let channels = u16::try_from(source.num_channels)
             .map_err(|_| StageError::Internal(format!("`{}` has no channel count", source.id)))?;
-        let footprint = if channels == 0 {
+        let footprint = if source.footprint().is_none() {
             None
         } else {
             Some(distribute_service::offer(&solved, &rows, run.as_deref(), channels, 1)?[0])
@@ -1272,6 +1272,8 @@ impl<'a> Stage<'a> {
                 model: &source.model,
                 mode_name: &source.mode_name,
                 fixture_path: &source.fixture_path,
+                catalog_ref,
+                channels,
                 footprint,
                 pinned: false,
                 name: fixture_create::Naming::Minted(term),
@@ -1282,7 +1284,7 @@ impl<'a> Stage<'a> {
         let node = Node {
             id: fixture.id.clone(),
             kind: NodeKind::Fixture,
-            catalog_ref: Some(fixture.fixture_path.clone()),
+            catalog_ref: catalog_ref.map(str::to_owned),
             label: fixture.label.clone(),
             params: params.iter().map(|(k, v)| (k.clone(), *v)).collect(),
         };
@@ -1357,25 +1359,47 @@ pub(crate) async fn restore_rows(
     rows: &VenueGraphRows,
     patch: &[PatchedFixture],
 ) -> Result<()> {
-    if rows.to_graph().is_none() {
-        return Err(StageError::Refused(
-            "the snapshot's rows do not form a graph".into(),
-        ));
-    }
+    let nodes = parents_first(rows)
+        .ok_or_else(|| StageError::Refused("the snapshot's rows do not form a graph".into()))?;
     let fixture = NodeKind::Fixture.as_str();
     let current = venue_graph_db::get_graph(access).await?;
     let held = |id: &str| current.nodes.iter().find(|node| node.id == id);
 
-    // Lights first, so the addresses the leaving ones free are free for
-    // the returning ones.
-    for node in &current.nodes {
-        if node.kind == fixture && !rows.nodes.iter().any(|row| row.id == node.id) {
-            fixture_create::delete(access, &node.id).await?;
-        }
+    // What the venue has and the snapshot does not. The patch rows of its
+    // lights go first, so the addresses they free are free for the returning
+    // ones; the nodes go last, because one may still carry a node that stays.
+    let kept: BTreeSet<&str> = rows.nodes.iter().map(|node| node.id.as_str()).collect();
+    let leaving: Vec<String> = parents_first(&current)
+        .unwrap_or_else(|| current.nodes.iter().collect())
+        .into_iter()
+        .filter(|node| node.kind != "venue" && !kept.contains(node.id.as_str()))
+        .map(|node| node.id.clone())
+        .collect();
+    for id in &leaving {
+        crate::database::local::fixtures::delete_fixture(access, id).await?;
     }
     let mut patched = patch_service::occupancy(access).await?;
-    for node in &rows.nodes {
-        if node.kind != fixture || held(&node.id).is_some() {
+
+    // New rows in and changed rows (placements included) back to what they
+    // were, a parent before what hangs on it: the server refuses a row written
+    // under a parent it still has as deleted.
+    for node in nodes.into_iter().filter(|node| node.kind != "venue") {
+        if let Some(old) = held(&node.id) {
+            if old != node {
+                venue_graph_db::update_node(access, node).await?;
+            }
+            continue;
+        }
+        if node.kind != fixture {
+            venue_graph_db::insert_node_with_id(
+                access,
+                &node.id,
+                &node.kind,
+                node.catalog_ref.as_deref(),
+                node.label.as_deref(),
+                node.placement.as_ref(),
+            )
+            .await?;
             continue;
         }
         let row = patch.iter().find(|row| row.id == node.id).ok_or_else(|| {
@@ -1390,47 +1414,7 @@ pub(crate) async fn restore_rows(
             crate::database::local::groups::restore_membership(access, membership).await?;
         }
     }
-
-    // Structure: new rows in, changed rows (placements included) back to
-    // what they were, then the rows the snapshot does not have out. In
-    // that order, so nothing the snapshot keeps still hangs off a row
-    // about to go. A parent written after its child is fine: the foreign
-    // key is checked at commit.
-    for node in &rows.nodes {
-        if node.kind == "venue" || node.kind == fixture {
-            continue;
-        }
-        match held(&node.id) {
-            None => {
-                venue_graph_db::insert_node_with_id(
-                    access,
-                    &node.id,
-                    &node.kind,
-                    node.catalog_ref.as_deref(),
-                    node.label.as_deref(),
-                    node.placement.as_ref(),
-                )
-                .await?;
-            }
-            Some(old) if old != node => {
-                venue_graph_db::update_node(access, node).await?;
-            }
-            Some(_) => {}
-        }
-    }
-    for node in &rows.nodes {
-        if node.kind == fixture && held(&node.id).is_some_and(|old| old != node) {
-            venue_graph_db::update_node(access, node).await?;
-        }
-    }
-    let removed: Vec<String> = current
-        .nodes
-        .iter()
-        .filter(|node| node.kind != "venue" && node.kind != fixture)
-        .filter(|node| !rows.nodes.iter().any(|row| row.id == node.id))
-        .map(|node| node.id.clone())
-        .collect();
-    venue_graph_db::delete_nodes(access, &removed).await?;
+    venue_graph_db::delete_nodes(access, &leaving).await?;
 
     // Read again: the deletes took their params and constraints with them.
     let current = venue_graph_db::get_graph(access).await?;
@@ -1475,6 +1459,23 @@ pub(crate) async fn restore_rows(
         }
     }
     Ok(())
+}
+
+/// The rows' nodes, a parent before everything that hangs on it, and last the
+/// ones that never reach the root. `None` if the rows are not a graph.
+fn parents_first(rows: &VenueGraphRows) -> Option<Vec<&VenueNode>> {
+    let graph = rows.to_graph()?;
+    if graph
+        .relations()
+        .any(|(node, edge)| node.kind == NodeKind::Layer && edge.parent != graph.root())
+    {
+        return None;
+    }
+    let walk = graph.subtree(graph.root());
+    let place: HashMap<&str, usize> = walk.iter().map(String::as_str).zip(0..).collect();
+    let mut nodes: Vec<&VenueNode> = rows.nodes.iter().collect();
+    nodes.sort_by_key(|node| place.get(node.id.as_str()).copied().unwrap_or(usize::MAX));
+    Some(nodes)
 }
 
 /// They are one pair of numbers
@@ -1674,11 +1675,7 @@ pub(crate) fn views(
                 id: node.id.clone(),
                 kind: node.kind.as_str().to_string(),
                 catalog_ref: node.catalog_ref.clone(),
-                short: node
-                    .catalog_ref
-                    .as_deref()
-                    .and_then(luma_scene::catalog::piece)
-                    .map(|p| p.short.to_string()),
+                short: node.piece().map(|p| p.short.to_string()),
                 label: node.label.clone(),
                 host: graph.edge(&node.id).map(|e| e.parent.clone()),
                 at,
@@ -2112,7 +2109,7 @@ impl<'a> Stage<'a> {
             };
             let mut edge = Edge {
                 parent,
-                attachment: edge.attachment.clone(),
+                ..edge.clone()
             };
             let mut params: BTreeMap<String, f64> = node
                 .params
@@ -2288,6 +2285,7 @@ pub fn duplicate_plan(
             } else {
                 edge.parent.clone()
             },
+            sibling_order: if is_root { None } else { edge.sibling_order },
             attachment,
             params: mirrored(node, flip),
         });
@@ -2304,6 +2302,7 @@ pub struct CopyStep {
     /// The *source* parent for a descendant; the landing host for the root.
     pub parent: String,
     pub attachment: Attachment,
+    pub sibling_order: Option<u32>,
     pub params: BTreeMap<String, f64>,
 }
 
@@ -2681,6 +2680,9 @@ fn require_kind(kind: &str) -> Result<()> {
     match NodeKind::from_name(kind) {
         Some(NodeKind::Venue) => Err(StageError::Refused(
             "a venue has exactly one root, and it is made with the venue".into(),
+        )),
+        Some(NodeKind::Layer | NodeKind::Group) => Err(StageError::Refused(
+            "a layer or group has no sockets".into(),
         )),
         // A light is two rows, its node and its patch row, and only
         // `distribute` (or a duplicate of a light) writes both.

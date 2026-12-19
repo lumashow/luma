@@ -13,6 +13,7 @@ use luma_lib::sync::venue_files::FileHash;
 use luma_render::scene_desc::{
     CameraPose, Editor, Fixture, Geometry, Piece, RenderSettings, Scene,
 };
+use luma_scene::asset::AssetRef;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct View {
@@ -161,13 +162,10 @@ fn render(
 
 fn piece(catalog_ref: &str) -> Option<Posed> {
     let piece = luma_scene::catalog::piece(catalog_ref)?;
-    let geometry = match piece.geometry {
-        luma_scene::catalog::Geometry::Mesh { path } => Geometry::mesh(path),
-        luma_scene::catalog::Geometry::Procedural(family) => {
-            Geometry::Procedural(luma_scene::catalog::default_params(family))
-        }
-        luma_scene::catalog::Geometry::Assembly(_) => Geometry::Assembly(piece.id.to_string()),
-    };
+    let geometry = Geometry::of(
+        AssetRef::Catalog(piece),
+        &luma_scene::venue::Params::default(),
+    );
     Some(Posed {
         pieces: vec![Piece {
             id: "subject".into(),

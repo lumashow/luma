@@ -205,6 +205,29 @@ async fn write(pool: &SqlitePool) -> VenueAccess<'_, Write> {
         .expect("write scope")
 }
 
+#[tokio::test]
+async fn old_socketed_lights_use_the_patch_definition_even_if_the_node_is_stale() {
+    let (_dir, pool) = seeded().await;
+    sqlx::query("UPDATE venue_nodes SET catalog_ref = NULL WHERE id = ?")
+        .bind(MOVERS[0])
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE venue_nodes SET catalog_ref = 'lib:old/fixture' WHERE id = ?")
+        .bind(MOVERS[1])
+        .execute(&pool)
+        .await
+        .unwrap();
+    let mut access = read(&pool).await;
+    let graph = crate::venue_graph::graph(&mut access).await.unwrap();
+    for id in &MOVERS[..3] {
+        assert_eq!(
+            graph.node(id).unwrap().catalog_ref.as_deref(),
+            Some("lib:test/fixture")
+        );
+    }
+}
+
 /// The patch as the database holds it: `(id, universe, address, pinned)`.
 async fn stored(pool: &SqlitePool) -> Vec<(String, i64, i64, bool)> {
     let mut access = read(pool).await;
@@ -212,7 +235,7 @@ async fn stored(pool: &SqlitePool) -> Vec<(String, i64, i64, bool)> {
         .await
         .expect("patch")
         .into_iter()
-        .map(|row| (row.id, row.universe, row.address, row.address_pinned))
+        .filter_map(|row| Some((row.id, row.universe?, row.address?, row.address_pinned)))
         .collect();
     rows.sort();
     rows
@@ -265,6 +288,100 @@ async fn the_plan_patches_every_row_on_its_run_in_hanging_order() {
                 pair[0].id
             );
         }
+    }
+}
+
+/// Take a light out of the patch, as an import writes one the file gives no
+/// address. `set_mode` reads its definition, so it is made a real one.
+async fn unpatch(pool: &SqlitePool, id: &str) {
+    sqlx::query(
+        "UPDATE fixtures SET universe = NULL, address = NULL,
+             fixture_path = 'lib:chauvet/slimpar-64' WHERE id = ?",
+    )
+    .bind(id)
+    .execute(pool)
+    .await
+    .expect("unpatch");
+}
+
+/// A light nobody has patched holds no channels, so others may have them, and
+/// nothing gives it an address but a hand.
+#[tokio::test]
+async fn a_light_that_is_not_patched_holds_nothing_and_is_given_nothing() {
+    let (_dir, pool) = seeded().await;
+    unpatch(&pool, MOVERS[0]).await;
+    let is_out = |rows: Vec<(String, i64, i64, bool)>| !rows.iter().any(|r| r.0 == MOVERS[0]);
+
+    let mut access = write(&pool).await;
+    auto_patch(&mut access, &resources_root()).await.unwrap();
+    let solved = crate::venue_graph::resolved(&mut access, &resources_root())
+        .await
+        .unwrap();
+    crate::services::distribute::readdress_run(&mut access, &solved, "run-downstage")
+        .await
+        .unwrap();
+    access.commit().await.unwrap();
+    assert!(is_out(stored(&pool).await));
+
+    // The truss is packed as if it were not there.
+    let mut access = read(&pool).await;
+    let rows = fixtures_db::get_patched_fixtures(&mut access)
+        .await
+        .unwrap();
+    let held: i64 = rows
+        .iter()
+        .filter(|row| row.footprint().is_some())
+        .map(|row| row.num_channels)
+        .sum();
+    let mut cells = 0;
+    for universe in universes_in_use(&mut access).await.unwrap() {
+        let cell = universe_occupancy(&mut access, universe).await.unwrap();
+        assert!(cell
+            .iter()
+            .all(|c| c.fixture_id.as_deref() != Some(MOVERS[0])));
+        cells += cell.iter().filter(|c| c.fixture_id.is_some()).count();
+    }
+    assert_eq!(cells as i64, held, "an occupied slot with no light on it");
+    drop(access);
+
+    // A pin is on an address.
+    let mut access = write(&pool).await;
+    assert!(matches!(
+        set_pinned(&mut access, MOVERS[0], true).await,
+        Err(PatchError::Unpatched(_))
+    ));
+    // Another mode is another width, and still no address.
+    let modes = crate::fixtures::definition(&resources_root(), "lib:chauvet/slimpar-64")
+        .unwrap()
+        .modes
+        .clone();
+    for mode in &modes {
+        let row = set_mode(&mut access, &resources_root(), MOVERS[0], &mode.name, true)
+            .await
+            .unwrap();
+        assert_eq!(row.num_channels, mode.channels.len() as i64);
+        assert_eq!((row.universe, row.address), (None, None));
+    }
+
+    let refused = set_address(&mut access, MOVERS[0], 2, 300).await;
+    assert!(matches!(refused, Err(PatchError::Collision { .. })));
+    set_address(&mut access, MOVERS[0], 5, 10).await.unwrap();
+    access.commit().await.unwrap();
+    assert!(stored(&pool)
+        .await
+        .contains(&(MOVERS[0].to_string(), 5, 10, true)));
+}
+
+/// An address is whole or absent, whoever writes the row.
+#[tokio::test]
+async fn the_database_holds_no_half_of_an_address() {
+    let (_dir, pool) = seeded().await;
+    for half in [
+        "UPDATE fixtures SET universe = NULL WHERE id = 'mover-0'",
+        "UPDATE fixtures SET address = NULL WHERE id = 'mover-0'",
+        "UPDATE fixtures SET universe = NULL, address = NULL, address_pinned = 1 WHERE id = 'mover-0'",
+    ] {
+        assert!(sqlx::query(half).execute(&pool).await.is_err(), "{half}");
     }
 }
 
@@ -629,9 +746,9 @@ async fn distributions_and_rebuilds_preserve_other_runs_stored_patch() {
             for (index, row) in after.iter().enumerate() {
                 for other in &after[index + 1..] {
                     assert!(
-                        !footprint_of(row)
+                        !row.footprint()
                             .unwrap()
-                            .overlaps(&footprint_of(other).unwrap()),
+                            .overlaps(&other.footprint().unwrap()),
                         "{} overlaps {} after step {step} on {run}",
                         row.id,
                         other.id
@@ -654,7 +771,7 @@ async fn distributions_and_rebuilds_preserve_other_runs_stored_patch() {
                     .map(|f| after.iter().find(|row| row.id == f.id).unwrap().address)
                     .min()
                     .unwrap();
-                assert!(i64::from(new_last) < old_first);
+                assert!(Some(i64::from(new_last)) < old_first);
             }
             let refused = distribute(&mut access, &resources_root(), request.clone())
                 .await
@@ -738,7 +855,7 @@ async fn every_offered_slot_is_one_admit_accepts_even_before_an_auto_patch() {
         derived.assignments.iter().any(|a| {
             stored
                 .iter()
-                .any(|row| row.id == a.fixture && row.address != i64::from(a.footprint.address()))
+                .any(|row| row.id == a.fixture && row.footprint() != Some(a.footprint))
         }),
         "the rule orders the rig by where it hangs; the rows do not"
     );
@@ -1018,7 +1135,7 @@ async fn a_piece_held_by_a_transform_is_stored_and_follows_its_parent() {
     let stored = stage.rows().await.unwrap();
     for (node, parent) in [
         ("run-upstage", "run-downstage"),
-        ("run-downstage", MOVERS[0]),
+        ("run-upstage", MOVERS[0]),
         ("run-downstage", "another venue's node"),
     ] {
         stage
@@ -1123,6 +1240,191 @@ async fn only_nodes_held_by_a_transform_are_moved_and_together() {
     }
 }
 
+/// [`seeded`] with addresses that do not overlap, and one chain of lights:
+/// `mover-1` hangs on `mover-0`, `mover-2` on a speaker on `mover-1`.
+async fn carrying(pool: &SqlitePool) -> String {
+    use luma_scene::venue::{Edge, LocalTransform};
+
+    let mut access = write(pool).await;
+    auto_patch(&mut access, &resources_root()).await.unwrap();
+    access.commit().await.unwrap();
+    let resources = resources_root();
+    let stage = crate::services::stage_ops::Stage::new(pool, &resources, VENUE);
+    let off = |x| LocalTransform::new(glam::DVec3::new(x, -0.4, 0.1), glam::DQuat::IDENTITY);
+    let speaker = stage
+        .place_free(
+            "piece",
+            Some("stage_lab/speaker_dbr15.glb"),
+            None,
+            None,
+            None,
+            None,
+            20.0,
+            0.0,
+            0.0,
+            0.0,
+            Default::default(),
+        )
+        .await
+        .unwrap()
+        .node_id;
+    for (node, parent, x) in [
+        (MOVERS[1], MOVERS[0], 0.2),
+        (speaker.as_str(), MOVERS[1], 0.3),
+        (MOVERS[2], speaker.as_str(), 0.4),
+    ] {
+        let edge = Edge::free(parent, off(x).unwrap());
+        stage.rehang(node, edge).await.unwrap();
+    }
+    speaker
+}
+
+/// Every way out of the room takes what a light carries with it, patch rows
+/// and all, however the selection overlaps; undo brings the chain back whole.
+#[tokio::test]
+async fn a_light_leaves_with_all_it_carries_and_undo_brings_it_back() {
+    let (_directory, pool) = seeded().await;
+    let speaker = carrying(&pool).await;
+    let resources = resources_root();
+    let stage = crate::services::stage_ops::Stage::new(&pool, &resources, VENUE);
+    let (snapshot, patch) = (stage.rows().await.unwrap(), patched(&pool).await);
+    // The server refuses a row under a parent it has as deleted, so an undo
+    // writes the parent first. SQLite's own key is only asked at the commit.
+    sqlx::query(
+        "CREATE TRIGGER parent_first BEFORE INSERT ON venue_nodes
+         WHEN NOT EXISTS (SELECT 1 FROM venue_nodes WHERE id = NEW.parent_id)
+         BEGIN SELECT RAISE(ABORT, 'a child before its parent'); END",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let one = vec![MOVERS[0].to_string()];
+    let overlapping = [MOVERS[2], MOVERS[0], &speaker, "gone"].map(String::from);
+    for ids in [one.clone(), overlapping.to_vec()] {
+        for unpatch in [false, true] {
+            if unpatch {
+                let mut access = write(&pool).await;
+                crate::services::fixture_create::delete(&mut access, &ids)
+                    .await
+                    .unwrap();
+                access.commit().await.unwrap();
+            } else {
+                stage.delete_subtrees(&ids).await.unwrap();
+            }
+            let rows = stage.rows().await.unwrap();
+            let left = patched(&pool).await;
+            for id in [MOVERS[0], MOVERS[1], &speaker, MOVERS[2]] {
+                assert!(!rows.nodes.iter().any(|node| node.id == id), "{id}");
+                assert!(!left.iter().any(|row| row.id == id), "{id}");
+            }
+            assert_eq!(left.len(), patch.len() - 3);
+
+            stage.restore(&snapshot, &patch).await.unwrap();
+            assert_eq!(stage.rows().await.unwrap().nodes, snapshot.nodes);
+            assert_eq!(paperwork(&patched(&pool).await), paperwork(&patch));
+        }
+    }
+}
+
+/// The patch can take lights out of the room, never the room.
+#[tokio::test]
+async fn unpatching_the_room_takes_nothing() {
+    let (_directory, pool) = seeded().await;
+    let mut access = write(&pool).await;
+    let graph = crate::venue_graph::graph(&mut access).await.unwrap();
+    crate::services::fixture_create::delete(&mut access, &[graph.root().to_string()])
+        .await
+        .unwrap();
+    access.commit().await.unwrap();
+    let mut access = read(&pool).await;
+    let after = crate::venue_graph::graph(&mut access).await.unwrap();
+    assert_eq!(after.nodes().count(), graph.nodes().count());
+    assert_eq!(after.root(), graph.root());
+}
+
+/// Undoing the light that something was hung on takes the light alone: what
+/// was there before it goes back where it hung.
+#[tokio::test]
+async fn undoing_a_light_keeps_what_was_hung_on_it() {
+    use crate::models::distribute::DistributeLayout;
+    use luma_scene::venue::{Edge, LocalTransform};
+
+    let (_directory, pool) = seeded().await;
+    let speaker = carrying(&pool).await;
+    let resources = resources_root();
+    let stage = crate::services::stage_ops::Stage::new(&pool, &resources, VENUE);
+    let (snapshot, patch) = (stage.rows().await.unwrap(), patched(&pool).await);
+
+    let along = DistributeLayout::At {
+        metres: 2.0,
+        across: 0.0,
+    };
+    let added = stage
+        .duplicate(BARS[0], "run-downstage", "face_-y", false)
+        .await
+        .unwrap()
+        .node_id;
+    stage.move_light(&added, None, along).await.unwrap();
+    for node in [MOVERS[1], MOVERS[3]] {
+        stage
+            .rehang(node, Edge::free(added.as_str(), LocalTransform::IDENTITY))
+            .await
+            .unwrap();
+    }
+    let rows = stage.rows().await.unwrap();
+    let parent = |id: &str| {
+        let node = rows.nodes.iter().find(|node| node.id == id).unwrap();
+        node.placement.clone().unwrap().parent
+    };
+    assert_eq!(
+        (parent(MOVERS[1]), parent(&speaker)),
+        (added, MOVERS[1].into())
+    );
+
+    stage.restore(&snapshot, &patch).await.unwrap();
+    let restored = stage.rows().await.unwrap();
+    assert_eq!(restored.nodes, snapshot.nodes);
+    assert_eq!(restored.params, snapshot.params);
+    // A light in both keeps the address it has now.
+    let ids = |rows: &[PatchedFixture]| rows.iter().map(|r| r.id.clone()).collect::<Vec<_>>();
+    assert_eq!(ids(&patched(&pool).await), ids(&patch));
+}
+
+/// A copy of a light is a copy of the chain it carries, each light in it
+/// patched; and no light hangs on something it carries.
+#[tokio::test]
+async fn a_light_is_copied_with_what_it_carries_and_never_hangs_on_it() {
+    use luma_scene::venue::{Edge, LocalTransform};
+
+    let (_directory, pool) = seeded().await;
+    let speaker = carrying(&pool).await;
+    let resources = resources_root();
+    let stage = crate::services::stage_ops::Stage::new(&pool, &resources, VENUE);
+    let before = patched(&pool).await;
+
+    for parent in [MOVERS[1], speaker.as_str(), MOVERS[2]] {
+        let edge = Edge::free(parent, LocalTransform::IDENTITY);
+        let refused = stage.rehang(MOVERS[0], edge).await.unwrap_err();
+        assert!(refused.to_string().contains("would loop"), "{refused}");
+    }
+
+    let copy = stage
+        .duplicate(MOVERS[0], "run-upstage", "face_-y", false)
+        .await
+        .unwrap()
+        .node_id;
+    assert_eq!(patched(&pool).await.len(), before.len() + 3);
+    let graph = stage.rows().await.unwrap().to_graph().unwrap();
+    let chain = |id: &str| {
+        let ids = graph.subtree(id);
+        let held = |id: &String| graph.edge(id).unwrap().attachment.clone();
+        (ids.len(), ids[1..].iter().map(held).collect::<Vec<_>>())
+    };
+    assert_eq!(chain(&copy), chain(MOVERS[0]));
+    assert_eq!(chain(&copy).0, 4);
+}
+
 /// The table itself refuses a placement that is neither a joint nor a
 /// transform, whoever writes it, so no reader has to guess.
 #[tokio::test]
@@ -1166,13 +1468,19 @@ async fn patched(pool: &SqlitePool) -> Vec<crate::models::fixtures::PatchedFixtu
 
 fn paperwork(
     rows: &[crate::models::fixtures::PatchedFixture],
-) -> Vec<(String, i64, i64, i64, String, Option<String>, bool)> {
+) -> Vec<(
+    String,
+    Option<(i64, i64)>,
+    i64,
+    String,
+    Option<String>,
+    bool,
+)> {
     rows.iter()
         .map(|row| {
             (
                 row.id.clone(),
-                row.universe,
-                row.address,
+                row.universe.zip(row.address),
                 row.num_channels,
                 row.mode_name.clone(),
                 row.label.clone(),

@@ -10,11 +10,11 @@ use crate::scene_desc::{Geometry, Model, PrimitiveState, Scene};
 use luma_scene::coords::{three_pose_from_data, three_to_world_basis, world_from_three};
 use luma_scene::definition::{Definition, Drive};
 use luma_scene::luminaire::{
-    Lens, Luminaire, ModelKind, PIXEL_FIELD_DEG, beam_direction, cone_from_opening, is_procedural,
-    lens_for, luminaire_for, model_kind, output_lumens, pixel_lens,
+    beam_direction, cone_from_opening, is_procedural, lens_for, luminaire_for, model_kind,
+    output_lumens, pixel_lens, Lens, Luminaire, ModelKind, PIXEL_FIELD_DEG,
 };
-use luma_scene::Aabb;
 use luma_scene::mesh::{box_mesh, Glb, Image, Material, MeshData, Vertex};
+use luma_scene::Aabb;
 
 pub type Definitions = std::collections::BTreeMap<String, Definition>;
 
@@ -463,8 +463,15 @@ pub(crate) fn piece_draws(
                 editor_object,
             }]
         }
+        Geometry::MissingFixture {} => glb_draws(
+            bank,
+            "missing-fixture",
+            &crate::scene_desc::MISSING_FIXTURE,
+            root,
+            editor_object,
+        ),
         Geometry::Model(model) => model.glb.as_ref().map_or_else(Vec::new, |glb| {
-            let asset = format!("{}{}", luma_scene::catalog::MODEL_PREFIX, model.hash);
+            let asset = format!("model:{}", model.source);
             glb_draws(bank, &asset, glb, root, editor_object)
         }),
         // Each part is the mesh case again, at the layout's transform. Every
@@ -695,18 +702,13 @@ pub(crate) fn glb_draw(
     editor_object: Option<EditorObject>,
 ) -> Draw {
     let prim = &glb.primitives[p];
-    let named = |keys: &[String], i: usize, kind: &str| {
-        keys.get(i)
-            .cloned()
-            .unwrap_or_else(|| format!("{asset}#{kind}{i}"))
-    };
-    let mesh = bank.insert(named(&glb.primitive_keys, p, ""), || MeshData {
+    let mesh = bank.insert(format!("{asset}#{p}"), || MeshData {
         key: String::new(),
         vertices: Arc::clone(&prim.vertices),
         indices: Arc::clone(&prim.indices),
     });
     let mut image = |i: usize| {
-        bank.insert_image(named(&glb.image_keys, i, "img"), || Image {
+        bank.insert_image(format!("{asset}#img{i}"), || Image {
             width: glb.images[i].width,
             height: glb.images[i].height,
             rgba: glb.images[i].rgba.clone(),
@@ -1922,7 +1924,7 @@ mod tests {
             })
         };
         let model = Geometry::Model(Model {
-            hash: "0".repeat(64),
+            source: luma_scene::asset::ModelRef(luma_scene::asset::FileHash::of(b"speaker")),
             glb: Some(Arc::new(glb)),
         });
         let shipped = cables(Geometry::mesh(SPEAKER), true);
@@ -2044,13 +2046,11 @@ mod tests {
         frame.open_room_to_camera();
         assert_eq!(frame.draws.len() + frame.room_hidden.len(), before);
         let opaque = frame.draws.len() - frame.transparent.len();
-        assert!(
-            frame.draws[opaque..]
-                .iter()
-                .zip(&frame.transparent)
-                .any(|(draw, kind)| *kind == Transparent::FadingWall
-                    && draw.model.transform_vector3(Vec3::Z).x < -0.9)
-        );
+        assert!(frame.draws[opaque..]
+            .iter()
+            .zip(&frame.transparent)
+            .any(|(draw, kind)| *kind == Transparent::FadingWall
+                && draw.model.transform_vector3(Vec3::Z).x < -0.9));
     }
 
     #[test]
