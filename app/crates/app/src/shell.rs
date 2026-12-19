@@ -272,6 +272,17 @@ pub fn view(s: &Luma, cx: &mut Cx<Luma>) -> El {
             .child(page)
             .child(foot);
     }
+    if !bare
+        && !s.shell.settings_open
+        && s.shell.overlay.is_none()
+        && track_list_shown(s)
+        && !luma_stage::fullscreen_presented(s)
+    {
+        root = root.children(
+            luma_settings::invite(s)
+                .map(|card| card.pin(None, None, Some(18.), Some(status_bar::HEIGHT + 16.))),
+        );
+    }
     if let Some(stage) = luma_stage::fullscreen(s, cx).filter(|_| !gated) {
         root = root.child(stage);
     }

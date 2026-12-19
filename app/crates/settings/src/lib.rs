@@ -2,6 +2,7 @@ use luma_core::{Action, Area, Event, Luma};
 use luma_ui::text_input::TextInput;
 use rune::Tx;
 
+mod community;
 mod export;
 mod page;
 mod report;
@@ -10,6 +11,7 @@ mod update;
 #[cfg(target_os = "linux")]
 pub use update::exec_installed_update;
 
+pub use community::invite;
 pub use page::{back, view};
 pub use update::{check_for_updates, fetch_required_update, required, update_item, update_put_off};
 
@@ -22,6 +24,7 @@ pub const AREA: Area = Area::new("settings")
 struct Settings {
     page: page::Page,
     update: update::AutoUpdate,
+    invite: community::State,
     ready: Option<update::Ready>,
     export: Option<export::ExportDialog>,
     report: Option<report::Report>,
@@ -36,6 +39,7 @@ impl Default for Settings {
         Self {
             page: page::Page::default(),
             update: update::AutoUpdate::default(),
+            invite: community::State::default(),
             ready: None,
             export: None,
             report: None,
