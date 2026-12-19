@@ -519,12 +519,30 @@ fn a_shutter_opens_where_its_file_says_it_does() {
         |n| matches!(n, Note::Unused { function } if function.ends_with("Shutter1StrobePulse 3"))
     ));
 
-    // A strobe whose rate nobody measured is not one to ask a rate of.
-    let read = with(&shutter.replace(r#"PhysicalFrom="1" PhysicalTo="20""#, ""));
+    // A strobe whose rate nobody measured strobes, and states no rate.
+    let unmeasured = shutter.replace(r#"PhysicalFrom="1" PhysicalTo="20""#, "");
+    let read = with(&unmeasured);
+    let mode = resolved(&read);
+    let strobe = param(&mode, Attr::Shutter).state(State::Strobe).unwrap();
     assert_eq!(
-        param(&resolved(&read), Attr::Shutter).state(State::Strobe),
-        None
+        (strobe.dmx, &strobe.unit, strobe.phys),
+        ([40, 199], &None, None)
     );
+    assert!(!read
+        .notes
+        .iter()
+        .any(|n| matches!(n, Note::Unused { function } if function.ends_with("Shutter1Strobe 2"))));
+
+    // Where the file also has a measured strobe, that is the one asked.
+    let both = shutter.replace(
+        r#"<ChannelFunction Attribute="Shutter1Strobe""#,
+        r#"<ChannelFunction Attribute="Shutter1Strobe" DMXFrom="30/1"/>
+        <ChannelFunction Attribute="Shutter1Strobe""#,
+    );
+    let read = with(&both);
+    let mode = resolved(&read);
+    let p = param(&mode, Attr::Shutter);
+    assert_eq!(p.state(State::Strobe).map(|r| r.dmx), Some([40, 199]));
 
     // With no range said to be open there is nothing to open it with.
     let read = with(&shutter.replace(r#"PhysicalFrom="1" PhysicalTo="1""#, ""));
@@ -885,6 +903,28 @@ fn a_fixed_array_routes_channels_by_geometry_even_in_reverse_slot_order() {
     let (p, d) = library::beam(&head.built, &worlds, 1).unwrap();
     assert!(p.distance(Vec3::new(0.3, -0.1, 0.)) < 1e-6);
     assert!(d.distance(Vec3::NEG_Y) < 1e-6);
+}
+
+#[test]
+fn an_additive_cyan_is_driven_only_on_a_cell_that_mixes_red() {
+    let beams = r#"<Beam Name="Left"/><Beam Name="Right"/>"#;
+    let colour = |geometry: &str, offset: &str, attribute: &str| {
+        let level = function(attribute, "0/1", "0/1", [0., 1.], "");
+        channel(geometry, offset, attribute, &level)
+    };
+    let right = colour("Right", "2", "ColorAdd_C")
+        + &colour("Right", "3", "ColorAdd_M")
+        + &colour("Right", "4", "ColorAdd_Y");
+    let cyan = |red: &str| -> Vec<usize> {
+        let left = colour("Left", "1", "ColorAdd_C");
+        let head = fixed(beams, &(left + &right + red)).unwrap();
+        let params = resolved(&head).params;
+        let cyan = params.into_iter().filter(|p| p.attr == Attr::Cyan);
+        cyan.flat_map(|p| p.bytes).collect()
+    };
+    assert!(cyan("").is_empty());
+    assert_eq!(cyan(&colour("Left", "5", "ColorAdd_R")), [0]);
+    assert_eq!(cyan(&colour("Base", "5", "ColorAdd_R")), [0, 1]);
 }
 
 #[test]

@@ -70,6 +70,7 @@ pub struct LiveHandles {
     pub(crate) perform: Arc<crate::perform::PerformSession>,
     pub(crate) inputs: Arc<crate::inputs::InputHub>,
     pub(crate) controls: Arc<crate::controls::ControlBanks>,
+    pub(crate) venue_files: Arc<crate::sync::venue_files::VenueFiles>,
     pub(crate) usage: Usage,
     pub(crate) import: ImportHandles,
     pub(crate) shown: Shown,
@@ -396,6 +397,7 @@ pub async fn run_python_cell_inner(
             attribution.clone(),
             track.clone(),
         )
+        .importing_into(live.venue_files.clone())
     });
     // Only the conversation the person is in may change what they see.
     let turn = match (&turn_message_id, thread.parent_thread_id.is_some()) {

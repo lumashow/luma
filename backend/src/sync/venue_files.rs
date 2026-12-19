@@ -229,6 +229,7 @@ impl VenueFiles {
         name: &str,
         media_type: &str,
         source: impl std::io::Read + Send + 'static,
+        attribution: Attribution<'_>,
     ) -> Result<VenueFile, VenueFileError> {
         let venue = VenueAccess::<Read>::read(&self.pool, VenueResource::Venue(venue_id)).await?;
         if !venue.capability().edit {
@@ -263,8 +264,8 @@ impl VenueFiles {
         };
         // Two accounts on the same device can both edit this venue. Only
         // the one that started the copy may publish the file.
-        let mut venue =
-            VenueAccess::<Write>::write(&self.pool, VenueResource::Venue(venue_id)).await?;
+        let resource = VenueResource::Venue(venue_id);
+        let mut venue = VenueAccess::<Write>::write_as(&self.pool, resource, attribution).await?;
         if venue.principal() != principal {
             return Err(SyncError::AuthRequired.into());
         }
@@ -1043,12 +1044,18 @@ mod tests {
         let alice = device("alice", &storage).await;
         let first = alice
             .files
-            .import("room", "C:\\rigs\\stage.glb", MESH, &b"mesh"[..])
+            .import(
+                "room",
+                "C:\\rigs\\stage.glb",
+                MESH,
+                &b"mesh"[..],
+                Attribution::PERSON,
+            )
             .await
             .unwrap();
         let again = alice
             .files
-            .import("room", "copy.glb", MESH, &b"mesh"[..])
+            .import("room", "copy.glb", MESH, &b"mesh"[..], Attribution::PERSON)
             .await
             .unwrap();
         assert_eq!(first, again);
@@ -1062,13 +1069,22 @@ mod tests {
         // A second venue's copy is that venue's own.
         let other = alice
             .files
-            .import("attic", "stage.glb", MESH, &b"mesh"[..])
+            .import(
+                "attic",
+                "stage.glb",
+                MESH,
+                &b"mesh"[..],
+                Attribution::PERSON,
+            )
             .await
             .unwrap();
         assert_eq!(other.hash, first.hash);
         assert_ne!(local(&other), local(&first));
 
-        let empty = alice.files.import("room", "a.glb", MESH, &b""[..]).await;
+        let empty = alice
+            .files
+            .import("room", "a.glb", MESH, &b""[..], Attribution::PERSON)
+            .await;
         assert!(matches!(empty, Err(VenueFileError::Invalid(_))));
         assert_eq!(storage.count("POST"), 0, "an import asked the network");
     }
@@ -1081,7 +1097,7 @@ mod tests {
         let alice = device("alice", &storage).await;
         let hash = alice
             .files
-            .import("room", "stage.glb", MESH, &b"mesh"[..])
+            .import("room", "stage.glb", MESH, &b"mesh"[..], Attribution::PERSON)
             .await
             .unwrap()
             .hash;
@@ -1116,7 +1132,7 @@ mod tests {
         let alice = device("alice", &storage).await;
         let file = alice
             .files
-            .import("room", "stage.glb", MESH, &b"mesh"[..])
+            .import("room", "stage.glb", MESH, &b"mesh"[..], Attribution::PERSON)
             .await
             .unwrap();
         alice.rows_uploaded().await;
@@ -1202,7 +1218,13 @@ mod tests {
         let alice = device("alice", &storage).await;
         alice
             .files
-            .import("room", "secret.glb", MESH, &b"mesh"[..])
+            .import(
+                "room",
+                "secret.glb",
+                MESH,
+                &b"mesh"[..],
+                Attribution::PERSON,
+            )
             .await
             .unwrap();
         let hash = alice.receive("attic", b"mesh", false).await;
@@ -1290,7 +1312,7 @@ mod tests {
         let device = device("alice", &storage).await;
         let hash = device
             .files
-            .import("room", "stage.glb", MESH, &b"mesh"[..])
+            .import("room", "stage.glb", MESH, &b"mesh"[..], Attribution::PERSON)
             .await
             .unwrap()
             .hash;
@@ -1303,7 +1325,9 @@ mod tests {
         assert!(refused(files.fetch("room", &hash).await.unwrap_err()));
         assert!(refused(files.list("room").await.unwrap_err()));
         assert!(refused(files.remove("room", &hash).await.unwrap_err()));
-        let import = files.import("room", "a.glb", MESH, &b"theirs"[..]).await;
+        let import = files
+            .import("room", "a.glb", MESH, &b"theirs"[..], Attribution::PERSON)
+            .await;
         assert!(refused(import.unwrap_err()));
     }
 
@@ -1320,7 +1344,10 @@ mod tests {
         let hash = bob.receive(venue, b"mesh", true).await;
         let fetched = bob.files.fetch(venue, &hash).await;
         assert!(matches!(fetched, Err(VenueFileError::Invalid(_))));
-        let imported = bob.files.import(venue, "a.glb", MESH, &b"mesh"[..]).await;
+        let imported = bob
+            .files
+            .import(venue, "a.glb", MESH, &b"mesh"[..], Attribution::PERSON)
+            .await;
         assert!(matches!(imported, Err(VenueFileError::Invalid(_))));
         assert_eq!(storage.count("GET"), 0);
         for name in ["../a", "", &"A".repeat(64), &"a".repeat(63)] {
@@ -1345,7 +1372,10 @@ mod tests {
         let storage = FakeStorage::start(None).await;
         let bob = device("bob", &storage).await;
         let source = std::io::Read::chain(&b"mesh"[..], Switch(bob.files.pool.clone()));
-        let result = bob.files.import("room", "stage.glb", MESH, source).await;
+        let result = bob
+            .files
+            .import("room", "stage.glb", MESH, source, Attribution::PERSON)
+            .await;
         assert!(result.is_err());
         assert!(bob.files.list("room").await.unwrap().is_empty());
         assert!(!bob.files.disk.path("room", &hash(b"mesh")).exists());
@@ -1386,7 +1416,11 @@ mod tests {
     async fn a_damaged_local_file_is_not_uploaded_and_importing_replaces_it() {
         let storage = FakeStorage::start(None).await;
         let alice = device("alice", &storage).await;
-        let import = || alice.files.import("room", "stage.glb", MESH, &b"mesh"[..]);
+        let import = || {
+            alice
+                .files
+                .import("room", "stage.glb", MESH, &b"mesh"[..], Attribution::PERSON)
+        };
         let file = import().await.unwrap();
         alice.rows_uploaded().await;
         std::fs::write(local(&file), b"mess").unwrap();
@@ -1406,7 +1440,7 @@ mod tests {
         let alice = device("alice", &storage).await;
         let file = alice
             .files
-            .import("room", "stage.glb", MESH, &b"mesh"[..])
+            .import("room", "stage.glb", MESH, &b"mesh"[..], Attribution::PERSON)
             .await
             .unwrap();
         std::fs::write(alice.files.disk.0.join(".DS_Store"), b"Finder's").unwrap();
