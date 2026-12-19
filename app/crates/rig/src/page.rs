@@ -766,8 +766,7 @@ pub(crate) fn set_pin(s: &mut Luma, venue_id: String, fixture: String, pinned: b
     s.spawn(pending, move |s, _, _| reload(s, venue_id));
 }
 
-/// Ask before unpatching: every light stands in the room.
-pub(crate) fn unpatch_selection(s: &mut Luma, venue_id: String) {
+pub(crate) fn remove_selection(s: &mut Luma, venue_id: String) {
     let Some(page) = page_mut(s, &venue_id) else {
         return;
     };
@@ -779,18 +778,18 @@ pub(crate) fn unpatch_selection(s: &mut Luma, venue_id: String) {
     let count = ids.len();
     s.ask(Confirm {
         title: if count == 1 {
-            "Unpatch this fixture?".into()
+            "Remove this fixture?".into()
         } else {
-            format!("Unpatch {count} fixtures?")
+            format!("Remove {count} fixtures?")
         },
-        body: "Unpatching also removes it from the room, with anything that hangs on it.".into(),
-        verb: "Unpatch".into(),
+        body: "Anything hanging from the selected fixtures will also be removed.".into(),
+        verb: "Remove".into(),
         destructive: true,
-        then: Rc::new(move |s, _| run_unpatch(s, venue_id.clone(), ids.clone())),
+        then: Rc::new(move |s, _| run_remove(s, venue_id.clone(), ids.clone())),
     });
 }
 
-fn run_unpatch(s: &mut Luma, venue_id: String, ids: Vec<String>) {
+fn run_remove(s: &mut Luma, venue_id: String, ids: Vec<String>) {
     let pending = s.library.remove_patched_fixtures(&venue_id, ids);
     s.spawn(pending, move |s, result, tx| {
         if let Err(error) = result {

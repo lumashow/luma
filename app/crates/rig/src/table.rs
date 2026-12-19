@@ -811,11 +811,11 @@ pub(crate) fn row_menu(page: &Patch, fixture: &str, at: (f32, f32)) -> El {
     }
     menu.destructive(
         if count == 1 {
-            "Unpatch".to_string()
+            "Remove fixture".to_string()
         } else {
-            format!("Unpatch {count} fixtures")
+            format!("Remove {count} fixtures")
         },
-        move |s: &mut Luma, _| page::unpatch_selection(s, cut_venue.clone()),
+        move |s: &mut Luma, _| page::remove_selection(s, cut_venue.clone()),
     )
     .render(move |s: &mut Luma, _| page::close_menus(s, &closed_venue))
 }
