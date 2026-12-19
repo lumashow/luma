@@ -173,6 +173,27 @@ pub enum Note {
     Omitted { model: String, what: String },
 }
 
+impl std::fmt::Display for Note {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Held { attribute, .. } => write!(f, "{attribute} is held at its default"),
+            Self::Unassigned { slot } => write!(f, "slot {slot} is sent 0"),
+            Self::Unused { function } => write!(f, "{function} is never selected"),
+            Self::Virtual { attribute, .. } => write!(f, "virtual {attribute} is not driven"),
+            Self::Relation {
+                kind,
+                master,
+                follower,
+            } => write!(
+                f,
+                "{kind} relation of {master} onto {follower} is not applied"
+            ),
+            Self::Undrawn { model, .. } => write!(f, "model {model} is not drawn"),
+            Self::Omitted { model, what } => write!(f, "model {model}: {what}"),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub enum Error {
     Archive(zip::result::ZipError),

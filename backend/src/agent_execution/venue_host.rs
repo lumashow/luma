@@ -39,6 +39,7 @@ use crate::services::groups;
 use crate::services::stage_ops::{AimTarget, Draft, Filter, Stage, StageError};
 use crate::stage_render::{self, Shot, VenueGeometry, MAX_DIMENSION};
 use crate::sync::triggers::TurnAttribution;
+use crate::sync::venue_files::VenueFiles;
 use luma_scene::environment::{HazeAppearance, SkyParams, VenueEnvironment, VenueHaze};
 use luma_scene::venue_tiles::TileMap;
 use luma_scene::View;
@@ -55,6 +56,8 @@ pub struct VenueHost {
     /// The score that lights the room, when the thread has one. Without it the
     /// rig uses the venue's saved environment, with geometry and no score beams.
     lighting: Option<Arc<TrackHost>>,
+    /// Where an imported file goes. A venue that is only read has none.
+    files: Option<Arc<VenueFiles>>,
     /// In memory and cell-scoped on purpose: a draft is a *component function
     /// being run somewhere that is not the venue yet*, so it has no rows, no
     /// undo entry and nothing to clean up if the cell dies. Stamping is the
@@ -80,8 +83,15 @@ impl VenueHost {
             venue_id,
             attribution,
             lighting,
+            files: None,
             drafts: std::sync::Mutex::default(),
         }
+    }
+
+    #[must_use]
+    pub fn importing_into(mut self, files: Arc<VenueFiles>) -> Self {
+        self.files = Some(files);
+        self
     }
 
     async fn render(&self, request: RenderRequest) -> Result<Value, HostCallError> {
@@ -475,6 +485,43 @@ impl VenueHost {
         )
         .map_err(|error| HostCallError::new("internal", error))?;
         Ok(json!({ "fixtures": found }))
+    }
+
+    /// [`crate::services::fixtures::import_gdtf`], the patch page's own
+    /// import, as this turn. Answers with the fixtures as `fixture_library`
+    /// lists them, and what Luma does not act on in any mode of the file.
+    async fn import_gdtf(&self, request: ImportRequest) -> Result<Value, HostCallError> {
+        let files = self.files.as_deref().ok_or_else(|| {
+            HostCallError::new("forbidden", "this venue takes no imports from here")
+        })?;
+        let (entries, modes) = crate::services::fixtures::import_gdtf(
+            files,
+            &self.venue_id,
+            request.path,
+            self.attribution.get(),
+        )
+        .await
+        .map_err(|error| HostCallError::new("invalid_fixture", error.to_string()))?;
+        let fixtures: Vec<_> = entries
+            .iter()
+            .filter_map(|entry| {
+                crate::services::fixtures::resolve_entry(&self.resources_root, entry)
+            })
+            .collect();
+        let limitations: std::collections::BTreeSet<String> = modes
+            .iter()
+            .flat_map(|(mode, definition)| match definition {
+                Err(why) => vec![format!("{mode}: not imported: {why}")],
+                Ok(definition) => definition
+                    .library
+                    .iter()
+                    .filter_map(|source| source.import.as_ref())
+                    .flat_map(|import| &import.notes)
+                    .map(|note| format!("{mode}: {note}"))
+                    .collect(),
+            })
+            .collect();
+        Ok(json!({ "fixtures": fixtures, "limitations": limitations }))
     }
 
     /// The tree as text — the channel a program reads after every mutation.
@@ -1371,6 +1418,7 @@ impl HostCallHandler for VenueHost {
                     "venue.groups" => self.groups().await,
                     "venue.group" => self.group(decode(payload)?).await,
                     "venue.fixtures" => self.fixtures().await,
+                    "venue.import_gdtf" => self.import_gdtf(decode(payload)?).await,
                     "venue.patch" => self.patch(decode(payload)?).await,
                     "venue.remove_group" => self.remove_group(decode(payload)?).await,
                     "venue.generate_groups" => self.generate_groups().await,
@@ -1703,6 +1751,13 @@ fn patched(value: Option<f64>, current: f32) -> f32 {
 /// A page, not the library: the answer is read by a model, and a thousand
 /// fixtures is a context window rather than an answer.
 const FIXTURE_PAGE_MAX: usize = 100;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ImportRequest {
+    /// Absolute: the worker resolves it, and only it knows its directory.
+    path: PathBuf,
+}
 
 /// A library search. `query` absent is every fixture, first page.
 #[derive(Deserialize)]

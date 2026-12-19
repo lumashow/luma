@@ -28,6 +28,9 @@ use luma_scene::bvh::{Ray, TriMesh};
 
 /// How far off a surface a ray starts and ends, in metres.
 const LIFT: f32 = 0.02;
+/// The most of its light a surface sends on: white paint. A model with no
+/// material is pure white, and light between two of those never dies out.
+const MAX_ALBEDO: f32 = 0.9;
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Face {
@@ -222,7 +225,7 @@ pub(crate) fn discs(faces: &[Face], spacing: f32) -> Vec<Disc> {
                     .min(width * 0.5),
                 normal: normal.to_array(),
                 area: piece.stands,
-                matte: face.matte.to_array(),
+                matte: face.matte.min(Vec3::splat(MAX_ALBEDO)).to_array(),
                 patch: 0,
                 f0: face.f0.to_array(),
                 roughness: face.roughness,
@@ -531,9 +534,15 @@ impl Emitters<'_> {
                 .zip(&seen.dir)
                 .map(|(size, dir)| size * face.map_or(1.0, |face| face.dot(*dir).max(0.0))),
         );
-        let total: f32 = seen.weight.iter().sum();
+        let mut total: f32 = seen.weight.iter().sum();
         if total <= 0.0 {
             return;
+        }
+        // A face takes no more than all it sees. Surfaces lying on one
+        // another are each counted and add up to more.
+        if face.is_some() && total > 1.0 {
+            seen.weight.iter_mut().for_each(|weight| *weight /= total);
+            total = 1.0;
         }
         // The air's light is spread over a truss or a lamp's body, which
         // shows less of it than a wall does.
@@ -925,6 +934,24 @@ mod tests {
         // size, not at a slant: four times what a face takes.
         for point in &totals[baked.discs.len()..] {
             assert!((point - 4.0).abs() < 0.2, "an air point takes {point}");
+        }
+    }
+
+    /// Each frame sends on what the last one gathered, so a disc must send
+    /// on less than it gets, or the picture grows until it is white. A
+    /// venue model may be pure white and hold the same surface twice, and
+    /// each copy is seen.
+    #[test]
+    fn bounced_light_dies_out() {
+        let mut faces = room(Vec3::ZERO, Vec3::new(4.0, 4.0, 3.0));
+        faces.extend_from_within(..);
+        for face in &mut faces {
+            face.matte = Vec3::ONE;
+        }
+        let baked = baked(&faces, &[], 0.5);
+        for (disc, total) in baked.discs.iter().zip(totals(&baked)) {
+            let sent = Vec3::from(disc.matte).max_element() * total;
+            assert!(sent < 1.0, "a disc sends on {sent} of what it gets");
         }
     }
 
