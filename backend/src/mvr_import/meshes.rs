@@ -54,12 +54,16 @@ pub struct Instance {
     pub transform: DAffine3,
 }
 
-/// `mvr` is the file `plan` was made from.
-///
-/// # Errors
-/// The scene places too much geometry, nests symbols too deeply or out of
-/// reach, or its models and pictures cannot be read or are too large.
-pub fn meshes(mvr: &Mvr, plan: &Plan) -> Result<Meshes, String> {
+/// What the scene places, by index into [`Plan::nodes`], before any of it is
+/// unpacked.
+struct Placements<'a> {
+    /// Archive entries, which the file may lack.
+    entries: Vec<(usize, Cow<'a, str>, DAffine3)>,
+    /// Symbol UUIDs the file does not define.
+    undefined: Vec<(usize, &'a str)>,
+}
+
+fn placements<'a>(mvr: &'a Mvr, plan: &Plan<'a>) -> Result<Placements<'a>, String> {
     let symbols: HashMap<_, _> = mvr
         .symdefs()
         .iter()
@@ -72,8 +76,8 @@ pub fn meshes(mvr: &Mvr, plan: &Plan) -> Result<Meshes, String> {
             .ok_or("the scene places too much geometry")?;
         Ok::<_, String>(())
     };
-    let mut missing = BTreeSet::new();
-    let mut drawn = Vec::new();
+    let mut entries = Vec::new();
+    let mut undefined = Vec::new();
 
     for (node, planned) in plan.nodes.iter().enumerate() {
         let geometry = &planned.object.geometry;
@@ -92,14 +96,14 @@ pub fn meshes(mvr: &Mvr, plan: &Plan) -> Result<Meshes, String> {
                     if !transform.as_affine3a().is_finite() {
                         return Err(format!("{name}: placed out of reach"));
                     }
-                    drawn.push((node, entry(name), transform));
+                    entries.push((node, entry(name), transform));
                 }
                 Source::Symbol(uuid) => {
                     if depth == MAX_SYMBOL_DEPTH {
                         return Err("symbols are nested too deeply".into());
                     }
                     let Some(inner) = symbols.get(&uuid.to_ascii_lowercase()) else {
-                        missing.insert(uuid.clone());
+                        undefined.push((node, uuid.as_str()));
                         continue;
                     };
                     spend(inner.len())?;
@@ -108,6 +112,43 @@ pub fn meshes(mvr: &Mvr, plan: &Plan) -> Result<Meshes, String> {
             }
         }
     }
+    Ok(Placements { entries, undefined })
+}
+
+/// What the nodes `of` picks draw that is not in the file, as
+/// [`Meshes::missing`] has it. Nothing is unpacked.
+///
+/// # Errors
+/// The scene places too much geometry, or nests symbols too deeply or out of
+/// reach.
+pub fn missing(
+    mvr: &Mvr,
+    plan: &Plan,
+    of: impl Fn(usize) -> bool,
+) -> Result<BTreeSet<String>, String> {
+    let placed = placements(mvr, plan)?;
+    let held: HashSet<String> = HashSet::from_iter(mvr.file_names().map_err(|e| e.to_string())?);
+    let entries = placed
+        .entries
+        .iter()
+        .map(|(node, name, _)| (*node, &**name));
+    Ok(entries
+        .filter(|(_, name)| !held.contains(*name))
+        .chain(placed.undefined)
+        .filter(|(node, _)| of(*node))
+        .map(|(_, name)| name.to_owned())
+        .collect())
+}
+
+/// `mvr` is the file `plan` was made from.
+///
+/// # Errors
+/// As [`missing`], or the models and pictures cannot be read or are too large.
+pub fn meshes(mvr: &Mvr, plan: &Plan) -> Result<Meshes, String> {
+    let placed = placements(mvr, plan)?;
+    let drawn = placed.entries;
+    let undefined = placed.undefined.into_iter();
+    let mut missing: BTreeSet<String> = undefined.map(|(_, uuid)| uuid.to_owned()).collect();
 
     let wanted: HashSet<&str> = drawn.iter().map(|(_, name, _)| name.as_ref()).collect();
     let textures = wanted.iter().any(|n| has_extension(n, &["glb"]));

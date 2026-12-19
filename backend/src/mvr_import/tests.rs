@@ -486,6 +486,9 @@ fn models_stand_where_the_file_has_them() {
         meshes.missing.iter().collect::<Vec<_>>(),
         ["gone.3ds", "nowhere"]
     );
+    let missing = |of: fn(usize) -> bool| meshes::missing(&mvr, &plan, of).unwrap();
+    assert_eq!(missing(|_| true), meshes.missing);
+    assert!(missing(|_| false).is_empty());
 
     // One point of a model, Y-up in metres: (100, -300, 200) mm in MVR.
     let point = DVec3::new(0.1, 0.2, 0.3);
