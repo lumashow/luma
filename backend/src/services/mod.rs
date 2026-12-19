@@ -24,6 +24,7 @@ pub mod graph_scores;
 pub mod group_derivation;
 pub mod groups;
 pub(crate) mod light_model;
+pub mod mvr_export;
 pub mod mvr_venue;
 pub mod patch;
 pub(crate) mod perform_set;
