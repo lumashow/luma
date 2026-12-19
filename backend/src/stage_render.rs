@@ -399,20 +399,23 @@ fn scene_models(
     objects: &BTreeMap<String, String>,
     budget: &mut Budget,
     lost: &mut bool,
-) -> Result<Vec<(String, Arc<Glb>)>, String> {
-    let bytes = std::fs::read(path).map_err(|error| error.to_string())?;
-    let mvr = Mvr::read(bytes).map_err(|error| error.to_string())?;
-    let plan = mvr_import::plan(&mvr)?;
-    let scene = mvr_import::meshes::meshes(&mvr, &plan)?;
-    if !scene.missing.is_empty() {
-        let missing = Vec::from_iter(scene.missing.iter().map(String::as_str)).join(", ");
-        log::warn!("[stage] scene {archive} lacks: {missing}");
-    }
-
+) -> Result<Vec<(String, Arc<Glb>)>, &'static str> {
+    // The caller logs this error. Parser diagnostics can include object IDs.
+    let bytes = std::fs::read(path).map_err(|_| "cannot read the file")?;
+    let mvr = Mvr::read(bytes).map_err(|_| "invalid MVR archive")?;
+    let plan = mvr_import::plan(&mvr).map_err(|_| "cannot resolve scene objects")?;
+    let scene =
+        mvr_import::meshes::meshes(&mvr, &plan).map_err(|_| "cannot load scene geometry")?;
     let wanted = |node: usize| objects.get(&plan.nodes[node].object.uuid);
     // The archive may lack models of objects no longer in the venue.
-    *lost |= !scene.missing.is_empty()
-        && !mvr_import::meshes::missing(&mvr, &plan, |node| wanted(node).is_some())?.is_empty();
+    if !scene.missing.is_empty() {
+        let missing = mvr_import::meshes::missing(&mvr, &plan, |node| wanted(node).is_some())
+            .map_err(|_| "cannot resolve scene geometry")?;
+        if !missing.is_empty() {
+            *lost = true;
+            log::warn!("[stage] scene {archive} lacks {} models", missing.len());
+        }
+    }
     // By file and whether mirrored: each file is decoded once, and wound the
     // other way at most once.
     type Source = (usize, bool);
