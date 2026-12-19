@@ -11,10 +11,10 @@
 //! and each mesh's local matrix: vertices are taken where the file stores them.
 //! A part that relies on its matrix to be mirrored therefore stays unmirrored.
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{ensure, Context, Result};
 use glam::{Mat4, Vec3};
 
-use super::{Glb, Material, Node, Primitive, Vertex, creased_normals, generated_tangents};
+use super::{creased_normals, generated_tangents, Glb, Material, Node, Primitive, Vertex};
 
 /// The largest file read.
 pub const MAX_FILE_BYTES: usize = 32 * 1024 * 1024;
@@ -77,8 +77,6 @@ pub fn from_slice(bytes: &[u8]) -> Result<Glb> {
             emissive_image: None,
         }],
         images: Vec::new(),
-        primitive_keys: Vec::new(),
-        image_keys: Vec::new(),
         measured: std::sync::OnceLock::new(),
         node_measured: std::sync::OnceLock::new(),
     };

@@ -92,6 +92,9 @@ pub struct Model {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Mode {
     pub name: String,
+    /// The single address span, if known. Reserving it doesn't require
+    /// understanding the housing, aiming axes or beam.
+    pub footprint: Option<usize>,
     pub head: Result<MovingHead, Refused>,
 }
 
@@ -308,31 +311,48 @@ fn fixture_type(gdtf: Node) -> Result<FixtureType, Error> {
         id: text(fixture, "FixtureTypeID").into(),
         modes: modes
             .into_iter()
-            .map(|mode| Mode {
-                name: text(mode, "Name").into(),
-                head: moving_head(fixture, mode),
-            })
+            .map(|mode| read_mode(fixture, mode))
             .collect(),
         models: Vec::new(),
     })
 }
 
-fn moving_head(fixture: Node, mode: Node) -> Result<MovingHead, Refused> {
+fn read_mode(fixture: Node, mode: Node) -> Mode {
+    let mut footprint = None;
+    let head = (|| {
+        // Read the tree first. A GeometryReference can repeat a channel
+        // at offsets that the DMXChannels alone do not describe.
+        let tree = geometry::Tree::read(fixture, text(mode, "Geometry"))?;
+        let channels = dmx::channels(mode)?;
+        footprint = dmx::footprint(&channels);
+        moving_head(fixture, mode, &tree, &channels)
+    })();
+    Mode {
+        name: text(mode, "Name").into(),
+        footprint,
+        head,
+    }
+}
+
+fn moving_head(
+    fixture: Node,
+    mode: Node,
+    tree: &geometry::Tree,
+    channels: &[dmx::Channel],
+) -> Result<MovingHead, Refused> {
     let mut notes = Vec::new();
-    let tree = geometry::Tree::read(fixture, text(mode, "Geometry"))?;
-    let channels = dmx::channels(mode)?;
     // A fixed light can have a yoke or a virtual tilt for a hand-adjusted bracket.
     let rig = if channels.iter().any(|c| c.drives("Pan") || c.drives("Tilt")) {
         geometry::Rig::find(
-            &tree,
-            dmx::driver(&channels, "Pan")?,
-            dmx::driver(&channels, "Tilt")?,
+            tree,
+            dmx::driver(channels, "Pan")?,
+            dmx::driver(channels, "Tilt")?,
         )?
     } else {
-        geometry::Rig::fixed(&tree)?
+        geometry::Rig::fixed(tree)?
     };
-    let patch = dmx::control(fixture, mode, &channels, &tree, &rig, &mut notes)?;
-    let (built, base_plate) = rig.build(&tree, patch.travel);
+    let patch = dmx::control(fixture, mode, channels, tree, &rig, &mut notes)?;
+    let (built, base_plate) = rig.build(tree, patch.travel);
     tree.note_models(&mut notes);
     Ok(MovingHead {
         built,

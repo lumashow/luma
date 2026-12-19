@@ -51,6 +51,9 @@ use crate::sync::triggers::Attribution;
 use crate::sync::venue_files::{VenueFileError, VenueFiles};
 use crate::venue_graph;
 
+/// What a venue file holding a GLB is kept as.
+pub(crate) const MODEL_MEDIA_TYPE: &str = "model/gltf-binary";
+
 /// The step a truss span is quantized to, in metres — the structural module the
 /// whole authoring surface is on, named once in [`luma_scene::build`].
 pub const LENGTH_STEP_M: f64 = luma_scene::build::MODULE_M;
@@ -367,7 +370,7 @@ impl<'a> Stage<'a> {
             .import(
                 self.venue_id,
                 name,
-                "model/gltf-binary",
+                MODEL_MEDIA_TYPE,
                 std::io::Cursor::new(bytes),
                 self.attribution,
             )
@@ -382,7 +385,7 @@ impl<'a> Stage<'a> {
         let root = venue_graph_db::root_id(&mut access)
             .await?
             .ok_or_else(|| StageError::NotFound("this venue has no graph root".into()))?;
-        let catalog_ref = ModelRef::File(file.hash).to_string();
+        let catalog_ref = ModelRef(file.hash).to_string();
         let node_id = self
             .insert(
                 &mut access,

@@ -6,7 +6,7 @@ use serde_json::json;
 use super::{Material, MeshData};
 
 /// The mesh as one static node of one primitive: positions, normals and
-/// triangles, and `material`'s colour, metalness and roughness. Its texture
+/// triangles, and `material`'s colour, metalness, roughness and glow. Its texture
 /// coordinates and tangents are left out, there being no map to lay on them.
 /// The same mesh gives the same bytes.
 ///
@@ -52,7 +52,7 @@ pub fn glb(mesh: &MeshData, material: &Material) -> Vec<u8> {
             "baseColorFactor": [r, g, b, 1.0],
             "metallicFactor": material.metallic,
             "roughnessFactor": material.roughness,
-        }}],
+        }, "emissiveFactor": material.emissive.to_array()}],
         "buffers": [{"byteLength": bin.len()}],
         "bufferViews": views,
         "accessors": [

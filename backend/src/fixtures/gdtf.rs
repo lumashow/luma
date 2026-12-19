@@ -99,6 +99,16 @@ impl File {
         })
     }
 
+    pub(crate) fn mode(&self, mode: &str) -> Result<&luma_gdtf::Mode, String> {
+        let file = &self.fixture;
+        let mut named = file.modes.iter().filter(|m| m.name == mode);
+        match (named.next(), named.next()) {
+            (Some(found), None) => Ok(found),
+            (None, _) => Err(format!("{}: no mode {mode:?}", file.name)),
+            (Some(_), Some(_)) => Err(format!("{}: two modes are named {mode:?}", file.name)),
+        }
+    }
+
     pub fn mode_names(&self) -> impl Iterator<Item = &str> {
         self.fixture.modes.iter().map(|m| m.name.as_str())
     }
@@ -113,19 +123,11 @@ impl File {
 /// # Errors
 /// The file has no such mode or two of them, or Luma cannot drive it.
 pub fn definition(source: &mut File, key: &str, mode: &str) -> Result<FixtureDefinition, String> {
-    let file = &source.fixture;
-    let mut named = file.modes.iter().filter(|m| m.name == mode);
-    let found = match (named.next(), named.next()) {
-        (Some(found), None) => found,
-        (None, _) => return Err(format!("{}: no mode {mode:?}", file.name)),
-        (Some(_), Some(_)) => {
-            return Err(format!("{}: two modes are named {mode:?}", file.name));
-        }
-    };
+    let found = source.mode(mode)?;
     let head = found
         .head
         .clone()
-        .map_err(|why| format!("{} {mode:?}: {why}", file.name))?;
+        .map_err(|why| format!("{} {mode:?}: {why}", source.fixture.name))?;
     let mut notes = head.notes;
     let drawn = Arc::new(Imported {
         base_plate: head.base_plate,

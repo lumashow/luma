@@ -1,72 +1,144 @@
+use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::Path;
 
-use glam::{DAffine3, DMat4, DVec3};
+use glam::{DAffine3, DMat4, DQuat, DVec3, Vec3};
+use luma_scene::mesh::export::glb;
+use luma_scene::mesh::{box_mesh, import as mesh_import, Material};
+use luma_scene::venue::Attachment;
 use zip::write::SimpleFileOptions;
 use zip::ZipWriter;
 
-use luma_scene::venue::LocalTransform;
-
 use super::*;
+use crate::database::local::fixtures as fixtures_db;
+use crate::database::local::venue_access::{Read, VenueAccess, VenueResource, Write as Writes};
 use crate::dispatch::AppServices;
+use crate::services::mvr_export;
 use crate::services::stage_ops::Stage;
+use crate::test_support::TEST_OWNER;
+
+/// The UUID in [`rig`] of the object called `name`.
+fn uuid(name: &str) -> String {
+    let mut bytes = [0; 16];
+    bytes.copy_from_slice(&Sha256::digest(name)[..16]);
+    let uuid = uuid::Builder::from_random_bytes(bytes).into_uuid();
+    uuid.to_string()
+}
 
 fn at(x: f64, y: f64, z: f64) -> String {
     format!("<Matrix>{{1,0,0}}{{0,1,0}}{{0,0,1}}{{{x},{y},{z}}}</Matrix>")
 }
 
-fn fixture(uuid: &str, x: f64, address: u32, children: &str) -> String {
-    format!(
-        r#"<Fixture uuid="{uuid}" name="{uuid}">{}<GDTFSpec>Probe.gdtf</GDTFSpec><GDTFMode>Standard</GDTFMode>
-<Addresses><Address break="0">{address}</Address></Addresses>{children}</Fixture>"#,
-        at(x, 0.0, 3000.0)
-    )
+/// An element with a name, its UUID, where it is and what is in it.
+fn element(kind: &str, name: &str, matrix: &str, inside: &str) -> String {
+    let uuid = uuid(name);
+    format!(r#"<{kind} uuid="{uuid}" name="{name}">{matrix}{inside}</{kind}>"#)
 }
 
-/// Three patched lights, one with an object mounted on its head and one with an
-/// object hung from it that carries the third, turned and with an object of its
-/// own. Four more have overlapping, missing or invalid addresses or no GDTF.
+fn list(children: &[String]) -> String {
+    format!("<ChildList>{}</ChildList>", children.concat())
+}
+
+fn drawing(geometry: &str) -> String {
+    format!("<Geometries>{geometry}</Geometries>")
+}
+
+fn fixture(name: &str, x: f64, address: u32, children: &str) -> String {
+    let inside = format!(
+        r#"<GDTFSpec>Probe.gdtf</GDTFSpec><GDTFMode>Standard</GDTFMode>
+<Addresses><Address break="0">{address}</Address></Addresses>{children}"#
+    );
+    element("Fixture", name, &at(x, 0.0, 3000.0), &inside)
+}
+
+/// The riser's own model.
+fn riser() -> Vec<u8> {
+    glb(&box_mesh(Vec3::new(2.0, 0.4, 1.0)), &Material::default())
+}
+
+/// A light in a mode that Luma cannot drive, of a file it can read.
+fn undriven() -> String {
+    fixture(
+        "undriven",
+        3000.0,
+        700,
+        &drawing(r#"<Geometry3D fileName="riser.glb"/>"#),
+    )
+    .replace("Probe.gdtf", "Other.gdtf")
+}
+
+/// Two patched lights, one with an object hung from it and one with an object
+/// mounted on its head, a light on channels already taken and one with no
+/// address, and one whose GDTF Luma cannot drive. A turned group with a riser, its mirrored and stretched twin, an
+/// empty group and a prop whose model is not in the file. A second layer with
+/// nothing in it.
 pub(crate) fn rig() -> Vec<u8> {
-    let tag = format!(
-        r#"<ChildList><SceneObject uuid="tag" name="tag">{}</SceneObject></ChildList>"#,
-        at(0.0, 100.0, 0.0)
-    );
-    let rider = fixture("rider", 300.0, 101, &tag).replace(
-        "{1,0,0}{0,1,0}{0,0,1}{300",
-        "{0,0.6,0.8}{-1,0,0}{0,-0.8,0.6}{300",
-    );
-    let flag = format!(
-        r#"<ChildList><SceneObject uuid="flag" name="flag">{}<ChildList>{rider}</ChildList></SceneObject></ChildList>"#,
-        at(0.0, 0.0, -500.0)
-    );
-    let hood = format!(
-        r#"<ChildList><SceneObject uuid="hood" name="hood">{}<ChildPosition>Head</ChildPosition></SceneObject></ChildList>"#,
-        at(0.0, 0.0, -200.0)
-    );
+    let hood = drawing(r#"<Geometry3D fileName="lamp.glb"/>"#)
+        + &list(&[element(
+            "SceneObject",
+            "hood",
+            &at(0.0, 0.0, -200.0),
+            "<ChildPosition>Head</ChildPosition>",
+        )]);
+    let flag = list(&[element(
+        "SceneObject",
+        "flag",
+        &at(0.0, 0.0, -500.0),
+        &list(&[fixture("rider", 20.0, 540, "")]),
+    )]);
+    let model = |file: &str| drawing(&format!(r#"<Geometry3D fileName="{file}"/>"#));
+    let set = list(&[
+        element(
+            "SceneObject",
+            "riser",
+            &at(500.0, 0.0, 400.0),
+            &model("riser.glb"),
+        ),
+        element(
+            "SceneObject",
+            "twin",
+            "<Matrix>{-1,0,0}{0,2,0}{0,0,1}{3000,0,400}</Matrix>",
+            &drawing(&format!(r#"<Symbol symdef="{}"/>"#, uuid("block"))),
+        ),
+        element("GroupObject", "empty", &at(0.0, 100.0, 0.0), &list(&[])),
+        element("Truss", "prop", &at(0.0, 200.0, 0.0), &model("gone.glb")),
+    ]);
     let objects = [
         fixture("left", -1000.0, 1, &hood),
         fixture("right", 1000.0, 513, &flag),
         fixture("shared", 0.0, 3, ""),
         fixture("spare", 2000.0, 0, ""),
-        fixture("over", 3000.0, 510, ""),
-        fixture("lost", 4000.0, 100, "").replace("Probe.gdtf", "Gone.gdtf"),
-        format!(
-            r#"<GroupObject uuid="set" name="set">{}<ChildList><SceneObject uuid="riser" name="riser">{}</SceneObject></ChildList></GroupObject>"#,
-            at(0.0, 2000.0, 0.0),
-            at(500.0, 0.0, 400.0)
+        fixture("outside", 100., u32::MAX, ""),
+        undriven(),
+        element(
+            "GroupObject",
+            "set",
+            "<Matrix>{0,1,0}{-1,0,0}{0,0,1}{0,2000,0}</Matrix>",
+            &set,
         ),
+    ];
+    let layers = [
+        element("Layer", "Rig", "", &list(&objects)),
+        element("Layer", "Notes", &at(0.0, 0.0, 10.0), &list(&[])),
     ]
     .concat();
+    let block = uuid("block");
     let xml = format!(
-        r#"<GeneralSceneDescription verMajor="1" verMinor="6"><Scene><Layers>
-<Layer uuid="layer" name="Layer"><ChildList>{objects}</ChildList></Layer></Layers></Scene></GeneralSceneDescription>"#
+        r#"<GeneralSceneDescription verMajor="1" verMinor="6"><Scene>
+<AUXData><Symdef uuid="{block}"><ChildList><Geometry3D fileName="riser.glb"/></ChildList></Symdef></AUXData>
+<Layers>{layers}</Layers></Scene></GeneralSceneDescription>"#
     );
     let gdtf = imported::test_file("Probe", &[("Standard", 4)]);
     let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
     for (name, data) in [
         ("GeneralSceneDescription.xml", xml.as_bytes()),
         ("Probe.gdtf", &gdtf),
-        ("notes.vendor", b"kept as it is"),
+        (
+            "Other.gdtf",
+            &imported::test_file("Other", &[("Standard", 0)]),
+        ),
+        ("riser.glb", &riser()),
+        ("notes.vendor", b"a program's own"),
     ] {
         zip.start_file(name, SimpleFileOptions::default()).unwrap();
         zip.write_all(data).unwrap();
@@ -74,19 +146,25 @@ pub(crate) fn rig() -> Vec<u8> {
     zip.finish().unwrap().into_inner()
 }
 
-async fn library(directory: &Path) -> AppServices {
-    let resources = crate::resources::source_resources_root().expect("the shipped bundle");
-    crate::test_support::signed_in(directory, resources).await
+fn resources() -> std::path::PathBuf {
+    crate::resources::source_resources_root().expect("the shipped bundle")
 }
 
-async fn imported_rig(services: &AppServices) -> Imported {
-    import(&services.db.0, services.venue_files(), "Probe rig", rig())
+async fn library(directory: &Path) -> AppServices {
+    crate::test_support::signed_in(directory, resources()).await
+}
+
+async fn imported(services: &AppServices, mvr: Vec<u8>) -> Imported {
+    let files = services.venue_files();
+    import(&services.db.0, files, TEST_OWNER, "Probe rig", mvr)
         .await
         .unwrap()
 }
 
-async fn exported(services: &AppServices, venue_id: &str) -> Result<Vec<u8>, CommandError> {
-    export(&services.db.0, services.venue_files(), venue_id).await
+async fn exported(services: &AppServices, venue_id: &str) -> Vec<u8> {
+    let files = services.venue_files();
+    let export = mvr_export::export(&services.db.0, files, &resources(), venue_id, false).await;
+    export.unwrap().mvr.bytes().to_vec()
 }
 
 async fn held(services: &AppServices, venue_id: &str) -> (VenueGraphRows, Vec<PatchedFixture>) {
@@ -103,117 +181,567 @@ async fn held(services: &AppServices, venue_id: &str) -> (VenueGraphRows, Vec<Pa
 
 fn named<'a>(rows: &'a VenueGraphRows, name: &str) -> &'a VenueNode {
     let found = rows.nodes.iter().find(|n| n.label.as_deref() == Some(name));
-    found.unwrap()
+    found.unwrap_or_else(|| panic!("{name} is not in {:?}", rows.nodes))
 }
 
-/// How each object of an archive stands in the file's world.
-pub(crate) fn world(mvr: &[u8]) -> HashMap<String, DAffine3> {
-    let mvr = Mvr::read(mvr.to_vec()).unwrap();
-    let mut placed: Vec<DAffine3> = Vec::new();
-    let mut world = HashMap::new();
-    for object in mvr.objects() {
-        let [u, v, w, o] = object.matrix.0.map(DVec3::from_array);
-        let parent = object.parent.map_or(DAffine3::IDENTITY, |p| placed[p]);
-        placed.push(parent * DAffine3::from_cols(u, v, w, o));
-        world.insert(object.uuid.clone(), *placed.last().unwrap());
+/// What an MVR says of one object, whichever way the file puts it.
+#[derive(Debug, Clone)]
+pub(crate) struct Said {
+    kind: String,
+    uuid: String,
+    parent: Option<String>,
+    /// Where it stands in the file's world, metres.
+    pub(crate) at: DAffine3,
+    addresses: Vec<u32>,
+    /// Its mode and its GDTF's bytes.
+    fixture: Option<(String, Vec<u8>)>,
+    /// The corners of what it draws, in the file's world, metres.
+    corners: Vec<DVec3>,
+}
+
+impl Said {
+    #[track_caller]
+    fn same(&self, other: &Self) {
+        assert_eq!(
+            (&self.kind, &self.uuid, &self.parent, &self.addresses),
+            (&other.kind, &other.uuid, &other.parent, &other.addresses)
+        );
+        assert!(self.fixture == other.fixture, "{}", self.uuid);
+        self.stands(other);
+        self.draws(other);
     }
-    world
+
+    #[track_caller]
+    fn stands(&self, other: &Self) {
+        let (a, b) = (self.at, other.at);
+        assert!(a.abs_diff_eq(b, 1e-9), "{a} is not {b}");
+    }
+
+    #[track_caller]
+    fn draws(&self, other: &Self) {
+        assert_eq!(self.corners.len(), other.corners.len());
+        for (a, b) in self.corners.iter().zip(&other.corners) {
+            assert!(a.distance(*b) < 1e-4, "{a} is not {b}");
+        }
+    }
 }
 
-/// Move a node by `by` in its parent's frame.
-async fn nudge(services: &AppServices, venue_id: &str, name: &str, by: DVec3) {
-    let (rows, _) = held(services, venue_id).await;
-    let node = named(&rows, name);
-    let Some(Edge {
-        attachment: Attachment::Free(from),
-        ..
-    }) = &node.placement
-    else {
-        panic!("{node:?}");
+/// Everything an MVR says, by the names of its objects.
+pub(crate) fn said(mvr: &[u8]) -> BTreeMap<String, Said> {
+    let mvr = Mvr::read(mvr.to_vec()).unwrap();
+    let files = mvr.files(|name| name != luma_mvr::SCENE, 1 << 30).unwrap();
+    let matrix = |m: &luma_mvr::Matrix| {
+        let [u, v, w, o] = m.0.map(DVec3::from_array);
+        DAffine3::from_cols(u, v, w, o / 1000.0)
     };
-    let to = DMat4::from_translation(by) * from.matrix();
-    let resources = crate::resources::source_resources_root().unwrap();
-    Stage::new(&services.db.0, &resources, venue_id)
-        .move_free(&[(node.id.clone(), LocalTransform::from_matrix(to).unwrap())])
+    let mut worlds: Vec<DAffine3> = Vec::new();
+    let mut said = BTreeMap::new();
+    for object in mvr.objects() {
+        let parent = object.parent.map(|p| &mvr.objects()[p]);
+        let world =
+            object.parent.map_or(DAffine3::IDENTITY, |p| worlds[p]) * matrix(&object.matrix);
+        worlds.push(world);
+        let mut corners = Vec::new();
+        for geometry in &object.geometry {
+            let sources = match &geometry.source {
+                luma_mvr::Source::File(_) => vec![geometry],
+                luma_mvr::Source::Symbol(_) => mvr.symdefs()[0].geometry.iter().collect(),
+            };
+            for source in sources {
+                let luma_mvr::Source::File(name) = &source.source else {
+                    panic!("a symbol in a symbol");
+                };
+                let Some(bytes) = files.get(name) else {
+                    continue;
+                };
+                let glb = mesh_import::from_slice(bytes).unwrap().glb;
+                let nodes = glb.world_matrices(glam::Mat4::IDENTITY, &Default::default());
+                for (node, inside) in glb.nodes.iter().zip(nodes) {
+                    for &p in &node.primitives {
+                        corners.extend(glb.primitives[p].vertices.iter().map(|v| {
+                            let v = inside.transform_point3(v.position.into()).as_dvec3();
+                            let v = DVec3::new(v.x, -v.z, v.y);
+                            (world * matrix(&geometry.matrix)).transform_point3(v)
+                        }));
+                    }
+                }
+            }
+        }
+        let about = Said {
+            kind: object.kind.clone(),
+            uuid: object.uuid.clone(),
+            parent: parent.map(|p| p.name.clone()),
+            at: world,
+            addresses: object.addresses.iter().map(|a| a.absolute).collect(),
+            fixture: object
+                .gdtf_mode
+                .clone()
+                .zip(object.gdtf_spec.as_ref().map(|spec| files[spec].clone())),
+            corners,
+        };
+        assert!(said.insert(object.name.clone(), about).is_none());
+    }
+    said
+}
+
+/// Where a node held by its transform is, from its parent.
+fn local(node: &VenueNode) -> DMat4 {
+    match &node.placement {
+        Some(Edge {
+            attachment: Attachment::Free(from),
+            ..
+        }) => from.matrix(),
+        _ => panic!("{node:?}"),
+    }
+}
+
+async fn write<'a>(services: &'a AppServices, venue: &'a str) -> VenueAccess<'a, Writes> {
+    VenueAccess::<Writes>::write(&services.db.0, VenueResource::Venue(venue))
         .await
-        .unwrap();
+        .unwrap()
 }
 
 #[tokio::test]
-async fn every_light_is_imported_as_one_and_patched_where_it_can_be() {
+async fn an_import_makes_native_nodes_and_keeps_no_archive() {
     let directory = tempfile::tempdir().unwrap();
     let services = library(directory.path()).await;
-    let made = imported_rig(&services).await;
+    let made = imported(&services, rig()).await;
     let (rows, patch) = held(&services, &made.venue.id).await;
 
-    let archive = FileHash::of(&rig());
-    let mut lights: Vec<_> = patch
+    let mut addresses: Vec<_> = patch
         .iter()
-        .map(|row| {
-            (
-                row.label.clone().unwrap(),
-                row.universe.zip(row.address),
-                row.num_channels,
-                row.address_pinned,
-            )
-        })
+        .map(|row| (row.label.as_deref().unwrap(), row.universe.zip(row.address)))
         .collect();
-    lights.sort();
+    addresses.sort();
     assert_eq!(
-        lights,
+        addresses,
         [
-            ("left".into(), Some((1, 1)), 4, true),
-            ("lost".into(), None, 0, false),
-            ("over".into(), None, 4, false),
-            ("rider".into(), Some((1, 101)), 4, true),
-            ("right".into(), Some((2, 1)), 4, true),
-            ("shared".into(), None, 4, false),
-            ("spare".into(), None, 4, false),
+            ("left", Some((1, 1))),
+            ("outside", None),
+            ("rider", Some((2, 28))),
+            ("right", Some((2, 1))),
+            ("shared", None),
+            ("spare", None),
+            ("undriven", None)
         ]
     );
     for row in &patch {
-        let node = rows.nodes.iter().find(|node| node.id == row.id).unwrap();
+        let node = named(&rows, row.label.as_deref().unwrap());
         assert_eq!(node.kind, "fixture");
-        let definition = crate::fixtures::definition(directory.path(), &row.fixture_path);
-        if row.label.as_deref() == Some("lost") {
-            assert!(definition.is_err());
-            assert_eq!(row.fixture_path, "");
-            assert_eq!(node.catalog_ref, Some(format!("mvr:{archive}/lost")));
-            assert_eq!((&*row.model, &*row.mode_name), ("Gone.gdtf", "Standard"));
+        assert_eq!(node.id, row.id);
+        assert_eq!(row.address_pinned, row.address.is_some());
+        if row.label.as_deref() == Some("undriven") {
+            assert_eq!(row.num_channels, 0);
+            assert!(imported::parse(&row.fixture_path).is_some());
         } else {
-            assert_eq!(definition.unwrap().model, "Probe");
-            assert_eq!(node.catalog_ref.as_ref(), Some(&row.fixture_path));
+            assert_eq!(row.num_channels, 4);
+            let definition =
+                crate::fixtures::definition(directory.path(), &row.fixture_path).unwrap();
+            assert_eq!(definition.model, "Probe");
         }
     }
 
-    for name in ["set", "riser", "flag", "tag", "Layer"] {
-        let node = named(&rows, name);
-        assert_eq!(node.kind, "piece", "{name}");
-        let uuid = if name == "Layer" { "layer" } else { name };
-        assert_eq!(node.catalog_ref, Some(format!("mvr:{archive}/{uuid}")));
-    }
-    // Everything hangs on what the file hangs it on, a light or not.
-    for (name, parent) in [
-        ("left", "Layer"),
+    let parent = |name: &str| {
+        let parent = &named(&rows, name).placement.as_ref().unwrap().parent;
+        let parent = rows.nodes.iter().find(|n| n.id == *parent).unwrap();
+        parent.label.clone().unwrap_or_else(|| parent.kind.clone())
+    };
+    for (name, want) in [
+        ("Rig", "venue"),
+        ("Notes", "venue"),
+        ("set", "Rig"),
+        ("empty", "set"),
         ("riser", "set"),
         ("flag", "right"),
-        ("rider", "flag"),
-        ("tag", "rider"),
         ("hood", "left"),
+        ("rider", "flag"),
     ] {
-        let placement = named(&rows, name).placement.as_ref().unwrap();
-        assert_eq!(placement.parent, named(&rows, parent).id, "{name}");
+        assert_eq!(parent(name), want, "{name}");
     }
-    for (name, warning) in [
-        ("hood", Warning::ChildPosition("Head".into())),
-        ("shared", Warning::Overlap(3)),
-        ("spare", Warning::Unpatched),
-        ("over", Warning::BadAddress(510)),
-    ] {
-        assert!(made
-            .warnings
-            .contains(&(named(&rows, name).id.clone(), warning)));
+    for name in ["Rig", "Notes", "set", "empty", "flag", "hood", "prop"] {
+        let node = named(&rows, name);
+        assert_eq!((node.kind.as_str(), &node.catalog_ref), ("piece", &None));
     }
+    // A model placed as it is keeps its bytes, and what Luma makes is a GLB.
+    let own = format!("glb:{}", FileHash::of(&riser()));
+    let drawn = |name: &str| named(&rows, name).catalog_ref.clone().unwrap();
+    assert_eq!(drawn("riser"), own);
+    assert_ne!(drawn("twin"), own);
+    assert_eq!(
+        drawn("shared"),
+        drawn("spare"),
+        "the same housing, without a patch"
+    );
+    let files = services.venue_files().list(&made.venue.id).await.unwrap();
+    let mut kept: Vec<_> = files
+        .iter()
+        .map(|f| (f.name.as_str(), f.media_type.as_str()))
+        .collect();
+    kept.sort_unstable();
+    assert_eq!(
+        kept,
+        [
+            ("Other.gdtf", imported::MEDIA_TYPE),
+            ("Probe.gdtf", imported::MEDIA_TYPE),
+            ("riser.glb", MODEL_MEDIA_TYPE),
+            ("riser.glb", MODEL_MEDIA_TYPE),
+        ]
+    );
+
+    let warned = |name: &str, warning: Warning| {
+        let found = &made.left_out.objects;
+        assert!(found.contains(&(name.into(), warning)), "{found:?}");
+    };
+    warned("shared", Warning::Overlap(3));
+    warned("spare", Warning::Unpatched);
+    warned("hood", Warning::ChildPosition("Head".into()));
+    warned("prop", Warning::Scenery("Truss".into()));
+    assert_eq!(made.left_out.ignored, ["notes.vendor"]);
+    let lacks: Vec<_> = made.left_out.models.iter().map(|(_, what)| what).collect();
+    assert_eq!(lacks, ["gone.glb"]);
+}
+
+/// A housing without a Beam still takes up space on the DMX line.
+/// Keep the first address, reject the overlap and never invent a driver.
+#[tokio::test]
+async fn an_unsupported_light_can_reserve_its_address_and_keep_its_model() {
+    use crate::mvr_import::tests::archive;
+
+    let gdtf = archive(&[(
+        "description.xml",
+        br#"<GDTF DataVersion="1.2">
+        <FixtureType Name="Prop"><Geometries><Geometry Name="Body"/></Geometries>
+        <DMXModes><DMXMode Name="Standard" Geometry="Body"><DMXChannels>
+        <DMXChannel Offset="1" Geometry="Body"/>
+        <DMXChannel Offset="4,5" Geometry="Body"/>
+        </DMXChannels></DMXMode></DMXModes></FixtureType></GDTF>"#,
+    )]);
+    let model = drawing(r#"<Geometry3D fileName="riser.glb"/>"#);
+    let objects = list(&[
+        fixture("prop", 0., 513, &model),
+        fixture("overlap", 100., 517, ""),
+        fixture("next", 200., 518, ""),
+    ]);
+    let layer = element("Layer", "Rig", "", &objects);
+    let xml = format!(
+        r#"<GeneralSceneDescription verMajor="1" verMinor="6"><Scene><Layers>{layer}</Layers></Scene></GeneralSceneDescription>"#
+    );
+    let file = archive(&[
+        ("GeneralSceneDescription.xml", xml.as_bytes()),
+        ("Probe.gdtf", &gdtf),
+        ("riser.glb", &riser()),
+    ]);
+    let directory = tempfile::tempdir().unwrap();
+    let services = library(directory.path()).await;
+    let made = imported(&services, file.clone()).await;
+    let (rows, patch) = held(&services, &made.venue.id).await;
+    assert_eq!(patch.len(), 3);
+    let row = patch
+        .iter()
+        .find(|r| r.label.as_deref() == Some("prop"))
+        .unwrap();
+    assert_eq!(row.num_channels, 5);
+    assert!(row.address_pinned);
+    assert_eq!(row.universe.zip(row.address), Some((2, 1)));
+    assert_eq!(
+        named(&rows, "prop").catalog_ref,
+        Some(format!("glb:{}", FileHash::of(&riser())))
+    );
+    assert!(made
+        .left_out
+        .objects
+        .contains(&("overlap".into(), Warning::Overlap(517))));
+    assert!(made
+        .left_out
+        .objects
+        .iter()
+        .any(|(name, w)| name == "prop" && matches!(w, Warning::Unresolved(_))));
+    let out = said(&exported(&services, &made.venue.id).await);
+    said(&file)["prop"].same(&out["prop"]);
+    assert!(out["overlap"].addresses.is_empty());
+    assert_eq!(out["next"].addresses, [518]);
+}
+
+#[tokio::test]
+async fn an_imported_venue_reopens_and_goes_out_as_what_came_in() {
+    let directory = tempfile::tempdir().unwrap();
+    let services = library(directory.path()).await;
+    let venue = imported(&services, rig()).await.venue;
+    drop(services);
+
+    let services = library(directory.path()).await;
+    let first = exported(&services, &venue.id).await;
+    let (came, went) = (said(&rig()), said(&first));
+    assert_eq!(
+        came.keys().collect::<Vec<_>>(),
+        went.keys().collect::<Vec<_>>()
+    );
+    for name in ["Rig", "Notes", "left", "right", "set", "riser", "empty"] {
+        came[name].same(&went[name]);
+    }
+    // Its stretch is in its model now, and it is drawn where it was.
+    assert_eq!(came["twin"].uuid, went["twin"].uuid);
+    came["twin"].draws(&went["twin"]);
+    for name in ["shared", "spare", "undriven", "outside"] {
+        assert_eq!(went[name].kind, "Fixture");
+        assert!(came[name].fixture == went[name].fixture, "{name}");
+        assert!(went[name].addresses.is_empty());
+    }
+    came["rider"].same(&went["rider"]);
+    came["undriven"].draws(&went["undriven"]);
+    // Shapeless scenery is a group in the native graph.
+    for name in ["flag", "hood"] {
+        assert_eq!(went[name].kind, "GroupObject");
+        assert_eq!(came[name].parent, went[name].parent);
+        came[name].stands(&went[name]);
+        came[name].draws(&went[name]);
+    }
+    for name in ["shared", "spare", "undriven", "flag", "hood", "prop"] {
+        let (came, went) = (&came[name], &went[name]);
+        assert_eq!(came.uuid, went.uuid, "{name}");
+        assert!(
+            came.at.translation.distance(went.at.translation) < 1e-9,
+            "{name}"
+        );
+    }
+    // Every file in it is one that its objects name.
+    let mvr = Mvr::read(first.clone()).unwrap();
+    assert!(!mvr
+        .file_names()
+        .unwrap()
+        .iter()
+        .any(|n| n == "notes.vendor"));
+
+    // And from here on a trip through a file changes nothing.
+    let mut last = went;
+    let mut file = first;
+    for _ in 0..3 {
+        let made = imported(&services, file).await;
+        let quiet = |w: &Warning| {
+            matches!(w, Warning::Unpatched | Warning::Unresolved(_))
+                || matches!(w, Warning::Ignored(name) if name == "FixtureID")
+        };
+        let found = &made.left_out;
+        assert!(found.objects.iter().all(|(_, w)| quiet(w)), "{found:?}");
+        assert!(
+            found.models.is_empty() && found.ignored.is_empty(),
+            "{found:?}"
+        );
+        file = exported(&services, &made.venue.id).await;
+        let next = said(&file);
+        assert_eq!(last.len(), next.len());
+        for (name, last) in &last {
+            last.same(&next[name]);
+        }
+        last = next;
+    }
+}
+
+#[tokio::test]
+async fn every_edit_is_in_the_next_file_and_comes_back_from_it() {
+    let directory = tempfile::tempdir().unwrap();
+    let services = library(directory.path()).await;
+    let venue = imported(&services, rig()).await.venue;
+    let before = said(&exported(&services, &venue.id).await);
+    let (rows, patch) = held(&services, &venue.id).await;
+    let id = |name: &str| named(&rows, name).id.clone();
+    let resources = resources();
+    let stage = Stage::new(&services.db.0, &resources, &venue.id);
+
+    // Add a model of the person's own, and a light in the group.
+    let crate_ = glb(&box_mesh(Vec3::splat(0.5)), &Material::default());
+    let turn = DQuat::from_rotation_y(0.4);
+    let stood = LocalTransform::new(DVec3::new(4.0, 0.25, -1.0), turn).unwrap();
+    stage
+        .place_model(services.venue_files(), "crate.glb", crate_.clone(), stood)
+        .await
+        .unwrap();
+    let mut access = write(&services, &venue.id).await;
+    let hung = LocalTransform::new(DVec3::new(0.0, 2.0, 0.0), DQuat::IDENTITY).unwrap();
+    let left = patch
+        .iter()
+        .find(|p| p.label.as_deref() == Some("left"))
+        .unwrap();
+    crate::services::fixture_create::create(
+        &mut access,
+        &mut Default::default(),
+        crate::services::fixture_create::NewFixture {
+            manufacturer: &left.manufacturer,
+            model: &left.model,
+            mode_name: &left.mode_name,
+            fixture_path: &left.fixture_path,
+            catalog_ref: Some(&left.fixture_path),
+            channels: 4,
+            footprint: Footprint::new(3, 100, 4),
+            pinned: true,
+            name: crate::services::fixture_create::Naming::Given("added".into()),
+            placement: Edge::free(id("set"), hung),
+        },
+    )
+    .await
+    .unwrap();
+    // Rename, repatch and remove.
+    venue_graph_db::set_label(&mut access, &id("riser"), Some("drum riser"))
+        .await
+        .unwrap();
+    fixtures_db::update_fixture_address(&mut access, &id("right"), 4, 33, true)
+        .await
+        .unwrap();
+    venue_graph::commit_graph(access).await.unwrap();
+    stage
+        .delete_subtrees(&[id("left"), id("empty"), id("Notes")])
+        .await
+        .unwrap();
+    // Move a group with what is in it, and take one thing out of it.
+    let up = DMat4::from_translation(DVec3::Y) * local(named(&rows, "set"));
+    stage
+        .move_free(&[(id("set"), LocalTransform::from_matrix(up).unwrap())])
+        .await
+        .unwrap();
+    let twin = local(named(&rows, "twin"));
+    let out = Edge::free(id("Rig"), LocalTransform::from_matrix(up * twin).unwrap());
+    stage.rehang(&id("twin"), out).await.unwrap();
+
+    let file = exported(&services, &venue.id).await;
+    let after = said(&file);
+    for gone in ["left", "hood", "empty", "Notes", "riser"] {
+        assert!(!after.contains_key(gone), "{gone}");
+    }
+    let raised = |name: &str| Said {
+        // The room's up is the file's Z.
+        at: DAffine3::from_translation(DVec3::Z) * before[name].at,
+        corners: before[name].corners.iter().map(|c| *c + DVec3::Z).collect(),
+        ..before[name].clone()
+    };
+    raised("set").same(&after["set"]);
+    raised("riser").same(&after["drum riser"]);
+    let twin = Said {
+        parent: Some("Rig".into()),
+        ..raised("twin")
+    };
+    twin.same(&after["twin"]);
+    let right = Said {
+        addresses: vec![3 * 512 + 33],
+        ..before["right"].clone()
+    };
+    right.same(&after["right"]);
+    before["spare"].same(&after["spare"]);
+    let added = &after["added"];
+    assert_eq!(added.parent.as_deref(), Some("set"));
+    assert_eq!(added.addresses, [2 * 512 + 100]);
+    assert!(added.fixture == before["right"].fixture);
+    // What stands in the room itself has a layer of the venue's.
+    let own = &after["crate.glb"];
+    assert_eq!(own.parent.as_deref(), Some("Probe rig"));
+    assert!(own.at.translation.distance(DVec3::new(-4.0, -1.0, 0.25)) < 1e-9);
+    assert!(Mvr::read(file.clone()).unwrap().file("crate.glb").unwrap() == crate_);
+
+    let again = imported(&services, file).await.venue;
+    let back = said(&exported(&services, &again.id).await);
+    assert_eq!(after.len(), back.len());
+    for (name, after) in &after {
+        after.same(&back[name]);
+    }
+    let (_, patch) = held(&services, &again.id).await;
+    let mut patched: Vec<_> = patch
+        .iter()
+        .filter_map(|p| Some((p.label.clone().unwrap(), p.universe?, p.address?)))
+        .collect();
+    patched.sort();
+    assert_eq!(
+        patched,
+        [
+            ("added".into(), 3, 100),
+            ("rider".into(), 2, 28),
+            ("right".into(), 4, 33)
+        ]
+    );
+}
+
+#[tokio::test]
+async fn one_file_imported_twice_is_two_venues_of_the_same_objects() {
+    let directory = tempfile::tempdir().unwrap();
+    let services = library(directory.path()).await;
+    let one = imported(&services, rig()).await.venue;
+    let two = imported(&services, rig()).await.venue;
+    let ids = |rows: &VenueGraphRows| BTreeSet::from_iter(rows.nodes.iter().map(|n| n.id.clone()));
+    let (a, b) = (
+        held(&services, &one.id).await,
+        held(&services, &two.id).await,
+    );
+    assert!(ids(&a.0).is_disjoint(&ids(&b.0)));
+    let (a, b) = (
+        exported(&services, &one.id).await,
+        exported(&services, &two.id).await,
+    );
+    for (name, one) in said(&a) {
+        one.same(&said(&b)[&name]);
+    }
+}
+
+#[test]
+fn an_id_crosses_there_and_back_and_stays_the_kind_it_was() {
+    let venue = "6d1f0f2c-5a0e-4d0b-9a53-0c6f5f2b1a77";
+    for id in [uuid("a"), "B8418183-C17D-806B-AA33-4126DD742AC1".into()] {
+        let there = across(venue, &id);
+        assert_ne!(there, id.to_lowercase());
+        assert_eq!(across(venue, &there), id.to_lowercase());
+        let version = |id: &str| Uuid::try_parse(id).unwrap().get_version_num();
+        assert_eq!(version(&there), version(&id));
+    }
+    // Not a UUID, so the first crossing makes one of it.
+    for id in ["layer/1", "", "00000000-0000-0000-0000-000000000000"] {
+        let there = across(venue, id);
+        assert_eq!(there, across(venue, id));
+        assert_eq!(across(venue, &across(venue, &there)), there);
+    }
+}
+
+#[tokio::test]
+async fn a_different_account_cannot_inherit_an_import_in_progress() {
+    let directory = tempfile::tempdir().unwrap();
+    let services = library(directory.path()).await;
+    let pool = &services.db.0;
+    let made = import(pool, services.venue_files(), "previous-owner", "Rig", rig()).await;
+    assert!(matches!(made, Err(CommandError::Unauthorized(_))));
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM venues")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 0);
+}
+
+#[tokio::test]
+async fn an_import_that_fails_part_way_leaves_no_venue() {
+    let directory = tempfile::tempdir().unwrap();
+    let services = library(directory.path()).await;
+    // The last rows an import writes.
+    sqlx::query(
+        "CREATE TRIGGER refuse BEFORE INSERT ON venue_nodes WHEN NEW.kind = 'piece'
+         BEGIN SELECT RAISE(ABORT, 'refused'); END",
+    )
+    .execute(&services.db.0)
+    .await
+    .unwrap();
+
+    let made = import(
+        &services.db.0,
+        services.venue_files(),
+        TEST_OWNER,
+        "Probe rig",
+        rig(),
+    )
+    .await;
+
+    assert!(made.is_err());
+    let left: i64 = sqlx::query_scalar(
+        "SELECT (SELECT count(*) FROM venues) + (SELECT count(*) FROM venue_files)
+              + (SELECT count(*) FROM fixtures)",
+    )
+    .fetch_one(&services.db.0)
+    .await
+    .unwrap();
+    assert_eq!(left, 0);
 }
 
 /// The lights that are not patched are the lights of the venue in every other
@@ -226,11 +754,11 @@ async fn a_light_that_is_not_patched_stays_one_through_undo_and_a_template() {
 
     let directory = tempfile::tempdir().unwrap();
     let services = library(directory.path()).await;
-    let venue = imported_rig(&services).await.venue;
+    let venue = imported(&services, rig()).await.venue;
     let resources = crate::resources::source_resources_root().unwrap();
     let stage = Stage::new(&services.db.0, &resources, &venue.id);
     let (rows, _) = held(&services, &venue.id).await;
-    let ids = ["spare", "shared", "lost"].map(|name| named(&rows, name).id.clone());
+    let ids = ["spare", "shared", "undriven"].map(|name| named(&rows, name).id.clone());
 
     let mut access = VenueAccess::<crate::database::local::venue_access::Write>::write(
         &services.db.0,
@@ -282,173 +810,4 @@ async fn a_light_that_is_not_patched_stays_one_through_undo_and_a_template() {
     let copies = held(&services, &again.id).await.1;
     let unpatched = copies.iter().filter(|row| row.address.is_none()).count();
     assert_eq!((copies.len(), unpatched), (7, 4));
-}
-
-#[tokio::test]
-async fn an_untouched_venue_exports_the_archive_it_came_from() {
-    let directory = tempfile::tempdir().unwrap();
-    let services = library(directory.path()).await;
-    let venue = imported_rig(&services).await.venue;
-    drop(services);
-
-    let resources = crate::resources::source_resources_root().unwrap();
-    let services = crate::test_support::signed_out(directory.path(), resources).await;
-    assert!(exported(&services, &venue.id).await.unwrap() == rig());
-}
-
-/// A light takes what hangs on it, and what hangs on that; the file says so in
-/// the one matrix that changed. A light moved on its carrier leaves it there.
-#[tokio::test]
-async fn a_moved_light_is_exported_with_what_it_carries_and_nothing_else_moves() {
-    let directory = tempfile::tempdir().unwrap();
-    let services = library(directory.path()).await;
-    let venue = imported_rig(&services).await.venue;
-    let before = held(&services, &venue.id).await.1;
-
-    // A metre up in the room, which is a metre of the file's Z.
-    let up = DAffine3::from_translation(DVec3::Z * 1000.0);
-    let check = |out: &[u8], raised: &dyn Fn(&str) -> DAffine3| {
-        let (was, is) = (world(&rig()), world(out));
-        for (uuid, stood) in &was {
-            let (expected, actual) = (raised(uuid) * *stood, is[uuid]);
-            assert!(
-                actual.abs_diff_eq(expected, 1e-6),
-                "{uuid}: {actual:?} != {expected:?}"
-            );
-        }
-    };
-    nudge(&services, &venue.id, "right", DVec3::Y).await;
-    let out = exported(&services, &venue.id).await.unwrap();
-    check(&out, &|uuid| match uuid {
-        "right" | "flag" | "rider" | "tag" => up,
-        _ => DAffine3::IDENTITY,
-    });
-    let (mvr, original) = (Mvr::read(out).unwrap(), Mvr::read(rig()).unwrap());
-    let changed: Vec<&str> = mvr
-        .objects()
-        .iter()
-        .zip(original.objects())
-        .filter(|(is, was)| is.matrix != was.matrix)
-        .map(|(is, _)| is.uuid.as_str())
-        .collect();
-    assert_eq!(changed, ["right"]);
-    for name in ["Probe.gdtf", "notes.vendor"] {
-        assert_eq!(mvr.file(name).unwrap(), original.file(name).unwrap());
-    }
-    let patch = |mvr: &Mvr| {
-        let objects = mvr.objects().iter();
-        objects.map(|o| o.addresses.clone()).collect::<Vec<_>>()
-    };
-    assert_eq!(patch(&mvr), patch(&original));
-    assert_eq!(held(&services, &venue.id).await.1.len(), before.len());
-
-    nudge(&services, &venue.id, "rider", DVec3::Y).await;
-    check(
-        &exported(&services, &venue.id).await.unwrap(),
-        &|uuid| match uuid {
-            "right" | "flag" => up,
-            "rider" | "tag" => up * up,
-            _ => DAffine3::IDENTITY,
-        },
-    );
-}
-
-/// The matrix of an object on a part of its parent is from that part, so one
-/// worked out from the parent would put it somewhere else. The light it is on
-/// can move: the object's own matrix is the file's, and still from that part.
-#[tokio::test]
-async fn an_object_on_a_part_of_a_light_is_exported_only_where_the_file_has_it() {
-    let directory = tempfile::tempdir().unwrap();
-    let services = library(directory.path()).await;
-    let venue = imported_rig(&services).await.venue;
-
-    nudge(&services, &venue.id, "hood", DVec3::Y).await;
-    let refused = exported(&services, &venue.id).await.unwrap_err();
-    assert!(refused.to_string().contains("hood is mounted"), "{refused}");
-    nudge(&services, &venue.id, "hood", DVec3::NEG_Y).await;
-    assert!(exported(&services, &venue.id).await.unwrap() == rig());
-
-    nudge(&services, &venue.id, "left", DVec3::Y).await;
-    let moved = Mvr::read(exported(&services, &venue.id).await.unwrap()).unwrap();
-    let original = Mvr::read(rig()).unwrap();
-    for (is, was) in moved.objects().iter().zip(original.objects()) {
-        assert_eq!(is.matrix != was.matrix, was.uuid == "left", "{}", was.uuid);
-        assert_eq!(is.child_position, was.child_position);
-    }
-}
-
-/// A child of a light handed to another parent is an edit of the file's tree,
-/// which the export does not make: it is refused, not flattened.
-#[tokio::test]
-async fn a_child_of_a_light_hung_elsewhere_is_not_exported_as_a_move() {
-    let directory = tempfile::tempdir().unwrap();
-    let services = library(directory.path()).await;
-    let venue = imported_rig(&services).await.venue;
-    let (rows, _) = held(&services, &venue.id).await;
-    let resources = crate::resources::source_resources_root().unwrap();
-    let edge = Edge::free(named(&rows, "left").id.as_str(), LocalTransform::IDENTITY);
-    Stage::new(&services.db.0, &resources, &venue.id)
-        .rehang(&named(&rows, "rider").id, edge)
-        .await
-        .unwrap();
-    let refused = exported(&services, &venue.id).await.unwrap_err();
-    assert!(refused.to_string().contains("rider was hung"), "{refused}");
-}
-
-#[tokio::test]
-async fn an_edit_the_archive_cannot_hold_is_refused() {
-    let directory = tempfile::tempdir().unwrap();
-    let services = library(directory.path()).await;
-    let refused = |sql: &'static str| {
-        let services = &services;
-        async move {
-            let venue = imported_rig(services).await.venue;
-            let (rows, _) = held(services, &venue.id).await;
-            sqlx::query(sql)
-                .bind(&named(&rows, "left").id)
-                .execute(&services.db.0)
-                .await
-                .unwrap();
-            exported(services, &venue.id).await.unwrap_err().to_string()
-        }
-    };
-    let renamed = refused("UPDATE venue_nodes SET label = 'key' WHERE id = ?").await;
-    assert!(renamed.contains("left was renamed"), "{renamed}");
-    let repatched = refused("UPDATE fixtures SET address = 100 WHERE id = ?").await;
-    assert!(repatched.contains("left was repatched"), "{repatched}");
-    let added = refused(
-        "INSERT INTO venue_nodes (id, uid, venue_id, kind, label, parent_id, transform)
-         SELECT 'new', uid, venue_id, 'piece', 'crate', parent_id, transform
-         FROM venue_nodes WHERE id = ?",
-    )
-    .await;
-    assert!(added.contains("crate was added"), "{added}");
-    let removed = refused("DELETE FROM venue_nodes WHERE id = ?").await;
-    assert!(removed.contains("left was removed"), "{removed}");
-}
-
-#[tokio::test]
-async fn an_import_that_fails_part_way_leaves_no_venue() {
-    let directory = tempfile::tempdir().unwrap();
-    let services = library(directory.path()).await;
-    // The deepest node of the file, so the last an import writes.
-    sqlx::query(
-        "CREATE TRIGGER refuse BEFORE INSERT ON venue_nodes WHEN NEW.label = 'tag'
-         BEGIN SELECT RAISE(ABORT, 'refused'); END",
-    )
-    .execute(&services.db.0)
-    .await
-    .unwrap();
-
-    let made = import(&services.db.0, services.venue_files(), "Probe rig", rig()).await;
-
-    assert!(made.is_err());
-    let left: i64 = sqlx::query_scalar(
-        "SELECT (SELECT count(*) FROM venues) + (SELECT count(*) FROM venue_files)
-              + (SELECT count(*) FROM fixtures)",
-    )
-    .fetch_one(&services.db.0)
-    .await
-    .unwrap();
-    assert_eq!(left, 0);
 }

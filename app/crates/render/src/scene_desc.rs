@@ -1081,37 +1081,12 @@ pub static MISSING_FIXTURE: std::sync::LazyLock<Arc<Glb>> = std::sync::LazyLock:
 /// venue can get it, and it is dropped with the scene.
 #[derive(Clone, Deserialize, Serialize)]
 pub struct Model {
-    #[serde(rename = "hash", with = "model_hash")]
+    #[serde(rename = "hash")]
     pub source: ModelRef,
     /// `None` until it is loaded, and when it cannot be: the piece then draws
     /// nothing.
     #[serde(skip)]
     pub glb: Option<Arc<Glb>>,
-}
-
-/// How a scene file spells a [`ModelRef`]: a GLB by its bare hash, and an
-/// object of an imported scene by its whole `mvr:` ref.
-mod model_hash {
-    use luma_scene::asset::{AssetRef, FileHash, ModelRef};
-    use serde::{de::Error, Deserialize, Deserializer, Serializer};
-
-    pub fn serialize<S: Serializer>(source: &ModelRef, to: S) -> Result<S::Ok, S::Error> {
-        match source {
-            ModelRef::File(hash) => to.serialize_str(hash.as_str()),
-            ModelRef::Object(_) => to.collect_str(source),
-        }
-    }
-
-    pub fn deserialize<'de, D: Deserializer<'de>>(from: D) -> Result<ModelRef, D::Error> {
-        let text = String::deserialize(from)?;
-        if let Ok(hash) = text.parse::<FileHash>() {
-            return Ok(ModelRef::File(hash));
-        }
-        match AssetRef::parse(&text) {
-            Some(AssetRef::Model(source @ ModelRef::Object(_))) => Ok(source),
-            _ => Err(D::Error::custom("not the hash of a model")),
-        }
-    }
 }
 
 /// Equal when they draw the same: the source says which bytes, and a loaded
@@ -1339,12 +1314,6 @@ fn piece_box(piece: &Piece) -> luma_scene::Aabb {
             let bounds = luma_scene::catalog::procedural_bounds(*params);
             Some((bounds.min.as_vec3(), bounds.max.as_vec3()))
         }
-        // An MVR group has a pose but no model. Its origin can be far from the rig.
-        Geometry::Model(model)
-            if model.glb.is_none() && matches!(model.source, ModelRef::Object(_)) =>
-        {
-            return luma_scene::Aabb::EMPTY;
-        }
         Geometry::MissingFixture {} => Some(MISSING_FIXTURE.bounds()),
         Geometry::Model(model) => model.glb.as_ref().map(|glb| glb.bounds()),
         Geometry::MeshPath(_) | Geometry::Assembly(_) => None,
@@ -1370,7 +1339,6 @@ fn piece_box(piece: &Piece) -> luma_scene::Aabb {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use luma_scene::asset::{FileHash, SceneObject};
 
     #[test]
     fn manual_exposure_starts_where_the_meter_was() {
@@ -1586,30 +1554,6 @@ mod tests {
     }
 
     #[test]
-    fn an_empty_mvr_group_does_not_enlarge_the_room_or_camera_frame() {
-        let mut rig = scene();
-        let room = rig.room_bounds();
-        let frame = rig.framing(&BTreeMap::new()).bounds();
-        let obstacles = rig.obstacles();
-        rig.pieces.push(Piece {
-            id: "group".into(),
-            geometry: Geometry::Model(Model {
-                source: ModelRef::Object(
-                    SceneObject::new(FileHash::of(b"scene"), "group").unwrap(),
-                ),
-                glb: None,
-            }),
-            kind: "group".into(),
-            pos: [500.0; 3],
-            rot: [0.0; 3],
-            scale: 1.0,
-        });
-        assert_eq!(rig.room_bounds(), room);
-        assert_eq!(rig.framing(&BTreeMap::new()).bounds(), frame);
-        assert_eq!(rig.obstacles(), obstacles);
-    }
-
-    #[test]
     fn generated_truss_bounds_follow_length_rotation_and_scale() {
         let mut piece = Piece {
             id: "beam".into(),
@@ -1663,17 +1607,15 @@ mod tests {
     #[test]
     fn a_model_keeps_its_spelling_in_a_scene_file() {
         let hash = "a".repeat(64);
-        let object = format!("mvr:{hash}/group");
-        for (stored, spelled) in [(format!("glb:{hash}"), &hash), (object.clone(), &object)] {
-            let asset = AssetRef::parse(&stored).unwrap();
-            let model = Geometry::of(asset, &luma_scene::venue::Params::default());
-            let written = serde_json::to_value(&model).unwrap();
-            assert_eq!(written, serde_json::json!({ "model": { "hash": spelled } }));
-            let read: Geometry = serde_json::from_value(written).unwrap();
-            assert_eq!(read, model);
-        }
+        let stored = format!("glb:{hash}");
+        let asset = AssetRef::parse(&stored).unwrap();
+        let model = Geometry::of(asset, &luma_scene::venue::Params::default());
+        let written = serde_json::to_value(&model).unwrap();
+        assert_eq!(written, serde_json::json!({ "model": { "hash": hash } }));
+        let read: Geometry = serde_json::from_value(written).unwrap();
+        assert_eq!(read, model);
         let prefixed = format!("glb:{hash}");
-        for malformed in ["", "truss/straight", "mvr:nothing", &prefixed] {
+        for malformed in ["", "truss/straight", &prefixed] {
             let written = serde_json::json!({ "model": { "hash": malformed } });
             assert!(serde_json::from_value::<Geometry>(written).is_err());
         }

@@ -19,8 +19,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, OnceLock};
 
-use glam::{DMat4, Mat4, Vec3};
-use luma_mvr::Mvr;
+use glam::Vec3;
 use luma_render::frame::Moment;
 use luma_render::scene_desc::{self, RenderSettings};
 use luma_render::{assets, build_frame_at, footage, Renderer, DEFAULT_SUBFRAMES};
@@ -28,7 +27,7 @@ use luma_scene::asset::{AssetRef, ModelRef};
 use luma_scene::coords;
 use luma_scene::environment::{VenueEnvironment, VenueHaze};
 use luma_scene::mesh::import::{self, Budget};
-use luma_scene::mesh::{Glb, Placed};
+use luma_scene::mesh::Glb;
 use luma_scene::strobe::Slice;
 use luma_scene::venue::ResolvedVenue;
 use luma_scene::{Camera, View, Viewfinder};
@@ -41,9 +40,8 @@ use crate::models::fixtures::{FixtureDefinition, PatchedFixture};
 use crate::models::selection::Selection;
 use crate::models::universe::{PrimitiveState, UniverseState};
 use crate::models::venue_graph::ResolvedNode;
-use crate::mvr_import;
 use crate::services::groups::{self, ResolvedFixture};
-use crate::sync::venue_files::{FileHash, VenueFiles};
+use crate::sync::venue_files::VenueFiles;
 
 /// Vertical field of view every derived camera uses. Matches the desktop
 /// viewport, so `view="front"` offscreen is the pose the operator would see.
@@ -288,23 +286,17 @@ impl VenueGeometry {
         self.venue
             .poses()
             .filter_map(|pose| piece_of(&ResolvedNode::from(pose)))
-            .filter_map(|mut piece| {
+            .map(|mut piece| {
                 if let scene_desc::Geometry::Model(model) = &mut piece.geometry {
                     model.glb = self.models.get(&model.source).cloned().flatten();
-                    // A group in an imported scene is no object: without this
-                    // the camera and the house lights would make room for it.
-                    if model.glb.is_none() && matches!(model.source, ModelRef::Object(_)) {
-                        return None;
-                    }
                 }
-                Some(piece)
+                piece
             })
             .collect()
     }
 }
 
-/// A missing key can be retried. A present key with no mesh is settled,
-/// even when an entire archive contains only groups and patched lights.
+/// A missing key can be retried. A present key with no mesh is settled.
 pub type VenueModels = BTreeMap<ModelRef, Option<Arc<Glb>>>;
 
 /// The models `refs` name. What this device lacks is downloaded; what cannot
@@ -315,23 +307,7 @@ pub async fn load_models(
     venue_id: &str,
     refs: Vec<ModelRef>,
 ) -> (VenueModels, bool) {
-    let mut hashes = BTreeSet::new();
-    // Per archive, the ref of each object wanted of it, by UUID.
-    let mut scenes: BTreeMap<FileHash, BTreeMap<String, ModelRef>> = BTreeMap::new();
-    for model in refs {
-        match &model {
-            ModelRef::File(hash) => {
-                hashes.insert(hash.clone());
-            }
-            ModelRef::Object(object) => {
-                scenes
-                    .entry(object.archive().clone())
-                    .or_default()
-                    .insert(object.uuid().to_owned(), model);
-            }
-        }
-    }
-
+    let hashes: BTreeSet<_> = refs.into_iter().map(|m| m.0).collect();
     let mut lost = false;
     let mut paths = Vec::new();
     for hash in hashes {
@@ -343,18 +319,7 @@ pub async fn load_models(
             }
         }
     }
-    let mut archives = Vec::new();
-    for (archive, objects) in scenes {
-        match files.fetch(venue_id, &archive).await {
-            Ok(path) => archives.push((archive, path, objects)),
-            Err(error) => {
-                lost = true;
-                log::warn!("[stage] scene {archive} is not drawn: {error}");
-            }
-        }
-    }
     tokio::task::spawn_blocking(move || {
-        // Standalone models and archives draw on the same venue budget.
         let mut budget = Budget::default();
         let mut models = BTreeMap::new();
         for (hash, path) in paths {
@@ -364,22 +329,7 @@ pub async fn load_models(
             let model =
                 model.map_err(|error| log::warn!("[stage] model {hash} is not drawn: {error}"));
             lost |= model.is_err();
-            models.insert(ModelRef::File(hash), model.ok().map(|m| Arc::new(m.glb)));
-        }
-        for (archive, path, objects) in archives {
-            let result = scene_models(&archive, &path, &objects, &mut budget, &mut lost);
-            // A failed download can be retried. Decoding the same archive
-            // on each pose edit cannot make it fit the budget.
-            models.extend(objects.into_values().map(|key| (key, None)));
-            match result {
-                Ok(found) => {
-                    models.extend(found.into_iter().map(|(key, model)| (key, Some(model))))
-                }
-                Err(error) => {
-                    lost = true;
-                    log::warn!("[stage] scene {archive} is not drawn: {error}");
-                }
-            }
+            models.insert(ModelRef(hash), model.ok().map(|m| Arc::new(m.glb)));
         }
         (models, lost)
     })
@@ -388,108 +338,6 @@ pub async fn load_models(
         log::warn!("[stage] venue models are not drawn: {error}");
         (BTreeMap::new(), true)
     })
-}
-
-/// The models of the `objects` of one archive, by their refs. An object is its
-/// meshes where the file places them. A fixture Luma has no definition for and
-/// the file draws nothing for is a box, so that it is not lost. `lost` is set when
-/// something the objects place is not drawn.
-fn scene_models(
-    archive: &FileHash,
-    path: &Path,
-    objects: &BTreeMap<String, ModelRef>,
-    budget: &mut Budget,
-    lost: &mut bool,
-) -> Result<Vec<(ModelRef, Arc<Glb>)>, &'static str> {
-    // The caller logs this error. Parser diagnostics can include object IDs.
-    let bytes = std::fs::read(path).map_err(|_| "cannot read the file")?;
-    let mvr = Mvr::read(bytes).map_err(|_| "invalid MVR archive")?;
-    let plan = mvr_import::plan(&mvr).map_err(|_| "cannot resolve scene objects")?;
-    let scene =
-        mvr_import::meshes::meshes(&mvr, &plan).map_err(|_| "cannot load scene geometry")?;
-    let wanted = |node: usize| objects.get(&plan.nodes[node].object.uuid);
-    // The archive may lack models of objects no longer in the venue.
-    if !scene.missing.is_empty() {
-        let missing = mvr_import::meshes::missing(&mvr, &plan, |node| wanted(node).is_some())
-            .map_err(|_| "cannot resolve scene geometry")?;
-        if !missing.is_empty() {
-            *lost = true;
-            log::warn!("[stage] scene {archive} lacks {} models", missing.len());
-        }
-    }
-    // By file and whether mirrored: each file is decoded once, and wound the
-    // other way at most once.
-    type Source = (usize, bool);
-    let mut decoded: HashMap<Source, Option<(String, Glb)>> = HashMap::new();
-    let mut copies: BTreeMap<usize, Vec<(Source, Mat4)>> = BTreeMap::new();
-    let mut skipped = 0;
-    for instance in scene.instances.iter().filter(|i| wanted(i.node).is_some()) {
-        let at = DMat4::from(instance.transform).as_mat4();
-        // Scaled to nothing along some axis, it has no side to light.
-        if !at.is_finite() || !at.inverse().is_finite() {
-            continue;
-        }
-        let file = instance.file;
-        let name = &scene.files[file].name;
-        let mirrored = at.determinant() < 0.0;
-        decoded.entry((file, false)).or_insert_with(|| {
-            let glb = scene.decode(file, budget);
-            let glb = glb.map_err(|error| log::warn!("[stage] {error}")).ok()?;
-            Some((format!("mvr:{archive}/{name}"), glb))
-        });
-        if mirrored && !decoded.contains_key(&(file, true)) {
-            let turned = decoded[&(file, false)].as_ref().and_then(|(key, glb)| {
-                budget
-                    .mirror(glb)
-                    .map_err(|error| log::warn!("[stage] {name}: {error}"))
-                    .ok()?;
-                Some((format!("{key} mirrored"), glb.mirrored()))
-            });
-            decoded.insert((file, true), turned);
-        }
-        let key = (file, mirrored);
-        let Some((_, glb)) = &decoded[&key] else {
-            *lost = true;
-            continue;
-        };
-        match budget.draw(glb, at) {
-            Ok(()) => copies.entry(instance.node).or_default().push((key, at)),
-            Err(error) => {
-                if skipped == 0 {
-                    log::warn!("[stage] {name}: {error}");
-                }
-                skipped += 1;
-            }
-        }
-    }
-    if skipped > 0 {
-        *lost = true;
-        log::warn!("[stage] scene {archive} skipped {skipped} model instances");
-    }
-
-    let mut models = Vec::new();
-    for (node, planned) in plan.nodes.iter().enumerate() {
-        let Some(source) = wanted(node) else {
-            continue;
-        };
-        let model = if let Some(copies) = copies.get(&node) {
-            Glb::assembled(copies.iter().filter_map(|(source, at)| {
-                let (key, model) = decoded[source].as_ref()?;
-                Some(Placed {
-                    model,
-                    key,
-                    at: *at,
-                })
-            }))
-        } else if planned.fixture.is_some() {
-            models.push((source.clone(), scene_desc::MISSING_FIXTURE.clone()));
-            continue;
-        } else {
-            continue;
-        };
-        models.push((source.clone(), Arc::new(model)));
-    }
-    Ok(models)
 }
 
 /// One solved node as the piece the renderer draws, or `None` when the pose is

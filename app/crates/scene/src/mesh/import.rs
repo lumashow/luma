@@ -13,14 +13,14 @@ use std::fmt;
 use std::io::{Cursor, Read};
 use std::sync::Arc;
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{bail, ensure, Context, Result};
 use glam::{Mat3, Mat4, Quat, Vec3};
 use gltf::accessor::{DataType, Dimensions};
 use gltf::json::validation::Validate;
 use gltf::mesh::{Mode, Semantic};
 use gltf::texture::WrappingMode;
 
-use super::{Glb, Image, Maps, Node, Primitive, read_primitive, reversed};
+use super::{read_primitive, reversed, Glb, Image, Maps, Node, Primitive};
 
 /// The largest file read.
 pub const MAX_FILE_BYTES: u64 = 256 * 1024 * 1024;
@@ -145,38 +145,6 @@ impl Default for Budget {
     }
 }
 
-impl Budget {
-    /// Pay for what a model decoded by another reader stores.
-    pub fn store(&mut self, model: &Glb) -> Result<()> {
-        for primitive in &model.primitives {
-            spend(&mut self.vertices, primitive.vertices.len(), "vertices")?;
-            spend(&mut self.indices, primitive.indices.len(), "triangles")?;
-        }
-        Ok(())
-    }
-
-    /// Pay for the indices of a [`Glb::mirrored`] copy.
-    pub fn mirror(&mut self, model: &Glb) -> Result<()> {
-        let indices = model.primitives.iter().map(|p| p.indices.len()).sum();
-        spend(&mut self.indices, indices, "triangles")
-    }
-
-    /// Pay for drawing a decoded model once more.
-    pub fn draw(&mut self, model: &Glb, at: Mat4) -> Result<()> {
-        let (lo, hi) = model.bounds();
-        check_reach(at, lo.abs().max(hi.abs()))?;
-        spend(&mut self.nodes, model.nodes.len(), "nodes")?;
-        for &p in model.nodes.iter().flat_map(|node| &node.primitives) {
-            let primitive = &model.primitives[p];
-            spend(&mut self.draws, 1, "separate parts")?;
-            let drawn = primitive.vertices.len() + primitive.indices.len();
-            spend(&mut self.drawn, drawn, "triangles")?;
-        }
-        Ok(())
-    }
-}
-
-// The same limit applies inside a file and when the rig places a copy.
 fn check_reach(world: Mat4, far: Vec3) -> Result<()> {
     let [x, y, z, origin] = world
         .to_cols_array_2d()
@@ -256,8 +224,6 @@ pub fn import_within(bytes: &[u8], siblings: &Siblings, budget: &mut Budget) -> 
         nodes,
         primitives: importer.primitives,
         images: importer.images,
-        primitive_keys: Vec::new(),
-        image_keys: Vec::new(),
         measured: std::sync::OnceLock::new(),
         node_measured: std::sync::OnceLock::new(),
     };
@@ -270,7 +236,7 @@ pub fn import_within(bytes: &[u8], siblings: &Siblings, budget: &mut Budget) -> 
 }
 
 /// The JSON and binary chunks of a GLB.
-fn chunks(bytes: &[u8]) -> Result<(&[u8], Option<&[u8]>)> {
+pub(super) fn chunks(bytes: &[u8]) -> Result<(&[u8], Option<&[u8]>)> {
     ensure!(bytes.starts_with(b"glTF"), "this is not a GLB file");
     let word = |at: usize| {
         let word = bytes.get(at..at + 4).context("the file is cut short")?;
@@ -302,7 +268,7 @@ fn chunks(bytes: &[u8]) -> Result<(&[u8], Option<&[u8]>)> {
     Ok((json, bin))
 }
 
-fn parse(json: &[u8]) -> Result<gltf::Document> {
+pub(super) fn parse(json: &[u8]) -> Result<gltf::Document> {
     ensure!(
         json.len() <= MAX_JSON_BYTES
             && json.iter().filter(|&&byte| byte == b'{').count() <= MAX_JSON_OBJECTS,
@@ -360,7 +326,10 @@ fn shown(text: &str) -> String {
 }
 
 /// Every buffer, cut to the length it declares.
-fn buffers<'a>(document: &gltf::Document, bin: Option<&'a [u8]>) -> Result<Vec<Cow<'a, [u8]>>> {
+pub(super) fn buffers<'a>(
+    document: &gltf::Document,
+    bin: Option<&'a [u8]>,
+) -> Result<Vec<Cow<'a, [u8]>>> {
     document
         .as_json()
         .buffers
@@ -399,7 +368,7 @@ fn data_uri(uri: &str) -> Result<Vec<u8>> {
 /// The sibling a URI names, as it is spelled or with its `%20`s read. Only a
 /// bare file name names one; a path or a URL never does, whatever the map
 /// holds.
-fn sibling<'a>(siblings: &Siblings<'a>, uri: &str) -> Option<&'a [u8]> {
+pub(super) fn sibling<'a>(siblings: &Siblings<'a>, uri: &str) -> Option<&'a [u8]> {
     let find = |name: &str| {
         let bare = !name.contains(['/', '\\', ':']) && !matches!(name, "" | "." | "..");
         siblings.get(name).copied().filter(|_| bare)
@@ -835,13 +804,13 @@ fn local_matrix(node: &gltf::Node) -> Result<Mat4> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
-    use serde_json::{Value, json};
+    use serde_json::{json, Value};
 
     /// A GLB under construction. Each `add` returns the index of what it added.
-    struct Model {
-        json: Value,
+    pub(in crate::mesh) struct Model {
+        pub json: Value,
         bin: Vec<u8>,
     }
 
@@ -861,7 +830,7 @@ mod tests {
         }
 
         /// One node drawing the unit triangle in XY, facing +Z.
-        fn triangle() -> Self {
+        pub fn triangle() -> Self {
             let mut model = Self::new(json!([{ "mesh": 0 }]));
             let attributes = model.unit_triangle();
             model.add(
@@ -924,7 +893,7 @@ mod tests {
             )
         }
 
-        fn glb(&self) -> Vec<u8> {
+        pub fn glb(&self) -> Vec<u8> {
             let mut json = self.json.clone();
             if json["buffers"][0]["byteLength"] == json!(0) {
                 json["buffers"][0]["byteLength"] = json!(self.bin.len());
@@ -996,21 +965,6 @@ mod tests {
 
     fn close(a: Vec3, b: Vec3) -> bool {
         a.abs_diff_eq(b, 1e-5)
-    }
-
-    #[test]
-    fn copies_of_a_model_are_paid_for_until_the_budget_runs_out() {
-        let glb = Model::triangle().import().glb;
-        let huge = Mat4::from_scale(Vec3::splat(1e30));
-        assert!(Budget::default().draw(&glb, huge).is_err());
-        // Three vertices and three indices to a copy.
-        let mut budget = Budget {
-            drawn: 12,
-            ..Budget::default()
-        };
-        assert!(budget.draw(&glb, Mat4::IDENTITY).is_ok());
-        assert!(budget.draw(&glb, Mat4::IDENTITY).is_ok());
-        assert!(budget.draw(&glb, Mat4::IDENTITY).is_err());
     }
 
     #[test]

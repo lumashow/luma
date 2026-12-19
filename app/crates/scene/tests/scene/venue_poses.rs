@@ -812,16 +812,9 @@ fn a_metre_upstage_is_two_rows_up() {
 fn only_a_ref_that_names_nothing_is_reported_unknown() {
     let hash = "a".repeat(64);
     let model = format!("glb:{hash}");
-    let group = format!("mvr:{hash}/b8418183-c17d-806b-aa33-4126dd742ac1");
-    let object = format!("mvr:{hash}/57d0d4eb-836f-8c62-b641-d22f6c2f7b21");
-    let no_object = format!("mvr:{hash}");
-    let empty_object = format!("mvr:{hash}/");
     let nothing = [
         ("dropped", "stage_lab/truss_q30_1.22m.glb"),
         ("no_hash", "glb:deck"),
-        ("no_archive", "mvr:scene/object"),
-        ("no_object", &no_object),
-        ("empty_object", &empty_object),
     ];
 
     let mut graph = VenueGraph::new(Node {
@@ -829,11 +822,16 @@ fn only_a_ref_that_names_nothing_is_reported_unknown() {
         ..node("venue", NodeKind::Venue, "", &[])
     });
     let free = |at| Edge::free(at, LocalTransform::IDENTITY);
+    graph.insert_placed(
+        Node {
+            catalog_ref: None,
+            ..node("group", NodeKind::Piece, "", &[])
+        },
+        free("venue"),
+    );
     for (id, parent, stored) in [
         ("piece", "venue", "truss/straight"),
-        ("model", "venue", &model),
-        ("group", "venue", &group),
-        ("object", "group", &object),
+        ("model", "group", &model),
     ]
     .into_iter()
     .chain(nothing.map(|(id, stored)| (id, "venue", stored)))
