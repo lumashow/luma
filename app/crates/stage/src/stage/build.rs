@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use luma_lib::models::venue_graph::ResolvedVenue;
-use luma_scene::catalog::VenueSockets;
+use luma_scene::catalog::{VenueSockets, mvr_object};
 use luma_scene::coords;
 use luma_scene::sockets::ResolvedSocket;
 use luma_scene::venue::{Attachment, Edge, LocalTransform, NodeKind, NodeSockets as _, VenueGraph};
@@ -207,20 +207,23 @@ impl Build {
         }
     }
 
-    pub(crate) fn label_of(&self, node: &str) -> String {
-        if self
-            .graph
-            .node(node)
-            .is_some_and(|node| node.kind == NodeKind::Venue)
-        {
+    /// What a person reads for a node. An imported object nobody named is
+    /// told apart by the start of its id: its `catalog_ref` opens with the
+    /// archive's hash, which every object of one file shares.
+    pub(crate) fn label_of(&self, id: &str) -> String {
+        let Some(node) = self.graph.node(id) else {
+            return id.to_string();
+        };
+        if node.kind == NodeKind::Venue {
             return "venue".to_string();
         }
-        self.solved
-            .nodes
-            .iter()
-            .find(|n| n.id == node)
-            .and_then(|n| n.label.clone().or_else(|| n.catalog_ref.clone()))
-            .unwrap_or_else(|| node.to_string())
+        match (&node.label, node.catalog_ref.as_deref()) {
+            (Some(label), _) => label.clone(),
+            (None, Some(catalog_ref)) if mvr_object(catalog_ref).is_some() => {
+                format!("MVR object {}", id.chars().take(8).collect::<String>())
+            }
+            (None, catalog_ref) => catalog_ref.unwrap_or(id).to_string(),
+        }
     }
 
     pub(crate) fn held_sockets(&self) -> Vec<luma_scene::sockets::ResolvedSocket> {
@@ -397,13 +400,15 @@ impl Build {
     /// had just typed in would be restating a constant.
     pub(crate) fn relation_of(&self, node: &str) -> Option<String> {
         let edge = self.graph.edge(node)?;
-        let (label, host) = (self.label_of(node), self.label_of(&edge.parent));
+        let host = self.label_of(&edge.parent);
         Some(match edge.mate() {
             Some(mate) => format!(
-                "Edge: {label} {} on {host} {}",
-                mate.my_socket, mate.their_socket
+                "Edge: {} {} on {host} {}",
+                self.label_of(node),
+                mate.my_socket,
+                mate.their_socket
             ),
-            None => format!("Edge: {label} placed from {host}"),
+            None => format!("Relative to {host}"),
         })
     }
 
@@ -825,6 +830,42 @@ pub(super) mod tests {
             moves: HashMap::new(),
             patch: Vec::new(),
         }
+    }
+
+    #[test]
+    fn unnamed_imported_objects_are_told_apart_and_other_names_are_kept() {
+        use luma_scene::venue::LocalTransform;
+
+        let mut graph = VenueGraph::new(Node {
+            id: "venue".into(),
+            kind: NodeKind::Venue,
+            catalog_ref: None,
+            label: None,
+            params: Params::default(),
+        });
+        let imported = |id: &str, label: Option<&str>| Node {
+            catalog_ref: Some(format!("mvr:{}/{id}", "a".repeat(64))),
+            label: label.map(str::to_owned),
+            ..piece(id, 0.0)
+        };
+        let (first, second) = (
+            "b8418183-c17d-806b-aa33-4126dd742ac1",
+            "57d0d4eb-836f-8c62-b641-d22f6c2f7b21",
+        );
+        for node in [
+            imported(first, None),
+            imported(second, None),
+            imported("named", Some("Truss Lights")),
+            piece("native", 0.0),
+        ] {
+            graph.insert_placed(node, Edge::free("venue", LocalTransform::IDENTITY));
+        }
+        let build = build_of(graph);
+
+        assert_ne!(build.label_of(first), build.label_of(second));
+        assert!(!build.label_of(first).contains("mvr:"));
+        assert_eq!(build.label_of("named"), "Truss Lights");
+        assert_eq!(build.label_of("native"), "truss.straight");
     }
 
     #[test]
