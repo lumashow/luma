@@ -270,7 +270,7 @@ pub fn import_within(bytes: &[u8], siblings: &Siblings, budget: &mut Budget) -> 
 }
 
 /// The JSON and binary chunks of a GLB.
-fn chunks(bytes: &[u8]) -> Result<(&[u8], Option<&[u8]>)> {
+pub(super) fn chunks(bytes: &[u8]) -> Result<(&[u8], Option<&[u8]>)> {
     ensure!(bytes.starts_with(b"glTF"), "this is not a GLB file");
     let word = |at: usize| {
         let word = bytes.get(at..at + 4).context("the file is cut short")?;
@@ -302,7 +302,7 @@ fn chunks(bytes: &[u8]) -> Result<(&[u8], Option<&[u8]>)> {
     Ok((json, bin))
 }
 
-fn parse(json: &[u8]) -> Result<gltf::Document> {
+pub(super) fn parse(json: &[u8]) -> Result<gltf::Document> {
     ensure!(
         json.len() <= MAX_JSON_BYTES
             && json.iter().filter(|&&byte| byte == b'{').count() <= MAX_JSON_OBJECTS,
@@ -360,7 +360,10 @@ fn shown(text: &str) -> String {
 }
 
 /// Every buffer, cut to the length it declares.
-fn buffers<'a>(document: &gltf::Document, bin: Option<&'a [u8]>) -> Result<Vec<Cow<'a, [u8]>>> {
+pub(super) fn buffers<'a>(
+    document: &gltf::Document,
+    bin: Option<&'a [u8]>,
+) -> Result<Vec<Cow<'a, [u8]>>> {
     document
         .as_json()
         .buffers
@@ -399,7 +402,7 @@ fn data_uri(uri: &str) -> Result<Vec<u8>> {
 /// The sibling a URI names, as it is spelled or with its `%20`s read. Only a
 /// bare file name names one; a path or a URL never does, whatever the map
 /// holds.
-fn sibling<'a>(siblings: &Siblings<'a>, uri: &str) -> Option<&'a [u8]> {
+pub(super) fn sibling<'a>(siblings: &Siblings<'a>, uri: &str) -> Option<&'a [u8]> {
     let find = |name: &str| {
         let bare = !name.contains(['/', '\\', ':']) && !matches!(name, "" | "." | "..");
         siblings.get(name).copied().filter(|_| bare)
@@ -835,13 +838,13 @@ fn local_matrix(node: &gltf::Node) -> Result<Mat4> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use serde_json::{Value, json};
 
     /// A GLB under construction. Each `add` returns the index of what it added.
-    struct Model {
-        json: Value,
+    pub(in crate::mesh) struct Model {
+        pub json: Value,
         bin: Vec<u8>,
     }
 
@@ -861,7 +864,7 @@ mod tests {
         }
 
         /// One node drawing the unit triangle in XY, facing +Z.
-        fn triangle() -> Self {
+        pub fn triangle() -> Self {
             let mut model = Self::new(json!([{ "mesh": 0 }]));
             let attributes = model.unit_triangle();
             model.add(
@@ -924,7 +927,7 @@ mod tests {
             )
         }
 
-        fn glb(&self) -> Vec<u8> {
+        pub fn glb(&self) -> Vec<u8> {
             let mut json = self.json.clone();
             if json["buffers"][0]["byteLength"] == json!(0) {
                 json["buffers"][0]["byteLength"] = json!(self.bin.len());
