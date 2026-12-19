@@ -145,12 +145,13 @@ fn placement_binds(placement: Option<&Edge>) -> PlacementBinds {
 pub async fn get_graph(access: &mut impl AuthorizedVenue) -> Result<VenueGraphRows, String> {
     let venue_id = access.venue_id().to_string();
 
-    // Old fixture nodes stored the fixture id as their geometry. Resolve
-    // those rows only. A fixture can name a GDTF the renderer cannot draw,
-    // in which case the node holds its own model or no geometry at all.
+    // Socketed lights have always taken their shape from the fixture row.
+    // Their node may have a stale path, the fixture id or nothing. Free lights
+    // can instead have their own model when the GDTF cannot be drawn.
     let nodes = sqlx::query_as::<_, NodeRow>(
         "SELECT node.id, node.venue_id, node.kind,
-                CASE WHEN node.catalog_ref = fixture.id THEN NULLIF(fixture.fixture_path, '')
+                CASE WHEN node.transform IS NULL OR node.catalog_ref = fixture.id
+                     THEN COALESCE(fixture.fixture_path, node.catalog_ref)
                      ELSE node.catalog_ref END AS catalog_ref,
                 node.label, node.parent_id, node.my_socket, node.their_socket, node.roll,
                 node.transform, node.sibling_order

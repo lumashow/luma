@@ -205,6 +205,29 @@ async fn write(pool: &SqlitePool) -> VenueAccess<'_, Write> {
         .expect("write scope")
 }
 
+#[tokio::test]
+async fn old_socketed_lights_use_the_patch_definition_even_if_the_node_is_stale() {
+    let (_dir, pool) = seeded().await;
+    sqlx::query("UPDATE venue_nodes SET catalog_ref = NULL WHERE id = ?")
+        .bind(MOVERS[0])
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE venue_nodes SET catalog_ref = 'lib:old/fixture' WHERE id = ?")
+        .bind(MOVERS[1])
+        .execute(&pool)
+        .await
+        .unwrap();
+    let mut access = read(&pool).await;
+    let graph = crate::venue_graph::graph(&mut access).await.unwrap();
+    for id in &MOVERS[..3] {
+        assert_eq!(
+            graph.node(id).unwrap().catalog_ref.as_deref(),
+            Some("lib:test/fixture")
+        );
+    }
+}
+
 /// The patch as the database holds it: `(id, universe, address, pinned)`.
 async fn stored(pool: &SqlitePool) -> Vec<(String, i64, i64, bool)> {
     let mut access = read(pool).await;

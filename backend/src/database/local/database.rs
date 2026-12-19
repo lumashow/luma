@@ -11,8 +11,8 @@ pub const SYNC_FORMAT: i64 = 9;
 
 /// Raise only when older rows and queued uploads cannot be reused. Format
 /// seven adds optional graph fields and format eight a placement with no
-/// sockets. Format nine lets fixtures have no address. Every format-six row
-/// remains valid.
+/// sockets. Format nine adds layer and group frames, sibling order and optional
+/// fixture addresses. Every format-six row remains valid.
 const MIN_REUSABLE_PROJECTION: i64 = 6;
 
 const _: () = assert!(MIN_REUSABLE_PROJECTION <= SYNC_FORMAT);

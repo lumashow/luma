@@ -354,6 +354,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn placing_and_copying_a_zero_channel_gdtf_keeps_old_readers_compatible() {
+        let directory = tempfile::tempdir().unwrap();
+        let resources = crate::resources::source_resources_root().unwrap();
+        let services = crate::test_support::signed_in(directory.path(), resources.clone()).await;
+        let room = venue(&services, "Room").await;
+        let xml = br#"<GDTF DataVersion="1.2"><FixtureType Name="Lamp" Manufacturer="Synthetic">
+<Geometries><Geometry Name="Base"><Beam Name="Beam"/></Geometry></Geometries>
+<DMXModes><DMXMode Name="Mains" Geometry="Base"><DMXChannels/></DMXMode></DMXModes>
+</FixtureType></GDTF>"#;
+        let source = directory.path().join("lamp.gdtf");
+        std::fs::write(
+            &source,
+            crate::mvr_import::tests::archive(&[("description.xml", xml)]),
+        )
+        .unwrap();
+        let imported = dispatch(
+            &services,
+            "import_gdtf",
+            &json!({"venueId": room, "path": source}),
+        )
+        .await
+        .unwrap();
+        let path = imported["added"][0]["path"].as_str().unwrap();
+        patch(&services, &room, path, "Mains").await.unwrap();
+        let stage = crate::services::stage_ops::Stage::new(&services.db.0, &resources, &room);
+        let graph = stage.rows().await.unwrap().to_graph().unwrap();
+        let rows = patched(&services, &room).await;
+        assert_eq!(rows.len(), 2);
+        stage
+            .duplicate(rows[0]["id"].as_str().unwrap(), graph.root(), "rig", false)
+            .await
+            .unwrap();
+        let rows = patched(&services, &room).await;
+        assert_eq!(rows.len(), 3);
+        for row in rows {
+            assert_eq!(row["numChannels"], 0);
+            assert_eq!(row["universe"], 1);
+            assert_eq!(row["address"], 1);
+        }
+    }
+
+    #[tokio::test]
     async fn an_imported_fixture_is_found_and_patched_in_its_venue_alone() {
         let directory = tempfile::tempdir().unwrap();
         let resources = crate::resources::source_resources_root().expect("the shipped bundle");

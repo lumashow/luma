@@ -24,7 +24,6 @@ use luma_scene::venue::Edge;
 use crate::database::local::fixtures as fixtures_db;
 use crate::database::local::venue_access::{VenueAccess, Write};
 use crate::database::local::venue_graph as venue_graph_db;
-use crate::fixtures::built_in;
 use crate::models::fixtures::PatchedFixture;
 use crate::models::venue_graph::VenueNode;
 use crate::services::patch::{PatchError, Patched};
@@ -117,11 +116,11 @@ pub async fn create(
         Naming::Given(label) => label,
         Naming::Minted(term) => numbering.next(term.unwrap_or(spec.model)),
     };
-    // Builds that cannot read a row without an address still have to read a
-    // built-in's, so its address is 1, meaning nothing.
+    // A zero-channel mode has no footprint. Keep its legacy 1/1 sentinel
+    // until all readers can store a missing address, including for GDTFs.
     let (universe, address) = match spec.footprint {
         Some(footprint) => (Some(footprint.universe()), Some(footprint.address())),
-        None if built_in::PATHS.contains(&spec.fixture_path) => (Some(1), Some(1)),
+        None if spec.channels == 0 => (Some(1), Some(1)),
         None => (None, None),
     };
     let fixture = fixtures_db::insert_fixture(
