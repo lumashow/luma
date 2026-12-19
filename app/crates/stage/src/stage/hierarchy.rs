@@ -42,7 +42,21 @@ impl Build {
 // Walk the stored graph, not just the objects the solver could draw. A partial
 // sync can leave a parent missing. Visit disconnected nodes too, exactly once.
 fn entries(graph: &VenueGraph, folded: &HashSet<String>) -> Vec<Entry> {
-    let children = graph.children();
+    let mut children = graph.children();
+    // Keep the explicit order. For older venues, put Beam 2 before Beam 10
+    // without changing the solver's traversal or the order saved to a file.
+    for siblings in children.values_mut() {
+        let start = siblings.partition_point(|(_, edge)| edge.sibling_order.is_some());
+        siblings[start..].sort_by_key(|(node, _)| {
+            let name = node
+                .label
+                .as_deref()
+                .or(node.catalog_ref.as_deref())
+                .unwrap_or_default();
+            let stem = name.trim_end_matches(|c: char| c.is_ascii_digit());
+            (stem, name[stem.len()..].parse::<u64>().ok())
+        });
+    }
     let mut roots = vec![graph.root()];
     for node in graph.nodes().filter(|node| node.kind != NodeKind::Venue) {
         if graph
@@ -270,6 +284,29 @@ mod tests {
         assert_eq!(
             rows.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(),
             ["venue", "layer", "z", "b", "c", "a"]
+        );
+    }
+
+    #[test]
+    fn only_unordered_siblings_are_sorted_by_name_and_number() {
+        let mut graph = room();
+        for (id, name, order) in [
+            ("a", "Deck", None),
+            ("b", "Beam 10", None),
+            ("c", "Beam 2", None),
+            ("d", "Beam 1", Some(1)),
+            ("e", "Wing", Some(0)),
+        ] {
+            let mut node = piece(id, 0.);
+            node.label = Some(name.into());
+            let mut edge = Edge::free("venue", LocalTransform::IDENTITY);
+            edge.sibling_order = order;
+            graph.insert_placed(node, edge);
+        }
+        let rows = entries(&graph, &HashSet::new());
+        assert_eq!(
+            rows.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(),
+            ["venue", "e", "d", "c", "b", "a"]
         );
     }
 
