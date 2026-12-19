@@ -674,7 +674,13 @@ mod tests {
         let source = std::io::Cursor::new(file);
         services
             .venue_files()
-            .import(venue, "late.gdtf", imported::MEDIA_TYPE, source)
+            .import(
+                venue,
+                "late.gdtf",
+                imported::MEDIA_TYPE,
+                source,
+                crate::sync::triggers::Attribution::PERSON,
+            )
             .await
             .unwrap();
         // From here nothing but the loop runs, on its own ticks.

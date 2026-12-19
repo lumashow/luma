@@ -219,7 +219,7 @@ mod tests {
                 Events::new(changed.clone()),
             )
         };
-        services.venue_files = files();
+        services.venue_files = Arc::clone(&media.venue_files);
 
         let args = json!({ "name": "Room", "description": null });
         let venue = dispatch(&services, "create_venue", &args).await.unwrap();

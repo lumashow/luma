@@ -1,8 +1,13 @@
-use std::path::Path;
+use std::io::Cursor;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+use crate::error::CommandError;
+use crate::fixtures::imported;
 use crate::models::fixtures::FixtureEntry;
 use crate::services::group_derivation;
+use crate::sync::triggers::Attribution;
+use crate::sync::venue_files::{FileHash, VenueFiles};
 
 /// Every fixture a venue can be patched with, in the order search lists them.
 pub struct FixtureIndex {
@@ -64,6 +69,40 @@ pub fn catalogue(root: &Path) -> Result<FixtureIndex, String> {
             .then(a.model.to_lowercase().cmp(&b.model.to_lowercase()))
     });
     Ok(FixtureIndex { entries })
+}
+
+/// Copy the GDTF file at `path` into the venue and say which fixtures it adds,
+/// one per mode Luma can drive, beside what every mode of it came to. A file
+/// with no such mode is refused, so that nothing unusable is stored.
+pub async fn import_gdtf(
+    files: &VenueFiles,
+    venue_id: &str,
+    path: PathBuf,
+    attribution: Attribution<'_>,
+) -> Result<(Vec<FixtureEntry>, imported::Modes), CommandError> {
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let (bytes, hash, modes) = tokio::task::spawn_blocking(move || {
+        let refused = |why: String| CommandError::Invalid(format!("{}: {why}", path.display()));
+        let bytes = imported::read_file(&path).map_err(|error| refused(error.to_string()))?;
+        let hash = FileHash::of(&bytes);
+        let modes = imported::lower(&bytes, &hash).map_err(refused)?;
+        if modes.values().all(Result::is_err) {
+            let why = modes.into_values().find_map(Result::err);
+            return Err(refused(why.unwrap_or_else(|| "it has no modes".into())));
+        }
+        Ok((bytes, hash, modes))
+    })
+    .await
+    .map_err(|error| CommandError::Internal(error.to_string()))??;
+    let entries = imported::entries_of(venue_id, &hash, &modes);
+    let bytes = Cursor::new(bytes);
+    files
+        .import(venue_id, &name, imported::MEDIA_TYPE, bytes, attribution)
+        .await?;
+    Ok((entries, modes))
 }
 
 pub fn search_fixtures(
@@ -317,7 +356,7 @@ fn snake(camel: &str) -> String {
     out
 }
 
-fn resolve_entry(root: &Path, entry: &FixtureEntry) -> Option<LibraryFixture> {
+pub(crate) fn resolve_entry(root: &Path, entry: &FixtureEntry) -> Option<LibraryFixture> {
     let definition = crate::fixtures::definition(root, &entry.path).ok()?;
     let modes: Vec<LibraryMode> = definition
         .modes

@@ -1040,6 +1040,18 @@ class Library(tuple):
         return "\n".join(str(entry) for entry in self)
 
 
+class GdtfImport(Library):
+    """What one imported file adds, and what Luma does not act on in it."""
+
+    limitations: tuple[str, ...] = ()
+
+    def __str__(self) -> str:
+        shown = self.limitations[:12]
+        if len(self.limitations) > len(shown):
+            shown += (f"... {len(self.limitations) - len(shown)} more in .limitations",)
+        return "\n".join((super().__str__(), *shown))
+
+
 class CatalogPiece:
     """One placeable piece: what to call it, and how big it is.
 
@@ -1736,6 +1748,27 @@ class Venue:
             },
         )
         return Library(LibraryFixture(row) for row in response["fixtures"])
+
+    def import_gdtf(self, path: str | Path) -> GdtfImport:
+        """Import a `.gdtf` file you made or were given into this venue.
+
+        Check `fixture_library(model)` first. Import returns one fixture per
+        usable mode and a list of `.limitations`. Each revision stays in this
+        venue. To place the exact revision, use the fixture returned here.
+
+        Compare a model you made with its reference from two sides.
+
+            head = v.import_gdtf("par.gdtf")[0]
+            par = v.distribute(head, on=beam, count=1, face=(0, 0, -1)).fixtures
+            shot = v.render(highlight=par, focus=par)
+            v.render(highlight=par, camera=shot.camera.orbit(right=90))
+        """
+        response = self._verb(
+            "venue.import_gdtf", {"path": str(Path(path).expanduser().resolve())}
+        )
+        added = GdtfImport(LibraryFixture(row) for row in response["fixtures"])
+        added.limitations = tuple(response["limitations"])
+        return added
 
     def describe(self, *, detail: bool = False) -> str:
         """Compact live spatial summary, ordered upstage to downstage.
@@ -2633,6 +2666,9 @@ class Venue:
             modes = getattr(fixture, "modes", ())
             return path, str(mode or (modes[0].name if modes else ""))
         name = str(fixture)
+        # An imported path is one mode: `gdtf:<venue>/<hash>/<mode>`.
+        if name.startswith("gdtf:"):
+            return name, str(mode or name.split("/", 2)[2])
         cache = object.__getattribute__(self, "_cache").setdefault("heads", {})
         if name not in cache:
             # A library **path** is a name too — it is the field `fixture_library()`
