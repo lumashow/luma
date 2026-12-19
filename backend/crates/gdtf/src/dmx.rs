@@ -303,17 +303,19 @@ impl Channel<'_, '_> {
                         }));
                     }
                 }
-                "Shutter1Strobe" if f.measured() => {
+                "Shutter1Strobe" => {
                     ranges.extend(self.coarse(f.dmx).map(|dmx| Range {
                         state: Some(State::Strobe),
-                        unit: Some("Hz".into()),
-                        phys: Some(f.phys),
+                        unit: f.measured().then(|| "Hz".into()),
+                        phys: f.measured().then_some(f.phys),
                         ..range(dmx)
                     }));
                 }
                 _ => {}
             }
         }
+        // The first strobe range is the one asked: one with a rate goes first.
+        ranges.sort_by_key(|r| r.state == Some(State::Strobe) && r.phys.is_none());
         ranges
             .iter()
             .any(|r| r.state == Some(State::Open))
@@ -361,6 +363,7 @@ fn level(attribute: &str) -> Option<Attr> {
         "ColorAdd_R" => Attr::Red,
         "ColorAdd_G" => Attr::Green,
         "ColorAdd_B" => Attr::Blue,
+        "ColorAdd_C" => Attr::Cyan,
         "ColorAdd_W" => Attr::White,
         "ColorAdd_WW" => Attr::WarmWhite,
         "ColorAdd_CW" => Attr::CoolWhite,
@@ -385,6 +388,17 @@ fn drive(c: &Channel, rig: &Rig) -> Result<Option<(Attr, Vec<Range>)>, Refused> 
             .map(|attr| (attr, Vec::new()))
             .or_else(|| Some((Attr::Shutter, c.shutter()?))),
     })
+}
+
+/// Whether a driven red lights the cell of `part`. Files also name the flags of
+/// a CMY lamp `ColorAdd_C`, `_M` and `_Y`, so a cyan is an emitter only beside a
+/// red: driven alone, it would be all the light Luma takes the lamp to have.
+fn mixes_red(channels: &[Channel], tree: &Tree, rig: &Rig, part: usize) -> bool {
+    channels
+        .iter()
+        .filter(|c| c.drives("ColorAdd_R") && c.level().is_some())
+        .filter_map(|c| rig.cell(tree.find(c.geometry).ok()?).ok())
+        .any(|red| red.is_none() || rig.cell(part).is_ok_and(|cell| cell == red))
 }
 
 /// From the least to the most of the physical ends of `ranges`.
@@ -430,7 +444,9 @@ pub fn control(
             }
             continue;
         }
-        let Some((attr, ranges)) = drive(c, rig)? else {
+        let Some((attr, ranges)) = drive(c, rig)?
+            .filter(|(attr, _)| *attr != Attr::Cyan || mixes_red(channels, tree, rig, part))
+        else {
             hold(c, &mut slots, notes)?;
             continue;
         };
@@ -446,9 +462,7 @@ pub fn control(
             let used = match attr {
                 Attr::Pan => f.attribute == "Pan",
                 Attr::Tilt => f.attribute == "Tilt",
-                Attr::Shutter => {
-                    f.attribute == "Shutter1" || f.attribute == "Shutter1Strobe" && f.measured()
-                }
+                Attr::Shutter => matches!(f.attribute, "Shutter1" | "Shutter1Strobe"),
                 _ => true,
             };
             (!used).then(|| Note::Unused {

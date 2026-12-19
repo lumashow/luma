@@ -367,6 +367,7 @@ impl<'a> Stage<'a> {
                 name,
                 "model/gltf-binary",
                 std::io::Cursor::new(bytes),
+                self.attribution,
             )
             .await
             .map_err(|error| match error {
