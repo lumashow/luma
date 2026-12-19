@@ -821,3 +821,26 @@ fn only_a_ref_that_names_nothing_is_reported_unknown() {
         assert!(solved.pose(id).is_some(), "{id} keeps a place");
     }
 }
+
+#[test]
+fn the_map_distinguishes_venue_models_from_missing_pieces() {
+    let model = format!("glb:{}", "a".repeat(64));
+    for (asset, name) in [
+        (model.as_str(), "venue model"),
+        ("missing/piece", "unknown piece"),
+        ("assembly/dj_booth", "DJ booth"),
+    ] {
+        let mut graph = VenueGraph::new(Node {
+            catalog_ref: None,
+            ..node("venue", NodeKind::Venue, "", &[])
+        });
+        graph.insert_placed(
+            node("piece", NodeKind::Piece, asset, &[]),
+            Edge::free("venue", LocalTransform::IDENTITY),
+        );
+        let map = TileMap::default().draw(&resolve(&graph, catalog()), catalog().0.catalog());
+        let legend = map.lines().nth(2).unwrap();
+        assert!(legend.contains(name), "{asset} missing from legend:\n{map}");
+        assert_eq!(drawn(&map).concat().contains('?'), name == "unknown piece");
+    }
+}

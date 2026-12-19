@@ -176,25 +176,22 @@ impl Mark {
     /// draws exactly the objects the renderer and `venue.pieces` do — one
     /// answer to "what is in this room", not a third.
     fn of(pose: &NodePose, catalog: &CatalogSockets) -> Option<Self> {
+        let point = |layer, glyph| Self {
+            layer,
+            glyph,
+            footprint: Footprint::Point(origin_of(pose)),
+        };
         if pose.kind == NodeKind::Fixture {
-            return Some(Self {
-                layer: Layer::Fixture,
-                glyph: FIXTURE,
-                footprint: Footprint::Point(origin_of(pose)),
-            });
+            return Some(point(Layer::Fixture, FIXTURE));
         }
         if !pose.is_set_piece() {
             return None;
         }
-        // A venue outlives a catalog: a row naming a piece that has since been
-        // dropped still has a pose, and a `?` on the map is the honest answer.
-        // A venue's own model gets one too: nothing here has read its size.
-        let Some(AssetRef::Catalog(piece)) = pose.asset() else {
-            return Some(Self {
-                layer: Layer::Structure,
-                glyph: UNKNOWN,
-                footprint: Footprint::Point(origin_of(pose)),
-            });
+        // The map knows a venue model's origin without loading its geometry.
+        let piece = match pose.asset() {
+            Some(AssetRef::Catalog(piece)) => piece,
+            Some(AssetRef::Model(_)) => return Some(point(Layer::Structure, MODEL)),
+            None => return Some(point(Layer::Structure, UNKNOWN)),
         };
         Some(match piece.geometry {
             Geometry::Procedural(Family::Truss) => {
@@ -205,11 +202,7 @@ impl Mark {
                     footprint: Footprint::Segment(a, b),
                 }
             }
-            Geometry::Procedural(Family::Corner | Family::Hinge) => Self {
-                layer: Layer::Structure,
-                glyph: CORNER,
-                footprint: Footprint::Point(origin_of(pose)),
-            },
+            Geometry::Procedural(Family::Corner | Family::Hinge) => point(Layer::Structure, CORNER),
             Geometry::Mesh { .. } | Geometry::Assembly(_) => {
                 let hull = hull_of(pose, catalog.bounds(piece.id));
                 let (layer, glyph) = mesh_glyph(piece.kind, &hull);
@@ -237,13 +230,13 @@ const TOWER: char = 'T';
 const CORNER: char = '╬';
 /// A patched, placed fixture.
 const FIXTURE: char = '·';
-/// Geometry that is not the catalog's, or is there no longer.
+const MODEL: char = 'V';
 const UNKNOWN: char = '?';
 
 /// The legend, in the order it prints. The closed vocabulary of the map: every
 /// glyph any node can produce appears here exactly once, so a map cannot show a
 /// character the legend cannot name.
-const LEGEND: [(char, &str); 12] = [
+const LEGEND: &[(char, &str)] = &[
     (DECK, "deck"),
     (TRUSS_ACROSS, "truss across"),
     (TRUSS_DEPTH, "truss up/downstage"),
@@ -256,6 +249,9 @@ const LEGEND: [(char, &str); 12] = [
     ('r', "guardrail"),
     ('t', "stand"),
     ('_', "cable cover"),
+    ('B', "DJ booth"),
+    (MODEL, "venue model"),
+    (UNKNOWN, "unknown piece"),
 ];
 
 /// Total over [`PieceKind`], so a new catalog kind is a compile error here
@@ -655,10 +651,6 @@ fn write_header(out: &mut String, grid: &Grid, options: TileMap) {
         .iter()
         .filter(|(glyph, _)| used.contains(glyph))
         .map(|(glyph, name)| format!("{glyph} {name}"))
-        .chain(
-            used.contains(&UNKNOWN)
-                .then(|| format!("{UNKNOWN} unknown piece")),
-        )
         .collect();
     writeln!(out, "legend: {}", legend.join("  ")).ok();
     out.push('\n');
