@@ -34,6 +34,7 @@ pub(crate) struct Page {
     pub(crate) previews: std::cell::RefCell<super::chooser::Previews>,
     pub(crate) polling: bool,
     pub(crate) contribute: super::contribute::State,
+    pub(crate) sign_outs: u32,
 }
 
 impl Default for Page {
@@ -45,6 +46,7 @@ impl Default for Page {
             previews: Default::default(),
             polling: false,
             contribute: Default::default(),
+            sign_outs: 0,
         }
     }
 }
@@ -411,6 +413,7 @@ pub(crate) fn on_event(s: &mut Luma, event: &Event, tx: &mut Tx) {
                 build.remember(step);
             }
         }
+        Event::SignedOut => super::contribute::signed_out(s),
         Event::OpenStageChooser => super::chooser::open_chooser_focused(tx),
         Event::LightsSelected { venue, fixtures } => highlight_lights(s, venue, fixtures),
         _ => {}

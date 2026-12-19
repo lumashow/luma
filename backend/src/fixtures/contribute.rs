@@ -119,7 +119,11 @@ async fn post(
         .await
         .map_err(unanswered)?;
     let status = response.status();
-    let answer: serde_json::Value = response.json().await.unwrap_or_default();
+    let answer: serde_json::Value = match response.json().await {
+        // It may have published: only the pull request's address was lost.
+        Err(error) if status.is_success() => return Err(unanswered(error)),
+        answer => answer.unwrap_or_default(),
+    };
     match answer["url"].as_str() {
         Some(url) if status == reqwest::StatusCode::OK && is_pull_request(url) => Ok(url.into()),
         _ => Err(answer["error"].as_str().map_or_else(
@@ -229,6 +233,12 @@ mod tests {
             PULLS,
         ] {
             assert!(exchange(ok(url)).await.1.is_err(), "{url}");
+        }
+        // Published, but the answer was cut short or is no JSON.
+        let cut = "HTTP/1.1 200 OK\r\ncontent-length: 99\r\nconnection: close\r\n\r\n{\"url\"";
+        for unreadable in [cut.into(), response("200 OK", "<html>")] {
+            let said = exchange(unreadable).await.1.unwrap_err();
+            assert!(said.contains("before trying again"), "{said}");
         }
         let refused = response("409 Conflict", r#"{"error":"already proposed"}"#);
         assert_eq!(exchange(refused).await.1, Err("already proposed".into()));

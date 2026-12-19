@@ -34,6 +34,7 @@ pub(crate) enum Event {
     Publish,
     Close,
     Answered(Result<String, String>),
+    SignedOut,
 }
 
 /// The one effect is sending the sources it returns, and they leave only from
@@ -41,6 +42,7 @@ pub(crate) enum Event {
 /// answer is the only word of what was published.
 pub(crate) fn step(state: &mut State, event: Event) -> Effects<Sources> {
     let next = match (std::mem::take(state), event) {
+        (_, Event::SignedOut) => State::Closed,
         (State::Closed, Event::Read(Ok(sources))) => State::Review {
             sources,
             agreed: false,
@@ -69,27 +71,39 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Sources> {
     Effects::none()
 }
 
+/// Whoever signs in next sees nothing of this: the dialog closes, and a picker,
+/// read or answer still on its way finds the count moved and is dropped.
+pub(super) fn signed_out(s: &mut Luma) {
+    page_mut(s).sign_outs += 1;
+    dispatch(s, Event::SignedOut);
+}
+
 fn dispatch(s: &mut Luma, event: Event) {
+    let asked = page(s).sign_outs;
     for sources in step(&mut page_mut(s).contribute, event) {
         let pending = s.library.contribute_fixture(sources);
-        s.spawn(pending, |s, answer, _| {
+        s.spawn(pending, move |s, answer, _| {
             let answer = answer.map_err(|error| {
                 error
                     .command()
                     .map_or_else(|| error.to_string(), ToString::to_string)
             });
-            dispatch(s, Event::Answered(answer));
+            if page(s).sign_outs == asked {
+                dispatch(s, Event::Answered(answer));
+            }
         });
     }
 }
 
-pub(super) fn pick(_: &mut Luma, tx: &mut Tx) {
+pub(super) fn pick(s: &mut Luma, tx: &mut Tx) {
     let options = FileDialogOptions {
         title: "Choose fixture.json (model.py beside it)".into(),
         filters: vec![("fixture.json".into(), vec!["json".into()])],
         ..FileDialogOptions::default()
     };
-    tx.open_file(options, |s: &mut Luma, chosen, tx| match chosen {
+    let asked = page(s).sign_outs;
+    tx.open_file(options, move |s: &mut Luma, chosen, tx| match chosen {
+        _ if page(s).sign_outs != asked => {}
         Ok(Some(path)) => {
             // The review takes the chooser's place; a cancelled picker
             // leaves the chooser up.
@@ -103,11 +117,14 @@ pub(super) fn pick(_: &mut Luma, tx: &mut Tx) {
 
 fn read(s: &mut Luma, path: PathBuf) {
     let tokio = s.library.tokio();
+    let asked = page(s).sign_outs;
     s.spawn(
         async move { tokio.spawn_blocking(move || contribute::read(&path)).await },
-        |s, read, _| {
+        move |s, read, _| {
             let read = read.unwrap_or_else(|error| Err(error.to_string()));
-            dispatch(s, Event::Read(read));
+            if page(s).sign_outs == asked {
+                dispatch(s, Event::Read(read));
+            }
         },
     );
 }
@@ -140,8 +157,11 @@ fn file(name: &'static str, contents: &str) -> El {
                 .fill(luma_ui::glass::ink(0.04))
                 .radius(8.0)
                 .child(
+                    // A long token wraps and bidi controls reorder nothing, so
+                    // what is read is what is sent.
                     text(contents.to_owned())
-                        .wrap()
+                        .wrap_anywhere()
+                        .text_byte_order(true)
                         .selectable(true)
                         .font(luma_ui::fonts::mono(11.0, luma_ui::fonts::REGULAR))
                         .color(ladder::foreground())
@@ -274,5 +294,18 @@ mod tests {
         assert_eq!(state, State::Done(Ok("https://pull".into())));
         step(&mut state, Event::Close);
         assert_eq!(state, State::Closed);
+    }
+
+    #[test]
+    fn signing_out_drops_every_phase() {
+        let done = State::Done(Ok("https://pull".into()));
+        let agreed = State::Review {
+            sources: sources(),
+            agreed: true,
+        };
+        for mut state in [State::Closed, review(), agreed, State::Sending, done] {
+            assert!(sent(&mut state, Event::SignedOut).is_empty());
+            assert_eq!(state, State::Closed);
+        }
     }
 }
