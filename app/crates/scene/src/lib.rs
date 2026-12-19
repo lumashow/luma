@@ -21,6 +21,7 @@
 //! socket layer to Z-up would touch.
 
 pub mod aabb;
+pub mod asset;
 pub mod build;
 pub mod bvh;
 pub mod camera;

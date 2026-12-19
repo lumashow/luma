@@ -24,7 +24,7 @@ use luma_mvr::Mvr;
 use luma_render::frame::Moment;
 use luma_render::scene_desc::{self, RenderSettings};
 use luma_render::{assets, build_frame_at, footage, Renderer, DEFAULT_SUBFRAMES};
-use luma_scene::catalog::{model_hash, mvr_object};
+use luma_scene::asset::{AssetRef, ModelRef};
 use luma_scene::coords;
 use luma_scene::environment::{VenueEnvironment, VenueHaze};
 use luma_scene::mesh::import::{self, Budget};
@@ -92,8 +92,7 @@ pub struct VenueGeometry {
     pub lasers: crate::laser::LaserRig,
     /// Whose files [`Self::load_models`] reads.
     pub venue_id: String,
-    /// The venue's imported models, by [`scene_desc::Model::hash`], once
-    /// [`Self::load_models`] has read them.
+    /// The venue's imported models, once [`Self::load_models`] has read them.
     pub models: VenueModels,
 }
 
@@ -155,7 +154,10 @@ impl VenueGeometry {
             .venue
             .poses()
             .filter(|pose| pose.is_set_piece())
-            .filter_map(|pose| pose.catalog_ref.clone())
+            .filter_map(|pose| match pose.asset()? {
+                AssetRef::Model(model) => Some(model),
+                AssetRef::Catalog(_) => None,
+            })
             .collect();
         self.models = load_models(files, &self.venue_id, refs).await.0;
     }
@@ -271,7 +273,7 @@ impl VenueGeometry {
             let pose = self
                 .venue
                 .poses()
-                .find(|pose| catalog_kind(pose.catalog_ref.as_deref()) == *kind)?;
+                .find(|pose| catalog_kind(pose.asset().as_ref()) == *kind)?;
             let (pos, _) = pose.data_pose();
             Some(coords::world_from_data(Vec3::new(
                 pos[0] as f32,
@@ -288,10 +290,10 @@ impl VenueGeometry {
             .filter_map(|pose| piece_of(&ResolvedNode::from(pose)))
             .filter_map(|mut piece| {
                 if let scene_desc::Geometry::Model(model) = &mut piece.geometry {
-                    model.glb = self.models.get(&model.hash).cloned().flatten();
+                    model.glb = self.models.get(&model.source).cloned().flatten();
                     // A group in an imported scene is no object: without this
                     // the camera and the house lights would make room for it.
-                    if model.glb.is_none() && mvr_object(&model.hash).is_some() {
+                    if model.glb.is_none() && matches!(model.source, ModelRef::Object(_)) {
                         return None;
                     }
                 }
@@ -303,30 +305,29 @@ impl VenueGeometry {
 
 /// A missing key can be retried. A present key with no mesh is settled,
 /// even when an entire archive contains only groups and patched lights.
-pub type VenueModels = BTreeMap<String, Option<Arc<Glb>>>;
+pub type VenueModels = BTreeMap<ModelRef, Option<Arc<Glb>>>;
 
-/// The models `refs` name, by [`scene_desc::Model::hash`]: the hash of a
-/// `glb:` ref, or the whole of an `mvr:` one. Other refs are passed over. What
-/// this device lacks is downloaded; what cannot be had is logged and absent,
-/// and the flag says that some geometry was lost that way.
+/// The models `refs` name. What this device lacks is downloaded; what cannot
+/// be had is logged and absent, and the flag says that some geometry was lost
+/// that way.
 pub async fn load_models(
     files: &VenueFiles,
     venue_id: &str,
-    refs: Vec<String>,
+    refs: Vec<ModelRef>,
 ) -> (VenueModels, bool) {
     let mut hashes = BTreeSet::new();
     // Per archive, the ref of each object wanted of it, by UUID.
-    let mut scenes: BTreeMap<FileHash, BTreeMap<String, String>> = BTreeMap::new();
-    for catalog_ref in refs {
-        if let Some(Ok(hash)) = model_hash(&catalog_ref).map(str::parse::<FileHash>) {
-            hashes.insert(hash);
-        } else if let Some((archive, object)) = mvr_object(&catalog_ref) {
-            if let Ok(archive) = archive.parse() {
-                let object = object.to_string();
+    let mut scenes: BTreeMap<FileHash, BTreeMap<String, ModelRef>> = BTreeMap::new();
+    for model in refs {
+        match &model {
+            ModelRef::File(hash) => {
+                hashes.insert(hash.clone());
+            }
+            ModelRef::Object(object) => {
                 scenes
-                    .entry(archive)
+                    .entry(object.archive().clone())
                     .or_default()
-                    .insert(object, catalog_ref);
+                    .insert(object.uuid().to_owned(), model);
             }
         }
     }
@@ -363,7 +364,7 @@ pub async fn load_models(
             let model =
                 model.map_err(|error| log::warn!("[stage] model {hash} is not drawn: {error}"));
             lost |= model.is_err();
-            models.insert(hash.to_string(), model.ok().map(|m| Arc::new(m.glb)));
+            models.insert(ModelRef::File(hash), model.ok().map(|m| Arc::new(m.glb)));
         }
         for (archive, path, objects) in archives {
             let result = scene_models(&archive, &path, &objects, &mut budget, &mut lost);
@@ -396,10 +397,10 @@ pub async fn load_models(
 fn scene_models(
     archive: &FileHash,
     path: &Path,
-    objects: &BTreeMap<String, String>,
+    objects: &BTreeMap<String, ModelRef>,
     budget: &mut Budget,
     lost: &mut bool,
-) -> Result<Vec<(String, Arc<Glb>)>, &'static str> {
+) -> Result<Vec<(ModelRef, Arc<Glb>)>, &'static str> {
     // The caller logs this error. Parser diagnostics can include object IDs.
     let bytes = std::fs::read(path).map_err(|_| "cannot read the file")?;
     let mvr = Mvr::read(bytes).map_err(|_| "invalid MVR archive")?;
@@ -468,7 +469,7 @@ fn scene_models(
 
     let mut models = Vec::new();
     for (node, planned) in plan.nodes.iter().enumerate() {
-        let Some(catalog_ref) = wanted(node) else {
+        let Some(source) = wanted(node) else {
             continue;
         };
         let model = if let Some(copies) = copies.get(&node) {
@@ -485,7 +486,7 @@ fn scene_models(
         } else {
             continue;
         };
-        models.push((catalog_ref.clone(), Arc::new(model)));
+        models.push((source.clone(), Arc::new(model)));
     }
     Ok(models)
 }
@@ -503,8 +504,8 @@ fn unsupported_fixture() -> Glb {
 /// One solved node as the piece the renderer draws, or `None` when the pose is
 /// a frame rather than an object — the room, a fixture (drawn from
 /// [`scene_desc::Scene::fixtures`]), an array anchor, a node with no geometry
-/// (see [`luma_render::scene_desc::Geometry::of`] for a `catalog_ref` the catalog does
-/// not hold). Which of those it is, is [`luma_scene::venue::NodePose::is_set_piece`]'s
+/// (see [`luma_render::scene_desc::Geometry::of`] for a `catalog_ref` that names
+/// nothing). Which of those it is, is [`luma_scene::venue::NodePose::is_set_piece`]'s
 /// answer, carried across the boundary as [`ResolvedNode::set_piece`] so this
 /// path and the agent binding cannot disagree.
 ///
@@ -518,7 +519,7 @@ pub fn piece_of(node: &ResolvedNode) -> Option<scene_desc::Piece> {
     if !node.set_piece {
         return None;
     }
-    let catalog_ref = node.catalog_ref.as_deref()?;
+    let asset = AssetRef::parse(node.catalog_ref.as_deref()?)?;
     let params: luma_scene::venue::Params = node
         .params
         .iter()
@@ -526,8 +527,8 @@ pub fn piece_of(node: &ResolvedNode) -> Option<scene_desc::Piece> {
         .collect();
     Some(scene_desc::Piece {
         id: node.id.clone(),
-        geometry: luma_render::scene_desc::Geometry::of(catalog_ref, &params)?,
-        kind: catalog_kind(Some(catalog_ref)).to_string(),
+        kind: catalog_kind(Some(&asset)).to_string(),
+        geometry: scene_desc::Geometry::of(asset, &params),
         pos: node.position.map(|v| v as f32),
         rot: node.rotation.map(|v| v as f32),
         // Uniform, and the catalog has no scaled variant: a piece that is not
@@ -539,9 +540,9 @@ pub fn piece_of(node: &ResolvedNode) -> Option<scene_desc::Piece> {
 #[must_use]
 /// Read off [`luma_scene::catalog`] rather than stored, so it cannot drift
 /// from the catalog.
-fn catalog_kind(catalog_ref: Option<&str>) -> &'static str {
-    catalog_ref
-        .and_then(luma_scene::catalog::piece)
+fn catalog_kind(asset: Option<&AssetRef>) -> &'static str {
+    asset
+        .and_then(AssetRef::piece)
         .map_or("", |p| p.kind.as_str())
 }
 

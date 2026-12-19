@@ -1,5 +1,4 @@
 use super::*;
-use luma_scene::catalog::{MODEL_PREFIX, mvr_object};
 
 /// The builder's catalog: the same supply the backend solves with, fixture
 /// bundle included. A builder that could not measure a housing would preview
@@ -273,10 +272,7 @@ impl Visualizer {
     }
 
     /// Returns the models to ask [`load_models`] for.
-    pub(crate) fn rig_reloaded(
-        &mut self,
-        loaded: Result<Rig, LibraryError>,
-    ) -> BTreeMap<String, String> {
+    pub(crate) fn rig_reloaded(&mut self, loaded: Result<Rig, LibraryError>) -> BTreeSet<ModelRef> {
         if matches!(self.status, Status::Loading) {
             return self.rig_loaded(loaded, None);
         }
@@ -307,13 +303,13 @@ impl Visualizer {
         &mut self,
         loaded: Result<Rig, LibraryError>,
         sockets: Option<luma_scene::catalog::VenueSockets>,
-    ) -> BTreeMap<String, String> {
+    ) -> BTreeSet<ModelRef> {
         let rig = match loaded {
             Ok(rig) => rig,
             Err(error) => {
                 log::warn!("could not load the rig: {error}");
                 self.status = Status::Empty("Could not load the rig".to_string());
-                return BTreeMap::new();
+                return BTreeSet::new();
             }
         };
         // The builder first, and whether or not there is anything to draw: an
@@ -395,26 +391,22 @@ impl Visualizer {
 
     /// All the models share one decode budget. Replace the batch when the
     /// set changes, and keep it across pose edits.
-    fn want_models(&mut self, scene: &scene_desc::Scene) -> BTreeMap<String, String> {
-        let mut wanted = BTreeMap::new();
-        for piece in &scene.pieces {
-            if let scene_desc::Geometry::Model(model) = &piece.geometry {
-                wanted.entry(model.hash.clone()).or_insert_with(|| {
-                    if mvr_object(&model.hash).is_some() {
-                        model.hash.clone()
-                    } else {
-                        format!("{MODEL_PREFIX}{}", model.hash)
-                    }
-                });
-            }
-        }
-        if self.models.keys().eq(wanted.keys()) {
-            return BTreeMap::new();
+    fn want_models(&mut self, scene: &scene_desc::Scene) -> BTreeSet<ModelRef> {
+        let wanted: BTreeSet<ModelRef> = scene
+            .pieces
+            .iter()
+            .filter_map(|piece| match &piece.geometry {
+                scene_desc::Geometry::Model(model) => Some(model.source.clone()),
+                _ => None,
+            })
+            .collect();
+        if self.models.keys().eq(&wanted) {
+            return BTreeSet::new();
         }
         self.model_batch = Arc::new(());
         // Keep existing pieces visible while the replacement batch loads.
         self.models = wanted
-            .keys()
+            .iter()
             .map(|key| (key.clone(), self.models.remove(key).flatten()))
             .collect();
         wanted
@@ -480,7 +472,7 @@ impl Visualizer {
 
 /// Read the models [`Visualizer::want_models`] named, off the UI thread, and
 /// draw them when they land: the rig is on screen meanwhile.
-pub(crate) fn load_models(s: &mut Luma, venue: String, wanted: BTreeMap<String, String>) {
+pub(crate) fn load_models(s: &mut Luma, venue: String, wanted: BTreeSet<ModelRef>) {
     if wanted.is_empty() {
         return;
     }
@@ -488,7 +480,7 @@ pub(crate) fn load_models(s: &mut Luma, venue: String, wanted: BTreeMap<String, 
         return;
     };
     let batch = state.model_batch.clone();
-    let refs = wanted.into_values().collect();
+    let refs = wanted.into_iter().collect();
     let pending = s.library.venue_models(&venue, refs);
     s.spawn(pending, move |s, landed, _| {
         let (models, lost) = landed.unwrap_or_else(|error| {
@@ -506,7 +498,7 @@ pub(crate) fn load_models(s: &mut Luma, venue: String, wanted: BTreeMap<String, 
 fn draw_models(scene: &mut scene_desc::Scene, models: &VenueModels) {
     for piece in &mut scene.pieces {
         if let scene_desc::Geometry::Model(model) = &mut piece.geometry {
-            model.glb = models.get(&model.hash).cloned().flatten();
+            model.glb = models.get(&model.source).cloned().flatten();
         }
     }
 }
@@ -588,6 +580,7 @@ pub fn scene(
 mod tests {
     use super::*;
     use crate::visualizer::test_support::{empty_pick, empty_rig, visualizer};
+    use luma_scene::asset::{FileHash, SceneObject};
 
     #[test]
     fn a_reloaded_rig_keeps_the_view_and_is_what_framing_shows() {
@@ -603,8 +596,8 @@ mod tests {
 
     #[test]
     fn a_venue_model_is_read_once_and_kept_across_reloads() {
-        let hash = "a".repeat(64);
-        let catalog_ref = format!("glb:{hash}");
+        let hash = FileHash::of(b"deck");
+        let model = ModelRef::File(hash.clone());
         let rig = || {
             let mut rig = empty_rig();
             rig.venue
@@ -612,7 +605,7 @@ mod tests {
                 .push(luma_lib::models::venue_graph::ResolvedNode {
                     id: "set".into(),
                     kind: "piece".into(),
-                    catalog_ref: Some(catalog_ref.clone()),
+                    catalog_ref: Some(model.to_string()),
                     label: None,
                     parent_id: Some("venue".into()),
                     position: [0.0; 3],
@@ -624,7 +617,7 @@ mod tests {
                 });
             rig
         };
-        let wanted = BTreeMap::from([(hash.clone(), catalog_ref.clone())]);
+        let wanted = BTreeSet::from([model.clone()]);
         let mut state = visualizer(None, empty_pick(Camera::default()));
         state.status = Status::Live;
         assert_eq!(state.rig_reloaded(Ok(rig())), wanted);
@@ -659,7 +652,7 @@ mod tests {
         let stand_in = state.framing.bounds();
         state.models_landed(
             &state.model_batch.clone(),
-            BTreeMap::from([(hash.clone(), Some(deck))]),
+            BTreeMap::from([(model.clone(), Some(deck))]),
             false,
         );
         let framed = state.framing.bounds();
@@ -671,7 +664,7 @@ mod tests {
         let mut more = rig();
         let mut extra = more.venue.nodes.last().unwrap().clone();
         extra.id = "another".into();
-        extra.catalog_ref = Some(format!("glb:{}", "b".repeat(64)));
+        extra.catalog_ref = Some(ModelRef::File(FileHash::of(b"another")).to_string());
         more.venue.nodes.push(extra);
         assert_eq!(state.rig_reloaded(Ok(more)).len(), 2);
         {
@@ -679,7 +672,7 @@ mod tests {
             let scene = stage.scene.as_ref().unwrap();
             assert!(
                 scene.pieces.iter().any(|piece| matches!(&piece.geometry,
-                    scene_desc::Geometry::Model(m) if m.hash == hash && m.glb.is_some()
+                    scene_desc::Geometry::Model(m) if m.source == model && m.glb.is_some()
                 )),
                 "the first model stays visible while the next loads"
             );
@@ -692,16 +685,16 @@ mod tests {
             "removed models are released"
         );
 
-        let object = format!("mvr:{hash}/deck");
-        let group = format!("mvr:{hash}/group");
+        let [object, group] = ["deck", "group"]
+            .map(|uuid| ModelRef::Object(SceneObject::new(hash.clone(), uuid).unwrap()));
         let imported = || {
             let mut imported = rig();
             let nodes = &mut imported.venue.nodes;
             let set = nodes.last_mut().unwrap();
-            set.catalog_ref = Some(object.clone());
+            set.catalog_ref = Some(object.to_string());
             let mut parent = set.clone();
             parent.id = "group".into();
-            parent.catalog_ref = Some(group.clone());
+            parent.catalog_ref = Some(group.to_string());
             nodes.push(parent);
             imported
         };

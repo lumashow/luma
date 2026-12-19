@@ -28,6 +28,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use glam::{DMat3, DMat4, DQuat, DVec3};
 use serde::{Deserialize, Serialize};
 
+use crate::asset::AssetRef;
+use crate::catalog::{Geometry, Piece};
 use crate::coords;
 use crate::sockets::{ResolvedSocket, RollFreedom, SocketKind, SocketMode, SocketType};
 
@@ -195,13 +197,23 @@ pub struct Node {
 }
 
 impl Node {
+    /// What this node looks like. `None` for a light, for a node with no
+    /// geometry, and for a ref that names nothing.
+    #[must_use]
+    pub fn asset(&self) -> Option<AssetRef> {
+        AssetRef::of(self.kind, self.catalog_ref.as_deref())
+    }
+
+    #[must_use]
+    pub fn piece(&self) -> Option<&'static Piece> {
+        self.asset()?.piece()
+    }
+
     /// Parameters the resolver and this node's geometry actually consume when
     /// it hangs by `edge`. `yaw` is the mate's turn and lives on the edge; a
     /// node placed by a transform has neither it nor a place on a surface.
     #[must_use]
     pub fn parameter_names(&self, edge: Option<&Edge>) -> Vec<&'static str> {
-        use crate::catalog::{self, Geometry};
-
         // The room is not placed on anything: all it has is its size.
         if self.kind == NodeKind::Venue {
             return ROOM_PARAMS.into_iter().chain([WALL_SHADE_PARAM]).collect();
@@ -217,12 +229,7 @@ impl Node {
             NodeKind::Array => names.extend(["count", "span"]),
             _ => {}
         }
-        if let Some(Geometry::Procedural(family)) = self
-            .catalog_ref
-            .as_deref()
-            .and_then(catalog::piece)
-            .map(|piece| piece.geometry)
-        {
+        if let Some(Geometry::Procedural(family)) = self.piece().map(|piece| piece.geometry) {
             if !names.contains(&family.param()) {
                 names.push(family.param());
             }
@@ -1167,6 +1174,12 @@ pub struct NodePose {
 }
 
 impl NodePose {
+    /// [`Node::asset`] of the node this pose is of.
+    #[must_use]
+    pub fn asset(&self) -> Option<AssetRef> {
+        AssetRef::of(self.kind, self.catalog_ref.as_deref())
+    }
+
     /// A light's mount frame: where its clamp holds it, before its rest aim
     /// turns the head. Anything else is its own [`Self::world`].
     #[must_use]
@@ -1262,9 +1275,10 @@ pub enum Warning {
     /// and nothing it was carrying is placed. Held rather than fatal: one
     /// unreadable row is not a reason to lose the rig around it.
     UnknownKind(String),
-    /// The node's `catalog_ref` resolves to nothing, so it has no geometry and
-    /// no sockets. Left at its parent's mate point rather than dropped: a piece
-    /// in the wrong place is debuggable, a piece that vanished is not.
+    /// The node's `catalog_ref` names nothing, as [`AssetRef::parse`] reads it,
+    /// so it has no geometry and no sockets. Left at its parent's mate point
+    /// rather than dropped: a piece in the wrong place is debuggable, a piece
+    /// that vanished is not.
     UnknownCatalogRef(String),
     /// The edge names a socket the geometry does not have. Same treatment.
     MissingSocket(String),

@@ -7,14 +7,14 @@ use crate::assets::{HdrImage, Library};
 use crate::overlay::Overlay;
 use crate::panel::Panel;
 use crate::scene_desc::{Geometry, Model, PrimitiveState, Scene};
+use luma_scene::Aabb;
 use luma_scene::coords::{three_pose_from_data, three_to_world_basis, world_from_three};
 use luma_scene::definition::{Definition, Drive};
 use luma_scene::luminaire::{
     Lens, Luminaire, ModelKind, PIXEL_FIELD_DEG, beam_direction, cone_from_opening, is_procedural,
     lens_for, luminaire_for, model_kind, output_lumens, pixel_lens,
 };
-use luma_scene::Aabb;
-use luma_scene::mesh::{box_mesh, Glb, Image, Material, MeshData, Vertex};
+use luma_scene::mesh::{Glb, Image, Material, MeshData, Vertex, box_mesh};
 
 pub type Definitions = std::collections::BTreeMap<String, Definition>;
 
@@ -464,7 +464,8 @@ pub(crate) fn piece_draws(
             }]
         }
         Geometry::Model(model) => model.glb.as_ref().map_or_else(Vec::new, |glb| {
-            let asset = format!("{}{}", luma_scene::catalog::MODEL_PREFIX, model.hash);
+            // Apart from the files of an archive, which are keyed `mvr:` too.
+            let asset = format!("model:{}", model.source);
             glb_draws(bank, &asset, glb, root, editor_object)
         }),
         // Each part is the mesh case again, at the layout's transform. Every
@@ -1922,7 +1923,7 @@ mod tests {
             })
         };
         let model = Geometry::Model(Model {
-            hash: "0".repeat(64),
+            source: luma_scene::asset::ModelRef::File(luma_scene::asset::FileHash::of(b"speaker")),
             glb: Some(Arc::new(glb)),
         });
         let shipped = cables(Geometry::mesh(SPEAKER), true);

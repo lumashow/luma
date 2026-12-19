@@ -14,8 +14,8 @@ use luma_scene::catalog::{VenueSockets, FIXTURE_CLAMP_SOCKET};
 use luma_scene::snap::WORLD_UP;
 use luma_scene::sockets::{Polarity, ResolvedSocket};
 use luma_scene::venue::{
-    resolve, sockets_of, ConstraintStatus, Edge, Node, NodeKind, Params, ResolvedVenue, VenueGraph,
-    CONSTRAINT_TOLERANCE_M, FLOOR_SOCKET, RIG_SOCKET,
+    resolve, sockets_of, ConstraintStatus, Edge, LocalTransform, Node, NodeKind, Params,
+    ResolvedVenue, VenueGraph, Warning, CONSTRAINT_TOLERANCE_M, FLOOR_SOCKET, RIG_SOCKET,
 };
 use luma_scene::venue_tiles::TileMap;
 
@@ -768,4 +768,56 @@ fn a_metre_upstage_is_two_rows_up() {
         separation(&after).0 - separation(&before).0,
         -2 * upstage.round() as i64
     );
+}
+
+/// A venue's own models are known by the shape of their refs, because their
+/// bytes are not the solver's to read. Everything else that is not in the
+/// catalog is reported, as itself and once.
+#[test]
+fn only_a_ref_that_names_nothing_is_reported_unknown() {
+    let hash = "a".repeat(64);
+    let model = format!("glb:{hash}");
+    let group = format!("mvr:{hash}/b8418183-c17d-806b-aa33-4126dd742ac1");
+    let object = format!("mvr:{hash}/57d0d4eb-836f-8c62-b641-d22f6c2f7b21");
+    let no_object = format!("mvr:{hash}");
+    let empty_object = format!("mvr:{hash}/");
+    let nothing = [
+        ("dropped", "stage_lab/truss_q30_1.22m.glb"),
+        ("no_hash", "glb:deck"),
+        ("no_archive", "mvr:scene/object"),
+        ("no_object", &no_object),
+        ("empty_object", &empty_object),
+    ];
+
+    let mut graph = VenueGraph::new(Node {
+        catalog_ref: None,
+        ..node("venue", NodeKind::Venue, "", &[])
+    });
+    let free = |at| Edge::free(at, LocalTransform::IDENTITY);
+    for (id, parent, stored) in [
+        ("piece", "venue", "truss/straight"),
+        ("model", "venue", &model),
+        ("group", "venue", &group),
+        ("object", "group", &object),
+    ]
+    .into_iter()
+    .chain(nothing.map(|(id, stored)| (id, "venue", stored)))
+    {
+        graph.insert_placed(node(id, NodeKind::Piece, stored, &[]), free(parent));
+    }
+
+    let solved = resolve(&graph, catalog());
+    let mut warned: Vec<(&str, Warning)> = solved
+        .warnings()
+        .iter()
+        .map(|w| (w.node.as_str(), w.warning.clone()))
+        .collect();
+    warned.sort_by_key(|(id, _)| *id);
+    let mut expected =
+        nothing.map(|(id, stored)| (id, Warning::UnknownCatalogRef(stored.to_string())));
+    expected.sort_by_key(|(id, _)| *id);
+    assert_eq!(warned, expected);
+    for (id, _) in nothing {
+        assert!(solved.pose(id).is_some(), "{id} keeps a place");
+    }
 }

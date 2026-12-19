@@ -240,6 +240,14 @@ fn volume(frame: &luma_render::frame::Frame, draw: &luma_render::frame::Draw) ->
         .sum()
 }
 
+/// The object of an imported scene that `model` is.
+fn object(model: &ModelRef) -> Option<&str> {
+    match model {
+        ModelRef::Object(object) => Some(object.uuid()),
+        ModelRef::File(_) => None,
+    }
+}
+
 #[tokio::test]
 async fn an_imported_scene_draws_its_models_shared_and_facing_out() {
     let directory = tempfile::tempdir().unwrap();
@@ -254,16 +262,20 @@ async fn an_imported_scene_draws_its_models_shared_and_facing_out() {
     .unwrap();
     let geometry = geometry(&services, &imported.venue.id).await;
 
+    assert!(
+        geometry.venue.warnings().is_empty(),
+        "every object is known, what it draws or not"
+    );
     assert!(geometry
         .models
         .iter()
-        .any(|(key, model)| key.ends_with("/group") && model.is_none()));
+        .any(|(key, model)| object(key) == Some("group") && model.is_none()));
     let pieces = geometry.pieces();
     let frame = frame(&geometry);
     let drawn = |uuid: &str| {
         let piece = pieces.iter().find(|piece| {
             matches!(&piece.geometry, scene_desc::Geometry::Model(model)
-                if model.hash.ends_with(&format!("/{uuid}")))
+                if object(&model.source) == Some(uuid))
         });
         piece.map_or_else(Vec::new, |piece| {
             let object = Some(EditorObject::StagePiece(piece.id.clone()));
@@ -305,11 +317,10 @@ async fn lost(boxes: Vec<u8>, kept: &[&str]) -> bool {
     .await
     .unwrap();
     let geometry = geometry(&services, &imported.venue.id).await;
-    let refs: Vec<String> = geometry
-        .venue
-        .poses()
-        .filter_map(|pose| pose.catalog_ref.clone())
-        .filter(|at| kept.iter().any(|uuid| at.ends_with(&format!("/{uuid}"))))
+    let refs: Vec<ModelRef> = geometry
+        .models
+        .into_keys()
+        .filter(|model| object(model).is_some_and(|uuid| kept.contains(&uuid)))
         .collect();
     assert_eq!(refs.len(), kept.len());
     load_models(services.venue_files(), &imported.venue.id, refs)
@@ -328,7 +339,7 @@ async fn a_batch_says_when_it_loses_geometry() {
     let directory = tempfile::tempdir().unwrap();
     let services = signed_in(directory.path(), resources()).await;
     let venue = create_venue(&services, "Room".into(), None).await.unwrap();
-    let gone = format!("glb:{}", "0".repeat(64));
+    let gone = ModelRef::File(FileHash::of(b"never imported"));
     let (_, gone) = load_models(services.venue_files(), &venue.id, vec![gone]).await;
     assert!(gone, "no file");
 }

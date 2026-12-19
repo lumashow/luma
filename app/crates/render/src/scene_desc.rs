@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 
+use luma_scene::asset::{AssetRef, ModelRef};
 use luma_scene::definition::Definition;
 use luma_scene::environment::{HazeAppearance, SkyParams, VenueEnvironment, VenueHaze};
 use luma_scene::mesh::Glb;
@@ -1061,30 +1062,55 @@ pub enum Geometry {
     Model(Model),
 }
 
-/// A venue's own model, named by the hash of its GLB's bytes, or by the whole
-/// `mvr:` ref of an imported scene's object. The decoded mesh travels
-/// with the scene description rather than through the [`crate::assets::Library`]:
-/// only whoever may read the venue can get it, and it is dropped with the scene.
+/// A venue's own model. The decoded mesh travels with the scene description
+/// rather than through the [`crate::assets::Library`]: only whoever may read the
+/// venue can get it, and it is dropped with the scene.
 #[derive(Clone, Deserialize, Serialize)]
 pub struct Model {
-    pub hash: String,
+    #[serde(rename = "hash", with = "model_hash")]
+    pub source: ModelRef,
     /// `None` until it is loaded, and when it cannot be: the piece then draws
     /// nothing.
     #[serde(skip)]
     pub glb: Option<Arc<Glb>>,
 }
 
-/// Equal when they draw the same: the hash says which bytes, and a loaded
+/// How a scene file spells a [`ModelRef`]: a GLB by its bare hash, and an
+/// object of an imported scene by its whole `mvr:` ref.
+mod model_hash {
+    use luma_scene::asset::{AssetRef, FileHash, ModelRef};
+    use serde::{de::Error, Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(source: &ModelRef, to: S) -> Result<S::Ok, S::Error> {
+        match source {
+            ModelRef::File(hash) => to.serialize_str(hash.as_str()),
+            ModelRef::Object(_) => to.collect_str(source),
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(from: D) -> Result<ModelRef, D::Error> {
+        let text = String::deserialize(from)?;
+        if let Ok(hash) = text.parse::<FileHash>() {
+            return Ok(ModelRef::File(hash));
+        }
+        match AssetRef::parse(&text) {
+            Some(AssetRef::Model(source @ ModelRef::Object(_))) => Ok(source),
+            _ => Err(D::Error::custom("not the hash of a model")),
+        }
+    }
+}
+
+/// Equal when they draw the same: the source says which bytes, and a loaded
 /// model differs from one that draws nothing.
 impl PartialEq for Model {
     fn eq(&self, other: &Self) -> bool {
-        self.hash == other.hash && self.glb.is_some() == other.glb.is_some()
+        self.source == other.source && self.glb.is_some() == other.glb.is_some()
     }
 }
 
 impl std::fmt::Debug for Model {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "Model({})", self.hash)
+        write!(f, "Model({})", self.source)
     }
 }
 
@@ -1093,32 +1119,28 @@ impl Geometry {
         Self::MeshPath(path.into())
     }
 
-    /// `None` for a `catalog_ref` the catalog does not hold — a row from an older
-    /// or newer catalog than this build's, or a typo in an AI-authored venue. Such
-    /// a node draws nothing, exactly as it has no sockets to host by and no box to
-    /// collide by; the resolver reports it as `Warning::UnknownCatalogRef`, which
-    /// is what tells the operator why. Guessing a mesh path from the ref instead
-    /// would send the frame builder after a GLB that is not there, and one missing
-    /// asset fails the whole frame rather than the one piece.
+    /// A model starts out unloaded.
+    ///
+    /// A node whose `catalog_ref` names no asset — a row from an older or newer
+    /// catalog than this build's, or a typo in an AI-authored venue — never gets
+    /// here, so it draws nothing, exactly as it has no sockets to host by and no
+    /// box to collide by; the resolver reports it as `Warning::UnknownCatalogRef`,
+    /// which is what tells the operator why. Guessing a mesh path from the ref
+    /// instead would send the frame builder after a GLB that is not there, and one
+    /// missing asset fails the whole frame rather than the one piece.
     #[must_use]
-    pub fn of(catalog_ref: &str, params: &luma_scene::venue::Params) -> Option<Self> {
-        use luma_scene::catalog::{
-            model_hash, mvr_object, node_params, piece, Geometry as Catalogued,
+    pub fn of(asset: AssetRef, params: &luma_scene::venue::Params) -> Self {
+        use luma_scene::catalog::{node_params, Geometry as Catalogued};
+        let piece = match asset {
+            AssetRef::Model(source) => return Self::Model(Model { source, glb: None }),
+            AssetRef::Catalog(piece) => piece,
         };
-        if let Some(hash) =
-            model_hash(catalog_ref).or_else(|| mvr_object(catalog_ref).map(|_| catalog_ref))
-        {
-            return Some(Self::Model(Model {
-                hash: hash.to_string(),
-                glb: None,
-            }));
-        }
-        Some(match piece(catalog_ref)?.geometry {
+        match piece.geometry {
             Catalogued::Mesh { path } => Self::mesh(path),
             Catalogued::Procedural(family) => Self::Procedural(node_params(family, params)),
             // An assembly is named, not pathed: its parts are looked up by id.
-            Catalogued::Assembly(_) => Self::Assembly(catalog_ref.to_string()),
-        })
+            Catalogued::Assembly(_) => Self::Assembly(piece.id.to_string()),
+        }
     }
 
     #[must_use]
@@ -1304,7 +1326,7 @@ fn piece_box(piece: &Piece) -> luma_scene::Aabb {
         }
         // An MVR group has a pose but no model. Its origin can be far from the rig.
         Geometry::Model(model)
-            if model.glb.is_none() && luma_scene::catalog::mvr_object(&model.hash).is_some() =>
+            if model.glb.is_none() && matches!(model.source, ModelRef::Object(_)) =>
         {
             return luma_scene::Aabb::EMPTY;
         }
@@ -1332,6 +1354,7 @@ fn piece_box(piece: &Piece) -> luma_scene::Aabb {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use luma_scene::asset::{FileHash, SceneObject};
 
     #[test]
     fn manual_exposure_starts_where_the_meter_was() {
@@ -1555,7 +1578,9 @@ mod tests {
         rig.pieces.push(Piece {
             id: "group".into(),
             geometry: Geometry::Model(Model {
-                hash: format!("mvr:{}/group", "a".repeat(64)),
+                source: ModelRef::Object(
+                    SceneObject::new(FileHash::of(b"scene"), "group").unwrap(),
+                ),
                 glb: None,
             }),
             kind: "group".into(),
@@ -1593,29 +1618,48 @@ mod tests {
     }
 
     #[test]
-    fn a_node_draws_its_catalog_entry_and_an_unknown_ref_draws_nothing() {
+    fn a_node_draws_what_its_ref_names() {
         use luma_scene::catalog::pieces;
         use luma_scene::venue::Params;
         use Geometry as Drawn;
+        let drawn =
+            |stored: &str, params: &Params| Geometry::of(AssetRef::parse(stored).unwrap(), params);
         let mut params = Params::default();
         params.set("span", 6.0);
         assert!(matches!(
-            Geometry::of("truss/straight", &params),
-            Some(Drawn::Procedural(Procedural::Truss { span })) if (span - 6.0).abs() < 1e-6
+            drawn("truss/straight", &params),
+            Drawn::Procedural(Procedural::Truss { span }) if (span - 6.0).abs() < 1e-6
         ));
         assert!(matches!(
-            Geometry::of("stage_lab/speaker_dbr15.glb", &Params::default()),
-            Some(Drawn::MeshPath(path)) if path == "stage_lab/speaker_dbr15.glb"
+            drawn("stage_lab/speaker_dbr15.glb", &Params::default()),
+            Drawn::MeshPath(path) if path == "stage_lab/speaker_dbr15.glb"
         ));
         let booth = pieces()
             .iter()
             .find(|p| matches!(p.geometry, luma_scene::catalog::Geometry::Assembly(_)))
             .expect("the catalog has an assembly");
         assert!(matches!(
-            Geometry::of(booth.id, &Params::default()),
-            Some(Drawn::Assembly(id)) if id == booth.id
+            drawn(booth.id, &Params::default()),
+            Drawn::Assembly(id) if id == booth.id
         ));
-        assert!(Geometry::of("stage_lab/truss_q30_1.22m.glb", &Params::default()).is_none());
-        assert!(Geometry::of("truss/stright", &Params::default()).is_none());
+    }
+
+    #[test]
+    fn a_model_keeps_its_spelling_in_a_scene_file() {
+        let hash = "a".repeat(64);
+        let object = format!("mvr:{hash}/group");
+        for (stored, spelled) in [(format!("glb:{hash}"), &hash), (object.clone(), &object)] {
+            let asset = AssetRef::parse(&stored).unwrap();
+            let model = Geometry::of(asset, &luma_scene::venue::Params::default());
+            let written = serde_json::to_value(&model).unwrap();
+            assert_eq!(written, serde_json::json!({ "model": { "hash": spelled } }));
+            let read: Geometry = serde_json::from_value(written).unwrap();
+            assert_eq!(read, model);
+        }
+        let prefixed = format!("glb:{hash}");
+        for malformed in ["", "truss/straight", "mvr:nothing", &prefixed] {
+            let written = serde_json::json!({ "model": { "hash": malformed } });
+            assert!(serde_json::from_value::<Geometry>(written).is_err());
+        }
     }
 }

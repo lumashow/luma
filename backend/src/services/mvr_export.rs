@@ -20,7 +20,8 @@ use std::path::{Path, PathBuf};
 use glam::{DAffine3, DMat3, DMat4, DVec3};
 use luma_mvr::{Address, Content, Fixture, Layer, Matrix, Mvr, SceneNode};
 use luma_render::materials::ALUMINIUM;
-use luma_scene::catalog::{node_params, piece, Geometry};
+use luma_scene::asset::{AssetRef, ModelRef};
+use luma_scene::catalog::{node_params, Geometry};
 use luma_scene::mesh::export::glb;
 use luma_scene::venue::{NodePose, Params, Warning};
 use sha2::{Digest, Sha256};
@@ -154,11 +155,14 @@ pub async fn export(
     }
 
     for pose in solved.poses().filter(|pose| pose.is_set_piece()) {
-        let catalog_ref = pose.catalog_ref.as_deref().unwrap_or_default();
+        let asset = pose.asset();
         let name = pose.label.clone().unwrap_or_else(|| {
-            piece(catalog_ref).map_or_else(|| catalog_ref.to_owned(), |p| p.display_name.to_owned())
+            asset.as_ref().and_then(AssetRef::piece).map_or_else(
+                || pose.catalog_ref.clone().unwrap_or_default(),
+                |piece| piece.display_name.to_owned(),
+            )
         });
-        match assets.model(catalog_ref, &pose.params).await {
+        match assets.model(asset, &pose.params).await {
             Ok(file) => nodes.push(SceneNode {
                 uuid: uuid(&pose.node),
                 name,
@@ -263,19 +267,20 @@ impl Assets<'_> {
         Ok(modes)
     }
 
-    /// The archive's name for the one GLB `catalog_ref` draws.
-    async fn model(&mut self, catalog_ref: &str, params: &Params) -> Result<String, Why> {
-        let (name, path) = if let Some(hash) = luma_scene::catalog::model_hash(catalog_ref) {
-            let hash: FileHash = hash.parse().map_err(|_| Why::NoModel)?;
-            let path = self.venue_file(&hash).await.map_err(Why::Unreadable)?;
-            (format!("{hash}.glb"), path)
-        } else {
-            match piece(catalog_ref).map(|p| p.geometry) {
-                Some(Geometry::Mesh { path }) => {
+    /// The archive's name for the one GLB `asset` draws.
+    async fn model(&mut self, asset: Option<AssetRef>, params: &Params) -> Result<String, Why> {
+        let (name, path) = match asset.ok_or(Why::NoModel)? {
+            AssetRef::Model(ModelRef::File(hash)) => {
+                let path = self.venue_file(&hash).await.map_err(Why::Unreadable)?;
+                (format!("{hash}.glb"), path)
+            }
+            AssetRef::Model(ModelRef::Object(_)) => return Err(Why::NoModel),
+            AssetRef::Catalog(piece) => match piece.geometry {
+                Geometry::Mesh { path } => {
                     let name = path.rsplit('/').next().unwrap_or(path);
                     (name.to_owned(), self.meshes.join(path))
                 }
-                Some(Geometry::Procedural(family)) => {
+                Geometry::Procedural(family) => {
                     let part = node_params(family, params);
                     // Pieces built alike share the key, and so the file.
                     let name = format!("{}.glb", part.mesh_key().replace('/', "_"));
@@ -284,8 +289,8 @@ impl Assets<'_> {
                         .or_insert_with(|| glb(&part.mesh(), &ALUMINIUM));
                     return Ok(name);
                 }
-                _ => return Err(Why::NoModel),
-            }
+                Geometry::Assembly(_) => return Err(Why::NoModel),
+            },
         };
         if !self.archive.contains_key(&name) {
             let bytes = read(path).await.map_err(Why::Unreadable)?;

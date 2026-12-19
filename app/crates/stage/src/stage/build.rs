@@ -1,10 +1,13 @@
 use std::collections::HashMap;
 
 use luma_lib::models::venue_graph::ResolvedVenue;
-use luma_scene::catalog::{VenueSockets, mvr_object};
+use luma_scene::asset::{AssetRef, ModelRef};
+use luma_scene::catalog::VenueSockets;
 use luma_scene::coords;
 use luma_scene::sockets::ResolvedSocket;
-use luma_scene::venue::{Attachment, Edge, LocalTransform, NodeKind, NodeSockets as _, VenueGraph};
+use luma_scene::venue::{
+    Attachment, Edge, LocalTransform, Node, NodeKind, NodeSockets as _, VenueGraph,
+};
 
 use luma_core::library::Rig;
 use luma_render::frame::EditorObject;
@@ -217,13 +220,13 @@ impl Build {
         if node.kind == NodeKind::Venue {
             return "venue".to_string();
         }
-        match (&node.label, node.catalog_ref.as_deref()) {
-            (Some(label), _) => label.clone(),
-            (None, Some(catalog_ref)) if mvr_object(catalog_ref).is_some() => {
-                format!("MVR object {}", id.chars().take(8).collect::<String>())
-            }
-            (None, catalog_ref) => catalog_ref.unwrap_or(id).to_string(),
+        if let Some(label) = &node.label {
+            return label.clone();
         }
+        if let Some(AssetRef::Model(ModelRef::Object(_))) = node.asset() {
+            return format!("MVR object {}", id.chars().take(8).collect::<String>());
+        }
+        node.catalog_ref.as_deref().unwrap_or(id).to_string()
     }
 
     pub(crate) fn held_sockets(&self) -> Vec<luma_scene::sockets::ResolvedSocket> {
@@ -462,8 +465,7 @@ impl Build {
         let family = self
             .graph
             .node(node)
-            .and_then(|n| n.catalog_ref.as_deref())
-            .and_then(luma_scene::catalog::piece)
+            .and_then(Node::piece)
             .and_then(|piece| match piece.geometry {
                 luma_scene::catalog::Geometry::Procedural(family) => Some(family),
                 luma_scene::catalog::Geometry::Mesh { .. }
@@ -643,8 +645,7 @@ impl Build {
         let procedural = self
             .graph
             .node(node)
-            .and_then(|node| node.catalog_ref.as_deref())
-            .and_then(luma_scene::catalog::piece)
+            .and_then(Node::piece)
             .is_some_and(|piece| {
                 matches!(piece.geometry, luma_scene::catalog::Geometry::Procedural(_))
             });

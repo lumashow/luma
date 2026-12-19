@@ -28,8 +28,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 
 use glam::{DMat4, DVec3};
+use luma_scene::asset::ModelRef;
 use luma_scene::build;
-use luma_scene::catalog::{VenueSockets, MODEL_PREFIX};
+use luma_scene::catalog::VenueSockets;
 use luma_scene::mesh::import;
 use luma_scene::sockets::{ResolvedSocket, SocketType};
 use luma_scene::venue::{
@@ -380,7 +381,7 @@ impl<'a> Stage<'a> {
         let root = venue_graph_db::root_id(&mut access)
             .await?
             .ok_or_else(|| StageError::NotFound("this venue has no graph root".into()))?;
-        let catalog_ref = format!("{MODEL_PREFIX}{}", file.hash);
+        let catalog_ref = ModelRef::File(file.hash).to_string();
         let node_id = self
             .insert(
                 &mut access,
@@ -1674,11 +1675,7 @@ pub(crate) fn views(
                 id: node.id.clone(),
                 kind: node.kind.as_str().to_string(),
                 catalog_ref: node.catalog_ref.clone(),
-                short: node
-                    .catalog_ref
-                    .as_deref()
-                    .and_then(luma_scene::catalog::piece)
-                    .map(|p| p.short.to_string()),
+                short: node.piece().map(|p| p.short.to_string()),
                 label: node.label.clone(),
                 host: graph.edge(&node.id).map(|e| e.parent.clone()),
                 at,

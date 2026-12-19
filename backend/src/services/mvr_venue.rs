@@ -22,6 +22,7 @@ use std::io::Cursor;
 
 use glam::DMat4;
 use luma_mvr::{Matrix, Mvr};
+use luma_scene::asset::{ModelRef, SceneObject};
 use luma_scene::patch::Footprint;
 use luma_scene::venue::{Attachment, Edge, LocalTransform, NodeKind};
 use sha2::{Digest, Sha256};
@@ -228,7 +229,9 @@ impl Rig {
             let edge = Some(Edge::free(parent, transform));
 
             let Some(light) = light(plan, planned) else {
-                let catalog_ref = Some(format!("mvr:{archive}/{}", object.uuid));
+                let looks = SceneObject::new(archive.clone(), &object.uuid)
+                    .ok_or_else(|| format!("a {} has an empty UUID", object.kind))?;
+                let catalog_ref = Some(ModelRef::Object(looks).to_string());
                 nodes.push(node(id, NodeKind::Piece, catalog_ref, label, edge));
                 continue;
             };

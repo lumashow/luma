@@ -71,26 +71,23 @@ pub fn host_face(sockets: &VenueSockets, node: &Node, name: &str) -> Option<Host
 /// unknown size refuses nothing, which is the honest answer, where zero would
 /// refuse everything and blame the rig.
 fn extent_along(sockets: &VenueSockets, node: &Node, tangent: DVec3) -> Feature {
-    let Some(catalog_ref) = node.catalog_ref.as_deref() else {
+    let Some(piece) = node.piece() else {
         return Feature::unbounded();
     };
-    match crate::catalog::piece(catalog_ref).map(|p| p.geometry) {
+    match piece.geometry {
         // A generated piece is the size its node's parameters make it, so the
         // catalog's palette-default measurement would be the wrong number for
         // every truss anybody has resized.
-        Some(Geometry::Procedural(family)) => {
+        Geometry::Procedural(family) => {
             procedural_feature(node_params(family, &node.params), tangent)
         }
-        Some(Geometry::Mesh { .. } | Geometry::Assembly(_)) => {
-            match sockets.catalog().bounds(catalog_ref) {
-                Some(bbox) => {
-                    let size = bbox.size();
-                    Feature::bounded(project(size, tangent), None)
-                }
-                None => Feature::unbounded(),
+        Geometry::Mesh { .. } | Geometry::Assembly(_) => match sockets.catalog().bounds(piece.id) {
+            Some(bbox) => {
+                let size = bbox.size();
+                Feature::bounded(project(size, tangent), None)
             }
-        }
-        None => Feature::unbounded(),
+            None => Feature::unbounded(),
+        },
     }
 }
 

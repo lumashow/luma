@@ -29,6 +29,7 @@
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
+use crate::asset::AssetRef;
 use crate::catalog::{Family, Geometry, PieceKind};
 use crate::venue::{NodeKind, NodePose, ResolvedVenue};
 use glam::{DVec2, DVec3};
@@ -185,10 +186,10 @@ impl Mark {
         if !pose.is_set_piece() {
             return None;
         }
-        let catalog_ref = pose.catalog_ref.as_deref()?;
         // A venue outlives a catalog: a row naming a piece that has since been
         // dropped still has a pose, and a `?` on the map is the honest answer.
-        let Some(piece) = crate::catalog::piece(catalog_ref) else {
+        // A venue's own model gets one too: nothing here has read its size.
+        let Some(AssetRef::Catalog(piece)) = pose.asset() else {
             return Some(Self {
                 layer: Layer::Structure,
                 glyph: UNKNOWN,
@@ -210,7 +211,7 @@ impl Mark {
                 footprint: Footprint::Point(origin_of(pose)),
             },
             Geometry::Mesh { .. } | Geometry::Assembly(_) => {
-                let hull = hull_of(pose, catalog.bounds(catalog_ref));
+                let hull = hull_of(pose, catalog.bounds(piece.id));
                 let (layer, glyph) = mesh_glyph(piece.kind, &hull);
                 Self {
                     layer,
@@ -236,7 +237,7 @@ const TOWER: char = 'T';
 const CORNER: char = '╬';
 /// A patched, placed fixture.
 const FIXTURE: char = '·';
-/// A row naming geometry the catalog no longer has.
+/// Geometry that is not the catalog's, or is there no longer.
 const UNKNOWN: char = '?';
 
 /// The legend, in the order it prints. The closed vocabulary of the map: every

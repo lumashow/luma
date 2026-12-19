@@ -1,12 +1,14 @@
 use std::collections::{BTreeMap, HashMap};
 
 use luma_lib::services::stage_ops::CopyStep;
+use luma_render::scene_desc::Geometry;
+use luma_scene::asset::AssetRef;
 
 use super::build::Build;
 use super::hand::{self, Hand, Holding, Landed, Landing};
 
 pub(super) struct GhostBody {
-    geometry: luma_render::scene_desc::Geometry,
+    geometry: Geometry,
     /// The definition key when the body is a light — the overlay draws the
     /// housing itself and keeps `geometry` as the not-yet-loaded fallback.
     fixture: Option<String>,
@@ -26,15 +28,14 @@ impl Build {
     /// rows, so a preview that reproduced it geometrically would be a second
     /// implementation of handedness that could disagree with the commit.
     pub(super) fn ghost_bodies(&self, what: &Holding, landed: &Landed) -> Vec<GhostBody> {
-        use luma_render::scene_desc::Geometry;
         match what {
             Holding::Piece {
                 catalog_ref,
                 params,
                 ..
-            } => geometry_with(catalog_ref, params)
-                .map(|geometry| GhostBody {
-                    geometry,
+            } => AssetRef::parse(catalog_ref)
+                .map(|asset| GhostBody {
+                    geometry: Geometry::of(asset, &params_of(params)),
                     fixture: None,
                     world: landed.world,
                     scale: 1.0,
@@ -102,17 +103,13 @@ impl Build {
             .values()
             .filter_map(|id| {
                 let pose = solved.pose(id)?;
-                let geometry = pose
-                    .catalog_ref
-                    .as_deref()
-                    .and_then(geometry_of)
-                    .unwrap_or_else(|| {
-                        luma_render::scene_desc::Geometry::Procedural(
-                            luma_scene::catalog::default_params(
-                                luma_scene::catalog::Family::Corner,
-                            ),
-                        )
-                    });
+                let geometry = match pose.asset() {
+                    Some(asset @ AssetRef::Catalog(_)) => Geometry::of(asset, &pose.params),
+                    // Nothing here has loaded a model to draw.
+                    Some(AssetRef::Model(_)) | None => Geometry::Procedural(
+                        luma_scene::catalog::default_params(luma_scene::catalog::Family::Corner),
+                    ),
+                };
                 Some(GhostBody {
                     geometry,
                     fixture: None,
@@ -294,37 +291,6 @@ fn point_of(at: glam::DVec3) -> [f32; 3] {
     data.map(|v| v as f32)
 }
 
-fn geometry_of(catalog_ref: &str) -> Option<luma_render::scene_desc::Geometry> {
-    use luma_render::scene_desc::Geometry;
-    match luma_scene::catalog::piece(catalog_ref)?.geometry {
-        luma_scene::catalog::Geometry::Mesh { path } => Some(Geometry::mesh(path)),
-        luma_scene::catalog::Geometry::Procedural(family) => Some(Geometry::Procedural(
-            luma_scene::catalog::default_params(family),
-        )),
-        luma_scene::catalog::Geometry::Assembly(_) => {
-            Some(Geometry::Assembly(catalog_ref.to_string()))
-        }
-    }
-}
-
-fn geometry_with(
-    catalog_ref: &str,
-    params: &BTreeMap<String, f64>,
-) -> Option<luma_render::scene_desc::Geometry> {
-    use luma_render::scene_desc::Geometry;
-    match luma_scene::catalog::piece(catalog_ref)?.geometry {
-        luma_scene::catalog::Geometry::Mesh { path } => Some(Geometry::mesh(path)),
-        luma_scene::catalog::Geometry::Procedural(family) => Some(Geometry::Procedural(
-            luma_scene::catalog::node_params(family, &params_of(params)),
-        )),
-        // An assembly has no parameters to hold at, so the palette default and
-        // the held shape are the same shape.
-        luma_scene::catalog::Geometry::Assembly(_) => {
-            Some(Geometry::Assembly(catalog_ref.to_string()))
-        }
-    }
-}
-
 pub(super) fn params_of(params: &BTreeMap<String, f64>) -> luma_scene::venue::Params {
     let mut out = luma_scene::venue::Params::default();
     for (key, value) in params {
@@ -338,7 +304,7 @@ mod tests {
     use luma_scene::venue::{Node, NodeKind, Params, VenueGraph};
 
     use super::super::build::tests::{build_of, edge, piece};
-    use super::{CopyStep, Landing};
+    use super::{CopyStep, Geometry, GhostBody, Landed, Landing};
 
     /// A duplicate mints new ids by construction, so ids are the one thing two
     /// builds of the same wing cannot agree on.
@@ -443,5 +409,37 @@ mod tests {
             })
             .collect();
         assert_eq!(copied, hand, "the flipped copy is not the opposite wing");
+    }
+    #[test]
+    fn a_duplicated_truss_previews_at_its_own_length() {
+        use luma_scene::truss::Procedural;
+
+        let mut graph = VenueGraph::new(Node {
+            id: "venue".into(),
+            kind: NodeKind::Venue,
+            catalog_ref: None,
+            label: None,
+            params: Params::default(),
+        });
+        let mut long = piece("long", 0.4);
+        long.catalog_ref = Some("truss/straight".into());
+        long.params.set("span", 6.0);
+        graph.insert_placed(long, edge("venue", "end_a", "corner_fl", 0.0));
+        let landed = Landed {
+            world: glam::DMat4::IDENTITY,
+            how: Landing::Socket {
+                parent: "venue".into(),
+                my_socket: "end_a".into(),
+                their_socket: "corner_fr".into(),
+                yaw: 0.0,
+            },
+            refused: None,
+        };
+        let ghosts = build_of(graph).copy_ghosts("long", false, &landed);
+        assert!(matches!(
+            ghosts[..],
+            [GhostBody { geometry: Geometry::Procedural(Procedural::Truss { span }), .. }]
+                if (span - 6.0).abs() < 1e-6
+        ));
     }
 }

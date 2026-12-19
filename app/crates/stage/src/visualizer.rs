@@ -37,8 +37,9 @@ use view_panel::*;
 use viewport::*;
 
 use luma_lib::stage_render::VenueModels;
+use luma_scene::asset::ModelRef;
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -105,7 +106,7 @@ pub struct Visualizer {
     /// A load can be superseded by another for the same keys after undo.
     model_batch: Arc<()>,
     /// The last batch of `models` the person was told had lost geometry.
-    told_lost: Vec<String>,
+    told_lost: Vec<ModelRef>,
     /// Compared alongside [`Self::venue_id`] so moving between scores — of one
     /// track or of two — re-composites instead of tearing the stage down.
     subject: Option<Lit>,

@@ -23,6 +23,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime};
 
+use luma_scene::asset::NotAFileHash;
 use sha2::{Digest, Sha256};
 use sqlx::SqlitePool;
 use tempfile::NamedTempFile;
@@ -42,6 +43,8 @@ use crate::database::local::venue_graph;
 use crate::error::CommandError;
 use crate::storage::StorageRoot;
 
+pub use luma_scene::asset::FileHash;
+
 const BUCKET: &str = "venue-files";
 
 /// The bucket's limit, and the table's
@@ -60,52 +63,6 @@ const KEEP_INCOMING: Duration = Duration::from_secs(24 * 60 * 60);
 
 const FIRST_RETRY: Duration = Duration::from_secs(60);
 const LAST_RETRY: Duration = Duration::from_secs(60 * 60);
-
-/// The SHA-256 of a file's bytes, in lowercase hex: its name in its venue.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Deserialize)]
-#[serde(try_from = "String")]
-pub struct FileHash(String);
-
-impl FileHash {
-    #[must_use]
-    pub fn of(bytes: &[u8]) -> Self {
-        Self(hex(Sha256::new_with_prefix(bytes)))
-    }
-
-    #[must_use]
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-impl std::fmt::Display for FileHash {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(&self.0)
-    }
-}
-
-impl std::str::FromStr for FileHash {
-    type Err = VenueFileError;
-
-    fn from_str(text: &str) -> Result<Self, Self::Err> {
-        let hex = |byte: u8| matches!(byte, b'0'..=b'9' | b'a'..=b'f');
-        if text.len() == 64 && text.bytes().all(hex) {
-            Ok(Self(text.to_owned()))
-        } else {
-            Err(VenueFileError::Invalid(
-                "A venue file is named by a SHA-256 in lowercase hex".into(),
-            ))
-        }
-    }
-}
-
-impl TryFrom<String> for FileHash {
-    type Error = VenueFileError;
-
-    fn try_from(text: String) -> Result<Self, Self::Error> {
-        text.parse()
-    }
-}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VenueFile {
@@ -152,6 +109,12 @@ pub enum VenueFileError {
 impl From<Refusal> for VenueFileError {
     fn from(refusal: Refusal) -> Self {
         Self::Refused(refusal)
+    }
+}
+
+impl From<NotAFileHash> for VenueFileError {
+    fn from(error: NotAFileHash) -> Self {
+        Self::Invalid(error.to_string())
     }
 }
 
@@ -532,7 +495,7 @@ impl VenueFiles {
             file.write_all(&chunk).await?;
         }
         file.flush().await?;
-        if received != byte_size || hex(digest) != hash.as_str() {
+        if received != byte_size || FileHash::from(digest) != *hash {
             return Err(VenueFileError::Damaged);
         }
         file.sync_all().await?;
@@ -801,7 +764,7 @@ async fn blocking<T: Send + 'static>(
 }
 
 fn row_id(venue_id: &str, hash: &FileHash) -> String {
-    row_id_of(venue_id, &hash.0)
+    row_id_of(venue_id, hash.as_str())
 }
 
 fn row_id_of(venue_id: &str, sha256: &str) -> String {
@@ -926,15 +889,11 @@ fn copy_hashed(
         copied += read as u64;
     }
     destination.flush()?;
-    Ok((FileHash(hex(digest)), copied))
+    Ok((digest.into(), copied))
 }
 
 fn hash_file(path: &Path) -> std::io::Result<FileHash> {
     Ok(copy_hashed(std::fs::File::open(path)?, &mut std::io::sink())?.0)
-}
-
-fn hex(digest: Sha256) -> String {
-    format!("{:x}", digest.finalize())
 }
 
 /// A venue's id arrives by sync and is a folder's name here.

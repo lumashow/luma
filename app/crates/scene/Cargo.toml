@@ -23,6 +23,8 @@ gltf = { version = "1.4", default-features = false, features = ["import", "utils
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# Venue files are named by their SHA-256.
+sha2 = "0.10"
 urlencoding = "2.1"
 # Glam-only, and the owner of the pan/tilt convention. The resolver bakes a
 # fixture's rest aim into its mount frame, and that frame must be the one the
