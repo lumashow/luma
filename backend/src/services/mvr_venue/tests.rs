@@ -206,7 +206,7 @@ impl Said {
             (&self.kind, &self.uuid, &self.parent, &self.addresses),
             (&other.kind, &other.uuid, &other.parent, &other.addresses)
         );
-        assert!(self.fixture == other.fixture, "{}", self.uuid);
+        assert!(self.fixture == other.fixture, "GDTF mode or file changed");
         self.stands(other);
         self.draws(other);
     }

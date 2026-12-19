@@ -241,7 +241,7 @@ fn scale_and_mirroring_stay_out_of_the_stage_and_in_the_models() {
     // Only the light is drawn without: the others take it into their models.
     for (uuid, warned) in [("group", false), ("set", false), ("a", true)] {
         let warnings = &before.nodes[index(&before, uuid)].warnings;
-        assert_eq!(warnings.contains(&Warning::NotRigid), warned, "{uuid}");
+        assert_eq!(warnings.contains(&Warning::NotRigid), warned);
     }
 }
 
