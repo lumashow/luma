@@ -1,12 +1,14 @@
 use luma_ui::Borders as _;
 use std::collections::{BTreeMap, HashMap};
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use luma_core::{LibraryError, Luma};
 use luma_lib::fixtures::gdtf::Note;
 use luma_lib::fixtures::imported;
-use luma_lib::models::fixtures::{FixtureDefinition, FixtureEntry, SkippedMode};
+use luma_lib::fixtures::library::{EntryMode, Package};
+use luma_lib::models::fixtures::{FixtureDefinition, FixtureEntry, GdtfImport, SkippedMode};
 use luma_scene::catalog::{PaletteGroup, pieces};
 use luma_scene::venue::NodeKind;
 use luma_ui::dialog::{self, ScrimDismiss};
@@ -169,6 +171,9 @@ fn release_preview(s: &mut Luma) {
 }
 
 pub(super) fn fixture_query(s: &mut Luma, query: String, _tx: &mut Tx) {
+    if let Some(choosing) = choosing_mut(s) {
+        choosing.cursor = 0;
+    }
     page_mut(s).library.set_query(query);
     fetch_fixture_page(s);
 }
@@ -183,15 +188,19 @@ fn fetch_fixture_page(s: &mut Luma) {
     };
     let library = &mut page_mut(s).library;
     let generation = library.generation();
-    let Some((query, offset)) = library.next_page() else {
+    let Some((query, offset, package_offset)) = library.next_page() else {
         return;
     };
-    let pending = s
-        .library
-        .search_fixtures(&venue, &query, offset, fixture_library::PAGE);
+    let pending = s.library.search_fixtures(
+        &venue,
+        &query,
+        offset,
+        package_offset,
+        fixture_library::PAGE,
+    );
     s.spawn(pending, move |s, page, _| {
-        if let Ok(page) = &page {
-            describe(s, page);
+        if let Ok((fixtures, _)) = &page {
+            describe(s, fixtures);
         }
         page_mut(s).library.landed(generation, page);
     });
@@ -232,12 +241,55 @@ fn pick_gdtf(s: &mut Luma, tx: &mut Tx) {
 }
 
 fn import_gdtf(s: &mut Luma, venue: String, path: PathBuf) {
+    // A download can start while the file picker is open.
+    if page_mut(s).library.import.busy() {
+        s.report(format!(
+            "{} not imported: another fixture is still on its way",
+            file_name(&path)
+        ));
+        return;
+    }
     page_mut(s).library.import = Import::Running;
     let pending = s.library.import_gdtf(&venue, &path);
+    let file = file_name(&path).into_owned();
+    adopt(s, venue, file.clone(), pending, move |error| {
+        let path = path.display().to_string();
+        refusal(&format!("import {file}"), &path, error)
+    });
+}
+
+fn download(s: &mut Luma, package: &Package) {
+    let Some(venue) = open_venue(s) else {
+        return;
+    };
+    if page_mut(s).library.import.busy() {
+        return;
+    }
+    let name = format!("{} {}", package.manufacturer, package.model);
+    page_mut(s).library.import = Import::Downloading(name.clone());
+    let pending = s.library.acquire_fixture_package(&venue, &package.id);
+    let id = package.id.clone();
+    adopt(s, venue, name.clone(), pending, move |error| {
+        refusal(&format!("add {name}"), &id, error)
+    });
+}
+
+/// Lists the fixtures a file added to `venue`, and says what it did not.
+fn adopt(
+    s: &mut Luma,
+    venue: String,
+    name: String,
+    pending: impl Future<Output = Result<GdtfImport, LibraryError>> + Send + 'static,
+    why_not: impl FnOnce(&LibraryError) -> String + Send + 'static,
+) {
+    // A new search, a reopened dialog, the other tab or another venue is a
+    // different list from the one asked on, and is left alone.
+    let asked = page_mut(s).library.generation();
     s.spawn(pending, move |s, imported, _| {
         page_mut(s).library.import = Import::Idle;
-        // The chooser on screen belongs to whichever venue is open now.
-        let here = open_venue(s).as_ref() == Some(&venue) && choosing_mut(s).is_some();
+        let here = open_venue(s).as_ref() == Some(&venue)
+            && page_mut(s).library.generation() == asked
+            && choosing_mut(s).is_some_and(|choosing| choosing.offer == Offer::Fixtures);
         let refused = match imported {
             Ok(imported) => {
                 if here {
@@ -245,11 +297,11 @@ fn import_gdtf(s: &mut Luma, venue: String, path: PathBuf) {
                     page_mut(s).library.show(imported.added);
                     offer(s, Offer::Fixtures);
                 }
-                skipped(&path, &imported.skipped)
+                skipped(&name, &imported.skipped)
             }
             Err(error) => {
                 log::warn!("{error}");
-                Some(refusal(&path, &error))
+                Some(why_not(&error))
             }
         };
         match refused {
@@ -265,7 +317,7 @@ fn file_name(path: &Path) -> std::borrow::Cow<'_, str> {
 }
 
 /// Which modes of an imported file are not among its fixtures, and why.
-fn skipped(path: &Path, modes: &[SkippedMode]) -> Option<String> {
+fn skipped(file: &str, modes: &[SkippedMode]) -> Option<String> {
     let count = match modes.len() {
         0 => return None,
         1 => "1 mode".to_owned(),
@@ -275,19 +327,20 @@ fn skipped(path: &Path, modes: &[SkippedMode]) -> Option<String> {
         .iter()
         .map(|mode| format!("{} ({})", mode.name, mode.reason))
         .collect();
-    let (file, each) = (file_name(path), each.join(", "));
+    let each = each.join(", ");
     Some(format!("{count} in {file} not imported: {each}"))
 }
 
-/// Why a file was refused, naming it without the folders it is in.
-fn refusal(path: &Path, error: &LibraryError) -> String {
+/// Why `what` was refused, without the path or package id the backend calls it.
+fn refusal(what: &str, called: &str, error: &LibraryError) -> String {
     let why = error
         .command()
         .map_or_else(|| error.to_string(), ToString::to_string);
-    let why = why
-        .strip_prefix(&format!("{}: ", path.display()))
+    let why = [format!("{called}: "), format!("{called}.gdtf: ")]
+        .iter()
+        .find_map(|prefix| why.strip_prefix(prefix))
         .unwrap_or(&why);
-    format!("Could not import {}: {why}", file_name(path))
+    format!("Could not {what}: {why}")
 }
 
 /// A library fixture arrives without its mode or its measurements — the
@@ -356,7 +409,22 @@ pub(crate) struct ChooserRow {
     pub(crate) label: String,
     pub(crate) section: String,
     pub(crate) detail: Option<String>,
-    pub(crate) take: Holding,
+    pub(crate) pick: Pick,
+}
+
+/// What choosing a row does.
+#[derive(Clone)]
+pub(crate) enum Pick {
+    Take(Holding),
+    /// Not a fixture of this venue until its file is downloaded.
+    Download(Package),
+}
+
+fn pick(s: &mut Luma, picked: Pick, tx: &mut Tx) {
+    match picked {
+        Pick::Take(what) => take(s, what, tx),
+        Pick::Download(package) => download(s, &package),
+    }
 }
 
 /// Already narrowed, because the two narrow differently and only this function
@@ -379,16 +447,25 @@ pub(crate) fn chooser_rows(library: &FixtureLibrary, offer: Offer) -> Vec<Choose
                         .as_ref()
                         .map(library_detail)
                         .or_else(|| library.imported.get(&entry.path).cloned()),
-                    take: Holding::Fixture {
+                    pick: Pick::Take(Holding::Fixture {
                         path: entry.path.clone(),
                         label,
                         mode: None,
                         width_m: DEFAULT_FIXTURE_WIDTH_M,
                         dims: None,
                         moving: None,
-                    },
+                    }),
                 }
             })
+            .chain(library.packages().iter().map(|package| ChooserRow {
+                label: format!("{} {}", package.manufacturer, package.model),
+                section: "Download from the library".to_string(),
+                detail: Some(format!(
+                    "Downloads into this venue · {}",
+                    mode_list(&package.modes)
+                )),
+                pick: Pick::Download(package.clone()),
+            }))
             .collect(),
         Offer::Pieces => {
             let needle = library.query().trim().to_lowercase();
@@ -404,13 +481,13 @@ pub(crate) fn chooser_rows(library: &FixtureLibrary, offer: Offer) -> Vec<Choose
                     label: row.label.clone(),
                     section: row.group.as_str().to_string(),
                     detail: None,
-                    take: Holding::Piece {
+                    pick: Pick::Take(Holding::Piece {
                         catalog_ref: row.catalog_ref.to_string(),
                         kind: NodeKind::Piece,
                         display_name: row.label,
                         footing: hand::footing_for(row.catalog_ref, row.tower),
                         params: BTreeMap::new(),
-                    },
+                    }),
                 })
                 .collect()
         }
@@ -418,8 +495,15 @@ pub(crate) fn chooser_rows(library: &FixtureLibrary, offer: Offer) -> Vec<Choose
 }
 
 fn library_detail(entry: &luma_lib::fixtures::library::Entry) -> String {
-    let modes: Vec<String> = entry
-        .modes
+    format!(
+        "Fixture library · geometry {} · {}",
+        entry.quality.geometry,
+        mode_list(&entry.modes)
+    )
+}
+
+fn mode_list(modes: &[EntryMode]) -> String {
+    let modes: Vec<String> = modes
         .iter()
         .map(|mode| {
             if mode.name == format!("{}ch", mode.footprint) {
@@ -429,11 +513,7 @@ fn library_detail(entry: &luma_lib::fixtures::library::Entry) -> String {
             }
         })
         .collect();
-    format!(
-        "Fixture library · geometry {} · {}",
-        entry.quality.geometry,
-        modes.join(", ")
-    )
+    modes.join(", ")
 }
 
 /// The preview's words under an imported fixture.
@@ -526,7 +606,6 @@ impl Previews {
         let view = preview::View::of(subject.clone(), turn);
         match preview::thumbnail(&view) {
             preview::Thumbnail::Ready(path) => {
-                self.rendering = false;
                 self.last = Some((subject, path.clone()));
                 self.pixels(&path)
             }
@@ -539,10 +618,7 @@ impl Previews {
                     .map(|(_, path)| path.clone())?;
                 self.pixels(&path)
             }
-            preview::Thumbnail::Unavailable => {
-                self.rendering = false;
-                None
-            }
+            preview::Thumbnail::Unavailable => None,
         }
     }
 }
@@ -558,32 +634,45 @@ const PREVIEW_TURN_PX: f32 = 6.0;
 /// beside it still shows a full row without truncating.
 const CHOOSER_PREVIEW_W: f32 = 208.0;
 
+fn download_mark(size: f32) -> El {
+    IconName::ArrowDown
+        .el(size)
+        .color(ladder::foreground_alpha(0.45))
+}
+
 /// A pane and not a tooltip, because choosing between two trusses is a
 /// comparison and a comparison wants one place the answer always appears.
 fn chooser_preview(page: &Page, row: Option<&ChooserRow>, turn: i32) -> El {
+    // Clipped: a long name over many modes is taller than the card.
     let pane = col()
+        .min_h(0.0)
+        .clip_rounded(0.0)
         .w(CHOOSER_PREVIEW_W)
         .gap(6.0)
         .padding(CHOOSER_PREVIEW_PAD);
+    // Set again below if this row has a picture still on its way.
+    page.previews.borrow_mut().rendering = false;
     let Some(row) = row else {
         return pane.child(float::empty_row("Nothing highlighted"));
     };
-    let detail = match &row.take {
-        Holding::Piece { footing, .. } => footing.map_or_else(
+    let detail = match &row.pick {
+        Pick::Take(Holding::Piece { footing, .. }) => footing.map_or_else(
             || "Seats on its own underside".to_string(),
             |footing| format!("Stands on {footing}"),
         ),
         // The dialog never offers one — a duplicate comes off a selection.
-        Holding::Duplicate { .. } => "A copy of what is selected".to_string(),
-        Holding::Fixture { .. } => row
+        Pick::Take(Holding::Duplicate { .. }) => "A copy of what is selected".to_string(),
+        Pick::Take(Holding::Fixture { .. }) | Pick::Download(_) => row
             .detail
             .clone()
             .unwrap_or_else(|| "Placed as a row along a face".to_string()),
     };
-    let subject = match &row.take {
-        Holding::Piece { catalog_ref, .. } => Some(preview::Subject::Piece(catalog_ref.clone())),
-        Holding::Fixture { path, .. } => Some(preview::Subject::Fixture(path.clone())),
-        Holding::Duplicate { .. } => None,
+    let subject = match &row.pick {
+        Pick::Take(Holding::Piece { catalog_ref, .. }) => {
+            Some(preview::Subject::Piece(catalog_ref.clone()))
+        }
+        Pick::Take(Holding::Fixture { path, .. }) => Some(preview::Subject::Fixture(path.clone())),
+        Pick::Take(Holding::Duplicate { .. }) | Pick::Download(_) => None,
     };
     let image = subject.and_then(|subject| page.previews.borrow_mut().shown(subject, turn));
     // A box of the picture's own shape whether or not the picture has
@@ -602,6 +691,13 @@ fn chooser_preview(page: &Page, row: Option<&ChooserRow>, turn: i32) -> El {
             },
         )
         .agent_node(Role::Card, format!("Preview picture at {turn}"));
+    // A package has no picture until it is downloaded.
+    if matches!(row.pick, Pick::Download(_)) {
+        frame = frame
+            .items_center()
+            .justify_center()
+            .child(download_mark(32.0));
+    }
     if let Some(pixels) = image {
         frame = frame.child(
             el().w_full()
@@ -646,12 +742,11 @@ fn chooser_key(s: &mut Luma, key: &KeyEvent, tx: &mut Tx) -> bool {
             return true;
         }
         Key::Enter => {
-            let take_row = chooser_rows(&page_mut(s).library, offer_now)
+            let row = chooser_rows(&page_mut(s).library, offer_now)
                 .into_iter()
-                .nth(cursor)
-                .map(|row| row.take);
-            if let Some(what) = take_row {
-                take(s, what, tx);
+                .nth(cursor);
+            if let Some(row) = row {
+                pick(s, row.pick, tx);
             }
             return true;
         }
@@ -684,15 +779,23 @@ pub(super) fn chooser(
             section = &row.section;
             list = list.child(float::section_heading(section.to_string()));
         }
-        let what = row.take.clone();
+        let what = row.pick.clone();
+        let download = matches!(what, Pick::Download(_));
+        let name = if download {
+            format!("Download {}", row.label)
+        } else {
+            row.label.clone()
+        };
         list = list.child(
             float::menu_row(
                 RowState::of(false, index == cursor),
                 format!("choose:{index}"),
             )
             .child(float::row_label(row.label.clone()))
-            .on_press_tx(move |s: &mut Luma, tx: &mut Tx| take(s, what.clone(), tx))
-            .agent_node(Role::Row, row.label.clone()),
+            .children(download.then(|| el().grow(1.0)))
+            .children(download.then(|| download_mark(12.0)))
+            .on_press_tx(move |s: &mut Luma, tx: &mut Tx| pick(s, what.clone(), tx))
+            .agent_node(Role::Row, name),
         );
     }
     if rows.is_empty() {
@@ -718,31 +821,40 @@ pub(super) fn chooser(
         .on_press_tx(|s: &mut Luma, tx: &mut Tx| super::page::escape(s, tx))
         .agent_node(Role::Button, "Close add element");
     let import = (offer_now == Offer::Fixtures).then(|| {
-        let running = matches!(page.library.import, Import::Running);
-        let label = if running {
+        let label = if matches!(page.library.import, Import::Running) {
             "Importing…"
         } else {
             "Import GDTF…"
         };
         let button = float::btn(label, "stage-chooser-import");
-        if running {
+        if page.library.import.busy() {
             button.opacity(float::INERT_OPACITY)
         } else {
             button.on_press_tx(pick_gdtf)
         }
     });
-    let refused = match &page.library.import {
-        Import::Refused(why) if offer_now == Offer::Fixtures => Some(
-            text(why.clone())
-                .wrap()
-                .max_lines(4)
-                .font(luma_ui::fonts::sans(11.5, luma_ui::fonts::REGULAR))
-                .color(ladder::status_warn())
-                .px(12.0)
-                .py(8.0)
-                .agent_node(Role::Text, why.clone()),
-        ),
-        _ => None,
+    let notice = match &page.library.import {
+        Import::Refused(why) => Some((why.clone(), ladder::status_warn())),
+        Import::Downloading(name) => Some((
+            format!("Downloading {name}…"),
+            ladder::foreground_alpha(0.5),
+        )),
+        Import::Idle | Import::Running => None,
+    }
+    .filter(|_| offer_now == Offer::Fixtures)
+    .map(|(words, color)| {
+        text(words.clone())
+            .wrap()
+            .max_lines(4)
+            .font(luma_ui::fonts::sans(11.5, luma_ui::fonts::REGULAR))
+            .color(color)
+            .px(12.0)
+            .py(8.0)
+            .agent_node(Role::Text, words)
+    });
+    let enter = match rows.get(cursor).map(|row| &row.pick) {
+        Some(Pick::Download(_)) => "Download",
+        _ => "Take",
     };
     let body = col()
         .w_full()
@@ -767,7 +879,7 @@ pub(super) fn chooser(
                         .min_w(0.0)
                         .min_h(0.0)
                         .border_l(1.0, luma_ui::glass::hairline(0.06))
-                        .children(refused)
+                        .children(notice)
                         .child(
                             float::viewport()
                                 .key("stage-chooser-scroll")
@@ -794,7 +906,7 @@ pub(super) fn chooser(
                     "Navigate",
                 ))
                 .child(float::key_hint_text("tab", "Fixtures or pieces"))
-                .child(float::key_hint_text("enter", "Take"))
+                .child(float::key_hint_text("enter", enter))
                 .child(float::key_hint_text("esc", "Close"))
                 .child(el().grow(1.0))
                 .children(
@@ -832,17 +944,19 @@ mod tests {
 
     #[test]
     fn a_partly_usable_file_names_each_mode_left_out_and_why() {
-        let path = Path::new("/somewhere/probe.gdtf");
         let mode = |name: &str, reason: &str| SkippedMode {
             name: name.into(),
             reason: reason.into(),
         };
-        assert_eq!(skipped(path, &[]), None);
-        let said = skipped(path, &[mode("A", "no Beam"), mode("B", "no DMXChannels")]).unwrap();
+        assert_eq!(skipped("probe.gdtf", &[]), None);
+        let said = skipped(
+            "probe.gdtf",
+            &[mode("A", "no Beam"), mode("B", "no DMXChannels")],
+        )
+        .unwrap();
         for part in ["2 modes", "probe.gdtf", "A (no Beam)", "B (no DMXChannels)"] {
             assert!(said.contains(part), "{said}");
         }
-        assert!(!said.contains("somewhere"), "{said}");
     }
 
     #[test]
