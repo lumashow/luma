@@ -238,7 +238,7 @@ fn clean_fixture_row(page: &Patch, fixture: &PatchedFixture) -> El {
     let line = line
         .child(
             cell(W_MODEL).child(
-                text(format!("{} {}", fixture.manufacturer, fixture.model))
+                text(format!("{} {}", fixture.manufacturer, fixture.model).trim())
                     .truncate()
                     .font(fonts::sans(rpx(11.5), fonts::REGULAR))
                     .color(ladder::foreground_alpha(0.52)),

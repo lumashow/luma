@@ -600,6 +600,41 @@ fn a_fixture_hangs_off_its_host_by_its_housing() {
     assert!(beam.y < -0.99, "a flown light still fires down: {}", beam.y);
 }
 
+/// A light nothing is known about still hangs where it was hung: it has no
+/// housing to measure, so it hangs by its own origin.
+#[test]
+fn a_light_without_a_definition_still_hangs() {
+    let mut graph = venue();
+    let unknown = Node {
+        catalog_ref: None,
+        ..node(
+            "unknown",
+            NodeKind::Fixture,
+            "",
+            &[("u", -1.0), ("v", 3.0), ("trim", 6.5)],
+        )
+    };
+    graph.insert(unknown);
+    graph
+        .attach(
+            "unknown",
+            Edge::mated("venue", FIXTURE_CLAMP_SOCKET, RIG_SOCKET, 0.0),
+            catalog(),
+        )
+        .expect("a light with no definition can be hung");
+    let solved = resolve(&graph, catalog());
+    let at = |id: &str| {
+        let pose = solved.poses().find(|pose| pose.node == id);
+        pose.unwrap_or_else(|| panic!("{id} is placed")).world
+    };
+    // `flown` hangs from the same spot, a housing lower.
+    let offset = at("unknown").w_axis - at("flown").w_axis;
+    assert!(
+        (offset.truncate() - DVec3::Y * standoff()).length() < 1e-9,
+        "it hangs by its origin from the point it was clamped to: {offset}"
+    );
+}
+
 /// This room's tile map at `cell_m`.
 fn tiles(cell_m: f64) -> String {
     TileMap {

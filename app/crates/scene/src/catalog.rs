@@ -1308,14 +1308,17 @@ impl NodeSockets for VenueSockets {
     }
 
     fn sockets(&self, node: &Node) -> Vec<ResolvedSocket> {
+        // A fixture's `catalog_ref` is its definition's path, not a piece: it
+        // hangs off its host's socket and needs only one of its own to hang by.
+        // One with no definition hangs by its origin.
+        if node.kind == NodeKind::Fixture {
+            let path = node.catalog_ref.as_deref();
+            let standoff = path.map_or(0.0, |path| self.housings.standoff(path));
+            return vec![fixture_clamp(standoff)];
+        }
         let Some(catalog_ref) = node.catalog_ref.as_deref() else {
             return Vec::new();
         };
-        // A fixture's `catalog_ref` is a `fixtures` row id, not a piece: it
-        // hangs off its host's socket and needs only one of its own to hang by.
-        if node.kind == NodeKind::Fixture {
-            return vec![fixture_clamp(self.housings.standoff(catalog_ref))];
-        }
         match piece(catalog_ref).map(|p| p.geometry) {
             Some(Geometry::Procedural(family)) => {
                 procedural_sockets(node_params(family, &node.params))
