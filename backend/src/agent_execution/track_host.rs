@@ -71,7 +71,7 @@ const MAX_SAMPLES: usize = 2048;
 pub struct TrackHost {
     runtime: Handle,
     pool: SqlitePool,
-    storage: StorageRoot,
+    pub(super) storage: StorageRoot,
     resources_root: PathBuf,
     controls: Arc<crate::controls::ControlBanks>,
     workspace: Arc<Workspace>,

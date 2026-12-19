@@ -194,7 +194,7 @@ const COLUMNS: &str = "venue_id, sha256, byte_size, name, media_type, storage_pa
 
 pub struct VenueFiles {
     pool: SqlitePool,
-    state_pool: SqlitePool,
+    state_pool: Option<SqlitePool>,
     disk: Disk,
     remote: Storage,
     transfers: SingleFlight,
@@ -203,10 +203,19 @@ pub struct VenueFiles {
 
 impl VenueFiles {
     pub(crate) fn new(pool: SqlitePool, state_pool: SqlitePool, storage: &StorageRoot) -> Self {
+        Self {
+            state_pool: Some(state_pool),
+            ..Self::local(pool, storage)
+        }
+    }
+
+    /// Use the files already beside a library, without opening a session,
+    /// downloading remote files or moving orphans back into place.
+    pub fn local(pool: SqlitePool, storage: &StorageRoot) -> Self {
         crate::fixtures::imported::read_from(storage.venue_files_dir());
         Self {
             pool,
-            state_pool,
+            state_pool: None,
             disk: Disk(storage.venue_files_dir()),
             remote: Storage::from_config(),
             transfers: SingleFlight::default(),
@@ -339,7 +348,8 @@ impl VenueFiles {
             Availability::Pending => return Err(VenueFileError::Pending),
             Availability::Remote => {}
         }
-        let session = auth::get_current_auth(&self.state_pool)
+        let state = self.state_pool.as_ref().ok_or(SyncError::AuthRequired)?;
+        let session = auth::get_current_auth(state)
             .await
             .map_err(SyncError::from)?
             .filter(|session| session.principal.user_id == principal)
@@ -417,8 +427,12 @@ impl VenueFiles {
     ) -> Result<Option<PathBuf>, VenueFileError> {
         let path = self.disk.path(venue_id, hash);
         let hash = hash.clone();
+        let restore = self.state_pool.is_some();
         blocking(move || {
             if !path.is_file() {
+                if !restore {
+                    return Ok(None);
+                }
                 // Back in the venue before its orphan was swept.
                 match std::fs::rename(path.with_extension(ORPHAN), &path) {
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -1123,7 +1137,7 @@ mod tests {
         ))
         .await;
         storage.put(&format!("{BUCKET}/room/{digest}"), &bytes);
-        auth::install_test_session(&bob.files.state_pool, "bob").await;
+        auth::install_test_session(bob.files.state_pool.as_ref().unwrap(), "bob").await;
 
         let path = imported::fixture_path("room", &digest, "Only");
         let resources = Path::new("");
@@ -1206,16 +1220,24 @@ mod tests {
         let file = bob.files.resolve("room", &hash).await.unwrap();
         assert_eq!(file.availability, Availability::Remote);
 
+        let root = StorageRoot::from_path(bob._directory.path().to_owned());
+        let local =
+            VenueFiles::local(bob.files.pool.clone(), &root).with_remote(storage.url.clone());
+        assert!(local.fetch("room", &hash).await.is_err());
+        assert_eq!(storage.count("GET"), 0);
+
         let (stage, export) = tokio::join!(
             bob.files.fetch("room", &hash),
             bob.files.fetch("room", &hash)
         );
-        assert_eq!(stage.unwrap(), export.unwrap());
+        let path = stage.unwrap();
+        assert_eq!(path, export.unwrap());
+        assert_eq!(local.fetch("room", &hash).await.unwrap(), path);
         assert_eq!(storage.count("GET"), 1);
 
         drop(storage);
         sqlx::query("DELETE FROM auth_session")
-            .execute(&bob.files.state_pool)
+            .execute(bob.files.state_pool.as_ref().unwrap())
             .await
             .unwrap();
         let path = bob.files.fetch("room", &hash).await.unwrap();
