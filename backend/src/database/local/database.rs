@@ -872,6 +872,26 @@ mod tests {
         assert_eq!(points, "[[1,2]]");
     }
 
+    #[tokio::test]
+    async fn adding_layers_keeps_existing_free_placements_unordered() {
+        let (directory, pool) = library_before(20_261_219_160_000).await;
+        sqlx::raw_sql(
+            "INSERT INTO venues (id, uid, name) VALUES ('v', 'user-1', 'Hall');
+             INSERT INTO venue_nodes (id, uid, venue_id, kind) VALUES ('root', 'user-1', 'v', 'venue');
+             INSERT INTO venue_nodes (id, uid, venue_id, kind, parent_id, transform)
+             VALUES ('deck', 'user-1', 'v', 'piece', 'root', '[1,2,3,0,0,0,1]');",
+        ).execute(&pool).await.unwrap();
+        pool.close().await;
+        let db = init_app_db_at(directory.path()).await.unwrap();
+        let pose: (String, String, Option<u32>) = sqlx::query_as(
+            "SELECT parent_id, transform, sibling_order FROM venue_nodes WHERE id = 'deck'",
+        )
+        .fetch_one(&db.0)
+        .await
+        .unwrap();
+        assert_eq!(pose, ("root".into(), "[1,2,3,0,0,0,1]".into(), None));
+    }
+
     /// The table a venue's nodes are in is rebuilt to hold a transform. Every
     /// node keeps its place, and everything that hangs off the rows stays.
     #[tokio::test]

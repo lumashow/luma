@@ -823,6 +823,7 @@ impl Plan {
     pub fn edge(&self) -> Edge {
         Edge {
             parent: self.parent.clone(),
+            sibling_order: None,
             attachment: Attachment::Socket(self.mate.clone()),
         }
     }

@@ -93,7 +93,7 @@ fn root_placement(synced: &super::schema::SyncedTable, column: &str) -> bool {
     synced.name == "venue_nodes"
         && matches!(
             column,
-            "parent_id" | "my_socket" | "their_socket" | "roll" | "transform"
+            "parent_id" | "my_socket" | "their_socket" | "roll" | "transform" | "sibling_order"
         )
 }
 
@@ -264,11 +264,11 @@ async fn a_placement_uploads_whole_whichever_part_of_it_changed() {
     let far = "[11.0,0.0,0.0,0.0,0.0,0.0,1.0]";
     let mated = |parent: &str, roll: f64| {
         json!({"parent_id": parent, "my_socket": "bottom", "their_socket": "top",
-               "roll": roll, "transform": null})
+               "roll": roll, "transform": null, "sibling_order": null})
     };
     let free = |parent: &str, transform: &str| {
         json!({"parent_id": parent, "my_socket": null, "their_socket": null,
-               "roll": null, "transform": transform})
+               "roll": null, "transform": transform, "sibling_order": null})
     };
     for (edit, uploaded) in [
         ("label = 'Deck'".to_owned(), json!({"label": "Deck"})),

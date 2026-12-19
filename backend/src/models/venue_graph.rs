@@ -26,7 +26,7 @@ use luma_scene::venue::{
 pub struct VenueNode {
     pub id: String,
     pub venue_id: String,
-    /// `venue` | `stage` | `run` | `tower` | `piece` | `fixture` | `array`.
+    /// `venue` | `layer` | `group` | `stage` | `run` | `tower` | `piece` | `fixture` | `array`.
     pub kind: String,
     /// What says what shape this node is: a catalog piece id, or a fixture's
     /// bundle path. Read back off the patch for a fixture node written before
@@ -267,7 +267,7 @@ impl From<&DanglingSocket> for ResolvedDangling {
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct ResolvedVenue {
-    /// Depth-first from the root, children in id order. Deterministic.
+    /// Depth-first from the root, children in sibling order. Deterministic.
     pub nodes: Vec<ResolvedNode>,
     pub constraints: Vec<ResolvedConstraint>,
     pub dangling: Vec<ResolvedDangling>,
@@ -543,7 +543,7 @@ impl StageCatalog {
         Self {
             kinds: NodeKind::ALL
                 .iter()
-                .filter(|kind| **kind != NodeKind::Venue)
+                .filter(|kind| !matches!(kind, NodeKind::Venue | NodeKind::Layer | NodeKind::Group))
                 .map(|kind| kind.as_str().to_string())
                 .collect(),
             root_sockets: vec![

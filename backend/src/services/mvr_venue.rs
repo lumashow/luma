@@ -108,6 +108,7 @@ struct Scene {
 }
 
 struct Object {
+    kind: NodeKind,
     uuid: String,
     label: Option<String>,
     /// Index into [`Scene::objects`]. The room itself for `None`.
@@ -215,7 +216,20 @@ impl Scene {
                 warn(Warning::NewId);
             }
 
+            let kind = match object.kind.as_str() {
+                "Layer" if object.parent.is_some() => {
+                    return Err(format!("{name} is a nested layer"))
+                }
+                "Layer" => NodeKind::Layer,
+                "GroupObject" => NodeKind::Group,
+                "Fixture" => NodeKind::Fixture,
+                _ => NodeKind::Piece,
+            };
+            if matches!(kind, NodeKind::Layer | NodeKind::Group) && model.is_some() {
+                return Err(format!("{name} has a model directly on a layer or group"));
+            }
             objects.push(Object {
+                kind,
                 uuid: object.uuid.clone(),
                 label: Some(object.name.clone()).filter(|name| !name.is_empty()),
                 parent: object.parent,
@@ -256,13 +270,18 @@ fn rows(objects: Vec<Object>, venue_id: &str, root: &str) -> (VenueGraphRows, Ve
     };
     let mut nodes = vec![node(root.to_owned(), NodeKind::Venue, None, None, None)];
     let mut patch = Vec::new();
+    // Slot zero counts layers. Each other slot counts the children
+    // of the corresponding node, even when its subtree is interleaved.
+    let mut next = vec![0u32; objects.len() + 1];
     for object in objects {
         let id = across(venue_id, &object.uuid);
-        let parent = object.parent.map_or(root, |p| &nodes[p + 1].id).to_owned();
-        let edge = Some(Edge::free(parent, object.at));
+        let parent = object.parent.map_or(0, |p| p + 1);
+        let mut edge = Edge::free(&nodes[parent].id, object.at);
+        edge.sibling_order = Some(next[parent]);
+        next[parent] += 1;
         let label = object.label;
-        let (kind, catalog_ref) = match object.light {
-            None => (NodeKind::Piece, object.model),
+        let catalog_ref = match object.light {
+            None => object.model,
             Some(light) => {
                 let path = light
                     .gdtf
@@ -288,10 +307,10 @@ fn rows(objects: Vec<Object>, venue_id: &str, root: &str) -> (VenueGraphRows, Ve
                     // The file's addresses are somebody's choice.
                     address_pinned: light.footprint.is_some(),
                 });
-                (NodeKind::Fixture, looks)
+                looks
             }
         };
-        nodes.push(node(id, kind, catalog_ref, label, edge));
+        nodes.push(node(id, object.kind, catalog_ref, label, Some(edge)));
     }
     let rows = VenueGraphRows {
         nodes,

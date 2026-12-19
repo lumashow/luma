@@ -6,8 +6,8 @@
 //! Something held by its transform is written under what it is held to, which
 //! keeps the tree of an imported scene. Something mated to a socket is written
 //! beside its host: the mate is Luma's, and some readers ignore the matrix of a
-//! parent when they place a fixture. So the groups at the top are the layers,
-//! and the rest at the top is in a layer named after the venue.
+//! parent when they place a fixture. Anything outside a layer goes into a
+//! layer named after the venue.
 //!
 //! Written: fixtures imported from GDTF, with the file's own bytes; pieces
 //! that are one GLB, which is a venue file (`glb:<sha256>`) or a catalog mesh;
@@ -203,6 +203,7 @@ pub async fn export(
                     _ => frame(pose.world, HALF_TURN, origin),
                 };
                 written.push(Written {
+                    is_layer: pose.kind == NodeKind::Layer,
                     uuid: across(venue_id, &pose.node),
                     name: name.unwrap_or_default(),
                     world,
@@ -410,6 +411,7 @@ impl Assets<'_> {
 
 /// Something the file will have, before it is known what is in it.
 struct Written {
+    is_layer: bool,
     uuid: String,
     name: String,
     /// Where it stands in the file's world.
@@ -419,8 +421,7 @@ struct Written {
     parent: Option<usize>,
 }
 
-/// The tree of what is written. A group at the top is a layer, and anything
-/// else there is in a layer of the venue's own.
+/// Only explicit layers become layers. A loose group stays a group.
 fn layers(written: Vec<Written>, venue_id: &str, venue: String) -> Vec<Layer> {
     let worlds: Vec<DAffine3> = written.iter().map(|item| item.world).collect();
     let mut children: Vec<Vec<SceneNode>> = written.iter().map(|_| Vec::new()).collect();
@@ -433,8 +434,8 @@ fn layers(written: Vec<Written>, venue_id: &str, venue: String) -> Vec<Layer> {
         inside.reverse();
         let from = item.parent.map_or(DAffine3::IDENTITY, |p| worlds[p]);
         let matrix = matrix(from.inverse() * item.world);
-        let node = match (item.parent, item.content) {
-            (None, Content::Group) => {
+        let node = match (item.is_layer, item.content) {
+            (true, Content::Group) => {
                 layers.push(Layer {
                     uuid: item.uuid,
                     name: item.name,

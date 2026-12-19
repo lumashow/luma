@@ -689,6 +689,7 @@ impl<'a> Stage<'a> {
             };
             let edge = Edge {
                 parent,
+                sibling_order: step.sibling_order,
                 attachment: step.attachment,
             };
             let copy = if step.kind == NodeKind::Fixture {
@@ -941,7 +942,8 @@ impl<'a> Stage<'a> {
                     "`{node_id}` is not held by a transform"
                 )));
             };
-            let edge = Edge::free(edge.parent.clone(), *transform);
+            let mut edge = edge.clone();
+            edge.attachment = Attachment::Free(*transform);
             venue_graph_db::set_placement(&mut access, node_id, &edge).await?;
         }
         let Some(last) = ids.last() else {
@@ -1462,6 +1464,12 @@ pub(crate) async fn restore_rows(
 /// ones that never reach the root. `None` if the rows are not a graph.
 fn parents_first(rows: &VenueGraphRows) -> Option<Vec<&VenueNode>> {
     let graph = rows.to_graph()?;
+    if graph
+        .relations()
+        .any(|(node, edge)| node.kind == NodeKind::Layer && edge.parent != graph.root())
+    {
+        return None;
+    }
     let walk = graph.subtree(graph.root());
     let place: HashMap<&str, usize> = walk.iter().map(String::as_str).zip(0..).collect();
     let mut nodes: Vec<&VenueNode> = rows.nodes.iter().collect();
@@ -2100,7 +2108,7 @@ impl<'a> Stage<'a> {
             };
             let mut edge = Edge {
                 parent,
-                attachment: edge.attachment.clone(),
+                ..edge.clone()
             };
             let mut params: BTreeMap<String, f64> = node
                 .params
@@ -2276,6 +2284,7 @@ pub fn duplicate_plan(
             } else {
                 edge.parent.clone()
             },
+            sibling_order: if is_root { None } else { edge.sibling_order },
             attachment,
             params: mirrored(node, flip),
         });
@@ -2292,6 +2301,7 @@ pub struct CopyStep {
     /// The *source* parent for a descendant; the landing host for the root.
     pub parent: String,
     pub attachment: Attachment,
+    pub sibling_order: Option<u32>,
     pub params: BTreeMap<String, f64>,
 }
 
@@ -2669,6 +2679,9 @@ fn require_kind(kind: &str) -> Result<()> {
     match NodeKind::from_name(kind) {
         Some(NodeKind::Venue) => Err(StageError::Refused(
             "a venue has exactly one root, and it is made with the venue".into(),
+        )),
+        Some(NodeKind::Layer | NodeKind::Group) => Err(StageError::Refused(
+            "a layer or group has no sockets".into(),
         )),
         // A light is two rows, its node and its patch row, and only
         // `distribute` (or a duplicate of a light) writes both.

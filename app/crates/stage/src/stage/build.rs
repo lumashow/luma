@@ -228,6 +228,7 @@ impl Build {
         }
         let what = match (node.kind, node.catalog_ref.as_deref()) {
             (NodeKind::Fixture, _) => "Fixture",
+            (NodeKind::Layer, _) => "Layer",
             (_, None) => "Group",
             (_, Some(name)) if !matches!(node.asset(), Some(AssetRef::Model(_))) => {
                 return name.to_owned();

@@ -93,6 +93,7 @@ impl Build {
                 },
                 luma_scene::venue::Edge {
                     parent,
+                    sibling_order: step.sibling_order,
                     attachment: step.attachment.clone(),
                 },
             );

@@ -358,9 +358,17 @@ async fn an_import_makes_native_nodes_and_keeps_no_archive() {
     ] {
         assert_eq!(parent(name), want, "{name}");
     }
-    for name in ["Rig", "Notes", "set", "empty", "flag", "hood", "prop"] {
+    for (name, kind) in [
+        ("Rig", "layer"),
+        ("Notes", "layer"),
+        ("set", "group"),
+        ("empty", "group"),
+        ("flag", "piece"),
+        ("hood", "piece"),
+        ("prop", "piece"),
+    ] {
         let node = named(&rows, name);
-        assert_eq!((node.kind.as_str(), &node.catalog_ref), ("piece", &None));
+        assert_eq!((node.kind.as_str(), &node.catalog_ref), (kind, &None));
     }
     // A model placed as it is keeps its bytes, and what Luma makes is a GLB.
     let own = format!("glb:{}", FileHash::of(&riser()));
@@ -462,6 +470,45 @@ async fn an_unsupported_light_can_reserve_its_address_and_keep_its_model() {
     assert_eq!(out["next"].addresses, [518]);
 }
 
+/// Traversal order records the order of layers and siblings. Compare parents
+/// by index so even empty or identically named groups are distinguishable.
+pub(crate) fn hierarchy(bytes: &[u8]) -> Vec<(String, Option<usize>)> {
+    let mvr = Mvr::read(bytes.to_vec()).unwrap();
+    mvr.objects()
+        .iter()
+        .map(|o| (o.uuid.clone(), o.parent))
+        .collect()
+}
+
+#[tokio::test]
+async fn a_loose_group_stays_a_group_and_a_layer_cannot_be_nested() {
+    let directory = tempfile::tempdir().unwrap();
+    let services = library(directory.path()).await;
+    let venue = imported(&services, rig()).await.venue;
+    let (rows, _) = held(&services, &venue.id).await;
+    let layer = named(&rows, "Rig");
+    let empty = named(&rows, "empty");
+    assert_eq!(layer.kind, "layer");
+    assert_eq!(empty.kind, "group");
+    let resources = resources();
+    let stage = Stage::new(&services.db.0, &resources, &venue.id);
+    let root = &layer.placement.as_ref().unwrap().parent;
+    stage
+        .rehang(&empty.id, Edge::free(root, LocalTransform::IDENTITY))
+        .await
+        .unwrap();
+    assert!(stage
+        .rehang(&layer.id, Edge::free(&empty.id, LocalTransform::IDENTITY))
+        .await
+        .is_err());
+    let file = exported(&services, &venue.id).await;
+    let out = said(&file);
+    assert_eq!(out["empty"].kind, "GroupObject");
+    assert_eq!(out["empty"].uuid, uuid("empty"));
+    assert_eq!(out["Rig"].kind, "Layer");
+    assert_eq!(out["Notes"].kind, "Layer");
+}
+
 #[tokio::test]
 async fn an_imported_venue_reopens_and_goes_out_as_what_came_in() {
     let directory = tempfile::tempdir().unwrap();
@@ -471,6 +518,7 @@ async fn an_imported_venue_reopens_and_goes_out_as_what_came_in() {
 
     let services = library(directory.path()).await;
     let first = exported(&services, &venue.id).await;
+    assert_eq!(hierarchy(&rig()), hierarchy(&first));
     let (came, went) = (said(&rig()), said(&first));
     assert_eq!(
         came.keys().collect::<Vec<_>>(),
@@ -528,6 +576,7 @@ async fn an_imported_venue_reopens_and_goes_out_as_what_came_in() {
             "{found:?}"
         );
         file = exported(&services, &made.venue.id).await;
+        assert_eq!(hierarchy(&rig()), hierarchy(&file));
         let next = said(&file);
         assert_eq!(last.len(), next.len());
         for (name, last) in &last {

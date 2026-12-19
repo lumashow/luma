@@ -277,6 +277,10 @@ after it. A new migration adds its line here.
   on, publish a build with `SYNC_FORMAT = 9` to both stable and nightly.
   Then raise `data_format()` directly from 7 to 9 in a separate migration.
   Only then enable imports that write free placements or unpatched lights.
+- `20261219160000_venue_layers.sql` — before deploying the format 9 client,
+  which uploads `sibling_order` with placement. The existing sync rules select
+  whole rows. Layers, groups and ordered placements stay gated until the same
+  separate format 9 cutover. Existing venues retain their node id order.
 
 `row_model.sql` drops the old sync schema first and builds the row model, so
 the folder starts there and runs on a project that has been reset. On an

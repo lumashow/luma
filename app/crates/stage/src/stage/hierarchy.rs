@@ -1,7 +1,7 @@
 //! The Stage tree follows placement edges, including lights and empty frames.
 //! Fixture selection groups are independent of where anything hangs.
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::rc::Rc;
 
 use luma_core::Luma;
@@ -42,15 +42,15 @@ impl Build {
 // Walk the stored graph, not just the objects the solver could draw. A partial
 // sync can leave a parent missing. Visit disconnected nodes too, exactly once.
 fn entries(graph: &VenueGraph, folded: &HashSet<String>) -> Vec<Entry> {
-    let mut children = HashMap::<&str, Vec<&str>>::new();
+    let children = graph.children();
     let mut roots = vec![graph.root()];
     for node in graph.nodes().filter(|node| node.kind != NodeKind::Venue) {
-        match graph
+        if graph
             .edge(&node.id)
-            .filter(|e| graph.node(&e.parent).is_some())
+            .and_then(|e| graph.node(&e.parent))
+            .is_none()
         {
-            Some(edge) => children.entry(&edge.parent).or_default().push(&node.id),
-            None => roots.push(&node.id),
+            roots.push(&node.id);
         }
     }
     let mut rows = Vec::new();
@@ -78,7 +78,12 @@ fn entries(graph: &VenueGraph, folded: &HashSet<String>) -> Vec<Entry> {
                 });
             }
             let hide = hidden || folded.contains(id);
-            stack.extend(below.iter().rev().map(|&child| (child, depth + 1, hide)));
+            stack.extend(
+                below
+                    .iter()
+                    .rev()
+                    .map(|(child, _)| (child.id.as_str(), depth + 1, hide)),
+            );
         }
     }
     rows
@@ -154,9 +159,24 @@ fn element_row(s: &Luma, entry: &Entry) -> El {
                 ))
                 .color(ladder::foreground()),
         );
-    if entry.children > 0 {
+    let frame = match build
+        .graph
+        .node(id)
+        .filter(|n| n.label.is_some())
+        .map(|n| n.kind)
+    {
+        Some(NodeKind::Layer) => Some("Layer"),
+        Some(NodeKind::Group) => Some("Group"),
+        _ => None,
+    };
+    let detail = match (frame, entry.children) {
+        (kind, 0) => kind.map(str::to_owned),
+        (Some(kind), count) => Some(format!("{kind} · {count}")),
+        (None, count) => Some(count.to_string()),
+    };
+    if let Some(detail) = detail {
         body = body.child(
-            text(entry.children.to_string())
+            text(detail)
                 .font(fonts::sans(11.0, fonts::REGULAR))
                 .color(ladder::foreground_alpha(0.46)),
         );
@@ -231,6 +251,26 @@ mod tests {
         node.kind = kind;
         node.catalog_ref = None;
         graph.insert_placed(node, Edge::free(parent, LocalTransform::IDENTITY));
+    }
+
+    #[test]
+    fn sibling_order_precedes_ids_and_unordered_children_follow() {
+        let mut graph = room();
+        add(&mut graph, "layer", "venue", NodeKind::Layer);
+        add(&mut graph, "a", "layer", NodeKind::Piece);
+        for (id, order) in [("c", 1), ("b", 1), ("z", 0)] {
+            let mut group = piece(id, 0.);
+            group.kind = NodeKind::Group;
+            group.catalog_ref = None;
+            let mut edge = Edge::free("layer", LocalTransform::IDENTITY);
+            edge.sibling_order = Some(order);
+            graph.insert_placed(group, edge);
+        }
+        let rows = entries(&graph, &HashSet::new());
+        assert_eq!(
+            rows.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(),
+            ["venue", "layer", "z", "b", "c", "a"]
+        );
     }
 
     #[test]

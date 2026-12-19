@@ -20,7 +20,7 @@
 //!
 //! # Determinism
 //!
-//! Depth-first, children sorted by node id. Two solves of the same graph
+//! Depth-first, children in sibling order. Two solves of the same graph
 //! produce byte-identical poses.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -40,6 +40,10 @@ pub enum NodeKind {
     /// The root: the venue floor plus the audience direction. Exactly one per
     /// venue, and the only node with no parent.
     Venue,
+    /// A top-level frame in the venue.
+    Layer,
+    /// A transform that can hold children without a model of its own.
+    Group,
     /// A deck or riser — a surface other things stand on.
     Stage,
     /// Truss segments carrying one `along(t)` over their total length.
@@ -56,8 +60,10 @@ pub enum NodeKind {
 }
 
 impl NodeKind {
-    pub const ALL: [NodeKind; 7] = [
+    pub const ALL: [NodeKind; 9] = [
         NodeKind::Venue,
+        NodeKind::Layer,
+        NodeKind::Group,
         NodeKind::Stage,
         NodeKind::Run,
         NodeKind::Tower,
@@ -71,6 +77,8 @@ impl NodeKind {
     pub fn as_str(self) -> &'static str {
         match self {
             NodeKind::Venue => "venue",
+            NodeKind::Layer => "layer",
+            NodeKind::Group => "group",
             NodeKind::Stage => "stage",
             NodeKind::Run => "run",
             NodeKind::Tower => "tower",
@@ -260,6 +268,8 @@ impl Node {
 pub struct Edge {
     pub parent: String,
     pub attachment: Attachment,
+    /// Position among this parent's children. Unordered nodes follow ordered ones.
+    pub sibling_order: Option<u32>,
 }
 
 /// How a node is held to its parent. Either way it is one relation to the
@@ -300,6 +310,7 @@ impl Edge {
     ) -> Self {
         Self {
             parent: parent.into(),
+            sibling_order: None,
             attachment: Attachment::Socket(Mate {
                 my_socket: my_socket.into(),
                 their_socket: their_socket.into(),
@@ -311,6 +322,7 @@ impl Edge {
     pub fn free(parent: impl Into<String>, transform: LocalTransform) -> Self {
         Self {
             parent: parent.into(),
+            sibling_order: None,
             attachment: Attachment::Free(transform),
         }
     }
@@ -345,6 +357,8 @@ impl Edge {
 pub struct EdgeColumns {
     pub parent: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sibling_order: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub my_socket: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub their_socket: Option<String>,
@@ -370,23 +384,27 @@ impl TryFrom<EdgeColumns> for Edge {
     type Error = MixedPlacement;
 
     fn try_from(columns: EdgeColumns) -> Result<Self, MixedPlacement> {
-        match columns {
+        let mut edge = match columns {
             EdgeColumns {
                 parent: Some(parent),
                 my_socket: Some(my_socket),
                 their_socket: Some(their_socket),
                 roll: Some(roll),
                 transform: None,
-            } => Ok(Edge::mated(parent, my_socket, their_socket, roll)),
+                ..
+            } => Edge::mated(parent, my_socket, their_socket, roll),
             EdgeColumns {
                 parent: Some(parent),
                 my_socket: None,
                 their_socket: None,
                 roll: None,
                 transform: Some(transform),
-            } => Ok(Edge::free(parent, transform)),
-            _ => Err(MixedPlacement),
-        }
+                ..
+            } => Edge::free(parent, transform),
+            _ => return Err(MixedPlacement),
+        };
+        edge.sibling_order = columns.sibling_order;
+        Ok(edge)
     }
 }
 
@@ -394,6 +412,7 @@ impl From<Edge> for EdgeColumns {
     fn from(edge: Edge) -> Self {
         let columns = EdgeColumns {
             parent: Some(edge.parent),
+            sibling_order: edge.sibling_order,
             ..EdgeColumns::default()
         };
         match edge.attachment {
@@ -602,18 +621,31 @@ pub enum EdgeError {
     UnknownParent(String),
     /// The root is the venue frame and has no parent.
     RootHasNoParent,
+    LayerOutsideVenue,
     /// The parent is the child, or one of its descendants.
-    Cycle { child: String, parent: String },
+    Cycle {
+        child: String,
+        parent: String,
+    },
     /// The parent is an array. Its members are derived at solve time and have
     /// no rows, so there is no copy an edge could name.
     ParentIsArray(String),
     /// The child's catalog entry has no socket by that name.
-    MissingSocket { node: String, socket: String },
+    MissingSocket {
+        node: String,
+        socket: String,
+    },
     /// The parent's catalog entry has no socket by that name.
-    MissingHostSocket { node: String, socket: String },
+    MissingHostSocket {
+        node: String,
+        socket: String,
+    },
     /// The pair exists but cannot mate: different joint kinds, or the wrong
     /// halves (see [`crate::sockets::Polarity`]).
-    Polarity { held: SocketType, host: SocketType },
+    Polarity {
+        held: SocketType,
+        host: SocketType,
+    },
 }
 
 impl std::fmt::Display for EdgeError {
@@ -621,6 +653,9 @@ impl std::fmt::Display for EdgeError {
         match self {
             EdgeError::UnknownNode(id) => write!(f, "no node `{id}` in this venue"),
             EdgeError::UnknownParent(id) => write!(f, "no parent `{id}` in this venue"),
+            EdgeError::LayerOutsideVenue => {
+                f.write_str("a layer must hang directly from the venue")
+            }
             EdgeError::RootHasNoParent => f.write_str("the venue root cannot be attached"),
             EdgeError::ParentIsArray(id) => write!(
                 f,
@@ -898,6 +933,22 @@ impl VenueGraph {
             .filter_map(|(child, edge)| Some((self.nodes.get(child)?, edge)))
     }
 
+    /// Shared by the solver and Stage tree. Stable sort retains node id order
+    /// for equal positions (including concurrent edits) and old venues.
+    pub fn children(&self) -> BTreeMap<&str, Vec<(&Node, &Edge)>> {
+        let mut children: BTreeMap<&str, Vec<(&Node, &Edge)>> = BTreeMap::new();
+        for (child, edge) in self.relations() {
+            children
+                .entry(&edge.parent)
+                .or_default()
+                .push((child, edge));
+        }
+        for siblings in children.values_mut() {
+            siblings.sort_by_key(|(_, edge)| (edge.sibling_order.is_none(), edge.sibling_order));
+        }
+        children
+    }
+
     /// A row can be dropped before the graph exists — a `kind` outside the
     /// alphabet has no variant to become — and the caller reads one channel for
     /// "what did this venue have to decide for me", not two.
@@ -925,6 +976,10 @@ impl VenueGraph {
             .nodes
             .get(&edge.parent)
             .ok_or_else(|| EdgeError::UnknownParent(edge.parent.clone()))?;
+
+        if child_node.kind == NodeKind::Layer && edge.parent != self.root {
+            return Err(EdgeError::LayerOutsideVenue);
+        }
 
         // Invariant 5: an array is not a host. Its members are derived at
         // solve time and hold no rows, so an edge naming the anchor would seat
@@ -1332,7 +1387,7 @@ pub struct ResolvedVenue {
 }
 
 impl ResolvedVenue {
-    /// Every placed node, depth-first with children in id order. An array
+    /// Every placed node, depth-first with children in sibling order. An array
     /// node is followed by its derived members, which name it as their parent.
     pub fn poses(&self) -> impl Iterator<Item = &NodePose> {
         self.poses.iter()
@@ -1411,21 +1466,12 @@ pub struct Placement {
     pub constraints: Vec<ConstraintReport>,
 }
 
-/// Depth-first from the root with children in id order, so the output is
+/// Depth-first from the root with children in sibling order, so the output is
 /// byte-identical across runs. A node the walk cannot reach is absent rather
 /// than placed at the origin, and warned about as [`Warning::Unreachable`].
 #[must_use]
 pub fn resolve<S: NodeSockets + ?Sized>(graph: &VenueGraph, sockets: &S) -> ResolvedVenue {
-    // Children by parent, each list already in id order because `edges` is a
-    // `BTreeMap`. Built once: the alternative is a scan per node, which is the
-    // difference between linear and quadratic on a 500-node rig.
-    let mut children: BTreeMap<&str, Vec<(&Node, &Edge)>> = BTreeMap::new();
-    for (child, edge) in graph.relations() {
-        children
-            .entry(edge.parent.as_str())
-            .or_default()
-            .push((child, edge));
-    }
+    let children = graph.children();
 
     // What the loader decided, first: it happened first, and a row that never
     // became a node has no other way to be heard.

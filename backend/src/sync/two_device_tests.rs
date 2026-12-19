@@ -3340,6 +3340,8 @@ async fn an_mvr_round_trips_through_another_members_device() {
     )
     .await;
     let before = export(&b.sql, &member).await;
+    let tree = mvr_venue::tests::hierarchy(&source);
+    assert_eq!(tree, mvr_venue::tests::hierarchy(&before));
     assert!(before == export(&a.sql, &owner).await);
 
     b.sync.disconnect().await;
@@ -3358,6 +3360,7 @@ async fn an_mvr_round_trips_through_another_members_device() {
         .await
         .unwrap();
     let moved = export(&b.sql, &member).await;
+    assert_eq!(tree, mvr_venue::tests::hierarchy(&moved));
     let right = |mvr: &[u8]| mvr_venue::tests::said(mvr)["right"].at.translation;
     let delta = right(&moved) - right(&source);
     assert!(delta.abs_diff_eq(glam::DVec3::Z, 1e-9));
