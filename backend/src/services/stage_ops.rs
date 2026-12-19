@@ -899,13 +899,14 @@ impl<'a> Stage<'a> {
     /// said about the surface it hung on goes with that surface: on a socket it
     /// lands flush. A light keeps its rest aim, which is off its own mount.
     ///
-    /// The server refuses a transform until the data is at format 8
-    /// (`supabase/migrations/20261218130000_free_placement.sql`), so nothing a
-    /// person can reach calls this before then.
-    pub async fn rehang(&self, node_id: &str, edge: Edge) -> Result<PlacementReport> {
+    /// A change of attachment on the same host keeps its sibling position.
+    pub async fn rehang(&self, node_id: &str, mut edge: Edge) -> Result<PlacementReport> {
         let mut access = self.write().await?;
         require_in_venue(&mut access, &[node_id, &edge.parent]).await?;
         let graph = venue_graph::graph(&mut access).await?;
+        if let Some(old) = graph.edge(node_id).filter(|old| old.parent == edge.parent) {
+            edge.sibling_order = old.sibling_order;
+        }
         let mut node = graph
             .node(node_id)
             .cloned()

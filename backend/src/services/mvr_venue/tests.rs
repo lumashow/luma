@@ -492,6 +492,15 @@ async fn a_loose_group_stays_a_group_and_a_layer_cannot_be_nested() {
     assert_eq!(empty.kind, "group");
     let resources = resources();
     let stage = Stage::new(&services.db.0, &resources, &venue.id);
+    let parent = &named(&rows, "set").id;
+    stage
+        .rehang(&empty.id, Edge::free(parent, LocalTransform::IDENTITY))
+        .await
+        .unwrap();
+    assert_eq!(
+        hierarchy(&rig()),
+        hierarchy(&exported(&services, &venue.id).await)
+    );
     let root = &layer.placement.as_ref().unwrap().parent;
     stage
         .rehang(&empty.id, Edge::free(root, LocalTransform::IDENTITY))
