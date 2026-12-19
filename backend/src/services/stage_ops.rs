@@ -45,7 +45,7 @@ use crate::models::fixtures::PatchedFixture;
 use crate::models::venue_graph::{
     PlacementReport, Reach, ResolvedVenue, StageCatalog, VenueGraphRows,
 };
-use crate::services::{distribute as distribute_service, fixture_create};
+use crate::services::{distribute as distribute_service, fixture_create, patch as patch_service};
 use crate::sync::triggers::Attribution;
 use crate::sync::venue_files::{VenueFileError, VenueFiles};
 use crate::venue_graph;
@@ -1373,6 +1373,7 @@ pub(crate) async fn restore_rows(
             fixture_create::delete(access, &node.id).await?;
         }
     }
+    let mut patched = patch_service::occupancy(access).await?;
     for node in &rows.nodes {
         if node.kind != fixture || held(&node.id).is_some() {
             continue;
@@ -1383,7 +1384,7 @@ pub(crate) async fn restore_rows(
                 node.id
             ))
         })?;
-        fixture_create::restore(access, row, node).await?;
+        fixture_create::restore(access, &mut patched, row, node).await?;
         // Its groups went with it, so they come back with it.
         for membership in rows.memberships.iter().filter(|m| m.fixture_id == node.id) {
             crate::database::local::groups::restore_membership(access, membership).await?;
