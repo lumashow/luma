@@ -6,6 +6,7 @@ use crate::database::local::venue_graph::rig_changed;
 use crate::dispatch::AppServices;
 use crate::error::CommandError;
 use crate::fixtures::imported;
+use crate::fixtures::library::Package;
 use crate::models::fixtures::{
     FixtureDefinition, FixtureEntry, GdtfImport, PatchedFixture, SkippedMode,
 };
@@ -47,6 +48,40 @@ pub async fn import_gdtf(
         Attribution::PERSON,
     )
     .await?;
+    Ok(gdtf_import(added, modes))
+}
+
+/// [`search_fixtures`] for what the library offers as a download. These are
+/// placed only once [`acquire_fixture_package`] has added them to a venue.
+pub async fn search_fixture_packages(
+    services: &AppServices,
+    query: String,
+    offset: usize,
+    limit: usize,
+) -> Result<Vec<Package>, CommandError> {
+    let found = fixture_service::search_packages(&services.resources_root, &query)?;
+    Ok(found.into_iter().skip(offset).take(limit).collect())
+}
+
+/// Download the package into the venue and import it, as [`import_gdtf`] does
+/// a file the person chose.
+pub async fn acquire_fixture_package(
+    services: &AppServices,
+    venue_id: String,
+    package_id: String,
+) -> Result<GdtfImport, CommandError> {
+    let (added, modes) = fixture_service::acquire_package(
+        services.venue_files(),
+        &services.resources_root,
+        &venue_id,
+        &package_id,
+        Attribution::PERSON,
+    )
+    .await?;
+    Ok(gdtf_import(added, modes))
+}
+
+fn gdtf_import(added: Vec<FixtureEntry>, modes: imported::Modes) -> GdtfImport {
     let skipped = modes
         .into_iter()
         .filter_map(|(name, definition)| {
@@ -59,7 +94,7 @@ pub async fn import_gdtf(
             Some(SkippedMode { name, reason })
         })
         .collect();
-    Ok(GdtfImport { added, skipped })
+    GdtfImport { added, skipped }
 }
 
 /// Search the bundled definitions, building the index if this is the first ask.
