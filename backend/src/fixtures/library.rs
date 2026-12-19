@@ -21,7 +21,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use luma_fixture::control::{Attr, Control, Param, Range, Resolved, State};
 use luma_fixture::{Built, Fixture, JointKind};
 use once_cell::sync::Lazy;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::fixtures::gdtf::Import;
 use crate::fixtures::light::{ModeLight, Slot};
@@ -29,6 +29,7 @@ use crate::models::fixtures::{
     Bulb, Capability, Channel, ChannelColour, ChannelType, Dimensions, FixtureDefinition, Head,
     Lens, Mode, ModeChannel, Physical,
 };
+use crate::sync::venue_files::{FileHash, MAX_FILE_BYTES};
 
 /// What a library fixture's `fixture_path` starts with.
 pub const PREFIX: &str = "lib:";
@@ -262,11 +263,45 @@ pub fn shelf(resources_root: &Path, storage: &crate::storage::StorageRoot) -> Op
     })
 }
 
-/// `index.json`: one entry per shipped fixture.
+/// `index.json`: one entry per shipped fixture, and the packages.
 #[derive(Debug, Clone, Deserialize)]
 pub struct Index {
     pub version: String,
     pub fixtures: Vec<Entry>,
+    #[serde(default, deserialize_with = "readable")]
+    pub packages: Vec<Package>,
+}
+
+/// A fixture the library offers as a GDTF file, downloaded into a venue only
+/// when asked for ([`crate::services::fixtures::acquire_package`]).
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct Package {
+    pub id: String,
+    pub manufacturer: String,
+    pub model: String,
+    pub modes: Vec<EntryMode>,
+    /// What the download must be. No caller sees it or says it.
+    #[serde(skip_serializing)]
+    pub gdtf: PackageFile,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct PackageFile {
+    pub sha256: FileHash,
+    pub bytes: u64,
+}
+
+/// The packages this build can read. A bad entry, or a `packages` that is not
+/// a list, must not take the rest of the library with it.
+fn readable<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<Package>, D::Error> {
+    let serde_json::Value::Array(entries) = Deserialize::deserialize(deserializer)? else {
+        return Ok(Vec::new());
+    };
+    Ok(entries
+        .into_iter()
+        .filter_map(|entry| serde_json::from_value::<Package>(entry).ok())
+        .filter(|package| (1..=MAX_FILE_BYTES).contains(&package.gdtf.bytes))
+        .collect())
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
