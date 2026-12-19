@@ -33,6 +33,7 @@ pub(crate) struct Page {
     pub(crate) scrubs: Scrubs,
     pub(crate) previews: std::cell::RefCell<super::chooser::Previews>,
     pub(crate) polling: bool,
+    pub(crate) contribute: super::contribute::State,
 }
 
 impl Default for Page {
@@ -43,6 +44,7 @@ impl Default for Page {
             scrubs: Scrubs::default(),
             previews: Default::default(),
             polling: false,
+            contribute: Default::default(),
         }
     }
 }
@@ -229,7 +231,9 @@ pub(crate) fn controls(s: &Luma, cx: &mut Cx<Luma>) -> Option<El> {
         return Some(el());
     };
     let view = stage_view(build);
-    if let Some(choosing) = view.choosing {
+    if let Some(dialog) = super::contribute::dialog(s, cx) {
+        float::mount(dialog);
+    } else if let Some(choosing) = view.choosing {
         float::mount(super::chooser::chooser(page(s), choosing, cx));
     }
     if let Some(row) = view.configuring.as_ref() {

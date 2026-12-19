@@ -4,13 +4,14 @@ use std::path::Path;
 use std::sync::Arc;
 
 use luma_lib::dispatch::handlers;
+use luma_lib::fixtures::contribute;
 use luma_lib::models::distribute::{DistributeLayout, DistributeReport};
 use luma_lib::models::fixtures::{FixtureDefinition, FixtureEntry, GdtfImport, PatchedFixture};
 use luma_lib::models::venue_graph::{PlacementReport, Reach, ResolvedVenue, VenueGraphRows};
 use luma_scene::environment::{VenueEnvironment, VenueHaze};
 use luma_scene::venue::LocalTransform;
 
-use super::{Library, LibraryError, refused};
+use super::{Library, LibraryError, offline, refused};
 
 impl Library {
     /// One method rather than three because they are only meaningful together
@@ -118,6 +119,21 @@ impl Library {
         let path = path.to_string_lossy().into_owned();
         self.call("import_gdtf", |services| async move {
             handlers::fixtures::import_gdtf(&services, venue_id, path).await
+        })
+    }
+
+    /// Publishes the texts the person approved and answers the pull request's
+    /// address.
+    pub fn contribute_fixture(
+        &self,
+        sources: contribute::Sources,
+    ) -> impl Future<Output = Result<String, LibraryError>> + use<> {
+        let cloud = self.cloud;
+        self.call("contribute_fixture", move |services| async move {
+            if !cloud {
+                return Err(offline());
+            }
+            contribute::submit(&services, sources).await
         })
     }
 

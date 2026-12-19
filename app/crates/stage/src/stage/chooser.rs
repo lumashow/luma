@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use luma_core::{LibraryError, Luma};
+use luma_lib::fixtures::contribute;
 use luma_lib::fixtures::gdtf::Note;
 use luma_lib::fixtures::imported;
 use luma_lib::models::fixtures::{FixtureDefinition, FixtureEntry, SkippedMode};
@@ -731,6 +732,10 @@ pub(super) fn chooser(
             button.on_press_tx(pick_gdtf)
         }
     });
+    // Hidden until the service that takes contributions is deployed.
+    let contribute = (offer_now == Offer::Fixtures && contribute::ENDPOINT.is_some()).then(|| {
+        float::btn("Contribute…", "stage-chooser-contribute").on_press_tx(super::contribute::pick)
+    });
     let refused = match &page.library.import {
         Import::Refused(why) if offer_now == Offer::Fixtures => Some(
             text(why.clone())
@@ -754,6 +759,7 @@ pub(super) fn chooser(
                 .child(segments)
                 .child(fixture_library::search_field(&page.library, chooser_key))
                 .children(import)
+                .children(contribute)
                 .child(close),
         )
         .child(
