@@ -1,19 +1,18 @@
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use crate::error::CommandError;
 use crate::fixtures::imported;
 use crate::fixtures::library::{Index, Package};
 use crate::models::fixtures::FixtureEntry;
 use crate::services::group_derivation;
+use crate::sync::supabase::STALL;
 use crate::sync::triggers::Attribution;
 use crate::sync::venue_files::{FileHash, VenueFiles};
 
 /// Where a package's file is published, named by its SHA-256.
 const PACKAGES_URL: &str = "https://download.luma.show/fixtures/objects";
-const PACKAGE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Every fixture a venue can be patched with, in the order search lists them.
 pub struct FixtureIndex {
@@ -147,13 +146,17 @@ async fn acquire_from(
 }
 
 /// The package's file, if what arrives is the length and hash the index gives.
-/// Never holds more than that length.
+/// Never holds more than that length. It may take any time, but not go
+/// [`STALL`] without a byte.
 async fn download(url: &str, package: &Package) -> Result<Vec<u8>, String> {
-    let failed = |error: reqwest::Error| format!("could not download the fixture: {error}");
+    let failed = |error: reqwest::Error| {
+        let error = error.without_url();
+        format!("could not download the fixture: {error}")
+    };
     let damaged = || "the downloaded fixture is damaged".to_string();
     let file = &package.gdtf;
     let mut response = reqwest::Client::builder()
-        .timeout(PACKAGE_TIMEOUT)
+        .read_timeout(STALL)
         .build()
         .map_err(failed)?
         .get(format!("{url}/{}.gdtf", file.sha256))
@@ -515,7 +518,7 @@ pub(crate) fn resolve_entry(root: &Path, entry: &FixtureEntry) -> Option<Library
 mod tests {
     use serde_json::{json, Value};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpListener;
+    use tokio::net::{TcpListener, TcpStream};
 
     use super::*;
     use crate::dispatch::{dispatch, AppServices};
@@ -540,11 +543,7 @@ mod tests {
             tokio::spawn(async move {
                 loop {
                     let (mut socket, _) = listener.accept().await.unwrap();
-                    let mut head = Vec::new();
-                    while !head.ends_with(b"\r\n\r\n") {
-                        head.push(socket.read_u8().await.unwrap());
-                    }
-                    let head = String::from_utf8(head).unwrap();
+                    let head = request(&mut socket).await;
                     let path = head.split(' ').nth(1).unwrap().to_owned();
                     host.asked.lock().unwrap().push(path);
                     let body = host.body.lock().unwrap().clone();
@@ -573,6 +572,15 @@ mod tests {
         fn requests(&self) -> usize {
             self.asked.lock().unwrap().len()
         }
+    }
+
+    /// The head of the request that arrives.
+    async fn request(socket: &mut TcpStream) -> String {
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            head.push(socket.read_u8().await.unwrap());
+        }
+        String::from_utf8(head).unwrap()
     }
 
     /// Services over a library that offers `file` as a package, and a venue.
@@ -636,7 +644,8 @@ mod tests {
         let longer = [&file[..], b"more"].concat();
         for body in [None, Some(&flipped[..]), Some(&longer), Some(&file[..10])] {
             host.serve(body);
-            assert!(acquire(&url, &room, ID).await.is_err());
+            let error = acquire(&url, &room, ID).await.unwrap_err().to_string();
+            assert!(!error.contains(&url), "{error}");
             assert!(kept().await.is_empty());
         }
 
@@ -672,5 +681,37 @@ mod tests {
         acquire(&url, &room, ID).await.unwrap();
         assert_eq!(std::fs::read(local).unwrap(), file);
         assert_eq!(kept().await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_download_may_be_slow_but_not_stall() {
+        let file = b"slow light";
+        let package: Package = serde_json::from_value(json!({
+            "id": ID, "manufacturer": "Maker", "model": "Light", "modes": [],
+            "gdtf": { "sha256": FileHash::of(file).as_str(), "bytes": file.len() },
+        }))
+        .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        // Sends half the file, and the rest only if the host is merely slow.
+        let host = async |stalls: bool| {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            request(&mut socket).await;
+            let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", file.len());
+            socket.write_all(head.as_bytes()).await.unwrap();
+            let (half, rest) = file.split_at(file.len() / 2);
+            socket.write_all(half).await.unwrap();
+            tokio::time::pause();
+            if !stalls {
+                tokio::time::advance(STALL * 3 / 4).await;
+                tokio::time::resume();
+                socket.write_all(rest).await.unwrap();
+            }
+            socket
+        };
+        let (slow, _socket) = tokio::join!(download(&url, &package), host(false));
+        assert_eq!(slow.unwrap(), file);
+        let (stalled, _socket) = tokio::join!(download(&url, &package), host(true));
+        assert!(stalled.is_err());
     }
 }

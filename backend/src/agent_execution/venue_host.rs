@@ -1437,7 +1437,11 @@ impl HostCallHandler for VenueHost {
         context: &HostCallContext,
     ) -> Result<Value, HostCallError> {
         context.check()?;
-        let limit = call_limit(context)?;
+        let limit = match method {
+            // However long the download takes, up to the cell's own deadline.
+            "venue.acquire_fixture" => context.remaining().unwrap_or_default(),
+            _ => call_limit(context)?,
+        };
         self.runtime.block_on(supervise(
             async {
                 match method {
