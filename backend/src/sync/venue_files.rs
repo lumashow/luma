@@ -62,7 +62,8 @@ const FIRST_RETRY: Duration = Duration::from_secs(60);
 const LAST_RETRY: Duration = Duration::from_secs(60 * 60);
 
 /// The SHA-256 of a file's bytes, in lowercase hex: its name in its venue.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Deserialize)]
+#[serde(try_from = "String")]
 pub struct FileHash(String);
 
 impl FileHash {
@@ -95,6 +96,14 @@ impl std::str::FromStr for FileHash {
                 "A venue file is named by a SHA-256 in lowercase hex".into(),
             ))
         }
+    }
+}
+
+impl TryFrom<String> for FileHash {
+    type Error = VenueFileError;
+
+    fn try_from(text: String) -> Result<Self, Self::Error> {
+        text.parse()
     }
 }
 
@@ -231,13 +240,7 @@ impl VenueFiles {
         source: impl std::io::Read + Send + 'static,
         attribution: Attribution<'_>,
     ) -> Result<VenueFile, VenueFileError> {
-        let venue = VenueAccess::<Read>::read(&self.pool, VenueResource::Venue(venue_id)).await?;
-        if !venue.capability().edit {
-            return Err(Refusal::NotFound.into());
-        }
-        let principal = venue.principal().to_owned();
-        // Not held while the file is copied.
-        drop(venue);
+        let principal = self.editor(venue_id).await?;
         if !is_path_segment(venue_id) {
             return Err(VenueFileError::Invalid(
                 "This venue's id cannot hold files".into(),
@@ -277,6 +280,16 @@ impl VenueFiles {
         let row = row(venue.connection(), &key).await?;
         venue.commit().await?;
         self.described(row).await
+    }
+
+    /// The signed-in account, if it may add files to the venue. Holds nothing,
+    /// so a slow copy or download can follow.
+    pub(crate) async fn editor(&self, venue_id: &str) -> Result<String, VenueFileError> {
+        let venue = VenueAccess::<Read>::read(&self.pool, VenueResource::Venue(venue_id)).await?;
+        if !venue.capability().edit {
+            return Err(Refusal::NotFound.into());
+        }
+        Ok(venue.principal().to_owned())
     }
 
     pub(crate) async fn stage(
