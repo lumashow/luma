@@ -23,7 +23,8 @@ fn fixture(uuid: &str, x: f64, address: u32, children: &str) -> String {
 
 /// Two patched lights, one with an object hung from it and one with an object
 /// mounted on its head, a light on channels already taken, one with no address,
-/// and a group with a set piece.
+/// one that runs off its universe, one whose GDTF is not in the file, and a
+/// group with a set piece.
 pub(crate) fn rig() -> Vec<u8> {
     let cube = format!(
         r#"<ChildList><SceneObject uuid="flag" name="flag">{}</SceneObject></ChildList>"#,
@@ -38,6 +39,8 @@ pub(crate) fn rig() -> Vec<u8> {
         fixture("right", 1000.0, 513, &cube),
         fixture("shared", 0.0, 3, ""),
         fixture("spare", 2000.0, 0, ""),
+        fixture("over", 3000.0, 510, ""),
+        fixture("lost", 4000.0, 100, "").replace("Probe.gdtf", "Gone.gdtf"),
         format!(
             r#"<GroupObject uuid="set" name="set">{}<ChildList><SceneObject uuid="riser" name="riser">{}</SceneObject></ChildList></GroupObject>"#,
             at(0.0, 2000.0, 0.0),
@@ -128,25 +131,52 @@ async fn nudge(services: &AppServices, venue_id: &str, name: &str, by: DVec3) {
 }
 
 #[tokio::test]
-async fn an_import_patches_what_it_can_and_stands_in_for_the_rest() {
+async fn every_light_is_imported_as_one_and_patched_where_it_can_be() {
     let directory = tempfile::tempdir().unwrap();
     let services = library(directory.path()).await;
     let made = imported_rig(&services).await;
     let (rows, patch) = held(&services, &made.venue.id).await;
 
-    let mut addresses: Vec<_> = patch
+    let archive = FileHash::of(&rig());
+    let mut lights: Vec<_> = patch
         .iter()
-        .map(|row| (row.label.clone().unwrap(), row.universe, row.address))
+        .map(|row| {
+            (
+                row.label.clone().unwrap(),
+                row.universe.zip(row.address),
+                row.num_channels,
+                row.address_pinned,
+            )
+        })
         .collect();
-    addresses.sort();
-    assert_eq!(addresses, [("left".into(), 1, 1), ("right".into(), 2, 1)]);
+    lights.sort();
+    assert_eq!(
+        lights,
+        [
+            ("left".into(), Some((1, 1)), 4, true),
+            ("lost".into(), None, 0, false),
+            ("over".into(), None, 4, false),
+            ("right".into(), Some((2, 1)), 4, true),
+            ("shared".into(), None, 4, false),
+            ("spare".into(), None, 4, false),
+        ]
+    );
     for row in &patch {
-        let definition = crate::fixtures::definition(directory.path(), &row.fixture_path).unwrap();
-        assert_eq!(definition.model, "Probe");
+        let node = rows.nodes.iter().find(|node| node.id == row.id).unwrap();
+        assert_eq!(node.kind, "fixture");
+        let definition = crate::fixtures::definition(directory.path(), &row.fixture_path);
+        if row.label.as_deref() == Some("lost") {
+            assert!(definition.is_err());
+            assert_eq!(row.fixture_path, "");
+            assert_eq!(node.catalog_ref, Some(format!("mvr:{archive}/lost")));
+            assert_eq!((&*row.model, &*row.mode_name), ("Gone.gdtf", "Standard"));
+        } else {
+            assert_eq!(definition.unwrap().model, "Probe");
+            assert_eq!(node.catalog_ref.as_ref(), Some(&row.fixture_path));
+        }
     }
 
-    let archive = FileHash::of(&rig());
-    for name in ["shared", "spare", "set", "riser", "flag", "Layer"] {
+    for name in ["set", "riser", "flag", "Layer"] {
         let node = named(&rows, name);
         assert_eq!(node.kind, "piece", "{name}");
         let uuid = if name == "Layer" { "layer" } else { name };
@@ -164,11 +194,80 @@ async fn an_import_patches_what_it_can_and_stands_in_for_the_rest() {
     for (name, warning) in [
         ("shared", Warning::Overlap(3)),
         ("spare", Warning::Unpatched),
+        ("over", Warning::BadAddress(510)),
     ] {
         assert!(made
             .warnings
             .contains(&(named(&rows, name).id.clone(), warning)));
     }
+}
+
+/// The lights that are not patched are the lights of the venue in every other
+/// way: they can be grouped, deleted, brought back and written out, and
+/// through all of it they have no address.
+#[tokio::test]
+async fn a_light_that_is_not_patched_stays_one_through_undo_and_a_template() {
+    use crate::database::local::groups as groups_db;
+    use crate::services::{patch as patch_service, venue_template};
+
+    let directory = tempfile::tempdir().unwrap();
+    let services = library(directory.path()).await;
+    let venue = imported_rig(&services).await.venue;
+    let resources = crate::resources::source_resources_root().unwrap();
+    let stage = Stage::new(&services.db.0, &resources, &venue.id);
+    let (rows, _) = held(&services, &venue.id).await;
+    let ids = ["spare", "shared", "lost"].map(|name| named(&rows, name).id.clone());
+
+    let mut access = VenueAccess::<crate::database::local::venue_access::Write>::write(
+        &services.db.0,
+        VenueResource::Venue(&venue.id),
+    )
+    .await
+    .unwrap();
+    let group = groups_db::create_group(&mut access, Some("spares"), None, None, None)
+        .await
+        .unwrap();
+    for id in &ids {
+        groups_db::add_member_to_group(&mut access, id, &group.id, groups_db::WHOLE_FIXTURE)
+            .await
+            .unwrap();
+    }
+    access.commit().await.unwrap();
+
+    let sorted = |(mut rows, mut patch): (VenueGraphRows, Vec<PatchedFixture>)| {
+        rows.nodes.sort_by(|a, b| a.id.cmp(&b.id));
+        patch.sort_by(|a, b| a.id.cmp(&b.id));
+        let mut members: Vec<_> = rows
+            .memberships
+            .iter()
+            .map(|m| m.fixture_id.clone())
+            .collect();
+        members.sort();
+        (rows.nodes, format!("{patch:?}"), members)
+    };
+    let before = held(&services, &venue.id).await;
+    assert_eq!(before.0.memberships.len(), 3);
+    stage.delete_subtrees(&ids).await.unwrap();
+    assert_eq!(held(&services, &venue.id).await.1.len(), 3);
+    stage.restore(&before.0, &before.1).await.unwrap();
+    assert_eq!(sorted(held(&services, &venue.id).await), sorted(before));
+
+    // A whole venue made again from what this one holds.
+    let mut access = VenueAccess::<Read>::read(&services.db.0, VenueResource::Venue(&venue.id))
+        .await
+        .unwrap();
+    let template = venue_template::of(&mut access).await.unwrap();
+    let taken = patch_service::universes_in_use(&mut access).await.unwrap();
+    drop(access);
+    assert_eq!(taken, [1, 2]);
+    let text = serde_json::to_string(&template).unwrap();
+    let template: crate::models::venue_graph::VenueTemplate = serde_json::from_str(&text).unwrap();
+    let again = venue_template::create(&services.db.0, template)
+        .await
+        .unwrap();
+    let copies = held(&services, &again.id).await.1;
+    let unpatched = copies.iter().filter(|row| row.address.is_none()).count();
+    assert_eq!((copies.len(), unpatched), (6, 4));
 }
 
 #[tokio::test]

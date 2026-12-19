@@ -145,7 +145,8 @@ impl From<crate::services::patch::PatchError> for StageError {
         match error {
             PatchError::OutOfRange { .. }
             | PatchError::Collision { .. }
-            | PatchError::NoFootprint(_) => StageError::Refused(message),
+            | PatchError::NoFootprint(_)
+            | PatchError::Unpatched(_) => StageError::Refused(message),
             PatchError::Database(_) => StageError::Internal(message),
         }
     }
@@ -711,7 +712,14 @@ impl<'a> Stage<'a> {
                         StageError::Internal(format!("light `{}` has no patch row", step.source))
                     })?;
                 let (copy, run) = self
-                    .insert_light(&mut access, &mut numbering, source, step.params, edge)
+                    .insert_light(
+                        &mut access,
+                        &mut numbering,
+                        source,
+                        step.catalog_ref.as_deref(),
+                        step.params,
+                        edge,
+                    )
                     .await?;
                 runs.extend(run);
                 copy
@@ -1241,12 +1249,14 @@ impl<'a> Stage<'a> {
     ///
     /// Addressed as [`distribute_service::distribute`] addresses a new row:
     /// [`distribute_service::offer`] now, and the caller re-derives the run
-    /// it returns once every copy exists.
+    /// it returns once every copy exists. A copy of a light that is not
+    /// patched is not patched either.
     async fn insert_light(
         &self,
         access: &mut VenueAccess<'_, Write>,
         numbering: &mut fixture_create::ModelNumbering,
         source: &PatchedFixture,
+        catalog_ref: Option<&str>,
         params: BTreeMap<String, f64>,
         edge: Edge,
     ) -> Result<(String, Option<String>)> {
@@ -1255,7 +1265,7 @@ impl<'a> Stage<'a> {
         let run = distribute_service::run_of(&solved, &edge.parent);
         let channels = u16::try_from(source.num_channels)
             .map_err(|_| StageError::Internal(format!("`{}` has no channel count", source.id)))?;
-        let footprint = if channels == 0 {
+        let footprint = if source.footprint().is_none() {
             None
         } else {
             Some(distribute_service::offer(&solved, &rows, run.as_deref(), channels, 1)?[0])
@@ -1272,6 +1282,8 @@ impl<'a> Stage<'a> {
                 model: &source.model,
                 mode_name: &source.mode_name,
                 fixture_path: &source.fixture_path,
+                catalog_ref,
+                channels,
                 footprint,
                 pinned: false,
                 name: fixture_create::Naming::Minted(term),
@@ -1282,7 +1294,7 @@ impl<'a> Stage<'a> {
         let node = Node {
             id: fixture.id.clone(),
             kind: NodeKind::Fixture,
-            catalog_ref: Some(fixture.fixture_path.clone()),
+            catalog_ref: catalog_ref.map(str::to_owned),
             label: fixture.label.clone(),
             params: params.iter().map(|(k, v)| (k.clone(), *v)).collect(),
         };

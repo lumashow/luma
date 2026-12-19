@@ -7,8 +7,8 @@ use crate::models::fixtures::PatchedFixture;
 
 pub async fn insert_fixture(
     access: &mut VenueAccess<'_, Write>,
-    universe: i64,
-    address: i64,
+    universe: Option<i64>,
+    address: Option<i64>,
     num_channels: i64,
     manufacturer: &str,
     model: &str,
@@ -129,8 +129,8 @@ pub async fn update_fixture_mode(
     id: &str,
     mode_name: &str,
     num_channels: i64,
-    universe: i64,
-    address: i64,
+    universe: Option<i64>,
+    address: Option<i64>,
 ) -> Result<u64, String> {
     let venue_id = access.venue_id().to_owned();
     let result = sqlx::query(

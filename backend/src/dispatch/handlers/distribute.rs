@@ -1218,6 +1218,56 @@ mod tests {
         );
     }
 
+    /// The same truss with one of its lights out of the patch: its copy is out
+    /// of it too, and neither the copying nor more lights on the truss patch
+    /// it or keep clear of where it was.
+    #[tokio::test]
+    async fn a_light_that_is_not_patched_is_copied_as_one() {
+        let (_dir, services, venue) = room().await;
+        let run = truss(&services, &venue, 4.0).await;
+        let placed = spread(&services, &venue, &run, "face_-y", 2, even())
+            .await
+            .unwrap();
+        let out = placed["fixtures"][0]["id"].as_str().unwrap();
+        sqlx::query("UPDATE fixtures SET universe = NULL, address = NULL WHERE id = ?")
+            .bind(out)
+            .execute(&services.db.0)
+            .await
+            .unwrap();
+        let snapshot = dispatch(&services, "get_venue_graph", &json!({ "venueId": venue }))
+            .await
+            .unwrap();
+        let nodes = snapshot["nodes"].as_array().unwrap();
+        let deck = nodes.iter().find(|n| n["catalogRef"] == json!(DECK));
+
+        dispatch(
+            &services,
+            "duplicate",
+            &json!({
+                "venueId": venue,
+                "nodeId": run,
+                "parentId": deck.unwrap()["id"],
+                "theirSocket": "corner_fr",
+                "flip": null,
+            }),
+        )
+        .await
+        .expect("the truss would not duplicate");
+        spread(&services, &venue, &run, "face_+y", 2, even())
+            .await
+            .unwrap();
+
+        let rows = patch(&services, &venue).await;
+        assert_eq!(rows.len(), 6);
+        let (out, held): (Vec<&Value>, Vec<&Value>) =
+            rows.iter().partition(|row| row["address"].is_null());
+        assert_eq!(out.len(), 2, "{rows:?}");
+        assert!(out.iter().all(|row| row["universe"].is_null()));
+        assert_eq!(out[0]["numChannels"], held[0]["numChannels"]);
+        // The first channel is free once nothing is patched there.
+        assert!(held.iter().any(|row| row["address"] == json!(1)));
+    }
+
     /// A light deleted from the room leaves its groups, and undo brings it
     /// back into them: a score that plays the group plays the light again.
     #[tokio::test]

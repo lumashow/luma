@@ -3280,15 +3280,16 @@ async fn an_mvr_round_trips_through_another_members_device() {
         .fetch_one(&server)
         .await
         .unwrap();
-    if format < 8 {
-        // Until free placement is enabled the entire import must be refused.
+    if format < 9 {
+        // Until a transform and a light with no address are enabled the entire
+        // import must be refused.
         drained(&a.sql).await;
         let refusals = not_saved(&a.sql).await;
         assert!(
-            refusals.iter().any(|r| r.contains("requires sync format 8")),
+            refusals.iter().any(|r| r.contains("requires sync format")),
             "{refusals:?}"
         );
-        eprintln!("Skipping the offline round trip until server format 8");
+        eprintln!("Skipping the offline round trip until server format 9");
         let saved: bool =
             sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM public.venues WHERE id = $1)")
                 .bind(&venue)
@@ -3340,7 +3341,8 @@ async fn an_mvr_round_trips_through_another_members_device() {
         .await
         .unwrap();
     let moved = mvr_venue::export(&b.sql, &member, &venue).await.unwrap();
-    let delta = mvr_venue::tests::world(&moved)["right"] - mvr_venue::tests::world(&source)["right"];
+    let delta =
+        mvr_venue::tests::world(&moved)["right"] - mvr_venue::tests::world(&source)["right"];
     assert!(delta.abs_diff_eq(glam::DVec3::Z * 1000.0, 1e-6));
 
     connect(&b, &containers, OTHER).await;

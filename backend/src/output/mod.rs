@@ -322,7 +322,9 @@ impl OutputHub {
             .unwrap_or_else(|e| e.into_inner())
             .patched_fixtures
         {
-            *counts.entry(fixture.universe).or_default() += 1;
+            if let Some(footprint) = fixture.footprint() {
+                *counts.entry(footprint.universe().into()).or_default() += 1;
+            }
         }
         let routes = self.shared.routes();
         let devices = self.devices();
@@ -609,6 +611,33 @@ mod tests {
             hue_driver: None,
             rate: Mutex::default(),
         }
+    }
+
+    #[test]
+    fn only_lights_in_the_patch_make_a_universe() {
+        let row = |id: &str, at: Option<(i64, i64)>, channels| PatchedFixture {
+            id: id.into(),
+            uid: None,
+            venue_id: "venue".into(),
+            universe: at.map(|at| at.0),
+            address: at.map(|at| at.1),
+            num_channels: channels,
+            manufacturer: "Synthetic".into(),
+            model: "Par".into(),
+            mode_name: "Only".into(),
+            fixture_path: "lib:synthetic/par".into(),
+            label: None,
+            address_pinned: false,
+        };
+        let hub = hub(PathBuf::new());
+        hub.render.lock().unwrap().patched_fixtures = vec![
+            row("patched", Some((3, 1)), 4),
+            row("not patched", None, 4),
+            row("not a DMX light", Some((1, 1)), 0),
+        ];
+        let universes = hub.health().universes;
+        let counted: Vec<_> = universes.iter().map(|u| (u.universe, u.fixtures)).collect();
+        assert_eq!(counted, [(3, 1)]);
     }
 
     /// The patch is read once, before the file is here, and by nobody after.

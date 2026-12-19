@@ -398,7 +398,10 @@ impl Visualizer {
     fn want_models(&mut self, scene: &scene_desc::Scene) -> BTreeMap<String, String> {
         let mut wanted = BTreeMap::new();
         for piece in &scene.pieces {
-            if let scene_desc::Geometry::Model(model) = &piece.geometry {
+            if let scene_desc::Geometry::Model(model) = &piece.geometry
+                // One that comes with its mesh is nobody's file.
+                && model.glb.is_none()
+            {
                 wanted.entry(model.hash.clone()).or_insert_with(|| {
                     if mvr_object(&model.hash).is_some() {
                         model.hash.clone()
@@ -505,8 +508,10 @@ pub(crate) fn load_models(s: &mut Luma, venue: String, wanted: BTreeMap<String, 
 
 fn draw_models(scene: &mut scene_desc::Scene, models: &VenueModels) {
     for piece in &mut scene.pieces {
-        if let scene_desc::Geometry::Model(model) = &mut piece.geometry {
-            model.glb = models.get(&model.hash).cloned().flatten();
+        if let scene_desc::Geometry::Model(model) = &mut piece.geometry
+            && let Some(glb) = models.get(&model.hash)
+        {
+            model.glb = glb.clone();
         }
     }
 }
@@ -619,7 +624,7 @@ mod tests {
                     rotation: [0.0; 3],
                     facing: [0.0, 0.0, -1.0],
                     array_index: None,
-                    set_piece: true,
+                    drawn_as_piece: true,
                     params: Default::default(),
                 });
             rig

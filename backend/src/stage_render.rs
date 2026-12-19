@@ -17,7 +17,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, OnceLock};
+use std::sync::{mpsc, Arc, LazyLock, OnceLock};
 
 use glam::{DMat4, Mat4, Vec3};
 use luma_mvr::Mvr;
@@ -154,7 +154,7 @@ impl VenueGeometry {
         let refs = self
             .venue
             .poses()
-            .filter(|pose| pose.is_set_piece())
+            .filter(|pose| pose.is_drawn_as_piece())
             .filter_map(|pose| pose.catalog_ref.clone())
             .collect();
         self.models = load_models(files, &self.venue_id, refs).await.0;
@@ -288,7 +288,9 @@ impl VenueGeometry {
             .filter_map(|pose| piece_of(&ResolvedNode::from(pose)))
             .filter_map(|mut piece| {
                 if let scene_desc::Geometry::Model(model) = &mut piece.geometry {
-                    model.glb = self.models.get(&model.hash).cloned().flatten();
+                    if let Some(glb) = self.models.get(&model.hash) {
+                        model.glb = glb.clone();
+                    }
                     // A group in an imported scene is no object: without this
                     // the camera and the house lights would make room for it.
                     if model.glb.is_none() && mvr_object(&model.hash).is_some() {
@@ -302,7 +304,7 @@ impl VenueGeometry {
 }
 
 /// A missing key can be retried. A present key with no mesh is settled,
-/// even when an entire archive contains only groups and patched lights.
+/// even when an entire archive contains only groups and lights.
 pub type VenueModels = BTreeMap<String, Option<Arc<Glb>>>;
 
 /// The models `refs` name, by [`scene_desc::Model::hash`]: the hash of a
@@ -390,8 +392,8 @@ pub async fn load_models(
 }
 
 /// The models of the `objects` of one archive, by their refs. An object is its
-/// meshes where the file places them. A fixture Luma does not patch and the
-/// file draws nothing for is a box, so that it is not lost. `lost` is set when
+/// meshes where the file places them. A fixture Luma has no definition for and
+/// the file draws nothing for is a box, so that it is not lost. `lost` is set when
 /// something the objects place is not drawn.
 fn scene_models(
     archive: &FileHash,
@@ -501,12 +503,12 @@ fn unsupported_fixture() -> Glb {
 }
 
 /// One solved node as the piece the renderer draws, or `None` when the pose is
-/// a frame rather than an object — the room, a fixture (drawn from
-/// [`scene_desc::Scene::fixtures`]), an array anchor, a node with no geometry
+/// a frame rather than an object — the room, a fixture with a definition (drawn
+/// from [`scene_desc::Scene::fixtures`]), an array anchor, a node with no geometry
 /// (see [`luma_render::scene_desc::Geometry::of`] for a `catalog_ref` the catalog does
-/// not hold). Which of those it is, is [`luma_scene::venue::NodePose::is_set_piece`]'s
-/// answer, carried across the boundary as [`ResolvedNode::set_piece`] so this
-/// path and the agent binding cannot disagree.
+/// not hold). Which of those it is, is
+/// [`luma_scene::venue::NodePose::is_drawn_as_piece`]'s answer, carried across
+/// the boundary as [`ResolvedNode::drawn_as_piece`].
 ///
 /// Takes the wire projection rather than a [`luma_scene::venue::NodePose`]
 /// because the desktop viewport only ever sees a venue from the far side of
@@ -515,19 +517,28 @@ fn unsupported_fixture() -> Glb {
 /// scene *settings* differ between them; the geometry must not.
 #[must_use]
 pub fn piece_of(node: &ResolvedNode) -> Option<scene_desc::Piece> {
-    if !node.set_piece {
+    if !node.drawn_as_piece {
         return None;
     }
-    let catalog_ref = node.catalog_ref.as_deref()?;
-    let params: luma_scene::venue::Params = node
-        .params
-        .iter()
-        .map(|(key, value)| (key.clone(), *value))
-        .collect();
+    let geometry = if let Some(catalog_ref) = node.catalog_ref.as_deref() {
+        let params: luma_scene::venue::Params = node
+            .params
+            .iter()
+            .map(|(key, value)| (key.clone(), *value))
+            .collect();
+        scene_desc::Geometry::of(catalog_ref, &params)?
+    } else {
+        // Of these only a light is drawn.
+        static STAND_IN: LazyLock<Arc<Glb>> = LazyLock::new(|| Arc::new(unsupported_fixture()));
+        scene_desc::Geometry::Model(scene_desc::Model {
+            hash: "stand-in".into(),
+            glb: Some(STAND_IN.clone()),
+        })
+    };
     Some(scene_desc::Piece {
         id: node.id.clone(),
-        geometry: luma_render::scene_desc::Geometry::of(catalog_ref, &params)?,
-        kind: catalog_kind(Some(catalog_ref)).to_string(),
+        geometry,
+        kind: catalog_kind(node.catalog_ref.as_deref()).to_string(),
         pos: node.position.map(|v| v as f32),
         rot: node.rotation.map(|v| v as f32),
         // Uniform, and the catalog has no scaled variant: a piece that is not
@@ -1198,8 +1209,8 @@ mod tests {
             id: id.into(),
             uid: None,
             venue_id: "venue".into(),
-            universe: 1,
-            address: 1,
+            universe: Some(1),
+            address: Some(1),
             num_channels: 8,
             manufacturer: "test".into(),
             model: "test".into(),
@@ -1313,7 +1324,7 @@ mod tests {
             rotation: [0.0; 3],
             facing: [0.0, 0.0, -1.0],
             array_index: None,
-            set_piece: true,
+            drawn_as_piece: true,
             params: BTreeMap::new(),
         };
         assert!(piece_of(&node("stage_lab/speaker_dbr15.glb")).is_some());

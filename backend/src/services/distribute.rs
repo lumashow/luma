@@ -396,18 +396,6 @@ pub async fn distribute(
             .iter()
             .find(|row| &row.id == id)
             .ok_or_else(|| format!("`{id}` has no patch row"))?;
-        let footprint = if channels == 0 {
-            None
-        } else {
-            Some(
-                Footprint::new(
-                    u16::try_from(row.universe).unwrap_or_default(),
-                    u16::try_from(row.address).unwrap_or_default(),
-                    channels,
-                )
-                .ok_or_else(|| format!("`{id}` is patched outside a universe"))?,
-            )
-        };
         venue_graph_db::set_params(
             access,
             id,
@@ -417,7 +405,7 @@ pub async fn distribute(
         placed.push((
             id.clone(),
             row.label.clone().unwrap_or_default(),
-            footprint,
+            row.footprint(),
             *station,
         ));
     }
@@ -431,6 +419,8 @@ pub async fn distribute(
                 model: &definition.model,
                 mode_name: request.mode_name,
                 fixture_path: request.fixture_path,
+                catalog_ref: Some(request.fixture_path),
+                channels,
                 footprint: *footprint,
                 pinned: false,
                 name: match request.label_prefix {
@@ -497,17 +487,14 @@ pub async fn distribute(
         fixtures: placed
             .into_iter()
             .map(|(id, label, footprint, along)| {
-                let row = addressed
+                let footprint = addressed
                     .iter()
-                    .find(|row| row.id == id && row.num_channels > 0);
+                    .find(|row| row.id == id)
+                    .map_or(footprint, PatchedFixture::footprint);
                 DistributedFixture {
                     label,
-                    universe: row
-                        .and_then(|row| u16::try_from(row.universe).ok())
-                        .or(footprint.map(|footprint| footprint.universe())),
-                    address: row
-                        .and_then(|row| u16::try_from(row.address).ok())
-                        .or(footprint.map(|footprint| footprint.address())),
+                    universe: footprint.map(|footprint| footprint.universe()),
+                    address: footprint.map(|footprint| footprint.address()),
                     along_m: along,
                     group_path: paths.get(&id).cloned().unwrap_or_default(),
                     id,
@@ -578,16 +565,20 @@ pub(crate) async fn readdress_run(
         if assignment.pinned {
             continue;
         }
-        let universe = i64::from(assignment.footprint.universe());
-        let address = i64::from(assignment.footprint.address());
         let stands_there = rows.iter().any(|row| {
-            row.id == assignment.fixture && row.universe == universe && row.address == address
+            row.id == assignment.fixture && row.footprint() == Some(assignment.footprint)
         });
         if stands_there {
             continue;
         }
-        fixtures_db::update_fixture_address(access, &assignment.fixture, universe, address, false)
-            .await?;
+        fixtures_db::update_fixture_address(
+            access,
+            &assignment.fixture,
+            i64::from(assignment.footprint.universe()),
+            i64::from(assignment.footprint.address()),
+            false,
+        )
+        .await?;
     }
     Ok(())
 }

@@ -14,6 +14,7 @@ use luma_core::shell::Confirm;
 use luma_core::{Event, LibraryError, Luma};
 use luma_lib::models::fixtures::PatchedFixture;
 use luma_lib::models::patch::{DmxRoute, OutputDevice, OutputPort};
+use luma_scene::patch::Footprint;
 use luma_ui::Borders as _;
 use luma_ui::arg::number::DraftedNumber;
 use luma_ui::node::{AgentNode as _, Role};
@@ -216,9 +217,19 @@ impl Patch {
         vec![View::Fixtures, View::Stage]
     }
 
-    /// A laser projector has no channels and is not among them.
-    pub(crate) fn patched(&self) -> impl Iterator<Item = &PatchedFixture> {
-        self.rows().iter().filter(|row| row.num_channels > 0)
+    /// The lights in the patch, with the channels each is on.
+    pub(crate) fn patched(&self) -> impl Iterator<Item = (&PatchedFixture, Footprint)> {
+        self.rows()
+            .iter()
+            .filter_map(|row| Some((row, row.footprint()?)))
+    }
+
+    /// The lights DMX could drive: those in the patch and those nobody has
+    /// patched. A laser projector is neither.
+    pub(crate) fn dmx(&self) -> impl Iterator<Item = &PatchedFixture> {
+        self.rows()
+            .iter()
+            .filter(|row| row.num_channels > 0 || row.address.is_none())
     }
 
     pub(crate) fn rows(&self) -> &[PatchedFixture] {
@@ -423,8 +434,15 @@ impl Patch {
                 // is a uuid and therefore an arbitrary order that changes as
                 // fixtures are added. Sorting here is presentation — the stored
                 // order is nobody's business.
-                data.fixtures
-                    .sort_by_key(|row| (row.universe, row.address, row.id.clone()));
+                // Lights that are not in the patch come after it.
+                data.fixtures.sort_by_cached_key(|row| {
+                    (
+                        row.address.is_none(),
+                        row.universe,
+                        row.address,
+                        row.id.clone(),
+                    )
+                });
                 if self.drag.as_ref().is_some_and(|drag| drag.dropped) {
                     self.drag = None;
                 }
@@ -559,10 +577,12 @@ pub(crate) fn edit_cell(s: &mut Luma, venue: &str, fixture: &str, column: Column
             cell_key(fixture, column)
         }
         Column::Universe | Column::Address => {
-            #[allow(clippy::cast_precision_loss)]
+            let Some(at) = row.footprint() else {
+                return;
+            };
             let (value, max, suffix) = match column {
-                Column::Universe => (row.universe as f64, 32767.0, "universe"),
-                _ => (row.address as f64, 512.0, "address"),
+                Column::Universe => (f64::from(at.universe()), 32767.0, "universe"),
+                _ => (f64::from(at.address()), 512.0, "address"),
             };
             let id = format!("{name} {suffix}");
             page.number = Some(DraftedNumber::new(
@@ -627,14 +647,14 @@ pub(crate) fn commit_number(
     let Some(page) = page_mut(s, venue_id) else {
         return;
     };
-    let Some(row) = page.row(fixture).cloned() else {
+    let Some(at) = page.row(fixture).and_then(PatchedFixture::footprint) else {
         return;
     };
     #[allow(clippy::cast_possible_truncation)]
     let typed = value.round() as i64;
     let (universe, address) = match column {
-        Column::Universe => (typed, row.address),
-        _ => (row.universe, typed),
+        Column::Universe => (typed, i64::from(at.address())),
+        _ => (i64::from(at.universe()), typed),
     };
     let venue = venue_id.to_string();
     let id = fixture.to_string();
@@ -1072,12 +1092,12 @@ pub(crate) fn grab_strip(
         return;
     };
     page.strip_refusal = None;
-    let Some(row) = page.row(&fixture) else {
+    let Some(held) = page.row(&fixture).and_then(PatchedFixture::footprint) else {
         return;
     };
-    let grabbed_channel = u16::try_from(i64::from(address) - row.address)
-        .unwrap_or(0)
-        .min(u16::try_from(row.num_channels - 1).unwrap_or(0));
+    let grabbed_channel = address
+        .saturating_sub(held.address())
+        .min(held.channels() - 1);
     page.selected.clear();
     page.selected.insert(fixture.clone());
     page.anchor = Some(fixture.clone());
@@ -1125,7 +1145,8 @@ pub(crate) fn drop_strip(s: &mut Luma, venue_id: String) {
     let fixture = drag.fixture.clone();
     if page
         .row(&fixture)
-        .is_some_and(|row| row.universe == universe && row.address == start)
+        .and_then(PatchedFixture::footprint)
+        .is_some_and(|at| at.universe() == strip && i64::from(at.address()) == start)
     {
         page.drag = None;
         return;

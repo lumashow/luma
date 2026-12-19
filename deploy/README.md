@@ -270,6 +270,12 @@ after it. A new migration adds its line here.
   it on, once both stable and nightly publish `sync_format` 8, add a migration
   that raises `data_format()` to 8, and only then ship anything that writes
   such a placement
+- `20261219121000_optional_patch.sql` — any time before `data_format()` reaches
+  9. The sync rules do not change and no row does. It lets a fixture have no
+  universe and address, and refuses such a row while `data_format()` is under
+  9, because builds of format 8 were published that cannot hold one. To turn it
+  on, publish a build with `SYNC_FORMAT = 9` to both stable and nightly, raise
+  `data_format()` to 9, and only then ship anything that writes such a row
 
 `row_model.sql` drops the old sync schema first and builds the row model, so
 the folder starts there and runs on a project that has been reset. On an
