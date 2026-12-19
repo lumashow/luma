@@ -31,7 +31,10 @@ enum Scrub {
         value: f64,
         dragged: bool,
     },
-    Editing(TextInput),
+    Editing {
+        input: TextInput,
+        edited: bool,
+    },
 }
 
 impl Scrubs {
@@ -47,7 +50,7 @@ impl Scrubs {
     /// closed draft lands in `spare`.
     fn draft(&mut self, id: &str) -> &mut TextInput {
         let open = self.by_id.get_mut(id).and_then(|scrub| match scrub {
-            Scrub::Editing(input) => Some(input),
+            Scrub::Editing { input, .. } => Some(input),
             Scrub::Pressed { .. } => None,
         });
         open.unwrap_or(&mut self.spare)
@@ -101,7 +104,7 @@ impl<S: 'static> ScrubNumber<S> {
         lens: impl for<'a> Fn(&'a mut S) -> &'a mut Scrubs + 'static,
     ) -> El {
         let lens: Lens<S> = Rc::new(lens);
-        if let Some(Scrub::Editing(input)) = scrubs.by_id.get(&self.id) {
+        if let Some(Scrub::Editing { input, .. }) = scrubs.by_id.get(&self.id) {
             return self.editing(input, lens);
         }
         self.reading(scrubs, lens)
@@ -126,11 +129,17 @@ impl<S: 'static> ScrubNumber<S> {
             .draft(true)
             .on_event(move |s: &mut S, event, tx| {
                 let commit = match event {
+                    Event::Edited => {
+                        if let Some(Scrub::Editing { edited, .. }) = lens(s).by_id.get_mut(&id) {
+                            *edited = true;
+                        }
+                        return;
+                    }
                     Event::Submitted | Event::Blurred => true,
                     Event::Cancelled => false,
                     _ => return,
                 };
-                let Some(Scrub::Editing(input)) = lens(s).by_id.remove(&id) else {
+                let Some(Scrub::Editing { input, edited }) = lens(s).by_id.remove(&id) else {
                     return;
                 };
                 // Rune hands the focus of a field that leaves the view to
@@ -139,14 +148,17 @@ impl<S: 'static> ScrubNumber<S> {
                 if event != Event::Blurred {
                     tx.blur();
                 }
+                // Merely focusing a rounded reading must not change the stored value.
                 if commit
+                    && edited
                     && let Some(next) = parse_draft(input.text(), min, max)
                     && next != value
                 {
                     change(s, next, tx);
                 }
             })
-            .build();
+            .build()
+            .label(name.clone());
         field()
             .w(width)
             .child(field_el)
@@ -235,7 +247,13 @@ impl<S: 'static> ScrubNumber<S> {
                             let mut draft = TextInput::search("");
                             draft.set_text(format_step(current, step));
                             draft.focus();
-                            scrubs.by_id.insert(id.clone(), Scrub::Editing(draft));
+                            scrubs.by_id.insert(
+                                id.clone(),
+                                Scrub::Editing {
+                                    input: draft,
+                                    edited: false,
+                                },
+                            );
                         }
                     }
                 }

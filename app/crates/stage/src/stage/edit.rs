@@ -3,10 +3,10 @@ use std::collections::{BTreeMap, HashSet};
 use luma_core::{Event, LibraryError, Luma};
 use luma_lib::models::venue_graph::PlacementReport;
 use luma_render::frame::EditorObject;
-use luma_scene::venue::NodeSockets as _;
+use luma_scene::venue::{Attachment, LocalTransform, NodeSockets as _};
 use rune::Tx;
 
-use super::build::{Build, ParamScrub};
+use super::build::ParamScrub;
 use super::page::{build_mut, build_state};
 
 /// Every mutating command returns the whole solved venue, so there is exactly
@@ -18,17 +18,15 @@ pub(super) fn verb(
     pending: impl std::future::Future<Output = Result<PlacementReport, LibraryError>> + Send + 'static,
 ) {
     // What the verb is about to replace is what undo restores.
-    let snapshot = build_state(s).map(Build::snapshot);
-    if let Some(build) = build_mut(s) {
-        build.committing = true;
-    }
+    let Some(build) = build_mut(s) else { return };
+    let snapshot = build.snapshot();
+    let venue = build.venue_id.clone();
+    build.committing = true;
     s.spawn(pending, move |s, result, tx| {
-        if let Some(build) = build_mut(s) {
+        if let Some(build) = build_mut(s).filter(|b| b.venue_id == venue) {
             build.committing = false;
             if let Ok(report) = &result {
-                if let Some(snapshot) = snapshot {
-                    build.remember(snapshot);
-                }
+                build.remember(snapshot);
                 // What the verb touched is what the inspector should be
                 // about: the piece just placed is the one about to be trimmed
                 // or flipped.
@@ -38,7 +36,7 @@ pub(super) fn verb(
         if let Err(error) = result {
             s.report_failure("The stage was not changed", error);
         }
-        reload_stage(s, tx);
+        s.emit(Event::VenueWritten { venue }, tx);
     });
 }
 
@@ -170,19 +168,59 @@ pub(crate) fn preview_trim(s: &mut Luma, metres: f64) {
         return;
     };
     let delta = metres - selected.trim;
-    let poses: Vec<_> = build
+    preview_subtree(
+        s,
+        &selected.node,
+        glam::DMat4::from_translation(glam::DVec3::Y * delta),
+    );
+}
+
+pub(super) fn edit_free(
+    s: &mut Luma,
+    node: &str,
+    change: impl FnOnce(LocalTransform) -> Option<LocalTransform>,
+    preview: bool,
+) {
+    let Some(build) = build_state(s) else { return };
+    if build.committing || build.selected.as_deref() != Some(node) {
+        return;
+    }
+    let Some(edge) = build.graph.edge(node) else {
+        return;
+    };
+    let Attachment::Free(old) = &edge.attachment else {
+        return;
+    };
+    let Some(next) = change(*old) else { return };
+    if preview {
+        let Some(parent) = build.mount(&edge.parent) else {
+            return;
+        };
+        let delta = parent * next.matrix() * (parent * old.matrix()).inverse();
+        preview_subtree(s, node, delta);
+    } else {
+        let pending = s
+            .library
+            .move_free(&build.venue_id, vec![(node.to_owned(), next)]);
+        verb(s, pending);
+    }
+}
+
+/// Apply each preview to the solved poses, never to the last preview. This
+/// carries children rigidly and preserves a light's aim relative to its mount.
+fn preview_subtree(s: &mut Luma, node: &str, delta: glam::DMat4) {
+    let Some(build) = build_state(s) else { return };
+    let poses = build
         .graph
-        .subtree(&selected.node)
-        .iter()
+        .subtree(node)
+        .into_iter()
         .filter_map(|id| {
-            let pose = build.solved.nodes.iter().find(|pose| &pose.id == id)?;
-            let mut position = pose.position;
-            position[2] += delta;
-            Some((id.clone(), position))
+            let pose = build.room.pose(&id)?;
+            Some((id, delta * pose))
         })
         .collect();
     if let Some(view) = crate::visualizer_mut(s) {
-        view.preview_stage_positions(&poses);
+        view.preview_stage_poses(&poses);
     }
 }
 

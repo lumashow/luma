@@ -594,7 +594,7 @@ impl Build {
 
     /// The frame what hangs on `node` is measured from. A light is drawn
     /// turned to its aim, which what it carries does not follow.
-    fn mount(&self, node: &str) -> Option<glam::DMat4> {
+    pub(super) fn mount(&self, node: &str) -> Option<glam::DMat4> {
         Some(self.graph.node(node)?.mount(self.room.pose(node)?))
     }
 

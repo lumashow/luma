@@ -27,12 +27,23 @@ pub fn format_step(value: f64, step: f64) -> String {
     } else {
         3
     };
-    format!("{value:.places$}")
+    let mut reading = format!("{value:.places$}");
+    if reading.starts_with('-') && reading[1..].bytes().all(|b| matches!(b, b'0' | b'.')) {
+        reading.remove(0);
+    }
+    reading
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn zero_has_no_direction_at_the_displayed_precision() {
+        assert_eq!(format_step(-0.0, 0.5), "0.0");
+        assert_eq!(format_step(-0.004, 0.01), "0.00");
+        assert_eq!(format_step(-0.004, 0.001), "-0.004");
+    }
 
     #[test]
     fn drafts_commit_or_revert() {

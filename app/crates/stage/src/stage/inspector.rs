@@ -1,4 +1,7 @@
+use glam::{DQuat, EulerRot};
 use luma_core::Luma;
+use luma_scene::coords;
+use luma_scene::venue::{Attachment, LocalTransform, MAX_OFFSET_M};
 use luma_ui::float;
 use luma_ui::ladder;
 use luma_ui::node::{AgentNode as _, Role};
@@ -121,6 +124,11 @@ pub(crate) fn selection_controls(s: &Luma, build: &Build) -> Option<El> {
             );
         }
         card = card.child(field("Layout", track));
+    }
+    if let Some(edge) = build.graph.edge(&selected.node)
+        && let Attachment::Free(pose) = &edge.attachment
+    {
+        card = card.child(placement_fields(s, &selected.node, *pose));
     }
     let height = build
         .graph
@@ -281,4 +289,128 @@ pub(crate) fn selection_controls(s: &Luma, build: &Build) -> Option<El> {
         card.child(actions.key("actions"))
             .agent_node(Role::Card, "Selection card"),
     )
+}
+
+#[derive(Clone, Copy)]
+enum Coordinate {
+    Position(usize),
+    Rotation(usize),
+}
+
+// Show the gizmo's parent axes (Z up). The graph uses Y up. Apply the
+// basis change to the quaternion's axis, leaving its angle alone.
+fn angles(pose: LocalTransform) -> [f64; 3] {
+    let q = pose.rotation();
+    let world = DQuat::from_vec4(coords::world_from_three_d(q.xyz()).extend(q.w));
+    let (x, y, z) = world.to_euler(EulerRot::XYZEx);
+    [x, y, z].map(f64::to_degrees)
+}
+
+impl Coordinate {
+    fn change(self, pose: LocalTransform, value: f64) -> Option<LocalTransform> {
+        let mut position = pose.translation();
+        let mut rotation = pose.rotation();
+        match self {
+            Self::Position(axis) => {
+                let mut xyz = coords::world_from_three_d(position);
+                xyz[axis] = value;
+                position = coords::three_from_world_d(xyz);
+            }
+            Self::Rotation(axis) => {
+                let mut degrees = angles(pose);
+                degrees[axis] = value;
+                let [x, y, z] = degrees.map(f64::to_radians);
+                let q = DQuat::from_euler(EulerRot::XYZEx, x, y, z);
+                rotation = DQuat::from_vec4(coords::three_from_world_d(q.xyz()).extend(q.w));
+            }
+        }
+        LocalTransform::new(position, rotation).ok()
+    }
+}
+
+fn placement_fields(s: &Luma, node: &str, pose: LocalTransform) -> El {
+    const WIDTH: f32 = 102.0;
+    let line = || row().items_center().gap(8.0);
+    let header = line()
+        .pl(22.0)
+        .child(note("position", "Position".into()).w(WIDTH))
+        .child(note("rotation", "Rotation".into()).w(WIDTH));
+    let mut grid = col().key("placement-fields").gap(5.0).child(header);
+    let position = coords::world_from_three_d(pose.translation());
+    let rotation = angles(pose);
+    for (i, axis) in ["X", "Y", "Z"].into_iter().enumerate() {
+        let control = |coordinate: Coordinate| {
+            let (name, value, limit, step, unit) = match coordinate {
+                Coordinate::Position(axis) => ("position", position[axis], MAX_OFFSET_M, 0.01, "m"),
+                Coordinate::Rotation(axis) => ("rotation", rotation[axis], 360.0, 0.5, "°"),
+            };
+            let id = node.to_owned();
+            let edit = move |s: &mut Luma, value, preview| {
+                super::edit::edit_free(s, &id, |pose| coordinate.change(pose, value), preview);
+            };
+            let preview = edit.clone();
+            ScrubNumber::new(
+                format!("{name}-{axis}-{node}"),
+                value,
+                -limit..=limit,
+                step,
+                WIDTH,
+                unit,
+                move |s: &mut Luma, value, _| edit(s, value, false),
+            )
+            .on_preview(move |s, value, _| preview(s, value, true))
+            .build(&page(s).scrubs, |s| &mut page_mut(s).scrubs)
+        };
+        grid = grid.child(
+            line()
+                .key(axis)
+                .child(note(axis, axis.into()).w(14.0))
+                .child(control(Coordinate::Position(i)))
+                .child(control(Coordinate::Rotation(i))),
+        );
+    }
+    grid
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use glam::{DMat4, DVec3};
+
+    #[test]
+    fn moving_one_axis_keeps_the_other_coordinates_and_exact_orientation() {
+        let q = DQuat::from_rotation_z(0.123456789);
+        let pose = LocalTransform::new(DVec3::new(1.23456, 3.0, -2.0), q).unwrap();
+        let moved = Coordinate::Position(1).change(pose, -1.75).unwrap();
+        assert_eq!(moved.translation(), DVec3::new(1.23456, 3.0, 1.75));
+        assert_eq!(moved.rotation(), pose.rotation());
+        let raised = Coordinate::Position(2).change(moved, 5.0).unwrap();
+        assert_eq!(raised.translation(), DVec3::new(1.23456, 5.0, 1.75));
+    }
+
+    #[test]
+    fn rotations_follow_the_parent_axes_and_survive_a_quarter_turn() {
+        let pos = DVec3::new(1.25, 2.2, -0.5);
+        for y in [-90.0_f64, -45.0, 15.0, 89.999, 90.0] {
+            let pose = LocalTransform::new(pos, DQuat::IDENTITY).unwrap();
+            let pose = Coordinate::Rotation(0).change(pose, 30.0).unwrap();
+            let pose = Coordinate::Rotation(1).change(pose, y).unwrap();
+            let expected = DMat4::from_translation(pos)
+                * DMat4::from_rotation_z(-y.to_radians())
+                * DMat4::from_rotation_x(30.0_f64.to_radians());
+            assert!(pose.matrix().abs_diff_eq(expected, 1e-10));
+            for (i, angle) in angles(pose).into_iter().enumerate() {
+                let same = Coordinate::Rotation(i).change(pose, angle).unwrap();
+                assert!(same.matrix().abs_diff_eq(expected, 1e-9));
+            }
+            let turned = Coordinate::Rotation(2)
+                .change(pose, angles(pose)[2] + 65.0)
+                .unwrap();
+            assert_eq!(turned.translation(), pos);
+            assert!(turned.rotation().abs_diff_eq(
+                DQuat::from_rotation_y(65.0_f64.to_radians()) * pose.rotation(),
+                1e-9
+            ));
+        }
+    }
 }
