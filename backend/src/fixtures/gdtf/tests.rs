@@ -30,6 +30,31 @@ const CHANNELS: &str = r#"
 <DMXChannel Offset="8,9" Geometry="Beam"><LogicalChannel Attribute="Zoom"><ChannelFunction Attribute="Zoom" Default="4660/2" PhysicalFrom="5" PhysicalTo="50"/></LogicalChannel></DMXChannel>"#;
 const FOOTPRINT: usize = 9;
 
+/// CIE xyY of the colours the wheels below carry.
+const OPEN: &str = "0.3127,0.3290,100";
+const RED: &str = "0.64,0.33,21";
+const BLUE: &str = "0.15,0.06,7";
+
+/// `Colours` is a colour wheel; each other one says too little, or more than a
+/// colour.
+fn wheels() -> String {
+    let wheel = |name: &str, last: &str| {
+        format!(
+            r#"<Wheel Name="{name}"><Slot Name="Open" Color="{OPEN}"/><Slot Name="Red" Color="{RED}"/><Slot Name="Blue" {last}/></Wheel>"#
+        )
+    };
+    let blue = format!(r#"Color="{BLUE}""#);
+    [
+        wheel("Colours", &blue),
+        wheel("Uncoloured", ""),
+        wheel("Garbled", r#"Color="0.15,0,7""#),
+        wheel("Picture", &format!(r#"{blue} MediaFileName="dots""#)),
+        wheel("Filtered", r#"Filter="Dichroic""#),
+        format!(r#"<Wheel Name="Blank"><Slot Color="{OPEN}"/><Slot Color="{OPEN}"/><Slot Color="{OPEN}"/></Wheel>"#),
+    ]
+    .concat()
+}
+
 fn mode(name: &str, channels: &str) -> String {
     format!(
         r#"<DMXMode Name="{name}" Geometry="Base"><DMXChannels>{channels}</DMXChannels></DMXMode>"#
@@ -47,10 +72,11 @@ fn file(modes: &str) -> File {
         r#"<GDTF DataVersion="1.2"><FixtureType Name="Probe" Manufacturer="Synthetic"><Geometries>
 <Geometry Name="Base"><Axis Name="Yoke" Position="{}"><Axis Name="Head" Position="{}">
 <Beam Name="Beam" Position="{}" BeamAngle="12" FieldAngle="14" LuminousFlux="9000"/>
-</Axis></Axis></Geometry></Geometries><DMXModes>{modes}</DMXModes></FixtureType></GDTF>"#,
+</Axis></Axis></Geometry></Geometries><Wheels>{}</Wheels><DMXModes>{modes}</DMXModes></FixtureType></GDTF>"#,
         at(YOKE),
         at(HEAD),
-        at(LENS)
+        at(LENS),
+        wheels()
     );
     let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
     zip.start_file("description.xml", SimpleFileOptions::default())
@@ -519,4 +545,158 @@ fn two_fixed_rgb_beams_follow_their_own_cells_and_the_shared_master() {
         &[255, 0, 0, 255, 255, 0, 0]
     );
     assert_eq!(frame(0.)[ADDRESS - 1], 0);
+}
+
+/// A wheel on slot 5: open, a split of open and red, red across its whole
+/// travel past the slot, blue, then a spin.
+const WHEEL: &str = r#"<DMXChannel Offset="5" Geometry="Beam"><LogicalChannel Attribute="Color1">
+<ChannelFunction Attribute="Color1" DMXFrom="0/1" Default="0/1" Wheel="Colours">
+<ChannelSet DMXFrom="0/1" WheelSlotIndex="1" PhysicalFrom="0" PhysicalTo="0"/>
+<ChannelSet DMXFrom="10/1" WheelSlotIndex="1" PhysicalFrom="0.5" PhysicalTo="0.5"/>
+<ChannelSet DMXFrom="20/1" WheelSlotIndex="2" PhysicalFrom="-0.5" PhysicalTo="0.5"/>
+<ChannelSet DMXFrom="41/1" WheelSlotIndex="3"/>
+<ChannelSet DMXFrom="60/1" WheelSlotIndex="0"/>
+</ChannelFunction>
+<ChannelFunction Attribute="Color1WheelSpin" DMXFrom="128/1" Wheel="Colours"/>
+<ChannelFunction Attribute="NoFeature" DMXFrom="250/1"/>
+</LogicalChannel></DMXChannel>"#;
+const WHEEL_AT: usize = ADDRESS - 1 + 4;
+
+fn asked(rgb: [f64; 3], dimmer: f32) -> PrimitiveState {
+    PrimitiveState {
+        color: luma_patterns::color_space::from_linear_srgb(rgb).map(|v| v as f32),
+        ..white(dimmer, [0.0; 2])
+    }
+}
+
+/// What the stage shows `def` as, asked for `primitive`.
+fn shown(def: &FixtureDefinition, primitive: PrimitiveState) -> [f32; 3] {
+    let light = &def.library.as_ref().unwrap().light["Standard"];
+    let still = luma_scene::strobe::Slice {
+        open: 0.0,
+        length: 0.0,
+    };
+    light.emit(&light.realize(&[primitive], 1.0, still))[0].rgb
+}
+
+#[test]
+fn a_colour_wheel_goes_to_the_slot_nearest_the_colour_and_shows_it() {
+    let def = read(&(CHANNELS.to_string() + WHEEL));
+    // Red is in the middle of its set, where the file puts the slot whole.
+    for (colour, byte, main) in [([1.0, 0.0, 0.0], 30, 0), ([0.0, 0.0, 1.0], 41, 2)] {
+        assert_eq!(send(&def, asked(colour, 1.0))[WHEEL_AT], byte);
+        let rgb = shown(&def, asked(colour, 1.0));
+        for (channel, &v) in rgb.iter().enumerate() {
+            assert!(channel == main || v < 0.2 * rgb[main], "{rgb:?}");
+        }
+    }
+    assert_eq!(send(&def, asked([1.0; 3], 1.0))[WHEEL_AT], 0);
+    let white = shown(&def, asked([1.0; 3], 1.0));
+    assert!(white.iter().all(|&v| v > 0.99), "{white:?}");
+}
+
+/// Dark asks for no colour, so the wheel stays put; before anything is lit it
+/// is at 0, the file's default.
+#[test]
+fn a_dark_colour_wheel_stays_where_it_is() {
+    let def = read(&(CHANNELS.to_string() + WHEEL));
+    let black = asked([0.0; 3], 1.0);
+    let first = send(&def, black.clone());
+    assert_eq!(first[WHEEL_AT], 0);
+    assert_eq!(word(&first, 6, 7), 0);
+    let red = send(&def, asked([1.0, 0.0, 0.0], 1.0));
+    let after = send_all(&[(&def, ADDRESS as i64, black)], 1.0, Some(red));
+    assert_eq!(after[WHEEL_AT], red[WHEEL_AT]);
+    assert_eq!(word(&after, 6, 7), 0);
+    // The grand master darkens the lamp and leaves the colour.
+    let head = (&def, ADDRESS as i64, asked([1.0, 0.0, 0.0], 1.0));
+    let blackout = send_all(&[head], 0.0, Some(red));
+    assert_eq!(blackout[WHEEL_AT], red[WHEEL_AT]);
+    assert_eq!(word(&blackout, 6, 7), 0);
+}
+
+#[test]
+fn a_wide_colour_wheel_sends_its_coarse_byte_inside_the_slot() {
+    let wide = WHEEL
+        .replace("Offset=\"5\"", "Offset=\"5,10\"")
+        .replace("\"20/1\"", "\"5000/2\"");
+    let def = read(&(CHANNELS.to_string() + &wide));
+    let frame = send(&def, asked([1.0, 0.0, 0.0], 1.0));
+    let sent = word(&frame, 5, 10);
+    assert!((5000..41 * 257).contains(&sent), "{sent}");
+    assert_eq!(sent & 0xff, 0);
+}
+
+/// A wheel cannot darken the light, so without a dimmer it is not the way to
+/// light the head.
+#[test]
+fn a_wheel_with_no_dimmer_is_not_driven() {
+    let def = read(&(CHANNELS.replace("\"Dimmer\"", "\"DimmerCurve\"") + WHEEL));
+    assert_eq!(send(&def, asked([0.0, 0.0, 1.0], 1.0))[WHEEL_AT], 0);
+    assert!(!def.supports_mode("Standard"));
+}
+
+#[test]
+fn a_wheel_the_file_does_not_say_enough_about_keeps_its_default() {
+    let beside = |attribute: &str| {
+        format!(
+            r#"{WHEEL}<DMXChannel Offset="10" Geometry="Beam"><LogicalChannel Attribute="{attribute}"><ChannelFunction Attribute="{attribute}" Default="0/1"/></LogicalChannel></DMXChannel>"#
+        )
+    };
+    let linked = |wheel: &str| WHEEL.replace("\"Colours\"", &format!("\"{wheel}\""));
+    let cases = [
+        ("another emitter", beside("ColorAdd_R"), 0),
+        ("flags", beside("ColorSub_C"), 0),
+        ("another wheel", beside("Color2"), 0),
+        ("a CTO flag", beside("CTO"), 0),
+        ("no such wheel", linked("Missing"), 0),
+        ("no colour", linked("Uncoloured"), 0),
+        ("no such colour", linked("Garbled"), 0),
+        ("a picture", linked("Picture"), 0),
+        ("a colour only its filter has", linked("Filtered"), 0),
+        ("only white", linked("Blank"), 0),
+        ("a gobo wheel", WHEEL.replace("Color1", "Gobo1"), 0),
+        (
+            "rests elsewhere",
+            WHEEL.replace("Default=\"0/1\"", "Default=\"45/1\""),
+            45,
+        ),
+        (
+            "another channel decides",
+            WHEEL.replace("Default=", "ModeMaster=\"Base_Zoom\" Default="),
+            0,
+        ),
+        (
+            "no such slot",
+            WHEEL.replace("WheelSlotIndex=\"3\"", "WheelSlotIndex=\"9\""),
+            0,
+        ),
+        (
+            "not a slot",
+            WHEEL.replace("WheelSlotIndex=\"3\"", "WheelSlotIndex=\"-1\""),
+            0,
+        ),
+        (
+            "two slots on one value",
+            WHEEL.replace("\"41/1\"", "\"20/1\""),
+            0,
+        ),
+        (
+            "also something else",
+            WHEEL.replace("Color1WheelSpin", "Effects1"),
+            0,
+        ),
+    ];
+    for (case, channels, default) in cases {
+        let def = read(&(CHANNELS.to_string() + &channels));
+        let frame = send(&def, asked([0.0, 0.0, 1.0], 1.0));
+        assert_eq!(frame[WHEEL_AT], default, "{case}");
+        let notes = &def.library.as_ref().unwrap().import.as_ref().unwrap().notes;
+        assert!(
+            notes
+                .iter()
+                .any(|n| matches!(n, Note::Held { slots, .. } if slots == &[4])),
+            "{case}: {notes:?}"
+        );
+    }
 }
