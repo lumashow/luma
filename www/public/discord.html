@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<meta name="robots" content="noindex">
+<title>Join Luma on Discord</title>
+<style>
+  body { margin: 0; display: grid; place-content: center; min-height: 100vh; text-align: center;
+    background: #121214; color: #eee; font: 1rem/1.5 system-ui; }
+  h1 { margin: 12px 0 4px; font-size: 1.3rem; }
+  p { color: #bbb; margin: 0 16px 20px; }
+  a { color: inherit; }
+</style>
+<main>
+  <img src="/icon.png" width="64" height="64" alt="">
+  <h1>Luma on Discord</h1>
+  <p role="status" id="status"></p>
+  <noscript>Enable JavaScript to open the invitation.</noscript>
+  <a href="/discord" hidden>Try again</a>
+</main>
+<script type="module">
+  const message = document.getElementById("status");
+  message.textContent = "Opening invite…";
+  const invite = await import("/discord-invite.js").then(m => m.currentInvite()).catch(() => null);
+  if (invite) location.replace(invite);
+  else {
+    message.textContent = "The invite is unavailable right now.";
+    document.querySelector("a").hidden = false;
+  }
+</script>
+</html>
