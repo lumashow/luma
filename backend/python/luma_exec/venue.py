@@ -1764,11 +1764,12 @@ class Venue:
             close = v.render(focus=par, sun=30).camera.zoom(0.3)
             for turn in (0, 90):
                 v.render(highlight=par, camera=close.orbit(right=turn), sun=30)
-            v.remove(par)  # if it was only there to be looked at
+            v.remove(par)  # remove the preview before trying the next revision
 
         To make one from a manual or photo, use the compiler in the user's
-        checkout of github.com/lumashow/fixtures (this was written against
-        7edf2569). Ask for its path. Do not clone or install anything unasked.
+        checkout of github.com/lumashow/fixtures. Ask for its path. If they
+        have no checkout, explain that compiling requires it and stop there.
+        Do not clone or install anything unasked.
 
         1. Read its `docs/GDTF.md`, `schema/gdtf-source.schema.json` and the
            example in `docs/examples/gdtf/`.
@@ -1776,9 +1777,12 @@ class Venue:
            not scratch. Take modes, channels and measurements from what they
            gave you. Leave out what it does not say, and tell them.
         3. Compile only a `model.py` you wrote: Blender runs it with the user's
-           permissions. Add `--blender PATH` if `blender` is not on PATH.
+           permissions. Use the checkout's virtual environment. Add
+           `--blender PATH` if `blender` is not on PATH.
 
-               subprocess.run([f"{checkout}/.venv/bin/python",
+               import os, subprocess
+               exe = "Scripts/python.exe" if os.name == "nt" else "bin/python"
+               subprocess.run([f"{checkout}/.venv/{exe}",
                                f"{checkout}/tools/compile_gdtf.py", source,
                                "-o", f"{source}/dist"], check=True)
 
