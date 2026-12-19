@@ -214,6 +214,11 @@ impl Build {
         }
     }
 
+    /// Duplicate lands the copy by its existing socket on a new host.
+    pub(super) fn can_duplicate(&self, id: &str) -> bool {
+        self.graph.edge(id).and_then(|edge| edge.mate()).is_some()
+    }
+
     /// What a person reads for a node. A group nobody named, or a model, is
     /// told from the others by the start of its id.
     pub(crate) fn label_of(&self, id: &str) -> String {
@@ -1059,6 +1064,7 @@ pub(super) mod tests {
             ]),
         );
 
+        assert!(!build.can_duplicate("light"));
         let space = build.gizmo_space("light").expect("movable");
         assert_eq!(space.translation, [true; 3]);
         assert_eq!(space.rotation, [true; 3]);

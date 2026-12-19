@@ -389,7 +389,7 @@ pub(crate) fn duplicate(s: &mut Luma) {
     let Some(build) = build_mut(s) else {
         return;
     };
-    let Some(root) = build.selected.clone() else {
+    let Some(root) = build.selected.clone().filter(|id| build.can_duplicate(id)) else {
         return;
     };
     let display_name = build.label_of(&root);

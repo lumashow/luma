@@ -59,17 +59,18 @@ pub(crate) fn selection_controls(s: &Luma, build: &Build) -> Option<(&'static st
                 .agent_node(Role::Button, "Move light"),
         );
     }
-    actions = actions
-        .child(
+    if build.can_duplicate(&selected.node) {
+        actions = actions.child(
             float::btn("Duplicate", "selection-duplicate")
                 .on_press(super::placing::duplicate)
                 .agent_node(Role::Button, "Duplicate element"),
-        )
-        .child(
-            float::btn("Remove", "selection-remove")
-                .on_press(super::edit::delete)
-                .agent_node(Role::Button, "Remove element"),
         );
+    }
+    actions = actions.child(
+        float::btn("Remove", "selection-remove")
+            .on_press(super::edit::delete)
+            .agent_node(Role::Button, "Remove element"),
+    );
     // A fixture clicked out of a row selected the row, and the row is what
     // this card edits: count and layout re-run the same `distribute` the
     // configure popover committed, live.

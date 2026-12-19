@@ -231,7 +231,7 @@ pub(crate) fn controls(s: &Luma, cx: &mut Cx<Luma>) -> Option<El> {
         float::mount(super::row::configure_card(row));
     }
     if let Some(menu) = page(s).menu.as_ref() {
-        float::mount(node_menu(menu));
+        float::mount(node_menu(build, menu));
     }
     Some(el())
 }
@@ -240,7 +240,7 @@ pub(crate) fn controls(s: &Luma, cx: &mut Cx<Luma>) -> Option<El> {
 /// where the node is. A bar at the top of the screen carrying "Flip" while the
 /// thing it would flip is four hundred pixels away is a control that has lost
 /// its subject.
-fn node_menu(menu_at: &NodeMenuAt) -> El {
+fn node_menu(build: &Build, menu_at: &NodeMenuAt) -> El {
     let mut menu = luma_ui::menu::ContextMenu::new("stage-node-menu", (menu_at.at.x, menu_at.at.y));
     if let Some(socket) = menu_at.socket.clone() {
         let node = menu_at.node.clone();
@@ -250,12 +250,15 @@ fn node_menu(menu_at: &NodeMenuAt) -> El {
             })
             .separator();
     }
-    menu.item("Duplicate", |s: &mut Luma, _tx: &mut Tx| {
-        super::placing::duplicate(s)
-    })
-    .item("Flip", |s: &mut Luma, _tx: &mut Tx| super::placing::flip(s))
-    .separator()
-    .destructive("Delete", |s: &mut Luma, _tx: &mut Tx| {
+    if build.can_duplicate(&menu_at.node) {
+        menu = menu
+            .item("Duplicate", |s: &mut Luma, _tx: &mut Tx| {
+                super::placing::duplicate(s)
+            })
+            .item("Flip", |s: &mut Luma, _tx: &mut Tx| super::placing::flip(s))
+            .separator();
+    }
+    menu.destructive("Delete", |s: &mut Luma, _tx: &mut Tx| {
         super::edit::delete(s)
     })
     .render(|s: &mut Luma, _tx: &mut Tx| close_menu(s))
