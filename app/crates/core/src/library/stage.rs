@@ -4,14 +4,14 @@ use std::path::Path;
 use std::sync::Arc;
 
 use luma_lib::dispatch::handlers;
-use luma_lib::fixtures::library::Package;
+use luma_lib::fixtures::{contribute, library::Package};
 use luma_lib::models::distribute::{DistributeLayout, DistributeReport};
 use luma_lib::models::fixtures::{FixtureDefinition, FixtureEntry, GdtfImport, PatchedFixture};
 use luma_lib::models::venue_graph::{PlacementReport, Reach, ResolvedVenue, VenueGraphRows};
 use luma_scene::environment::{VenueEnvironment, VenueHaze};
 use luma_scene::venue::LocalTransform;
 
-use super::{Library, LibraryError, refused};
+use super::{Library, LibraryError, offline, refused};
 
 impl Library {
     /// One method rather than three because they are only meaningful together
@@ -148,6 +148,22 @@ impl Library {
         let (venue_id, package_id) = (venue_id.to_owned(), package_id.to_owned());
         self.call("acquire_fixture_package", |services| async move {
             handlers::fixtures::acquire_fixture_package(&services, venue_id, package_id).await
+        })
+    }
+
+    /// Publishes the texts the person approved and answers the pull request's
+    /// address.
+    pub fn contribute_fixture(
+        &self,
+        sources: contribute::Sources,
+    ) -> impl Future<Output = Result<String, LibraryError>> + use<> {
+        let cloud = self.cloud;
+        let owner = self.user_id();
+        self.call("contribute_fixture", move |services| async move {
+            if !cloud {
+                return Err(offline());
+            }
+            contribute::submit(&services, owner.as_deref(), sources).await
         })
     }
 
