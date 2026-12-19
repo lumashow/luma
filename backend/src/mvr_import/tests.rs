@@ -232,7 +232,7 @@ fn scale_and_mirroring_stay_out_of_the_stage_and_in_the_meshes() {
     );
     for uuid in ["group", "set", "a"] {
         let warnings = &before.nodes[index(&before, uuid)].warnings;
-        assert!(warnings.contains(&Warning::NotRigid), "{uuid}");
+        assert!(warnings.contains(&Warning::NotRigid), "{warnings:?}");
     }
 
     // Turning the group and the object in it leaves each its own shape.
