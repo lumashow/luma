@@ -434,6 +434,21 @@ pub struct FixtureEntry {
     pub library: Option<crate::fixtures::library::Entry>,
 }
 
+/// What a GDTF file gave the venue that imported it.
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct GdtfImport {
+    /// A fixture for each mode Luma can drive.
+    pub added: Vec<FixtureEntry>,
+    pub skipped: Vec<SkippedMode>,
+}
+
+/// A mode of an imported file that Luma cannot drive.
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct SkippedMode {
+    pub name: String,
+    pub reason: String,
+}
+
 #[derive(Debug, Serialize, Deserialize, Clone, FromRow)]
 #[serde(rename_all = "camelCase")]
 pub struct PatchedFixture {

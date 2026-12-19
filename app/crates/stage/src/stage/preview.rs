@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock, mpsc};
 
+use luma_lib::sync::venue_files::FileHash;
 use luma_render::scene_desc::{
     CameraPose, Editor, Fixture, Geometry, Piece, RenderSettings, Scene,
 };
@@ -51,7 +52,9 @@ impl View {
             .join("luma-element-previews-v1")
             .join(format!(
                 "{}@{}.png",
-                name.replace(['/', ' ', ':'], "_"),
+                // Hashed: an imported mode is named whatever its maker wrote,
+                // which need not be a file name.
+                FileHash::of(name.as_bytes()),
                 self.turn * TURN_STEP_DEG
             ))
     }
@@ -355,6 +358,15 @@ const THUMB_SUBFRAMES: u32 = 4;
 #[cfg(test)]
 mod tests {
     use super::{Subject, View};
+
+    #[test]
+    fn a_picture_is_its_modes_own_and_stays_in_its_folder() {
+        let file = |mode: &str| View::of(Subject::Fixture(format!("gdtf:v/h/{mode}")), 0).file();
+        assert_ne!(file("16/8"), file("16 8"));
+        assert_eq!(file("16 8"), file("16 8"));
+        let name = file(r"a\..\..\x?").file_name().unwrap().to_owned();
+        assert!(!name.to_str().unwrap().contains(['\\', '?']), "{name:?}");
+    }
 
     /// Seconds of GPU work on a real device, so opt-in:
     /// `cargo test -p luma-stage --lib render_previews -- --ignored`. The
