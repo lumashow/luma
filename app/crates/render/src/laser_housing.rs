@@ -5,9 +5,9 @@
 
 use glam::{Mat4, Quat, Vec3};
 use luma_scene::definition::Definition;
-use luma_scene::mesh::{Material, MeshData, Vertex};
+use luma_scene::mesh::{box_mesh, Material, MeshData, Vertex};
 
-use crate::frame::{box_mesh, Bank, Draw, EditorObject, MaterialTextures};
+use crate::frame::{Bank, Draw, EditorObject, MaterialTextures};
 use crate::materials::{ALUMINIUM, POWDER_COAT, RUBBER, STEEL};
 
 /// The aperture's glass: dark and glossy, so it shows the room.

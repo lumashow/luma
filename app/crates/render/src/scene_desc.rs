@@ -1061,7 +1061,8 @@ pub enum Geometry {
     Model(Model),
 }
 
-/// A venue's own GLB, named by the hash of its bytes. The decoded mesh travels
+/// A venue's own model, named by the hash of its GLB's bytes, or by the whole
+/// `mvr:` ref of an imported scene's object. The decoded mesh travels
 /// with the scene description rather than through the [`crate::assets::Library`]:
 /// only whoever may read the venue can get it, and it is dropped with the scene.
 #[derive(Clone, Deserialize, Serialize)]
@@ -1101,8 +1102,12 @@ impl Geometry {
     /// asset fails the whole frame rather than the one piece.
     #[must_use]
     pub fn of(catalog_ref: &str, params: &luma_scene::venue::Params) -> Option<Self> {
-        use luma_scene::catalog::{model_hash, node_params, piece, Geometry as Catalogued};
-        if let Some(hash) = model_hash(catalog_ref) {
+        use luma_scene::catalog::{
+            model_hash, mvr_object, node_params, piece, Geometry as Catalogued,
+        };
+        if let Some(hash) =
+            model_hash(catalog_ref).or_else(|| mvr_object(catalog_ref).map(|_| catalog_ref))
+        {
             return Some(Self::Model(Model {
                 hash: hash.to_string(),
                 glb: None,

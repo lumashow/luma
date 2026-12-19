@@ -115,20 +115,24 @@ async fn geometry(services: &AppServices, venue: &str) -> VenueGeometry {
         .unwrap()
 }
 
-/// The piece's draws in the frame the renderer is handed.
-fn draws(geometry: &VenueGeometry, piece: &str) -> Vec<luma_render::frame::Draw> {
+/// The frame the renderer is handed.
+fn frame(geometry: &VenueGeometry) -> luma_render::frame::Frame {
     let (scene, definitions) = geometry.scene();
     let mut meshes = assets::Library::new(crate::resources::meshes_root(Some(&resources())));
-    let frame = build_frame_at(
+    build_frame_at(
         &scene,
         &definitions,
         &|_, _| None,
         Moment::at(0.0),
         &mut meshes,
     )
-    .unwrap();
+    .unwrap()
+}
+
+/// The piece's draws in that frame.
+fn draws(geometry: &VenueGeometry, piece: &str) -> Vec<luma_render::frame::Draw> {
     let object = Some(EditorObject::StagePiece(piece.into()));
-    frame
+    frame(geometry)
         .draws
         .into_iter()
         .filter(|draw| draw.editor_object == object)
@@ -178,6 +182,107 @@ async fn a_placed_model_survives_a_reload_with_its_hierarchy_and_materials() {
     let without = self::geometry(&services, &venue).await;
     assert_eq!(without.pieces().len(), 1);
     assert!(draws(&without, &piece).is_empty());
+}
+
+/// An MVR placing [`two_boxes`] through a symbol three times, once mirrored,
+/// beside a fixture nothing describes, a model the archive lacks and a group.
+fn scene() -> Vec<u8> {
+    let at =
+        |x: i32, mm: i32| format!("<Matrix>{{{x},0,0}}{{0,1,0}}{{0,0,1}}{{{mm},0,0}}</Matrix>");
+    let object = |uuid: &str, x: i32, mm: i32, geometry: &str| {
+        let at = at(x, mm);
+        format!(
+            r#"<SceneObject uuid="{uuid}">{at}<Geometries>{geometry}</Geometries></SceneObject>"#
+        )
+    };
+    let symbol = r#"<Symbol uuid="use" symdef="boxes"/>"#;
+    let objects = [
+        object("first", 1, 0, symbol),
+        object("mirrored", -1, 3000, symbol),
+        object("second", 1, 6000, symbol),
+        object("absent", 1, 9000, r#"<Geometry3D fileName="gone.glb"/>"#),
+        format!(r#"<Fixture uuid="unknown">{}</Fixture>"#, at(1, 12000)),
+        r#"<GroupObject uuid="group"><ChildList/></GroupObject>"#.into(),
+    ]
+    .concat();
+    let xml = format!(
+        r#"<GeneralSceneDescription verMajor="1" verMinor="6"><Scene>
+<AUXData><Symdef uuid="boxes"><ChildList><Geometry3D fileName="boxes.glb"/></ChildList></Symdef></AUXData>
+<Layers><Layer uuid="layer"><ChildList>{objects}</ChildList></Layer></Layers></Scene></GeneralSceneDescription>"#
+    );
+    let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    for (name, bytes) in [
+        ("GeneralSceneDescription.xml", xml.into_bytes()),
+        ("boxes.glb", two_boxes()),
+    ] {
+        zip.start_file(name, zip::write::SimpleFileOptions::default())
+            .unwrap();
+        std::io::Write::write_all(&mut zip, &bytes).unwrap();
+    }
+    zip.finish().unwrap().into_inner()
+}
+
+/// Positive for a closed mesh whose triangles face outwards once placed.
+fn volume(frame: &luma_render::frame::Frame, draw: &luma_render::frame::Draw) -> f32 {
+    let mesh = &frame.meshes[draw.mesh];
+    let corner = |i: u32| {
+        draw.model
+            .transform_point3(mesh.vertices[i as usize].position.into())
+    };
+    let origin = corner(mesh.indices[0]);
+    let (triangles, _) = mesh.indices.as_chunks::<3>();
+    triangles
+        .iter()
+        .map(|t| t.map(|i| corner(i) - origin))
+        .map(|[a, b, c]| a.dot(b.cross(c)) / 6.0)
+        .sum()
+}
+
+#[tokio::test]
+async fn an_imported_scene_draws_its_models_shared_and_facing_out() {
+    let directory = tempfile::tempdir().unwrap();
+    let services = signed_in(directory.path(), resources()).await;
+    let imported = crate::services::mvr_venue::import(
+        &services.db.0,
+        services.venue_files(),
+        "scene",
+        scene(),
+    )
+    .await
+    .unwrap();
+    let geometry = geometry(&services, &imported.venue.id).await;
+
+    let pieces = geometry.pieces();
+    let frame = frame(&geometry);
+    let drawn = |uuid: &str| {
+        let piece = pieces.iter().find(|piece| {
+            matches!(&piece.geometry, scene_desc::Geometry::Model(model)
+                if model.hash.ends_with(&format!("/{uuid}")))
+        });
+        piece.map_or_else(Vec::new, |piece| {
+            let object = Some(EditorObject::StagePiece(piece.id.clone()));
+            let draws = frame.draws.iter();
+            draws.filter(|draw| draw.editor_object == object).collect()
+        })
+    };
+    let meshes = |uuid| -> Vec<usize> { drawn(uuid).iter().map(|draw| draw.mesh).collect() };
+    assert_eq!(meshes("first").len(), 2);
+    // Copies of one symbol are uploaded once; a mirrored one is wound apart.
+    assert_eq!(meshes("first"), meshes("second"));
+    assert_ne!(meshes("first"), meshes("mirrored"));
+    for (i, uuid) in ["first", "mirrored", "second", "unknown"]
+        .into_iter()
+        .enumerate()
+    {
+        let draws = drawn(uuid);
+        assert!(!draws.is_empty(), "no draws for case {i}");
+        assert!(
+            draws.iter().all(|draw| volume(&frame, draw) > 0.0),
+            "inward faces in case {i}"
+        );
+    }
+    // What has nothing to draw is no piece: not a group, nor a missing model.
+    assert_eq!(pieces.len(), 4);
 }
 
 #[tokio::test]

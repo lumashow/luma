@@ -6,7 +6,8 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 
 use glam::{DAffine3, DMat3, DVec3};
 use luma_mvr::{Mvr, Source};
-use luma_scene::mesh::import::{from_slice_with_siblings, Import};
+use luma_scene::mesh::import::{import_within, Budget};
+use luma_scene::mesh::{three_ds, Glb};
 
 use super::{affine, Plan};
 
@@ -151,18 +152,27 @@ pub fn meshes(mvr: &Mvr, plan: &Plan) -> Result<Meshes, String> {
 }
 
 impl Meshes {
-    /// Decodes a `.glb` of [`Self::files`], with [`Self::textures`] to find
-    /// its textures in.
+    /// Decodes one of [`Self::files`], with [`Self::textures`] to find a
+    /// `.glb`'s textures in, and pays for it out of `budget`.
     ///
     /// # Errors
-    /// See [`from_slice_with_siblings`].
-    pub fn glb(&self, file: usize) -> Result<Import, String> {
-        let textures = self
-            .textures
-            .iter()
-            .map(|(name, data)| (name.as_str(), data.as_slice()))
-            .collect();
-        from_slice_with_siblings(&self.files[file].data, &textures).map_err(|e| format!("{e:#}"))
+    /// The file cannot be read, or the budget does not stretch to it.
+    pub fn decode(&self, file: usize, budget: &mut Budget) -> Result<Glb, String> {
+        let File { name, data } = &self.files[file];
+        let decoded = if has_extension(name, &["3ds"]) {
+            three_ds::from_slice(data).and_then(|glb| {
+                budget.store(&glb)?;
+                Ok(glb)
+            })
+        } else {
+            let textures = self
+                .textures
+                .iter()
+                .map(|(name, data)| (name.as_str(), data.as_slice()))
+                .collect();
+            import_within(data, &textures, budget).map(|import| import.glb)
+        };
+        decoded.map_err(|e| format!("{name}: {e:#}"))
     }
 }
 
