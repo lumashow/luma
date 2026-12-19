@@ -195,22 +195,27 @@ pub async fn restore(
 /// armed, accepting session — a migration, a repair script — is refused rather
 /// than trusted. This function is the door, and it is the only one.
 pub async fn delete(access: &mut VenueAccess<'_, Write>, ids: &[String]) -> Result<(), PatchError> {
+    if ids.is_empty() {
+        return Ok(());
+    }
     let present = venue_graph_db::nodes_in_venue(access, ids).await?;
     let graph = venue_graph::graph(access).await?;
-    let mut doomed: BTreeSet<String> = present
+    let starts = present
         .iter()
-        .filter(|id| *id != graph.root())
-        .flat_map(|id| graph.subtree(id))
-        .collect();
-    // `delete_nodes` wants parents before children, which is the root's walk.
-    // A node that walk does not reach, in a venue two devices damaged, is
-    // deleted all the same.
-    let mut nodes = graph.subtree(graph.root());
-    nodes.retain(|id| doomed.remove(id));
-    nodes.extend(doomed);
-    for id in nodes.iter().chain(ids) {
+        .map(String::as_str)
+        .filter(|id| *id != graph.root());
+    let mut doomed: BTreeSet<_> = graph.walk_from(starts).into_iter().collect();
+    // Delete a patch even if its node has not synced yet.
+    let mut patches = doomed.clone();
+    patches.extend(ids.iter().map(String::as_str));
+    for id in patches {
         fixtures_db::delete_fixture(access, id).await?;
     }
+    // Order overlapping selections by the room's walk, then include any
+    // detached nodes that the walk could not reach.
+    let mut nodes = graph.subtree(graph.root());
+    nodes.retain(|id| doomed.remove(id.as_str()));
+    nodes.extend(doomed.into_iter().map(str::to_owned));
     venue_graph_db::delete_nodes(access, &nodes).await?;
     Ok(())
 }

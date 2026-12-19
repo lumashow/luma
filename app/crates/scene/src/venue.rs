@@ -1010,20 +1010,31 @@ impl VenueGraph {
     /// order, and a chain whose minted ids happened to sort against the tree
     /// copied only its alphabetical prefix.)
     pub fn subtree(&self, id: &str) -> Vec<String> {
+        self.walk_from([id])
+            .into_iter()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// Visit the starting nodes, then everything they carry, once each.
+    /// Starting with both a child and a parent keeps the given order. Use
+    /// [`Self::subtree`] from the room root for parent-first ordering.
+    #[must_use]
+    pub fn walk_from<'a>(&'a self, ids: impl IntoIterator<Item = &'a str>) -> Vec<&'a str> {
         // In id order, as `edges` is, so the walk is deterministic.
         let mut children: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
         for (child, edge) in &self.edges {
             children.entry(&edge.parent).or_default().push(child);
         }
-        let mut out = vec![id];
-        let mut seen = BTreeSet::from([id]);
+        let mut seen = BTreeSet::new();
+        let mut out: Vec<_> = ids.into_iter().filter(|id| seen.insert(*id)).collect();
         let mut cursor = 0;
         while let Some(parent) = out.get(cursor) {
             let grown = children.remove(parent).unwrap_or_default();
             out.extend(grown.into_iter().filter(|child| seen.insert(child)));
             cursor += 1;
         }
-        out.into_iter().map(str::to_string).collect()
+        out
     }
 
     fn socket_on<S: NodeSockets + ?Sized>(
@@ -3376,6 +3387,7 @@ mod tests {
         }
         assert_eq!(graph.subtree("a"), ["a", "b", "c"]);
         assert_eq!(graph.subtree("c"), ["c"]);
+        assert_eq!(graph.walk_from(["c", "a", "c"]), ["c", "a", "b"]);
     }
 
     /// Parents precede children whatever the ids sort as — `duplicate` replays
