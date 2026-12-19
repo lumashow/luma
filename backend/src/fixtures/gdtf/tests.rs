@@ -225,7 +225,8 @@ fn the_dimmer_follows_intensity_and_the_grand_master_to_its_fine_byte() {
     assert_eq!(level(-1.0, 1.0), 0.0);
 }
 
-/// A head with no dimmer of its own dims by its colours.
+/// A head with no dimmer of its own dims by its colours. Its cyan is one Luma
+/// does not mix with, so it is sent as dark whatever the file rests it at.
 #[test]
 fn a_head_without_a_dimmer_is_dimmed_by_its_emitters() {
     let colour = |offset: usize, attribute: &str| {
@@ -238,10 +239,12 @@ fn a_head_without_a_dimmer_is_dimmed_by_its_emitters() {
         &(aim.to_string()
             + &colour(6, "ColorAdd_R")
             + &colour(7, "ColorAdd_G")
-            + &colour(8, "ColorAdd_B")),
+            + &colour(8, "ColorAdd_B")
+            + &colour(9, "ColorAdd_C").replace("0/1", "255/1")),
     );
     let rgb = |dimmer: f32| {
         let frame = send(&def, white(dimmer, [0.0; 2]));
+        assert_eq!(frame[ADDRESS - 1 + 8], 0, "cyan at {dimmer}");
         [6, 7, 8].map(|offset| i32::from(frame[ADDRESS - 1 + offset - 1]))
     };
     let (full, half) = (rgb(1.0), rgb(0.5));
@@ -256,18 +259,23 @@ fn a_lit_head_opens_its_shutter_and_strobes_by_it() {
     let shutter = r#"<DMXChannel Offset="5" Geometry="Beam"><LogicalChannel Attribute="Shutter1">
 <ChannelFunction Attribute="Shutter1" DMXFrom="0/1" Default="0/1" PhysicalFrom="0" PhysicalTo="0"/>
 <ChannelFunction Attribute="Shutter1" DMXFrom="20/1" PhysicalFrom="1" PhysicalTo="1"/>
-<ChannelFunction Attribute="Shutter1Strobe" DMXFrom="40/1" PhysicalFrom="1" PhysicalTo="20"/>
+<ChannelFunction Attribute="Shutter1Strobe" DMXFrom="40/1" RATE/>
 </LogicalChannel></DMXChannel>"#;
-    let def = read(&(CHANNELS.to_string() + shutter));
-    let sent = |strobe: f32| {
-        let asked = PrimitiveState {
-            strobe,
-            ..white(1.0, [0.0; 2])
+    for rate in [r#"PhysicalFrom="1" PhysicalTo="20""#, ""] {
+        let shutter = shutter.replace("RATE", rate);
+        let def = read(&(CHANNELS.to_string() + &shutter));
+        let sent = |strobe: f32| {
+            let asked = PrimitiveState {
+                strobe,
+                ..white(1.0, [0.0; 2])
+            };
+            let frame = send(&def, asked);
+            assert_eq!(word(&frame, 6, 7), u16::MAX, "the dimmer does not flash");
+            frame[ADDRESS - 1 + 4]
         };
-        send(&def, asked)[ADDRESS - 1 + 4]
-    };
-    assert!((20..40).contains(&sent(0.0)));
-    assert!(40 <= sent(0.2) && sent(0.2) < sent(0.8));
+        assert!((20..40).contains(&sent(0.0)));
+        assert!(40 <= sent(0.2) && sent(0.2) < sent(0.8));
+    }
 }
 
 /// Nothing says where a channel that closes, dims and opens is dark or full
@@ -287,13 +295,13 @@ fn a_channel_that_is_shutter_and_dimmer_keeps_its_default() {
     }
 }
 
-/// A strobe of no stated rate is not asked for, so the dimmer flashes the
-/// light and the shutter stays open.
+/// A shutter with no strobe Luma can ask for stays open, and the dimmer
+/// flashes the light.
 #[test]
 fn a_shutter_with_no_strobe_to_ask_for_leaves_it_to_the_dimmer() {
     let shutter = r#"<DMXChannel Offset="5" Geometry="Beam"><LogicalChannel Attribute="Shutter1">
 <ChannelFunction Attribute="Shutter1" DMXFrom="0/1" Default="0/1" PhysicalFrom="1" PhysicalTo="1"/>
-<ChannelFunction Attribute="Shutter1Strobe" DMXFrom="16/1"/>
+<ChannelFunction Attribute="Shutter1StrobePulse" DMXFrom="16/1"/>
 </LogicalChannel></DMXChannel>"#;
     let def = read(&(CHANNELS.to_string() + shutter));
     let universe = |t: f64| {
