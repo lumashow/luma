@@ -1,13 +1,18 @@
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use crate::error::CommandError;
 use crate::fixtures::imported;
+use crate::fixtures::library::{Index, Package};
 use crate::models::fixtures::FixtureEntry;
 use crate::services::group_derivation;
+use crate::sync::supabase::STALL;
 use crate::sync::triggers::Attribution;
 use crate::sync::venue_files::{FileHash, VenueFiles};
+
+/// Where a package's file is published, named by its SHA-256.
+const PACKAGES_URL: &str = "https://download.luma.show/fixtures/objects";
 
 /// Every fixture a venue can be patched with, in the order search lists them.
 pub struct FixtureIndex {
@@ -40,8 +45,8 @@ pub async fn initialize_fixtures(root: &Path, state: &FixtureState) -> Result<us
 /// The library's fixtures and the built-in ones. A resources root with no
 /// library offers the built-ins alone.
 pub fn catalogue(root: &Path) -> Result<FixtureIndex, String> {
-    let mut entries: Vec<FixtureEntry> = match crate::resources::fixture_library_root(Some(root)) {
-        Some(library_root) => crate::fixtures::library::index(&library_root)?
+    let mut entries: Vec<FixtureEntry> = match library_index(root)? {
+        Some(index) => index
             .fixtures
             .iter()
             .map(|entry| FixtureEntry {
@@ -71,6 +76,107 @@ pub fn catalogue(root: &Path) -> Result<FixtureIndex, String> {
     Ok(FixtureIndex { entries })
 }
 
+fn library_index(root: &Path) -> Result<Option<Arc<Index>>, String> {
+    crate::resources::fixture_library_root(Some(root))
+        .map(|library| crate::fixtures::library::index(&library))
+        .transpose()
+}
+
+/// The library's packages that answer `query`, nearest first. Apart from
+/// [`search_fixtures`], whose fixtures can all be placed as they are.
+pub fn search_packages(root: &Path, query: &str) -> Result<Vec<Package>, String> {
+    let index = library_index(root)?;
+    let mut found: Vec<Package> = index
+        .iter()
+        .flat_map(|index| &index.packages)
+        .filter(|package| matches(&package.manufacturer, &package.model, query))
+        .cloned()
+        .collect();
+    found.sort_by_key(|package| distance(&package.manufacturer, &package.model, query));
+    Ok(found)
+}
+
+/// Import the library's package `id` into the venue, as [`import_gdtf`] does a
+/// file. It is downloaded only if the venue has no copy this device can get.
+pub async fn acquire_package(
+    files: &VenueFiles,
+    root: &Path,
+    venue_id: &str,
+    id: &str,
+    attribution: Attribution<'_>,
+) -> Result<(Vec<FixtureEntry>, imported::Modes), CommandError> {
+    acquire_from(PACKAGES_URL, files, root, venue_id, id, attribution).await
+}
+
+async fn acquire_from(
+    url: &str,
+    files: &VenueFiles,
+    root: &Path,
+    venue_id: &str,
+    id: &str,
+    attribution: Attribution<'_>,
+) -> Result<(Vec<FixtureEntry>, imported::Modes), CommandError> {
+    let package = library_index(root)?
+        .and_then(|index| index.packages.iter().find(|p| p.id == id).cloned())
+        .ok_or_else(|| CommandError::NotFound(format!("{id}: no such fixture package")))?;
+    // Nothing is fetched for a venue this account could not add it to.
+    let account = files.editor(venue_id).await?;
+    let hash = package.gdtf.sha256.clone();
+    let held = match files.fetch(venue_id, &hash).await {
+        Ok(path) => tokio::task::spawn_blocking(move || {
+            let bytes = imported::read_file(&path).ok()?;
+            (FileHash::of(&bytes) == hash).then_some(bytes)
+        })
+        .await
+        .map_err(|error| CommandError::Internal(error.to_string()))?,
+        Err(_) => None,
+    };
+    let bytes = match held {
+        Some(bytes) => bytes,
+        None => download(url, &package)
+            .await
+            .map_err(|why| CommandError::Internal(format!("{id}: {why}")))?,
+    };
+    if files.editor(venue_id).await? != account {
+        return Err(CommandError::Unauthorized(
+            "The account changed during the download".into(),
+        ));
+    }
+    add_gdtf(files, venue_id, format!("{id}.gdtf"), bytes, attribution).await
+}
+
+/// The package's file, if what arrives is the length and hash the index gives.
+/// Never holds more than that length. It may take any time, but not go
+/// [`STALL`] without a byte.
+async fn download(url: &str, package: &Package) -> Result<Vec<u8>, String> {
+    let failed = |error: reqwest::Error| {
+        let error = error.without_url();
+        format!("could not download the fixture: {error}")
+    };
+    let damaged = || "the downloaded fixture is damaged".to_string();
+    let file = &package.gdtf;
+    let mut response = reqwest::Client::builder()
+        .read_timeout(STALL)
+        .build()
+        .map_err(failed)?
+        .get(format!("{url}/{}.gdtf", file.sha256))
+        .send()
+        .await
+        .and_then(reqwest::Response::error_for_status)
+        .map_err(failed)?;
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(failed)? {
+        if (bytes.len() + chunk.len()) as u64 > file.bytes {
+            return Err(damaged());
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    if bytes.len() as u64 != file.bytes || FileHash::of(&bytes) != file.sha256 {
+        return Err(damaged());
+    }
+    Ok(bytes)
+}
+
 /// Copy the GDTF file at `path` into the venue and say which fixtures it adds,
 /// one per mode Luma can drive, beside what every mode of it came to. A file
 /// with no such mode is refused, so that nothing unusable is stored.
@@ -80,13 +186,26 @@ pub async fn import_gdtf(
     path: PathBuf,
     attribution: Attribution<'_>,
 ) -> Result<(Vec<FixtureEntry>, imported::Modes), CommandError> {
-    let name = path
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_default();
+    let label = path.display().to_string();
+    let bytes = tokio::task::spawn_blocking(move || imported::read_file(&path))
+        .await
+        .map_err(|error| CommandError::Internal(error.to_string()))?
+        .map_err(|error| CommandError::Invalid(format!("{label}: {error}")))?;
+    add_gdtf(files, venue_id, label, bytes, attribution).await
+}
+
+/// [`import_gdtf`] of a file's `bytes`. `label` is its path or name: errors
+/// say it, and the venue keeps its last part.
+async fn add_gdtf(
+    files: &VenueFiles,
+    venue_id: &str,
+    label: String,
+    bytes: Vec<u8>,
+    attribution: Attribution<'_>,
+) -> Result<(Vec<FixtureEntry>, imported::Modes), CommandError> {
+    let name = label.clone();
     let (bytes, hash, modes) = tokio::task::spawn_blocking(move || {
-        let refused = |why: String| CommandError::Invalid(format!("{}: {why}", path.display()));
-        let bytes = imported::read_file(&path).map_err(|error| refused(error.to_string()))?;
+        let refused = |why: String| CommandError::Invalid(format!("{label}: {why}"));
         let hash = FileHash::of(&bytes);
         let modes = imported::lower(&bytes, &hash).map_err(refused)?;
         if modes.values().all(Result::is_err) {
@@ -133,8 +252,8 @@ pub fn search_fixtures(
 /// a person's head — "rogue spot" and "spot rogue" find the same fixture, and
 /// an empty query matches everything.
 #[must_use]
-fn matches(entry: &FixtureEntry, query: &str) -> bool {
-    let haystack = format!("{} {}", entry.manufacturer, entry.model).to_lowercase();
+fn matches(manufacturer: &str, model: &str, query: &str) -> bool {
+    let haystack = format!("{manufacturer} {model}").to_lowercase();
     query
         .split_whitespace()
         .all(|term| haystack.contains(&term.to_lowercase()))
@@ -157,18 +276,21 @@ pub fn best_first<'a>(
 ) -> Vec<&'a FixtureEntry> {
     let mut found: Vec<&FixtureEntry> = entries
         .into_iter()
-        .filter(|entry| matches(entry, query))
+        .filter(|entry| matches(&entry.manufacturer, &entry.model, query))
         .collect();
     if query.split_whitespace().next().is_some() {
-        found.sort_by_key(|entry| (distance(entry, query), entry.library.is_none()));
+        found.sort_by_key(|entry| {
+            let distance = distance(&entry.manufacturer, &entry.model, query);
+            (distance, entry.library.is_none())
+        });
     }
     found
 }
 
 /// How far one entry is from a query — lower is nearer. See [`best_first`].
-fn distance(entry: &FixtureEntry, query: &str) -> u32 {
-    let maker = entry.manufacturer.to_lowercase();
-    let model = entry.model.to_lowercase();
+fn distance(manufacturer: &str, model: &str, query: &str) -> u32 {
+    let maker = manufacturer.to_lowercase();
+    let model = model.to_lowercase();
     query
         .split_whitespace()
         .map(|term| {
@@ -390,4 +512,206 @@ pub(crate) fn resolve_entry(root: &Path, entry: &FixtureEntry) -> Option<Library
         modes,
         quality: entry.library.as_ref().map(|l| l.quality.clone()),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{json, Value};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+
+    use super::*;
+    use crate::dispatch::{dispatch, AppServices};
+
+    const ID: &str = "maker/light";
+    /// Nothing listens here: acquiring from it is acquiring offline.
+    const OFFLINE: &str = "http://127.0.0.1:1";
+
+    /// The package host: answers every request with what `body` holds, or
+    /// with a 404, and records the paths asked for.
+    #[derive(Clone, Default)]
+    struct Host {
+        body: Arc<Mutex<Option<Vec<u8>>>>,
+        asked: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl Host {
+        async fn start(&self) -> String {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let host = self.clone();
+            tokio::spawn(async move {
+                loop {
+                    let (mut socket, _) = listener.accept().await.unwrap();
+                    let head = request(&mut socket).await;
+                    let path = head.split(' ').nth(1).unwrap().to_owned();
+                    host.asked.lock().unwrap().push(path);
+                    let body = host.body.lock().unwrap().clone();
+                    let status = if body.is_some() {
+                        "200 OK"
+                    } else {
+                        "404 Not Found"
+                    };
+                    let body = body.unwrap_or_default();
+                    let head = format!(
+                        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    // The client hangs up on a body that is too long.
+                    let _ = socket.write_all(head.as_bytes()).await;
+                    let _ = socket.write_all(&body).await;
+                }
+            });
+            url
+        }
+
+        fn serve(&self, body: Option<&[u8]>) {
+            *self.body.lock().unwrap() = body.map(<[u8]>::to_vec);
+        }
+
+        fn requests(&self) -> usize {
+            self.asked.lock().unwrap().len()
+        }
+    }
+
+    /// The head of the request that arrives.
+    async fn request(socket: &mut TcpStream) -> String {
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            head.push(socket.read_u8().await.unwrap());
+        }
+        String::from_utf8(head).unwrap()
+    }
+
+    /// Services over a library that offers `file` as a package, and a venue.
+    async fn offered(directory: &Path, file: &[u8]) -> (AppServices, String) {
+        let resources = crate::test_support::resources_with(directory, &[]);
+        let library = resources.join("fixture-library/2026.01.01");
+        std::fs::create_dir_all(&library).unwrap();
+        let index = json!({
+            "version": "2026.01.01",
+            "fixtures": [],
+            "packages": [{
+                "id": ID,
+                "manufacturer": "Maker",
+                "model": "Light",
+                "modes": [{ "name": "Dim", "footprint": 1 }, { "name": "Empty", "footprint": 0 }],
+                "gdtf": { "sha256": FileHash::of(file).as_str(), "bytes": file.len() },
+            }],
+        });
+        std::fs::write(library.join("index.json"), index.to_string()).unwrap();
+        let services = crate::test_support::signed_in(directory, resources).await;
+        let args = json!({ "name": "Room", "description": null });
+        let venue = dispatch(&services, "create_venue", &args).await.unwrap();
+        (services, venue["id"].as_str().unwrap().to_owned())
+    }
+
+    #[tokio::test]
+    async fn a_package_is_listed_downloaded_only_whole_and_then_kept() {
+        let directory = tempfile::tempdir().unwrap();
+        let file = imported::test_file("Light", &[("Dim", 1), ("Empty", 0)]);
+        let (services, room) = offered(directory.path(), &file).await;
+        let host = Host::default();
+        let url = host.start().await;
+        let acquire = async |url: &str, venue: &str, id: &str| {
+            let files = services.venue_files();
+            let root = &services.resources_root;
+            acquire_from(url, files, root, venue, id, Attribution::PERSON).await
+        };
+        let kept = async || services.venue_files().list(&room).await.unwrap();
+
+        // Listed by name with its modes, apart from what can already be placed.
+        let args = json!({ "query": "light maker", "offset": 0, "limit": 5 });
+        let listed = dispatch(&services, "search_fixture_packages", &args)
+            .await
+            .unwrap();
+        assert_eq!(listed[0]["id"], ID);
+        assert_eq!(listed[0]["modes"][0]["name"], "Dim");
+        assert_eq!(listed[0].get("gdtf"), None::<&Value>);
+        let args = json!({ "query": "light maker", "offset": 0, "limit": 5, "venueId": room });
+        let placeable = dispatch(&services, "search_fixtures", &args).await.unwrap();
+        assert_eq!(placeable, json!([]));
+
+        assert!(matches!(
+            acquire(&url, &room, "maker/other").await,
+            Err(CommandError::NotFound(_))
+        ));
+        assert!(acquire(&url, "not-my-venue", ID).await.is_err());
+        assert_eq!(host.requests(), 0);
+
+        let mut flipped = file.clone();
+        flipped[40] ^= 1;
+        let longer = [&file[..], b"more"].concat();
+        for body in [None, Some(&flipped[..]), Some(&longer), Some(&file[..10])] {
+            host.serve(body);
+            let error = acquire(&url, &room, ID).await.unwrap_err().to_string();
+            assert!(!error.contains(&url), "{error}");
+            assert!(kept().await.is_empty());
+        }
+
+        host.serve(Some(&file));
+        let (added, modes) = acquire(&url, &room, ID).await.unwrap();
+        assert_eq!(added.len(), 1);
+        assert!(modes["Empty"].is_err());
+        let [venue_file] = &kept().await[..] else {
+            panic!("one file");
+        };
+        assert_eq!(venue_file.name, "light.gdtf");
+        let path = format!("/{}.gdtf", venue_file.hash);
+        assert_eq!(host.asked.lock().unwrap().last(), Some(&path));
+
+        // The venue's copy serves, with no network.
+        let asked = host.requests();
+        let (again, _) = acquire(OFFLINE, &room, ID).await.unwrap();
+        assert_eq!(again[0].path, added[0].path);
+        let args = json!({ "venueId": room, "packageId": ID });
+        let dispatched = dispatch(&services, "acquire_fixture_package", &args)
+            .await
+            .unwrap();
+        assert_eq!(dispatched["added"][0]["path"], added[0].path.as_str());
+        assert_eq!(dispatched["skipped"][0]["name"], "Empty");
+        assert_eq!(host.requests(), asked);
+
+        // A damaged copy is not trusted: it is downloaded again.
+        let crate::sync::venue_files::Availability::Local(local) = &venue_file.availability else {
+            panic!("on this device");
+        };
+        std::fs::write(local, &flipped).unwrap();
+        assert!(acquire(OFFLINE, &room, ID).await.is_err());
+        acquire(&url, &room, ID).await.unwrap();
+        assert_eq!(std::fs::read(local).unwrap(), file);
+        assert_eq!(kept().await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_download_may_be_slow_but_not_stall() {
+        let file = b"slow light";
+        let package: Package = serde_json::from_value(json!({
+            "id": ID, "manufacturer": "Maker", "model": "Light", "modes": [],
+            "gdtf": { "sha256": FileHash::of(file).as_str(), "bytes": file.len() },
+        }))
+        .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        // Sends half the file, and the rest only if the host is merely slow.
+        let host = async |stalls: bool| {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            request(&mut socket).await;
+            let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", file.len());
+            socket.write_all(head.as_bytes()).await.unwrap();
+            let (half, rest) = file.split_at(file.len() / 2);
+            socket.write_all(half).await.unwrap();
+            tokio::time::pause();
+            if !stalls {
+                tokio::time::advance(STALL * 3 / 4).await;
+                tokio::time::resume();
+                socket.write_all(rest).await.unwrap();
+            }
+            socket
+        };
+        let (slow, _socket) = tokio::join!(download(&url, &package), host(false));
+        assert_eq!(slow.unwrap(), file);
+        let (stalled, _socket) = tokio::join!(download(&url, &package), host(true));
+        assert!(stalled.is_err());
+    }
 }
