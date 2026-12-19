@@ -200,6 +200,10 @@ fn refuses_hostile_and_ambiguous_files() {
     let refused = |bytes: Vec<u8>| Mvr::read(bytes).unwrap_err().to_string();
     let with = |from: &str, to: &str| refused(sample(&XML.replace(from, to)));
 
+    let long = "x".repeat(20_000);
+    assert!(with("cube.glb", &long).contains("geometry reference"));
+    assert!(with("SYM-1", &long).contains("geometry reference"));
+
     let bindings = r#"<a xmlns:p="urn:test"/>"#.repeat(12_000);
     assert!(with("opaque", &bindings).contains("namespace"));
     let prefixed = r#"<m:GeneralSceneDescription xmlns:m="urn:mvr" verMajor="1">
@@ -245,4 +249,15 @@ fn refuses_hostile_and_ambiguous_files() {
         }
     }
     assert!(refused(twice).contains("same name"));
+}
+
+#[test]
+fn many_entries_are_read_within_one_limit() {
+    let mvr = Mvr::read(sample(XML)).unwrap();
+    let wanted = |name: &str| name.ends_with(".glb") || name.ends_with(".vendor");
+    let files = mvr.files(wanted, 26).unwrap();
+    assert_eq!(files.len(), 2);
+    assert_eq!(files["cube.glb"], b"not really a mesh");
+    assert_eq!(files["notes.vendor"], b"unknown\0\xff");
+    assert!(mvr.files(wanted, 25).is_err());
 }
