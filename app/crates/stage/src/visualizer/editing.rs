@@ -2,6 +2,7 @@ use super::*;
 
 pub(crate) enum ReleaseAct {
     Place(Vec2),
+    Reveal(String),
     CommitPose(Vec<String>),
 }
 
@@ -371,6 +372,7 @@ impl Visualizer {
             });
             build.select(primary);
             build.distribution = expanded;
+            return build.selected.clone().map(ReleaseAct::Reveal);
         }
         None
     }

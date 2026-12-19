@@ -30,6 +30,7 @@ mod contribute;
 mod edit;
 mod fixture_library;
 pub(crate) mod hand;
+mod hierarchy;
 mod inspector;
 mod layer;
 mod page;
@@ -40,9 +41,9 @@ mod scene;
 
 pub(crate) use build::Build;
 pub(crate) use edit::{commit_pose, set_param, set_room};
+pub use hierarchy::elements;
 pub(crate) use inspector::selection_controls;
 pub(crate) use layer::build_layer;
-pub use page::elements;
 pub(crate) use page::{Page, controls, on_action, on_event};
 pub(crate) use placing::{aim_from_pointer, click_room};
 pub(crate) use scene::install;

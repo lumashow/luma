@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use luma_lib::models::venue_graph::ResolvedVenue;
 use luma_scene::asset::{AssetRef, ModelRef};
@@ -26,6 +26,8 @@ pub(crate) struct Build {
     pub(super) sockets: VenueSockets,
     /// The selected node — a venue-graph id, not a render object.
     pub(crate) selected: Option<String>,
+    /// Disclosure is local to this visit to the venue, independent of undo.
+    pub(super) folded: HashSet<String>,
     /// The distribution the selection belongs to: every fixture of the same
     /// model chained on the same host face, ordered along it. Filled by the
     /// click that selected a member, emptied with the selection — the card
@@ -104,6 +106,7 @@ impl Build {
             hand: Hand::default(),
             sockets,
             selected: None,
+            folded: Default::default(),
             distribution: Vec::new(),
             distribution_layout: luma_scene::distribute::Layout::Even,
             rows: rig.rows.clone(),
@@ -125,6 +128,7 @@ impl Build {
             return;
         };
         self.room = Room::new(&graph, &self.sockets, poses(&rig.venue));
+        self.folded.retain(|id| graph.node(id).is_some());
         self.graph = graph;
         self.solved = rig.venue.clone();
         self.rows = rig.rows.clone();
@@ -450,6 +454,9 @@ impl Build {
     }
 
     pub(crate) fn select(&mut self, node: Option<String>) {
+        if let Some(id) = node.as_deref() {
+            self.reveal(id);
+        }
         if self.selected == node {
             return;
         }
@@ -830,6 +837,7 @@ pub(super) mod tests {
             hand: super::Hand::Idle,
             sockets,
             selected: None,
+            folded: Default::default(),
             distribution: Vec::new(),
             distribution_layout: luma_scene::distribute::Layout::Even,
             committing: false,

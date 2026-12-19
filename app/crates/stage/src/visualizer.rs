@@ -100,7 +100,7 @@ pub struct Visualizer {
     /// showing the right room is kept, GPU and all, rather than rebuilt because
     /// the eye moved between two tabs.
     pub(crate) venue_id: String,
-    venue_name: String,
+    pub(crate) venue_name: String,
     /// Only the current rig's models. `None` while loading or for an empty group.
     models: VenueModels,
     /// A load can be superseded by another for the same keys after undo.

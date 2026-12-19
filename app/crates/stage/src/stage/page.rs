@@ -1,17 +1,11 @@
-use std::borrow::Cow;
-use std::rc::Rc;
-
 use glam::Vec2;
 use luma_core::workspace::Mode;
 use luma_core::{Action, Event, Luma};
 use luma_render::frame::EditorObject;
 use luma_scene::venue::NodeKind;
-use luma_ui::Borders as _;
 use luma_ui::float;
-use luma_ui::ladder;
-use luma_ui::node::{AgentNode as _, NodeFlags, Role};
 use luma_ui::scrub_number::Scrubs;
-use rune::{Cursor, Cx, El, GrowthSpec, ScrollSpec, Tx, col, el, row, text};
+use rune::{Cx, El, Tx, el};
 
 use super::Build;
 use super::fixture_library::FixtureLibrary;
@@ -130,13 +124,23 @@ pub(crate) fn pick_at(s: &mut Luma, at: Vec2, tx: &mut Tx) {
     share_lights(s, light.into_iter().collect(), tx);
 }
 
-pub(crate) fn select_element(s: &mut Luma, id: String, tx: &mut Tx) {
+pub(super) fn select_element(s: &mut Luma, id: String, tx: &mut Tx) {
     escape(s, tx);
-    if let Some(state) = crate::visualizer_mut(s) {
-        state.replace_selection([EditorObject::StagePiece(id.clone())]);
-        if let Some(build) = state.build.as_mut() {
-            build.select(Some(id));
-        }
+    let Some(state) = crate::visualizer_mut(s) else {
+        return;
+    };
+    let Some(build) = state.build.as_mut() else {
+        return;
+    };
+    let light = build
+        .graph
+        .node(&id)
+        .is_some_and(|n| n.kind == NodeKind::Fixture);
+    build.select(Some(id.clone()));
+    if light {
+        share_lights(s, vec![id], tx);
+    } else {
+        state.replace_selection([EditorObject::StagePiece(id)]);
     }
 }
 
@@ -257,108 +261,8 @@ fn node_menu(menu_at: &NodeMenuAt) -> El {
     .render(|s: &mut Luma, _tx: &mut Tx| close_menu(s))
 }
 
-const ELEMENT_ROW_H: f32 = 34.0;
-
-fn element_row(build: &Build, id: &str) -> El {
-    let label = build.label_of(id);
-    let parent = build
-        .graph
-        .edge(id)
-        .map_or_else(String::new, |edge| build.label_of(&edge.parent));
-    let selected = build.selected.as_deref() == Some(id);
-    let pressed = id.to_string();
-    let mut line = luma_ui::instant_paint(row())
-        .w_full()
-        .h(ELEMENT_ROW_H)
-        .px(12.0)
-        .items_center()
-        .gap(10.0)
-        .border_b(1.0, luma_ui::glass::hairline(0.10))
-        .fill(if selected {
-            luma_ui::glass::card_selected_bg()
-        } else {
-            luma_ui::glass::wash(0.0)
-        })
-        .cursor(Cursor::Pointer)
-        .on_press_tx(move |s: &mut Luma, tx: &mut Tx| {
-            select_element(s, pressed.clone(), tx);
-        });
-    if !selected {
-        line = luma_ui::motion::fade_hover(line.hover_fill(luma_ui::glass::glass_hover()));
-    }
-    let name = format!("Element {label}");
-    line.child(
-        text(label)
-            .font(luma_ui::fonts::sans(13.0, luma_ui::fonts::REGULAR))
-            .color(ladder::foreground())
-            .truncate()
-            .grow(1.0)
-            .min_w(0.0),
-    )
-    .child(
-        text(parent)
-            .font(luma_ui::fonts::sans(12.0, luma_ui::fonts::REGULAR))
-            .color(ladder::foreground_alpha(0.62))
-            .truncate()
-            .grow(1.0)
-            .min_w(0.0),
-    )
-    .agent_node_with(Role::Row, name, NodeFlags::focused(selected))
-}
-
-/// The chooser asks for this layout to learn whether Rig's Stage tab is up.
+/// The chooser checks this key to see whether Rig's Stage tab is open.
 pub(crate) const ELEMENTS_KEY: &str = "stage/elements";
-
-pub fn elements(s: &Luma, _cx: &mut Cx<Luma>) -> El {
-    let head = row()
-        .h(30.0)
-        .px(12.0)
-        .items_center()
-        .gap(10.0)
-        .border_b(1.0, luma_ui::glass::hairline(0.10))
-        .child(el().grow(1.0).min_w(0.0).child(float::label("Element")))
-        .child(el().grow(1.0).min_w(0.0).child(float::label("On")));
-    let mut rows = col()
-        .key("venue-element-rows")
-        .grow(1.0)
-        .min_h(0.0)
-        .scroll(ScrollSpec::default());
-    // The venue's structure: its lights are the Fixtures tab's.
-    let ids: Option<Rc<[String]>> = build_state(s).map(|build| {
-        build
-            .graph
-            .nodes()
-            .filter(|node| !matches!(node.kind, NodeKind::Venue | NodeKind::Fixture))
-            .map(|node| node.id.clone())
-            .collect()
-    });
-    rows = rows.child(match ids {
-        None => float::empty_row("The stage is not up."),
-        Some(ids) if ids.is_empty() => float::empty_row("No stage elements yet. Add one."),
-        Some(ids) => {
-            let keys = ids.clone();
-            col()
-                .key("venue-element-list")
-                .w_full()
-                .growth(GrowthSpec::default())
-                .virtual_rows(
-                    ids.len(),
-                    ELEMENT_ROW_H,
-                    move |_: &Luma, i| Cow::Owned(format!("venue-element-{}", keys[i])),
-                    move |s: &Luma, i| {
-                        build_state(s).map_or_else(el, |build| element_row(build, &ids[i]))
-                    },
-                )
-        }
-    });
-    col()
-        .key(ELEMENTS_KEY)
-        .grow(1.0)
-        .min_h(0.0)
-        .child(head)
-        .child(rows)
-        .agent_node(Role::Card, "Stage elements")
-}
 
 /// The fly takes W, A, S, D, Q and E, so the stage's own letters are off while
 /// the right button is held.
