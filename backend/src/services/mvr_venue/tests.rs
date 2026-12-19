@@ -201,7 +201,12 @@ async fn a_moved_light_is_exported_where_it_stands_and_nothing_else_moves() {
         } else {
             DVec3::ZERO
         };
-        assert!(is[uuid].abs_diff_eq(*position + moved, 1e-6), "{uuid}");
+        let expected = *position + moved;
+        let actual = is[uuid];
+        assert!(
+            actual.abs_diff_eq(expected, 1e-6),
+            "{actual:?} != {expected:?}"
+        );
     }
     let (mvr, original) = (Mvr::read(out).unwrap(), Mvr::read(rig()).unwrap());
     for name in ["Probe.gdtf", "notes.vendor"] {
