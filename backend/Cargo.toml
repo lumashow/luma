@@ -108,6 +108,8 @@ fixture-kinematics = { path = "crates/fixture-kinematics" }
 luma-fixture = { path = "crates/luma-fixture" }
 # Reads a GDTF file into the same build and control.
 luma-gdtf = { path = "crates/gdtf" }
+# Reads an MVR scene, for `mvr_import` to plan from.
+luma-mvr = { path = "crates/mvr" }
 # The vector type those two speak. Pinned to their version by definition: a
 # second glam here would be a second, incompatible `Vec3`.
 glam = "0.30"

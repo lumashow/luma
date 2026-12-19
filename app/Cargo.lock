@@ -3313,6 +3313,7 @@ dependencies = [
  "log",
  "luma-fixture",
  "luma-gdtf",
+ "luma-mvr",
  "luma-patterns",
  "luma-render",
  "luma-scene",
@@ -3509,6 +3510,14 @@ dependencies = [
  "luma-ui-base",
  "pulldown-cmark",
  "rune",
+]
+
+[[package]]
+name = "luma-mvr"
+version = "0.1.0"
+dependencies = [
+ "roxmltree",
+ "zip",
 ]
 
 [[package]]
