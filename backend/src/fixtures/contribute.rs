@@ -83,14 +83,20 @@ fn read_text(path: &Path) -> Result<String, String> {
 
 /// Publishes `sources` as the signed-in account and answers the pull request's
 /// address.
-pub async fn submit(services: &AppServices, sources: Sources) -> Result<String, CommandError> {
+pub async fn submit(
+    services: &AppServices,
+    owner: Option<&str>,
+    sources: Sources,
+) -> Result<String, CommandError> {
     let url = ENDPOINT.ok_or_else(|| CommandError::Invalid("Contributions are not open".into()))?;
-    services.require_session().await?;
-    let token = auth::get_current_access_token(services.state_pool())
+    // The account may change while the request waits to run or refreshes its token.
+    let user = services.require_session().await?;
+    let session = auth::get_current_auth(services.state_pool())
         .await?
+        .filter(|session| owner == Some(user.as_str()) && session.principal.user_id == user)
         .ok_or_else(|| CommandError::Unauthorized(auth::SIGN_IN_REQUIRED.to_string()))?;
     let client = reqwest::Client::builder().https_only(true);
-    post(client, url, &token, &sources)
+    post(client, url, &session.access_token, &sources)
         .await
         .map_err(CommandError::Internal)
 }

@@ -158,11 +158,12 @@ impl Library {
         sources: contribute::Sources,
     ) -> impl Future<Output = Result<String, LibraryError>> + use<> {
         let cloud = self.cloud;
+        let owner = self.user_id();
         self.call("contribute_fixture", move |services| async move {
             if !cloud {
                 return Err(offline());
             }
-            contribute::submit(&services, sources).await
+            contribute::submit(&services, owner.as_deref(), sources).await
         })
     }
 
