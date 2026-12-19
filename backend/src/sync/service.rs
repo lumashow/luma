@@ -19,6 +19,7 @@ use crate::events::{Event, Events};
 use crate::models::sync::{SyncRefusal, SyncStatus};
 
 use super::connector::Connector;
+use super::library_lock::LibraryLock;
 use super::schema;
 
 /// The session lives in the *state* database, which the SDK's update notifiers
@@ -92,19 +93,28 @@ impl Service {
             session: Arc::default(),
             shutdown: shutdown.clone(),
         };
-        let session_loop = sessions(
-            Arc::clone(&database),
-            state_pool,
-            events.clone(),
-            Arc::clone(&service.session),
-            Arc::clone(&service.outdated),
-            shutdown.subscribe(),
-        );
+        let lock = LibraryLock::beside(database.sql.connect_options().get_filename());
+        let session_database = Arc::clone(&database);
+        let session_events = events.clone();
+        let session = Arc::clone(&service.session);
+        let outdated = Arc::clone(&service.outdated);
+        let session_shutdown = shutdown.subscribe();
         tokio::spawn(async move {
             // Keep the actors through disconnect. Runtime shutdown can cancel
             // this future before disconnect returns or even before first poll.
+            // Locals drop in reverse, so the lock outlives the actors.
+            let mut lock = lock;
             let _tasks = tasks;
-            session_loop.await;
+            sessions(
+                session_database,
+                state_pool,
+                session_events,
+                session,
+                outdated,
+                &mut lock,
+                session_shutdown,
+            )
+            .await;
         });
         tokio::spawn(statuses(
             Arc::clone(&database),
@@ -184,6 +194,7 @@ async fn sessions(
     events: Events,
     session: Arc<Notify>,
     outdated: Arc<AtomicBool>,
+    lock: &mut LibraryLock,
     mut shutdown: watch::Receiver<bool>,
 ) {
     let mut current: Option<String> = None;
@@ -202,7 +213,9 @@ async fn sessions(
                 None
             }
         };
-        if signed_in != current {
+        // Without the lock this process leaves the account unconnected and asks
+        // again at the next poll, so it takes over when the other one quits.
+        if signed_in != current && lock.acquire() {
             database.sync.disconnect().await;
             current = signed_in;
             if let Some(principal) = &current {

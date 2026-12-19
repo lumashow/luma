@@ -4,6 +4,7 @@ pub mod connector;
 pub mod error;
 pub mod files;
 mod legacy_audio;
+mod library_lock;
 pub mod media;
 pub mod progress;
 pub mod schema;
