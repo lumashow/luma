@@ -2,6 +2,8 @@
 //! next" — over two provenances: catalog pieces and this bundle. So it takes
 //! the state and not the picture.
 
+use std::collections::HashMap;
+
 use luma_core::{LibraryError, Luma};
 use luma_lib::models::fixtures::FixtureEntry;
 use luma_ui::node::{AgentNode as _, NodeFlags, Role};
@@ -30,6 +32,20 @@ pub(crate) struct FixtureLibrary {
     /// What the chooser's footer says about the library, read when the
     /// chooser opens.
     pub(crate) shelf: Option<String>,
+    pub(crate) import: Import,
+    /// What the preview says of an imported fixture, by path: its definition
+    /// knows, and a search result does not.
+    pub(crate) imported: HashMap<String, String>,
+}
+
+/// Where the last GDTF import stands.
+#[derive(Default)]
+pub(crate) enum Import {
+    #[default]
+    Idle,
+    Running,
+    /// It was refused, or some of its modes were.
+    Refused(String),
 }
 
 /// What the chooser's footer says about the library: how current it is and
@@ -73,6 +89,8 @@ impl FixtureLibrary {
             loading: true,
             generation: 0,
             shelf: None,
+            import: Import::Idle,
+            imported: HashMap::new(),
         }
     }
 
@@ -99,6 +117,14 @@ impl FixtureLibrary {
         // generation and is dropped, so nothing is in flight for this one.
         self.loading = false;
         self.generation += 1;
+    }
+
+    /// The fixtures a file just added, listed in place of the search.
+    pub(crate) fn show(&mut self, added: Vec<FixtureEntry>) {
+        self.set_query(String::new());
+        self.field.set_text("");
+        self.entries = added;
+        self.exhausted = true;
     }
 
     /// `None` when there is nothing left to ask for or a page is already in
@@ -219,6 +245,20 @@ mod tests {
         library.landed(library.generation(), page(PAGE - 1));
         assert_eq!(library.next_page(), None);
         assert_eq!(library.entries().len(), PAGE - 1);
+    }
+
+    #[test]
+    fn an_imported_list_stands_until_the_next_search() {
+        let mut library = library();
+        library.next_page();
+        let searching = library.generation();
+        library.show(page(2).unwrap());
+        // A page still flying for the search it replaced is dropped.
+        library.landed(searching, page(PAGE));
+        assert_eq!(library.entries().len(), 2);
+        assert_eq!(library.next_page(), None);
+        library.set_query("aeco".into());
+        assert_eq!(library.next_page(), Some(("aeco".into(), 0)));
     }
 
     #[test]
