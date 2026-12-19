@@ -1783,12 +1783,40 @@ class Venue:
         usable mode and a list of `.limitations`. Each revision stays in this
         venue. To place the exact revision, use the fixture returned here.
 
-        Compare a model you made with its reference from two sides.
+        Compare a model you made with the user's pictures from two sides,
+        in daylight and with no truss in the way.
 
             head = v.import_gdtf("par.gdtf")[0]
-            par = v.distribute(head, on=beam, count=1, face=(0, 0, -1)).fixtures
-            shot = v.render(highlight=par, focus=par)
-            v.render(highlight=par, camera=shot.camera.orbit(right=90))
+            par = v.distribute(head, at=(0, 0), trim=2, face=(0, 0, -1)).fixtures
+            close = v.render(focus=par, sun=30).camera.zoom(0.3)
+            for turn in (0, 90):
+                v.render(highlight=par, camera=close.orbit(right=turn), sun=30)
+            v.remove(par)  # remove the preview before trying the next revision
+
+        To make one from a manual or photo, use the compiler in the user's
+        checkout of github.com/lumashow/fixtures. Ask for its path. If they
+        have no checkout, explain that compiling requires it and stop there.
+        Do not clone or install anything unasked.
+
+        1. Read its `docs/GDTF.md`, `schema/gdtf-source.schema.json` and the
+           example in `docs/examples/gdtf/`.
+        2. Write `fixture.json` and `model.py` in a directory the user chooses,
+           not scratch. Take modes, channels and measurements from what they
+           gave you. Leave out what it does not say, and tell them.
+        3. Compile only a `model.py` you wrote: Blender runs it with the user's
+           permissions. Use the checkout's virtual environment. Add
+           `--blender PATH` if `blender` is not on PATH.
+
+               import os, subprocess
+               exe = "Scripts/python.exe" if os.name == "nt" else "bin/python"
+               subprocess.run([f"{checkout}/.venv/{exe}",
+                               f"{checkout}/tools/compile_gdtf.py", source,
+                               "-o", f"{source}/dist"], check=True)
+
+        4. Import `<source>/dist/<id>.gdtf`, compare as above, fix and repeat.
+
+        The sources stay with the user, who may contribute them later. Do not
+        submit or publish them.
         """
         return self._gdtf_import(
             "venue.import_gdtf", {"path": str(Path(path).expanduser().resolve())}

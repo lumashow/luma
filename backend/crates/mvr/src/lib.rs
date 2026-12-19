@@ -242,6 +242,29 @@ impl Mvr {
         )
     }
 
+    /// The entries `wanted` picks by name, uncompressed, at most `limit`
+    /// bytes in all. The archive is opened once, however many there are.
+    pub fn files(
+        &self,
+        wanted: impl Fn(&str) -> bool,
+        limit: u64,
+    ) -> Result<HashMap<String, Vec<u8>>, Error> {
+        let mut zip = ZipArchive::new(Cursor::new(self.bytes.as_slice()))?;
+        let names: Vec<String> = zip
+            .file_names()
+            .filter(|name| wanted(name))
+            .map(str::to_owned)
+            .collect();
+        let mut left = limit;
+        let mut files = HashMap::new();
+        for name in names {
+            let data = read_entry(&mut zip, &name, left.min(MAX_FILE))?;
+            left -= data.len() as u64;
+            files.insert(name, data);
+        }
+        Ok(files)
+    }
+
     /// This archive with each named object placed by its new matrix, local to
     /// its parent. An object already there is not rewritten, so moves that
     /// change nothing give back the same bytes. Layers cannot be moved.
@@ -499,6 +522,11 @@ fn geometry(list: Option<Node>) -> Result<Vec<Geometry>, Error> {
         let Some(source) = source else {
             return error(format!("a {} names nothing", node.tag_name().name()));
         };
+        // A single reference can be expanded many times through symbols.
+        let (Source::File(name) | Source::Symbol(name)) = &source;
+        if name.len() > 1024 {
+            return error("a geometry reference is too long");
+        }
         geometry.push(Geometry {
             source,
             matrix: matrix(node)?,
