@@ -20,11 +20,10 @@ use std::collections::hash_map::Entry;
 use std::collections::HashMap;
 use std::io::Cursor;
 
-use glam::DMat4;
 use luma_mvr::{Matrix, Mvr};
 use luma_scene::asset::{ModelRef, SceneObject};
 use luma_scene::patch::Footprint;
-use luma_scene::venue::{Attachment, Edge, LocalTransform, NodeKind};
+use luma_scene::venue::{Attachment, Edge, NodeKind};
 use sha2::{Digest, Sha256};
 use sqlx::SqlitePool;
 
@@ -207,26 +206,12 @@ impl Rig {
         };
         let mut nodes = vec![node(root.to_owned(), NodeKind::Venue, None, None, None)];
         let mut patch = Vec::new();
-        // Each planned node's parent here, and its transform from it.
-        let mut placed: Vec<(String, DMat4)> = Vec::new();
         for planned in &plan.nodes {
             let object = planned.object;
             let id = node_id(venue_id, &object.uuid);
             let label = Some(object.name.clone()).filter(|name| !name.is_empty());
-            let local = planned.local.matrix();
-            let (parent, local) = match object.parent {
-                None => (root.to_owned(), local),
-                // Nothing hangs from a light here, so what the file hangs from
-                // one hangs beside it.
-                Some(p) if light(plan, &plan.nodes[p]).is_some() => {
-                    (placed[p].0.clone(), placed[p].1 * local)
-                }
-                Some(p) => (nodes[p + 1].id.clone(), local),
-            };
-            placed.push((parent.clone(), local));
-            let transform = LocalTransform::from_matrix(local)
-                .map_err(|error| format!("{} {}: {error}", object.kind, object.uuid))?;
-            let edge = Some(Edge::free(parent, transform));
+            let parent = object.parent.map_or(root, |p| &nodes[p + 1].id);
+            let edge = Some(Edge::free(parent, planned.local));
 
             let Some(light) = light(plan, planned) else {
                 let looks = SceneObject::new(archive.clone(), &object.uuid)
@@ -302,7 +287,7 @@ impl Rig {
                         attachment: Attachment::Free(transform),
                     }),
                     Some(edge),
-                ) if *parent == edge.parent => stored.push(transform.matrix()),
+                ) if *parent == edge.parent => stored.push(*transform),
                 _ => return Err(format!("{name} was hung somewhere else")),
             }
         }
@@ -316,21 +301,15 @@ impl Rig {
         }
 
         let mut moves = Vec::new();
-        for (index, planned) in plan.nodes.iter().enumerate() {
+        for (index, (planned, local)) in plan.nodes.iter().zip(stored).enumerate() {
             let object = planned.object;
-            let local = match object.parent {
-                Some(p) if light(plan, &plan.nodes[p]).is_some() => {
-                    stored[p].inverse() * stored[index]
-                }
-                _ => stored[index],
-            };
-            let matrix = LocalTransform::from_matrix(local)
-                .ok()
-                .and_then(|local| plan.matrix(index, local))
+            let matrix = plan
+                .matrix(index, local)
                 .ok_or_else(|| format!("{} cannot be placed in the file", object.name))?;
             if matrix != object.matrix {
                 // Its matrix is from that part, and the plan has it from the
-                // parent itself.
+                // parent itself. Left where it is on the parent, it goes with
+                // that part wherever the parent goes.
                 if object.child_position.is_some() {
                     return Err(format!(
                         "{} is mounted on a part of its parent that Luma does not place",

@@ -44,7 +44,7 @@ use crate::database::local::venue_graph as venue_graph_db;
 use crate::models::distribute::{DistributeLayout, DistributeRefusal, DistributeReport};
 use crate::models::fixtures::PatchedFixture;
 use crate::models::venue_graph::{
-    PlacementReport, Reach, ResolvedVenue, StageCatalog, VenueGraphRows,
+    PlacementReport, Reach, ResolvedVenue, StageCatalog, VenueGraphRows, VenueNode,
 };
 use crate::services::{distribute as distribute_service, fixture_create, patch as patch_service};
 use crate::sync::triggers::Attribution;
@@ -542,39 +542,22 @@ impl<'a> Stage<'a> {
     /// solve, one commit, so a viewer sees the whole selection go at once.
     ///
     /// A light never exists without a place, so pulling a truss down takes its
-    /// lights with it: every fixture in the subtrees goes through
-    /// [`fixture_create::delete`], the one door that takes the patch row with
-    /// the node. Undo is [`Self::restore`], which brings both back.
+    /// lights with it: [`fixture_create::delete`] is the one door that takes
+    /// the patch row with the node. Undo is [`Self::restore`], which brings
+    /// both back.
     ///
     /// An id this venue does not hold is satisfied rather than refused: a list
     /// taken before a delete names nodes that went with their parent, and
     /// passing over another venue's node deletes nothing of it.
     pub async fn delete_subtrees(&self, node_ids: &[String]) -> Result<ResolvedVenue> {
         let mut access = self.write().await?;
-        let present = venue_graph_db::nodes_in_venue(&mut access, node_ids).await?;
-        let graph = venue_graph::graph(&mut access).await?;
-        if present.iter().any(|id| id == graph.root()) {
+        let root = venue_graph_db::root_id(&mut access).await?;
+        if root.is_some_and(|root| node_ids.contains(&root)) {
             return Err(StageError::Refused(
                 "the venue root is the room itself and cannot be deleted".into(),
             ));
         }
-        let doomed: BTreeSet<String> = present.iter().flat_map(|id| graph.subtree(id)).collect();
-        if doomed.is_empty() {
-            let solved = venue_graph::resolved(&mut access, self.resources_root).await?;
-            return Ok(ResolvedVenue::from(&solved));
-        }
-        // In the root's walk order, parents before children, as one subtree's
-        // walk is: `delete_nodes` takes the rows out leaves first.
-        let (fixtures, structure): (Vec<String>, Vec<String>) = graph
-            .subtree(graph.root())
-            .into_iter()
-            .filter(|id| doomed.contains(id))
-            .partition(|id| graph.node(id).is_some_and(|n| n.kind == NodeKind::Fixture));
-        drop(graph);
-        for fixture in &fixtures {
-            fixture_create::delete(&mut access, fixture).await?;
-        }
-        venue_graph_db::delete_nodes(&mut access, &structure).await?;
+        fixture_create::delete(&mut access, node_ids).await?;
         let solved = venue_graph::resolved(&mut access, self.resources_root).await?;
         let out = ResolvedVenue::from(&solved);
         venue_graph::commit_graph(access).await?;
@@ -1358,25 +1341,47 @@ pub(crate) async fn restore_rows(
     rows: &VenueGraphRows,
     patch: &[PatchedFixture],
 ) -> Result<()> {
-    if rows.to_graph().is_none() {
-        return Err(StageError::Refused(
-            "the snapshot's rows do not form a graph".into(),
-        ));
-    }
+    let nodes = parents_first(rows)
+        .ok_or_else(|| StageError::Refused("the snapshot's rows do not form a graph".into()))?;
     let fixture = NodeKind::Fixture.as_str();
     let current = venue_graph_db::get_graph(access).await?;
     let held = |id: &str| current.nodes.iter().find(|node| node.id == id);
 
-    // Lights first, so the addresses the leaving ones free are free for
-    // the returning ones.
-    for node in &current.nodes {
-        if node.kind == fixture && !rows.nodes.iter().any(|row| row.id == node.id) {
-            fixture_create::delete(access, &node.id).await?;
-        }
+    // What the venue has and the snapshot does not. The patch rows of its
+    // lights go first, so the addresses they free are free for the returning
+    // ones; the nodes go last, because one may still carry a node that stays.
+    let kept: BTreeSet<&str> = rows.nodes.iter().map(|node| node.id.as_str()).collect();
+    let leaving: Vec<String> = parents_first(&current)
+        .unwrap_or_else(|| current.nodes.iter().collect())
+        .into_iter()
+        .filter(|node| node.kind != "venue" && !kept.contains(node.id.as_str()))
+        .map(|node| node.id.clone())
+        .collect();
+    for id in &leaving {
+        crate::database::local::fixtures::delete_fixture(access, id).await?;
     }
     let mut patched = patch_service::occupancy(access).await?;
-    for node in &rows.nodes {
-        if node.kind != fixture || held(&node.id).is_some() {
+
+    // New rows in and changed rows (placements included) back to what they
+    // were, a parent before what hangs on it: the server refuses a row written
+    // under a parent it still has as deleted.
+    for node in nodes.into_iter().filter(|node| node.kind != "venue") {
+        if let Some(old) = held(&node.id) {
+            if old != node {
+                venue_graph_db::update_node(access, node).await?;
+            }
+            continue;
+        }
+        if node.kind != fixture {
+            venue_graph_db::insert_node_with_id(
+                access,
+                &node.id,
+                &node.kind,
+                node.catalog_ref.as_deref(),
+                node.label.as_deref(),
+                node.placement.as_ref(),
+            )
+            .await?;
             continue;
         }
         let row = patch.iter().find(|row| row.id == node.id).ok_or_else(|| {
@@ -1391,47 +1396,7 @@ pub(crate) async fn restore_rows(
             crate::database::local::groups::restore_membership(access, membership).await?;
         }
     }
-
-    // Structure: new rows in, changed rows (placements included) back to
-    // what they were, then the rows the snapshot does not have out. In
-    // that order, so nothing the snapshot keeps still hangs off a row
-    // about to go. A parent written after its child is fine: the foreign
-    // key is checked at commit.
-    for node in &rows.nodes {
-        if node.kind == "venue" || node.kind == fixture {
-            continue;
-        }
-        match held(&node.id) {
-            None => {
-                venue_graph_db::insert_node_with_id(
-                    access,
-                    &node.id,
-                    &node.kind,
-                    node.catalog_ref.as_deref(),
-                    node.label.as_deref(),
-                    node.placement.as_ref(),
-                )
-                .await?;
-            }
-            Some(old) if old != node => {
-                venue_graph_db::update_node(access, node).await?;
-            }
-            Some(_) => {}
-        }
-    }
-    for node in &rows.nodes {
-        if node.kind == fixture && held(&node.id).is_some_and(|old| old != node) {
-            venue_graph_db::update_node(access, node).await?;
-        }
-    }
-    let removed: Vec<String> = current
-        .nodes
-        .iter()
-        .filter(|node| node.kind != "venue" && node.kind != fixture)
-        .filter(|node| !rows.nodes.iter().any(|row| row.id == node.id))
-        .map(|node| node.id.clone())
-        .collect();
-    venue_graph_db::delete_nodes(access, &removed).await?;
+    venue_graph_db::delete_nodes(access, &leaving).await?;
 
     // Read again: the deletes took their params and constraints with them.
     let current = venue_graph_db::get_graph(access).await?;
@@ -1476,6 +1441,17 @@ pub(crate) async fn restore_rows(
         }
     }
     Ok(())
+}
+
+/// The rows' nodes, a parent before everything that hangs on it, and last the
+/// ones that never reach the root. `None` if the rows are not a graph.
+fn parents_first(rows: &VenueGraphRows) -> Option<Vec<&VenueNode>> {
+    let graph = rows.to_graph()?;
+    let walk = graph.subtree(graph.root());
+    let place: HashMap<&str, usize> = walk.iter().map(String::as_str).zip(0..).collect();
+    let mut nodes: Vec<&VenueNode> = rows.nodes.iter().collect();
+    nodes.sort_by_key(|node| place.get(node.id.as_str()).copied().unwrap_or(usize::MAX));
+    Some(nodes)
 }
 
 /// They are one pair of numbers

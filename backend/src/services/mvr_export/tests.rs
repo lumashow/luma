@@ -163,6 +163,11 @@ async fn a_rig_reads_back_where_it_stood_with_its_patch_and_files() {
         Edge::free(model.clone(), askew([-2.0, 1.5, 3.0]))
     })
     .await;
+    // On a light that is aimed, which turns nothing it carries.
+    let carried = patch(&services, &venue, &path, Footprint::new(1, 200, 5), |_| {
+        Edge::free(hung.clone(), askew([0.2, -0.6, 0.1]))
+    })
+    .await;
     let speakers = stand(&services, &venue, "array", SPEAKER, |root| {
         Edge::mated(root, "mount", FLOOR_SOCKET, FRAC_PI_2)
     })
@@ -191,7 +196,7 @@ async fn a_rig_reads_back_where_it_stood_with_its_patch_and_files() {
     assert_eq!(mvr.bytes(), again.bytes());
 
     let plan = plan(&mvr).unwrap();
-    assert_eq!(plan.nodes.len(), 6);
+    assert_eq!(plan.nodes.len(), 7);
     assert_eq!(
         solved.pose(&free).unwrap().parent.as_ref(),
         Some(&model),
@@ -206,7 +211,7 @@ async fn a_rig_reads_back_where_it_stood_with_its_patch_and_files() {
         plan.nodes.iter().find(|n| n.object.uuid == uuid).unwrap()
     };
 
-    for (id, universe, address) in [(&hung, 2, 17), (&free, 1, 100)] {
+    for (id, universe, address) in [(&hung, 2, 17), (&free, 1, 100), (&carried, 1, 200)] {
         let read = node(id);
         assert_eq!(read.warnings, []);
         let world = solved.pose(id).unwrap().world;

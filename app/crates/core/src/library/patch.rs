@@ -179,14 +179,14 @@ impl Library {
         })
     }
 
-    pub fn remove_patched_fixture(
+    pub fn remove_patched_fixtures(
         &self,
         venue_id: &str,
-        id: &str,
+        ids: Vec<String>,
     ) -> impl Future<Output = Result<(), LibraryError>> + use<> {
-        let (venue_id, id) = (venue_id.to_owned(), id.to_owned());
-        self.call("remove_patched_fixture", |services| async move {
-            handlers::fixtures::remove_patched_fixture(&services, venue_id, id).await
+        let venue_id = venue_id.to_owned();
+        self.call("remove_patched_fixtures", |services| async move {
+            handlers::fixtures::remove_patched_fixtures(&services, venue_id, ids).await
         })
     }
 

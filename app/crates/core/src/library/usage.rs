@@ -46,7 +46,7 @@ fn edits(command: &str) -> Option<&'static str> {
         | "set_fixture_mode"
         | "set_address_pinned"
         | "rename_patched_fixture"
-        | "remove_patched_fixture"
+        | "remove_patched_fixtures"
         | "bind_route"
         | "unbind_route"
         | "pair_hue_bridge"

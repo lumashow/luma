@@ -192,7 +192,7 @@ commands! {
         allow_move: bool,
     ) -> PatchedFixture;
     fixtures::set_address_pinned(venue_id: String, id: String, pinned: bool) -> ();
-    fixtures::remove_patched_fixture(venue_id: String, id: String) -> ();
+    fixtures::remove_patched_fixtures(venue_id: String, ids: Vec<String>) -> ();
     fixtures::rename_patched_fixture(venue_id: String, id: String, label: String) -> ();
 
     group_references::venue_group_usage(venue_id: String) -> Vec<crate::models::groups::GroupUsage>;

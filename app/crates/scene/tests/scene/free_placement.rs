@@ -223,6 +223,87 @@ fn a_free_node_uses_no_socket_and_needs_no_geometry() {
     assert_eq!(world(&solved, "mesh"), world(&solved, "stick"));
 }
 
+/// What a light carries hangs on its mount. The light can be moved and turned,
+/// and everything on it goes too, a light on a light among it; aiming it moves
+/// nothing, because nothing says which part of it they ride on.
+#[test]
+fn a_light_carries_its_children_by_its_mount_and_not_its_aim() {
+    let placed = |at: LocalTransform, aim: &[(&str, f64)]| {
+        let mut graph = room(1.0, -2.0, 0.3);
+        let light = |id, params| node(id, NodeKind::Fixture, Some("fixture:any"), params);
+        put(&mut graph, light("light", aim), Edge::free("deck", at));
+        put(
+            &mut graph,
+            node("flag", NodeKind::Piece, Some("imported/none.glb"), &[]),
+            Edge::free("light", askew(0.1, -0.4, 0.2)),
+        );
+        put(
+            &mut graph,
+            light("rider", &[("tilt", 0.5)]),
+            Edge::free("flag", askew(0.0, 0.3, -0.1)),
+        );
+        put(
+            &mut graph,
+            light("third", &[]),
+            Edge::free("rider", askew(-0.2, 0.0, 0.5)),
+        );
+        let solved = resolve(&graph, catalog());
+        for id in ["flag", "rider", "third"] {
+            let edge = graph.edge(id).unwrap();
+            let Attachment::Free(transform) = &edge.attachment else {
+                panic!("{edge:?}");
+            };
+            let mount = |id: &str| solved.pose(id).unwrap().mount();
+            assert!(mount(id).abs_diff_eq(mount(&edge.parent) * transform.matrix(), 1e-12));
+        }
+        solved
+    };
+
+    let rest = placed(askew(0.0, 3.0, 0.0), &[]);
+    let aimed = placed(askew(0.0, 3.0, 0.0), &[("pan", 0.6), ("tilt", 0.9)]);
+    assert!(!world(&aimed, "light").abs_diff_eq(world(&rest, "light"), 0.1));
+    let moved = placed(askew(-4.0, 1.0, 2.0), &[]);
+    let motion = world(&moved, "light") * world(&rest, "light").inverse();
+    for id in ["flag", "rider", "third"] {
+        assert_eq!(world(&aimed, id), world(&rest, id), "{id} rode the head");
+        assert!(world(&moved, id).abs_diff_eq(motion * world(&rest, id), 1e-9));
+    }
+}
+
+/// A light is a parent like any other to the graph's own rules: nothing loops
+/// through one, nothing is bolted to one, and what it carries goes with it.
+#[test]
+fn a_light_that_carries_keeps_the_rules_of_the_graph() {
+    let mut graph = room(0.0, 0.0, 0.0);
+    let hang = |parent: &str| Edge::free(parent, LocalTransform::IDENTITY);
+    for (id, parent) in [("light", "deck"), ("rider", "light"), ("third", "rider")] {
+        put(
+            &mut graph,
+            node(id, NodeKind::Fixture, Some("fixture:any"), &[]),
+            hang(parent),
+        );
+    }
+    for (child, parent) in [("light", "third"), ("light", "light"), ("rider", "third")] {
+        assert!(matches!(
+            graph.attach(child, hang(parent), catalog()),
+            Err(EdgeError::Cycle { .. })
+        ));
+    }
+    let bolted = Edge::mated("light", FIXTURE_CLAMP_SOCKET, FIXTURE_CLAMP_SOCKET, 0.0);
+    assert!(matches!(
+        graph.attach("third", bolted, catalog()),
+        Err(EdgeError::Polarity { .. })
+    ));
+    assert_eq!(graph.edge("third"), Some(&hang("rider")));
+
+    // Handed to the deck, the middle one takes its own and leaves the light.
+    graph.attach("rider", hang("deck"), catalog()).unwrap();
+    graph.remove("light");
+    assert!(graph.node("light").is_none() && graph.node("third").is_some());
+    graph.remove("rider");
+    assert!(graph.node("third").is_none() && graph.node("deck").is_some());
+}
+
 #[test]
 fn a_free_array_spreads_along_its_own_axis() {
     let mut graph = room(0.0, 0.0, 0.0);
@@ -265,7 +346,6 @@ fn a_free_placement_is_refused_where_nothing_can_hang() {
     );
     for (child, parent, refusal) in [
         ("rider", "wall", EdgeError::ParentIsArray("wall".into())),
-        ("rider", "light", EdgeError::ParentIsFixture("light".into())),
         ("rider", "gone", EdgeError::UnknownParent("gone".into())),
         ("gone", "deck", EdgeError::UnknownNode("gone".into())),
         ("venue", "deck", EdgeError::RootHasNoParent),

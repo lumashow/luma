@@ -210,8 +210,8 @@ async fn a_member_edits_the_room_its_rig_and_its_set() {
     run(&services, "auto_patch", json!({ "venueId": venue })).await;
     run(
         &services,
-        "remove_patched_fixture",
-        json!({ "venueId": venue, "id": fixture }),
+        "remove_patched_fixtures",
+        json!({ "venueId": venue, "ids": [fixture] }),
     )
     .await;
 

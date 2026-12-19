@@ -16,7 +16,7 @@
 //! is made: what a light is called is a fact about the row, not something a
 //! solve recomputes.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use luma_scene::patch::Footprint;
 use luma_scene::venue::Edge;
@@ -27,6 +27,7 @@ use crate::database::local::venue_graph as venue_graph_db;
 use crate::models::fixtures::PatchedFixture;
 use crate::models::venue_graph::VenueNode;
 use crate::services::patch::{PatchError, Patched};
+use crate::venue_graph;
 
 /// A counter rather than a function of the row list, because a batch writes
 /// several rows before any of them are read back: each call consumes its
@@ -167,13 +168,19 @@ pub async fn restore(
     Ok(())
 }
 
-/// The dual of [`create`], and the only door out. Every caller — the patch
-/// page's `remove_patched_fixture`, `delete_subtrees`, a re-distribution and an
-/// undo — comes through here, which is what makes "the row is gone but the
-/// resolver still poses it" unrepresentable rather than merely unlikely. The
-/// node's params and any constraint naming it go with it.
+/// Delete nodes and everything that hangs on them, at any depth: the dual of
+/// [`create`], and the only door out. The patch page, `delete_subtrees` and a
+/// re-distribution come through here, which is what makes "the row is gone but
+/// the resolver still poses it" unrepresentable rather than merely unlikely. A
+/// light can carry a light, so the walk is the same whatever is named: every
+/// light in it takes its patch row. The nodes' params and any constraint
+/// naming them go too.
 ///
-/// The node is dropped through [`venue_graph_db::delete_nodes`] rather than
+/// An id this venue does not hold is satisfied: a list taken before a delete
+/// names nodes that went with their parent. One with a patch row and no node
+/// loses the row. The root is the room itself and stays.
+///
+/// The nodes are dropped through [`venue_graph_db::delete_nodes`] rather than
 /// with a `DELETE` of its own, because that module owns the promise that a
 /// graph write drops the derived-group cache.
 ///
@@ -187,12 +194,25 @@ pub async fn restore(
 /// by a `BEFORE DELETE` write-admission trigger, so SQL that runs outside an
 /// armed, accepting session — a migration, a repair script — is refused rather
 /// than trusted. This function is the door, and it is the only one.
-///
-/// Returns the number of `fixtures` rows removed, so a caller can tell a real
-/// delete from a stale id.
-pub async fn delete(access: &mut VenueAccess<'_, Write>, id: &str) -> Result<u64, PatchError> {
-    venue_graph_db::delete_nodes(access, &[id.to_string()]).await?;
-    Ok(fixtures_db::delete_fixture(access, id).await?)
+pub async fn delete(access: &mut VenueAccess<'_, Write>, ids: &[String]) -> Result<(), PatchError> {
+    let present = venue_graph_db::nodes_in_venue(access, ids).await?;
+    let graph = venue_graph::graph(access).await?;
+    let mut doomed: BTreeSet<String> = present
+        .iter()
+        .filter(|id| *id != graph.root())
+        .flat_map(|id| graph.subtree(id))
+        .collect();
+    // `delete_nodes` wants parents before children, which is the root's walk.
+    // A node that walk does not reach, in a venue two devices damaged, is
+    // deleted all the same.
+    let mut nodes = graph.subtree(graph.root());
+    nodes.retain(|id| doomed.remove(id));
+    nodes.extend(doomed);
+    for id in nodes.iter().chain(ids) {
+        fixtures_db::delete_fixture(access, id).await?;
+    }
+    venue_graph_db::delete_nodes(access, &nodes).await?;
+    Ok(())
 }
 
 pub async fn numbering(access: &mut VenueAccess<'_, Write>) -> Result<ModelNumbering, PatchError> {
