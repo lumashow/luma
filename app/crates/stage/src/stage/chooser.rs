@@ -171,6 +171,9 @@ fn release_preview(s: &mut Luma) {
 }
 
 pub(super) fn fixture_query(s: &mut Luma, query: String, _tx: &mut Tx) {
+    if let Some(choosing) = choosing_mut(s) {
+        choosing.cursor = 0;
+    }
     page_mut(s).library.set_query(query);
     fetch_fixture_page(s);
 }
