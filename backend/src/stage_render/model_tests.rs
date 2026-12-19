@@ -110,7 +110,7 @@ async fn reopened(directory: &Path) -> (AppServices, String, String) {
 }
 
 async fn geometry(services: &AppServices, venue: &str) -> VenueGeometry {
-    VenueGeometry::load(&services.db.0, &resources(), venue)
+    VenueGeometry::load(&services.db.0, services.venue_files(), &resources(), venue)
         .await
         .unwrap()
 }
@@ -140,14 +140,13 @@ async fn a_placed_model_survives_a_reload_with_its_hierarchy_and_materials() {
     let directory = tempfile::tempdir().unwrap();
     let (services, venue, piece) = reopened(directory.path()).await;
     let hash = format!("{:x}", Sha256::digest(two_boxes()));
-    let mut geometry = geometry(&services, &venue).await;
+    let geometry = geometry(&services, &venue).await;
     assert!(geometry.venue.warnings().is_empty());
     assert_eq!(
         geometry.venue.pose(&piece).unwrap().catalog_ref,
         Some(format!("glb:{hash}"))
     );
 
-    geometry.load_models(services.venue_files()).await;
     let drawn = draws(&geometry, &piece);
     let colors: Vec<[f32; 3]> = drawn
         .iter()
@@ -176,8 +175,7 @@ async fn a_placed_model_survives_a_reload_with_its_hierarchy_and_materials() {
         panic!("the file was imported here");
     };
     std::fs::remove_file(path).unwrap();
-    let mut without = self::geometry(&services, &venue).await;
-    without.load_models(services.venue_files()).await;
+    let without = self::geometry(&services, &venue).await;
     assert_eq!(without.pieces().len(), 1);
     assert!(draws(&without, &piece).is_empty());
 }
@@ -239,9 +237,9 @@ async fn a_placed_model_is_in_the_picture() {
             .collect();
         (rows.len(), rows.iter().sum::<usize>() / rows.len().max(1))
     };
-    let before = shot(&geometry);
-    geometry.load_models(services.venue_files()).await;
     let after = shot(&geometry);
+    geometry.models.clear();
+    let before = shot(&geometry);
     let [(red, red_row), (green, green_row)] = [0, 1].map(|c| leaning(&after, c));
     assert!(red > leaning(&before, 0).0 + 500, "{red}");
     assert!(green > leaning(&before, 1).0 + 500, "{green}");

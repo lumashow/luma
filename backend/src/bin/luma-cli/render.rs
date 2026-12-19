@@ -54,7 +54,9 @@ pub async fn run(mut args: super::Args) -> Result<(), String> {
         .await
         .map_err(|e| format!("{}: {e}", db.display()))?;
     let resources_root = luma_lib::resources::resources_root()?;
-    let geometry = VenueGeometry::load(&pool, &resources_root, &venue).await?;
+    let storage = StorageRoot::from_path(db.parent().ok_or("invalid database path")?.to_owned());
+    let files = luma_lib::sync::venue_files::VenueFiles::local(pool.clone(), &storage);
+    let geometry = VenueGeometry::load(&pool, &files, &resources_root, &venue).await?;
     let settings = luma_lib::settings::load_settings(&pool).await;
     let (scene, definitions) = match draw.as_str() {
         "show" => geometry.show_scene(&settings.unwrap_or_default()),

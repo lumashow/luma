@@ -60,6 +60,7 @@ pub async fn run(args: super::Args) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     let (venue_id, title, venue_name): (String,String,String) = sqlx::query_as("SELECT s.venue_id,t.title,v.name FROM scores s JOIN tracks t ON t.id=s.track_id JOIN venues v ON v.id=s.venue_id WHERE s.id=?").bind(score).fetch_one(&pool).await.map_err(|e| e.to_string())?;
     let fixtures = luma_lib::resources::resources_root()?;
+    let files = luma_lib::sync::venue_files::VenueFiles::local(pool.clone(), &storage);
     let program = luma_lib::build_score_scene(
         &pool,
         &storage,
@@ -69,7 +70,7 @@ pub async fn run(args: super::Args) -> Result<(), String> {
         None,
     )
     .await?;
-    let geometry = VenueGeometry::load(&pool, &fixtures, &venue_id).await?;
+    let geometry = VenueGeometry::load(&pool, &files, &fixtures, &venue_id).await?;
     let (mut scene, definitions) = geometry.scene();
     let lights = geometry.lights();
     scene.render.haze.resolution = luma_render::LIVE_HAZE_RESOLUTION;

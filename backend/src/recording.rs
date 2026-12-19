@@ -557,7 +557,8 @@ impl Session {
             return Err(RecordError::EmptyScore(spec.score_id));
         }
 
-        let geometry = VenueGeometry::load(pool, resources_root, &venue_id).await?;
+        let geometry =
+            VenueGeometry::load(pool, services.venue_files(), resources_root, &venue_id).await?;
         if geometry.is_empty() {
             return Err(RecordError::EmptyVenue);
         }
