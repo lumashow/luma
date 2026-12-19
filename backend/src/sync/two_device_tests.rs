@@ -3285,7 +3285,9 @@ async fn an_mvr_round_trips_through_another_members_device() {
         drained(&a.sql).await;
         let refusals = not_saved(&a.sql).await;
         assert!(
-            refusals.iter().any(|r| r.contains("requires sync format 8")),
+            refusals
+                .iter()
+                .any(|r| r.contains("requires sync format 8")),
             "{refusals:?}"
         );
         eprintln!("Skipping the offline round trip until server format 8");
@@ -3354,6 +3356,35 @@ async fn an_mvr_round_trips_through_another_members_device() {
         |value| value != pose,
     )
     .await;
+    assert!(mvr_venue::export(&a.sql, &owner, &venue).await.unwrap() == moved);
+
+    // A member deletes a carrier, including a second patched light below it,
+    // then undoes the edit. Both transactions must also work on the server.
+    use crate::database::local::venue_access::{Read, VenueAccess, VenueResource};
+    let stage = Stage::new(&b.sql, &resources, &venue);
+    let rows = stage.rows().await.unwrap();
+    let patch = {
+        let mut access = VenueAccess::<Read>::read(&b.sql, VenueResource::Venue(&venue))
+            .await
+            .unwrap();
+        crate::database::local::fixtures::get_patched_fixtures(&mut access)
+            .await
+            .unwrap()
+    };
+    let rider = patch
+        .iter()
+        .find(|f| f.label.as_deref() == Some("rider"))
+        .unwrap();
+    let light = count("fixtures", "id", &rider.id);
+    let place = count("venue_nodes", "id", &rider.id);
+    stage.delete_subtrees(&[id]).await.unwrap();
+    wait_for_upload(&b.sql).await;
+    settles(&a.sql, &light, "0", "the carried light's patch removal").await;
+    settles(&a.sql, &place, "0", "the carried light's removal").await;
+    stage.restore(&rows, &patch).await.unwrap();
+    wait_for_upload(&b.sql).await;
+    settles(&a.sql, &light, "1", "the carried light's patch restored").await;
+    settles(&a.sql, &place, "1", "the carried light restored").await;
     assert!(mvr_venue::export(&a.sql, &owner, &venue).await.unwrap() == moved);
     a.close().await;
     b.close().await;
