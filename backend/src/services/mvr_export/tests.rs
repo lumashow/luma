@@ -8,11 +8,13 @@ use luma_scene::patch::Footprint;
 use luma_scene::truss::{Procedural, BRACE_DIAMETER_M};
 use luma_scene::venue::{Edge, LocalTransform, FLOOR_SOCKET, RIG_SOCKET};
 
+use uuid::Uuid;
+
 use super::*;
 use crate::database::local::venue_access::Write;
 use crate::database::local::venue_graph as graph_db;
 use crate::dispatch::{handlers::venues::create_venue, AppServices};
-use crate::mvr_import::{plan, tests::archive, tests::head, Warning as Lost};
+use crate::mvr_import::{plan, tests::archive, tests::head, Node, Plan, Warning as Lost};
 use crate::services::fixture_create::{self, ModelNumbering, Naming, NewFixture};
 use crate::storage::StorageRoot;
 use crate::sync::fake_storage::FakeStorage;
@@ -199,28 +201,38 @@ async fn a_rig_reads_back_where_it_stood_with_its_patch_and_files() {
 
     let plan = plan(&mvr).unwrap();
     assert_eq!(plan.nodes.len(), 7);
+    assert_eq!(plan.nodes[0].object.name, "Room");
     assert_eq!(
         solved.pose(&free).unwrap().parent.as_ref(),
         Some(&model),
         "a fixture under a turned parent"
     );
-    assert!(
-        plan.nodes[1..].iter().all(|n| n.object.parent == Some(0)),
-        "everything is placed from the layer alone"
-    );
     let node = |id: &str| {
-        let uuid = uuid(id);
+        let uuid = across(&venue, id);
         plan.nodes.iter().find(|n| n.object.uuid == uuid).unwrap()
     };
 
+    // What is held by its transform is in what it is held to, and what is mated
+    // to the room stands in the layer.
+    for (id, parent) in [
+        (&free, &across(&venue, &model)),
+        (&carried, &across(&venue, &hung)),
+        (&hung, &venue),
+        (&model, &venue),
+    ] {
+        let parent_of = |n: &crate::mvr_import::Node| n.object.parent.map(|p| &plan.nodes[p]);
+        let inside = parent_of(node(id)).unwrap();
+        assert_eq!(&inside.object.uuid, parent, "{id}");
+    }
     for (id, universe, address) in [(&hung, 2, 17), (&free, 1, 100), (&carried, 1, 200)] {
         let read = node(id);
-        assert_eq!(read.warnings, []);
+        // Luma numbers fixtures itself.
+        assert_eq!(read.warnings, [Lost::Ignored("FixtureID".into())]);
         let world = solved.pose(id).unwrap().world;
+        let stood = standing(&plan, read);
         assert!(
-            read.local.matrix().abs_diff_eq(world, 1e-9),
-            "{id}: {} is not {world}",
-            read.local.matrix()
+            stood.abs_diff_eq(world, 1e-9),
+            "{id}: {stood} is not {world}"
         );
         let fixture = read.fixture.as_ref().unwrap();
         assert_eq!(fixture.patch, Footprint::new(universe, address, 5));
@@ -230,21 +242,22 @@ async fn a_rig_reads_back_where_it_stood_with_its_patch_and_files() {
             "the mode and the file's bytes"
         );
     }
-    assert_eq!(mvr.file(&format!("{hash}.gdtf")).unwrap(), gdtf);
+    // Files go out under the names they came with, which here is one name.
+    assert_eq!(mvr.file("file.gdtf").unwrap(), gdtf);
 
     for (id, file, bytes) in [
-        (model.clone(), format!("{boxes}.glb"), BOXES.to_vec()),
+        (model.clone(), "file.glb", BOXES.to_vec()),
         (
             format!("{speakers}#1"),
-            "speaker_dbr15.glb".into(),
+            "speaker_dbr15.glb",
             std::fs::read(crate::resources::meshes_root(Some(&resources())).join(SPEAKER)).unwrap(),
         ),
     ] {
         let read = node(&id);
-        assert_eq!(mvr.file(&file).unwrap(), bytes);
+        assert_eq!(mvr.file(file).unwrap(), bytes);
         let world = solved.pose(&id).unwrap().world;
         for vertex in [DVec3::ZERO, DVec3::X, DVec3::Y, DVec3::Z] {
-            let drawn = model_point(read, vertex);
+            let drawn = model_point(&plan, read, vertex);
             assert!(
                 drawn.abs_diff_eq(world.transform_point3(vertex), 1e-9),
                 "{id}: {vertex} is drawn at {drawn}"
@@ -254,11 +267,16 @@ async fn a_rig_reads_back_where_it_stood_with_its_patch_and_files() {
 }
 
 // glTF uses metres and Y-up. MVR uses millimetres and Z-up.
-fn model_point(node: &crate::mvr_import::Node<'_>, at: DVec3) -> DVec3 {
+fn model_point(plan: &Plan, node: &Node<'_>, at: DVec3) -> DVec3 {
     let in_mvr = DVec3::new(at.x, -at.z, at.y) * 1000.0;
-    node.local
-        .matrix()
-        .transform_point3(node.from_mvr.transform_point3(in_mvr))
+    standing(plan, node).transform_point3(node.from_mvr.transform_point3(in_mvr))
+}
+
+/// Where a planned node stands in the room, up its chain of parents.
+fn standing(plan: &Plan, node: &Node<'_>) -> DMat4 {
+    let local = node.local.matrix();
+    let parent = node.object.parent;
+    parent.map_or(local, |p| standing(plan, &plan.nodes[p]) * local)
 }
 
 #[tokio::test]
@@ -302,14 +320,14 @@ async fn generated_truss_reads_back_as_the_mesh_the_stage_draws() {
 
     let plan = plan(&mvr).unwrap();
     let node = |id: &str| {
-        let uuid = uuid(id);
+        let uuid = across(&venue, id);
         plan.nodes.iter().find(|n| n.object.uuid == uuid).unwrap()
     };
     let fixture = node(&hung);
     let patched = fixture.fixture.as_ref().unwrap().patch;
     assert_eq!(patched, Footprint::new(1, 100, 5));
     let stood = solved.pose(&hung).unwrap().world;
-    assert!(fixture.local.matrix().abs_diff_eq(stood, 1e-9));
+    assert!(standing(&plan, fixture).abs_diff_eq(stood, 1e-9));
 
     let file = |id: &str| {
         let [geometry] = &node(id).object.geometry[..] else {
@@ -348,7 +366,7 @@ async fn generated_truss_reads_back_as_the_mesh_the_stage_draws() {
             assert_eq!(read.position, built.position);
             assert!(Vec3::from(read.normal).abs_diff_eq(built.normal.into(), 1e-6));
             let at = Vec3::from(read.position).as_dvec3();
-            let drawn = model_point(placed, at);
+            let drawn = model_point(&plan, placed, at);
             assert!(drawn.abs_diff_eq(world.transform_point3(at), 1e-9));
         }
         assert_eq!(read.material.base_color, ALUMINIUM.base_color);
@@ -398,7 +416,7 @@ async fn what_cannot_be_written_is_refused_until_the_caller_accepts_it() {
     assert_eq!(accepted.omitted, refused);
     let written: Vec<_> = accepted.mvr.objects().iter().map(|o| &o.uuid).collect();
     assert_eq!(written.len(), 2, "the layer and the speaker");
-    assert_eq!(written[1], &kept);
+    assert_eq!(written[1], &across(&venue, &kept));
 }
 
 /// What the file says of where a fixture hangs is needed to place it, and here
@@ -480,5 +498,48 @@ async fn a_fixture_with_no_channels_is_written_unpatched() {
     let mvr = export_of(&services, &venue, false).await.unwrap().mvr;
     let plan = plan(&mvr).unwrap();
     assert_eq!(plan.nodes[1].object.addresses, []);
-    assert_eq!(plan.nodes[1].warnings, [Lost::Unpatched]);
+    let ignored = Lost::Ignored("FixtureID".into());
+    assert_eq!(plan.nodes[1].warnings, [Lost::Unpatched, ignored]);
+}
+
+#[tokio::test]
+async fn files_of_one_name_are_told_apart_and_keep_it_where_they_can() {
+    let directory = tempfile::tempdir().unwrap();
+    let services = signed_in(directory.path(), resources()).await;
+    let venue = create_venue(&services, "Room".into(), None)
+        .await
+        .unwrap()
+        .id;
+    let floor = |root| Edge::free(root, LocalTransform::IDENTITY);
+    let mut stood = Vec::new();
+    for (name, bytes) in [
+        ("Deck.glb", b"one".to_vec()),
+        ("deck.GLB", b"two".to_vec()),
+        ("a:b?.glb", b"three".to_vec()),
+        ("plain", b"four".to_vec()),
+    ] {
+        let file = services.venue_files().import(
+            &venue,
+            name,
+            "model/gltf-binary",
+            Cursor::new(bytes.clone()),
+            Attribution::PERSON,
+        );
+        let hash = file.await.unwrap().hash;
+        let node = stand(&services, &venue, "piece", &format!("glb:{hash}"), floor).await;
+        stood.push((node, bytes));
+    }
+    let mvr = export_of(&services, &venue, false).await.unwrap().mvr;
+    let mut names = Vec::new();
+    for (node, bytes) in &stood {
+        let uuid = across(&venue, node);
+        let object = mvr.objects().iter().find(|o| o.uuid == uuid).unwrap();
+        let luma_mvr::Source::File(name) = &object.geometry[0].source else {
+            panic!("a GLB")
+        };
+        assert_eq!(&mvr.file(name).unwrap(), bytes);
+        names.push(name.to_lowercase());
+    }
+    names[..2].sort();
+    assert_eq!(names, ["deck 2.glb", "deck.glb", "a_b_.glb", "plain.glb"]);
 }

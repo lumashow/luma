@@ -3,7 +3,7 @@ name = "luma-mvr"
 version = "0.1.0"
 edition = "2021"
 publish = false
-description = "Writes MVR scenes, and reads and moves objects in them, leaving the rest of the file as it was"
+description = "Reads and writes MVR scenes"
 
 [dependencies]
 # 0.21.3 parses iteratively, so a deeply nested file cannot overflow the stack.

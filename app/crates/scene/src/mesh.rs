@@ -155,11 +155,6 @@ pub struct Glb {
     pub nodes: Vec<Node>,
     pub primitives: Vec<Primitive>,
     pub images: Vec<Image>,
-    /// Names for the data of a model [`Self::assembled`] from others, so that
-    /// each source is uploaded once however many models hold it. Empty for a
-    /// file's own, which is named after the file.
-    pub primitive_keys: Vec<String>,
-    pub image_keys: Vec<String>,
     /// [`Self::bounds`], measured once. The walk is over every vertex of the
     /// file, and frame assembly asks for it once per fixture and once per
     /// piece, every frame, for an answer that cannot change: a loaded GLB is
@@ -169,93 +164,7 @@ pub struct Glb {
     node_measured: std::sync::OnceLock<Vec<Option<(Vec3, Vec3)>>>,
 }
 
-/// One copy of a model in [`Glb::assembled`].
-pub struct Placed<'a> {
-    pub model: &'a Glb,
-    /// Names the model's data: equal keys, equal bytes.
-    pub key: &'a str,
-    pub at: Mat4,
-}
-
 impl Glb {
-    /// What its vertices, indices and decoded pixels take up in memory.
-    #[must_use]
-    pub fn bytes(&self) -> usize {
-        let meshes = self
-            .primitives
-            .iter()
-            .map(|p| size_of_val(&*p.vertices) + size_of_val(&*p.indices));
-        let images = self.images.iter().map(|image| image.rgba.len());
-        meshes.chain(images).sum()
-    }
-
-    /// Copies of models as one model, each stored once and shared with its
-    /// source. A copy whose `at` mirrors it must be of a [`Self::mirrored`]
-    /// model.
-    #[must_use]
-    pub fn assembled<'a>(copies: impl IntoIterator<Item = Placed<'a>>) -> Self {
-        let mut out = Self::unmeasured(Vec::new(), Vec::new(), Vec::new());
-        // Where each source's primitives start.
-        let mut held = HashMap::new();
-        for Placed { model, key, at } in copies {
-            let first = *held.entry(key).or_insert_with(|| {
-                let (first, first_image) = (out.primitives.len(), out.images.len());
-                for (i, primitive) in model.primitives.iter().enumerate() {
-                    let mut primitive = primitive.clone();
-                    for image in [
-                        &mut primitive.base_color_image,
-                        &mut primitive.normal_image,
-                        &mut primitive.metallic_roughness_image,
-                        &mut primitive.occlusion_image,
-                        &mut primitive.emissive_image,
-                    ]
-                    .into_iter()
-                    .flatten()
-                    {
-                        *image += first_image;
-                    }
-                    out.primitives.push(primitive);
-                    out.primitive_keys.push(format!("{key}#{i}"));
-                }
-                out.image_keys
-                    .extend((0..model.images.len()).map(|i| format!("{key}#img{i}")));
-                out.images.extend_from_slice(&model.images);
-                first
-            });
-            let root = out.nodes.len();
-            out.nodes.push(Node {
-                name: None,
-                parent: None,
-                local: at,
-                primitives: Vec::new(),
-            });
-            out.nodes.extend(model.nodes.iter().map(|node| Node {
-                name: node.name.clone(),
-                parent: Some(node.parent.map_or(root, |p| root + 1 + p)),
-                local: node.local,
-                primitives: node.primitives.iter().map(|p| first + p).collect(),
-            }));
-        }
-        out.measured()
-    }
-
-    /// The same model with every triangle wound the other way: the shader tells
-    /// a face's front by its winding, which a mirrored placement turns around.
-    /// Vertices and pictures are shared.
-    #[must_use]
-    pub fn mirrored(&self) -> Self {
-        let primitives = self.primitives.iter().map(|primitive| Primitive {
-            indices: reversed(&primitive.indices),
-            ..primitive.clone()
-        });
-        Self::unmeasured(
-            self.nodes.clone(),
-            primitives.collect(),
-            self.images.clone(),
-        )
-        .measured()
-    }
-
     /// One mesh at the origin.
     #[must_use]
     pub fn solid(mesh: MeshData, material: Material) -> Self {
@@ -276,25 +185,24 @@ impl Glb {
             occlusion_image: None,
             emissive_image: None,
         };
-        Self::unmeasured(vec![node], vec![primitive], Vec::new()).measured()
-    }
-
-    fn unmeasured(nodes: Vec<Node>, primitives: Vec<Primitive>, images: Vec<Image>) -> Self {
         Self {
-            nodes,
-            primitives,
-            images,
-            primitive_keys: Vec::new(),
-            image_keys: Vec::new(),
-            measured: std::sync::OnceLock::new(),
-            node_measured: std::sync::OnceLock::new(),
+            nodes: vec![node],
+            primitives: vec![primitive],
+            images: Vec::new(),
+            measured: Default::default(),
+            node_measured: Default::default(),
         }
     }
 
-    /// Measured here, off the UI thread, so frame assembly never waits.
-    fn measured(self) -> Self {
-        let _ = (self.bounds(), self.node_bounds(0));
-        self
+    /// What its vertices, indices and decoded pixels take up in memory.
+    #[must_use]
+    pub fn bytes(&self) -> usize {
+        let meshes = self
+            .primitives
+            .iter()
+            .map(|p| size_of_val(&*p.vertices) + size_of_val(&*p.indices));
+        let images = self.images.iter().map(|image| image.rgba.len());
+        meshes.chain(images).sum()
     }
 
     /// World matrices for every node, parents before children.
@@ -459,7 +367,13 @@ pub fn load(path: &Path) -> anyhow::Result<Glb> {
         }
     }
     let images = images.iter().map(to_rgba8).collect();
-    Ok(Glb::unmeasured(nodes, primitives, images))
+    Ok(Glb {
+        nodes,
+        primitives,
+        images,
+        measured: std::sync::OnceLock::new(),
+        node_measured: std::sync::OnceLock::new(),
+    })
 }
 
 /// Widen whatever channel layout the decoder produced to RGBA8. glTF images are

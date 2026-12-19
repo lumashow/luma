@@ -1,14 +1,12 @@
 //! What a set piece's `catalog_ref` names, read once.
 //!
-//! The column is a string and syncs as one, and it has three spellings:
+//! The column is a string and syncs as one, and it has two spellings:
 //!
 //! - a [`catalog`](crate::catalog) id, such as `truss/straight`;
-//! - `glb:<sha256>`, a GLB the venue owns;
-//! - `mvr:<sha256>/<uuid>`, an object of an imported scene, whose looks are in
-//!   the archive.
+//! - `glb:<sha256>`, a GLB the venue owns.
 //!
 //! [`AssetRef::parse`] is the only reader of those spellings and [`ModelRef`]'s
-//! `Display` the only writer of the last two. A light without a definition can
+//! `Display` the only writer of the model reference. A light without a definition can
 //! name its own model. A definition path is never a set piece.
 
 use std::fmt;
@@ -20,7 +18,6 @@ use crate::catalog::{self, Piece};
 use crate::venue::NodeKind;
 
 const FILE: &str = "glb:";
-const OBJECT: &str = "mvr:";
 
 /// What a set piece looks like.
 #[derive(Clone)]
@@ -31,18 +28,13 @@ pub enum AssetRef {
 
 impl AssetRef {
     /// `None` for a ref that names nothing: a piece this catalog does not hold,
-    /// or a malformed `glb:` or `mvr:` ref. The row is synced, so it may hold
+    /// or a malformed `glb:` ref. The row is synced, so it may hold
     /// anything. A model that is named here may still be missing: only whoever
     /// reads the venue's files can tell.
     #[must_use]
     pub fn parse(catalog_ref: &str) -> Option<Self> {
         if let Some(hash) = catalog_ref.strip_prefix(FILE) {
-            return Some(Self::Model(ModelRef::File(hash.parse().ok()?)));
-        }
-        if let Some(object) = catalog_ref.strip_prefix(OBJECT) {
-            let (archive, uuid) = object.split_once('/')?;
-            let object = SceneObject::new(archive.parse().ok()?, uuid)?;
-            return Some(Self::Model(ModelRef::Object(object)));
+            return Some(Self::Model(ModelRef(hash.parse().ok()?)));
         }
         catalog::piece(catalog_ref).map(Self::Catalog)
     }
@@ -68,55 +60,21 @@ impl AssetRef {
 
 /// A model of the venue's own. It has no catalog entry, sockets or measured
 /// box, because its bytes are the venue's and not the app's.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub enum ModelRef {
-    /// A GLB, whole.
-    File(FileHash),
-    /// What one object of an imported scene draws, which may be nothing: a
-    /// group is an object too.
-    Object(SceneObject),
-}
+#[derive(
+    Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Deserialize, serde::Serialize,
+)]
+pub struct ModelRef(pub FileHash);
 
-/// The `catalog_ref` that names this model.
 impl fmt::Display for ModelRef {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::File(hash) => write!(f, "{FILE}{hash}"),
-            Self::Object(SceneObject { archive, uuid }) => write!(f, "{OBJECT}{archive}/{uuid}"),
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct SceneObject {
-    archive: FileHash,
-    uuid: String,
-}
-
-impl SceneObject {
-    /// `None` for an empty `uuid`. Any other is kept as the archive spells it,
-    /// because files in use do not all hold real UUIDs.
-    #[must_use]
-    pub fn new(archive: FileHash, uuid: &str) -> Option<Self> {
-        (!uuid.is_empty()).then(|| Self {
-            archive,
-            uuid: uuid.to_owned(),
-        })
-    }
-
-    #[must_use]
-    pub fn archive(&self) -> &FileHash {
-        &self.archive
-    }
-
-    #[must_use]
-    pub fn uuid(&self) -> &str {
-        &self.uuid
+        write!(f, "{FILE}{}", self.0)
     }
 }
 
 /// The SHA-256 of a file's bytes, in lowercase hex: its name in its venue.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Deserialize)]
+#[derive(
+    Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Deserialize, serde::Serialize,
+)]
 #[serde(try_from = "String")]
 pub struct FileHash(String);
 
@@ -192,23 +150,10 @@ mod tests {
     #[test]
     fn a_model_is_read_back_from_the_ref_it_is_written_as() {
         let hash = FileHash::of(b"bytes");
-        let object = |uuid| SceneObject::new(hash.clone(), uuid).map(ModelRef::Object);
-        for (model, stored) in [
-            (Some(ModelRef::File(hash.clone())), format!("glb:{hash}")),
-            (
-                object("B8418183-c17d-806b-aa33-4126dd742ac1"),
-                format!("mvr:{hash}/B8418183-c17d-806b-aa33-4126dd742ac1"),
-            ),
-            // An archive's ids are whatever its maker wrote.
-            (object("layer/1 ä"), format!("mvr:{hash}/layer/1 ä")),
-        ] {
-            let model = model.unwrap();
-            assert_eq!(model.to_string(), stored);
-            assert!(
-                matches!(AssetRef::parse(&stored), Some(AssetRef::Model(read)) if read == model),
-                "{stored}"
-            );
-        }
+        let model = ModelRef(hash.clone());
+        let stored = model.to_string();
+        assert_eq!(stored, format!("glb:{hash}"));
+        assert!(matches!(AssetRef::parse(&stored), Some(AssetRef::Model(read)) if read == model));
     }
 
     #[test]
@@ -226,15 +171,8 @@ mod tests {
             format!("glb:{hash}/object"),
             format!("GLB:{hash}"),
             hash.to_string(),
-            "mvr:".into(),
-            format!("mvr:{hash}"),
-            format!("mvr:{hash}/"),
-            format!("mvr:{short}/object"),
-            format!("mvr:{upper}/object"),
-            "mvr:/object".into(),
             // A known name after a prefix is still not the piece.
             "glb:truss/straight".into(),
-            "mvr:truss/straight".into(),
         ] {
             assert!(AssetRef::parse(&stored).is_none(), "{stored:?}");
         }
@@ -249,7 +187,7 @@ mod tests {
         let model = format!("glb:{}", "a".repeat(64));
         assert!(matches!(
             AssetRef::of(NodeKind::Fixture, Some(&model)),
-            Some(AssetRef::Model(ModelRef::File(_)))
+            Some(AssetRef::Model(ModelRef(_)))
         ));
     }
 }

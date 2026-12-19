@@ -559,6 +559,15 @@ fn whole(ranges: &[Range]) -> [f32; 2] {
     })
 }
 
+/// Physical span including gaps, even when a head cannot be built.
+pub fn footprint(channels: &[Channel]) -> Option<usize> {
+    channels
+        .iter()
+        .flat_map(|c| &c.slots)
+        .max()
+        .map(|last| last + 1)
+}
+
 pub fn control(
     fixture: Node,
     mode: Node,
@@ -567,11 +576,7 @@ pub fn control(
     rig: &Rig,
     notes: &mut Vec<Note>,
 ) -> Result<Patch, Refused> {
-    let footprint = channels
-        .iter()
-        .flat_map(|c| &c.slots)
-        .max()
-        .map_or(0, |last| last + 1);
+    let footprint = footprint(channels).unwrap_or_default();
     let mut slots: Vec<Option<Slot>> = vec![None; footprint];
     let mut travel = [[0.0; 2]; 2];
     let mut seen: BTreeMap<(Option<u32>, Attr), u32> = BTreeMap::new();

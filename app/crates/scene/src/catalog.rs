@@ -1273,7 +1273,7 @@ impl NodeSockets for VenueSockets {
 
     fn is_known(&self, node: &Node) -> bool {
         // A fixture can be placed even without a definition.
-        node.kind == NodeKind::Fixture || node.asset().is_some()
+        node.kind == NodeKind::Fixture || node.catalog_ref.is_none() || node.asset().is_some()
     }
 
     fn sockets(&self, node: &Node) -> Vec<ResolvedSocket> {

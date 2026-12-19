@@ -1,24 +1,23 @@
-//! Reads an MVR (DIN SPEC 15801, <https://github.com/mvrdevelopment/spec>),
-//! moves objects in it, and writes new ones ([`Mvr::new`]).
+//! Reads an MVR (DIN SPEC 15801, <https://github.com/mvrdevelopment/spec>) and
+//! writes new ones ([`Mvr::new`]).
 //!
-//! The archive a caller hands over is the one it keeps: [`Mvr::with_matrices`]
-//! rewrites the `<Matrix>` of the objects it moves, and copies the rest of the
-//! scene and the compressed data of every other entry. ZIP metadata may
-//! change. Nothing is extracted to disk.
+//! What a scene says that [`Object`] has no field for is named, so that a
+//! caller who keeps only what is here can say what it left behind. Nothing is
+//! extracted to disk.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::io::{Cursor, Read, Write};
-use std::ops::Range;
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::io::{Cursor, Read};
 use std::sync::Arc;
 
 use roxmltree::{Document, Node, ParsingOptions};
-use zip::{CompressionMethod, ZipArchive, ZipWriter};
+use zip::{CompressionMethod, ZipArchive};
 
 mod write;
 
 pub use write::{Content, Fixture, Layer, SceneNode};
 
-const SCENE: &str = "GeneralSceneDescription.xml";
+/// The archive entry that is the scene itself.
+pub const SCENE: &str = "GeneralSceneDescription.xml";
 const MAX_ARCHIVE: usize = 512 << 20;
 const MAX_ENTRIES: usize = 10_000;
 /// Uncompressed. A scene of thousands of fixtures is a few megabytes.
@@ -30,7 +29,7 @@ const MAX_NAMESPACES: usize = 10_000;
 /// Objects inside objects.
 const MAX_DEPTH: usize = 64;
 
-/// Why a file was not read or an edit not made.
+/// Why a file was not read or not written.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Error(String);
 
@@ -130,9 +129,9 @@ pub struct Object {
     pub invert_pan: bool,
     pub invert_tilt: bool,
     pub geometry: Vec<Geometry>,
-    /// The scene text a new matrix replaces: the `<Matrix>` element, or the
-    /// empty span it goes in. `None` for an element with nothing inside.
-    matrix_span: Option<Range<usize>>,
+    /// The names of its attributes, elements and geometry that say something
+    /// no field here holds, such as `UnitNumber`, `Color` or a vendor's own.
+    pub ignored: BTreeSet<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -168,9 +167,14 @@ pub struct Symdef {
 #[derive(Debug, Clone)]
 pub struct Mvr {
     bytes: Vec<u8>,
-    scene: String,
+    scene: Scene,
+}
+
+#[derive(Debug, Clone)]
+struct Scene {
     objects: Vec<Object>,
     symdefs: Vec<Symdef>,
+    ignored: BTreeSet<String>,
 }
 
 impl Mvr {
@@ -207,16 +211,11 @@ impl Mvr {
         }
         let scene = String::from_utf8(read_entry(&mut zip, SCENE, MAX_SCENE)?)
             .map_err(|_| Error(format!("{SCENE} is not UTF-8")))?;
-        let (objects, symdefs) = parse(&scene)?;
-        Ok(Self {
-            bytes,
-            scene,
-            objects,
-            symdefs,
-        })
+        let scene = parse(&scene)?;
+        Ok(Self { bytes, scene })
     }
 
-    /// The archive: what was read, or what an edit made of it.
+    /// The archive, as it was read or written.
     #[must_use]
     pub fn bytes(&self) -> &[u8] {
         &self.bytes
@@ -225,12 +224,19 @@ impl Mvr {
     /// Depth first, in the file's order: a parent comes before its children.
     #[must_use]
     pub fn objects(&self) -> &[Object] {
-        &self.objects
+        &self.scene.objects
     }
 
     #[must_use]
     pub fn symdefs(&self) -> &[Symdef] {
-        &self.symdefs
+        &self.scene.symdefs
+    }
+
+    /// What the scene says besides its objects that nothing here holds, as
+    /// [`Object::ignored`] has it: user data, classes, mapping definitions.
+    #[must_use]
+    pub fn ignored(&self) -> &BTreeSet<String> {
+        &self.scene.ignored
     }
 
     /// One entry of the archive, uncompressed.
@@ -270,62 +276,10 @@ impl Mvr {
         }
         Ok(files)
     }
-
-    /// This archive with each named object placed by its new matrix, local to
-    /// its parent. An object already there is not rewritten, so moves that
-    /// change nothing give back the same bytes. Layers cannot be moved.
-    pub fn with_matrices(&self, moves: &[(&str, Matrix)]) -> Result<Self, Error> {
-        let mut splices = BTreeMap::new();
-        for &(uuid, matrix) in moves {
-            let Some(object) = self
-                .objects
-                .iter()
-                .find(|o| o.uuid.eq_ignore_ascii_case(uuid))
-            else {
-                return error(format!("no object {uuid}"));
-            };
-            if object.kind == "Layer" {
-                return error("a layer cannot be moved");
-            }
-            if !matrix.0.as_flattened().iter().copied().all(f64::is_finite) {
-                return error("a matrix must be finite");
-            }
-            let Some(span) = &object.matrix_span else {
-                return error(format!("object {uuid} is empty"));
-            };
-            if matrix == object.matrix {
-                splices.remove(&span.start);
-            } else {
-                splices.insert(span.start, (span.clone(), matrix));
-            }
-        }
-        if splices.is_empty() {
-            return Ok(self.clone());
-        }
-        let mut scene = self.scene.clone();
-        // Last first, so the earlier spans still hold.
-        for (span, matrix) in splices.into_values().rev() {
-            scene.replace_range(span, &format!("<Matrix>{matrix}</Matrix>"));
-        }
-
-        let mut source = ZipArchive::new(Cursor::new(self.bytes.as_slice()))?;
-        let mut out = ZipWriter::new(Cursor::new(Vec::new()));
-        out.set_raw_comment(source.comment().into())?;
-        for index in 0..source.len() {
-            let entry = source.by_index_raw(index)?;
-            if entry.name() == SCENE {
-                out.start_file(SCENE, entry.options())?;
-                out.write_all(scene.as_bytes())?;
-            } else {
-                out.raw_copy_file(entry)?;
-            }
-        }
-        Self::read(out.finish()?.into_inner())
-    }
 }
 
 /// The records of a central directory. `zip` keeps one of two entries with one
-/// name, and a rewrite would drop the other.
+/// name, which leaves it open what the scene meant by it.
 fn listed_entries(mut directory: &[u8]) -> usize {
     let mut count = 0;
     while let Some(header) = directory
@@ -354,7 +308,7 @@ fn read_entry(
     Ok(data)
 }
 
-fn parse(scene: &str) -> Result<(Vec<Object>, Vec<Symdef>), Error> {
+fn parse(scene: &str) -> Result<Scene, Error> {
     // roxmltree copies all inherited bindings for each element declaring a
     // namespace. Bound that work before it allocates, including in vendor XML.
     if scene.matches("xmlns").count() > MAX_NAMESPACES {
@@ -378,6 +332,15 @@ fn parse(scene: &str) -> Result<(Vec<Object>, Vec<Symdef>), Error> {
 
     let mut reader = Reader::default();
     let mut symdefs = Vec::new();
+    let mut ignored = unread(
+        root,
+        &["verMajor", "verMinor", "provider", "providerVersion"],
+        &["Scene"],
+    );
+    ignored.extend(unread(body, &[], &["AUXData", "Layers"]));
+    if let Some(aux) = child(body, "AUXData") {
+        ignored.extend(unread(aux, &[], &["Position", "Symdef"]));
+    }
     for node in child(body, "AUXData").into_iter().flat_map(elements) {
         match node.tag_name().name() {
             "Position" => {
@@ -389,7 +352,7 @@ fn parse(scene: &str) -> Result<(Vec<Object>, Vec<Symdef>), Error> {
             "Symdef" => symdefs.push(Symdef {
                 uuid: uuid(node)?,
                 name: attribute(node, "name"),
-                geometry: geometry(child(node, "ChildList"))?,
+                geometry: geometry(child(node, "ChildList"), &mut ignored)?,
             }),
             _ => {}
         }
@@ -397,7 +360,51 @@ fn parse(scene: &str) -> Result<(Vec<Object>, Vec<Symdef>), Error> {
     if let Some(layers) = child(body, "Layers") {
         reader.walk(layers, None, 0)?;
     }
-    Ok((reader.objects, symdefs))
+    Ok(Scene {
+        objects: reader.objects,
+        symdefs,
+        ignored,
+    })
+}
+
+/// The elements of an object that [`Object`] has a field for, and the one that
+/// repeats another.
+const READ: [&str; 12] = [
+    "Matrix",
+    "GDTFSpec",
+    "GDTFMode",
+    "FixtureID",
+    "FixtureIDNumeric",
+    "Addresses",
+    "Position",
+    "ChildPosition",
+    "DMXInvertPan",
+    "DMXInvertTilt",
+    "Geometries",
+    "ChildList",
+];
+
+/// The names of what `node` says in attributes and elements besides these. An
+/// element that is empty, zero or false says nothing.
+fn unread(node: Node, attributes: &[&str], read: &[&str]) -> BTreeSet<String> {
+    let ours = |c: &Node| c.tag_name().namespace() == node.tag_name().namespace();
+    let says = |c: &Node| {
+        c.attributes().len() > 0
+            || c.children().any(|inner| inner.is_element())
+            || !matches!(c.text().unwrap_or_default().trim(), "" | "0" | "false")
+    };
+    let elements = node
+        .children()
+        .filter(|c| c.is_element() && !(ours(c) && read.contains(&c.tag_name().name())))
+        .filter(says)
+        .map(|c| c.tag_name().name());
+    node.attributes()
+        .filter(|a| a.namespace().is_none() && !attributes.contains(&a.name()))
+        .map(|a| a.name())
+        .chain(elements)
+        // A name is listed to a person, and may be any length.
+        .map(|name| name.chars().take(64).collect())
+        .collect()
 }
 
 #[derive(Default)]
@@ -413,12 +420,8 @@ impl Reader {
             return error("the scene is nested too deeply");
         }
         for node in elements(list) {
-            // A new <Matrix> must inherit the object's namespace.
-            if node.tag_name().namespace() != node.default_namespace() {
-                return error("prefixed MVR objects are unsupported");
-            }
             let uuid = uuid(node)?;
-            // An edit names its object by UUID.
+            // An object is told from the others by its UUID.
             if !self.seen.insert(uuid.to_ascii_lowercase()) {
                 return error(format!("two objects have the UUID {uuid}"));
             }
@@ -429,6 +432,8 @@ impl Reader {
                 }
             }
             let owned = |name| text(node, name).map(str::to_owned);
+            let mut ignored = unread(node, &["uuid", "name", "multipatch"], &READ);
+            let geometry = geometry(child(node, "Geometries"), &mut ignored)?;
             let index = self.objects.len();
             self.objects.push(Object {
                 kind: node.tag_name().name().to_owned(),
@@ -447,10 +452,8 @@ impl Reader {
                 child_position: owned("ChildPosition"),
                 invert_pan: text(node, "DMXInvertPan") == Some("true"),
                 invert_tilt: text(node, "DMXInvertTilt") == Some("true"),
-                geometry: geometry(child(node, "Geometries"))?,
-                matrix_span: child(node, "Matrix")
-                    .map(|m| m.range())
-                    .or_else(|| node.first_child().map(|c| c.range().start..c.range().start)),
+                geometry,
+                ignored,
             });
             if let Some(children) = child(node, "ChildList") {
                 self.walk(children, Some(index), depth + 1)?;
@@ -513,8 +516,12 @@ fn read_address(node: Node) -> Result<Address, Error> {
     }
 }
 
-fn geometry(list: Option<Node>) -> Result<Vec<Geometry>, Error> {
+/// The geometry in a list, and into `ignored` the names of what else is there.
+fn geometry(list: Option<Node>, ignored: &mut BTreeSet<String>) -> Result<Vec<Geometry>, Error> {
     let mut geometry = Vec::new();
+    if let Some(list) = list {
+        ignored.extend(unread(list, &[], &["Geometry3D", "Symbol"]));
+    }
     for node in list.into_iter().flat_map(elements) {
         let source = match node.tag_name().name() {
             "Geometry3D" => node

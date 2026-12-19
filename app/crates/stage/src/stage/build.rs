@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use luma_lib::models::venue_graph::ResolvedVenue;
-use luma_scene::asset::{AssetRef, ModelRef};
+use luma_scene::asset::AssetRef;
 use luma_scene::catalog::VenueSockets;
 use luma_scene::coords;
 use luma_scene::sockets::ResolvedSocket;
@@ -210,9 +210,8 @@ impl Build {
         }
     }
 
-    /// What a person reads for a node. An imported object nobody named is
-    /// told apart by the start of its id: its `catalog_ref` opens with the
-    /// archive's hash, which every object of one file shares.
+    /// What a person reads for a node. A group nobody named, or a model, is
+    /// told from the others by the start of its id.
     pub(crate) fn label_of(&self, id: &str) -> String {
         let Some(node) = self.graph.node(id) else {
             return id.to_string();
@@ -223,10 +222,15 @@ impl Build {
         if let Some(label) = &node.label {
             return label.clone();
         }
-        if let Some(AssetRef::Model(ModelRef::Object(_))) = node.asset() {
-            return format!("MVR object {}", id.chars().take(8).collect::<String>());
-        }
-        node.catalog_ref.as_deref().unwrap_or(id).to_string()
+        let what = match (node.kind, node.catalog_ref.as_deref()) {
+            (NodeKind::Fixture, _) => "Fixture",
+            (_, None) => "Group",
+            (_, Some(name)) if !matches!(node.asset(), Some(AssetRef::Model(_))) => {
+                return name.to_owned();
+            }
+            _ => "Model",
+        };
+        format!("{what} {}", id.chars().take(8).collect::<String>())
     }
 
     pub(crate) fn held_sockets(&self) -> Vec<luma_scene::sockets::ResolvedSocket> {
@@ -840,7 +844,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn unnamed_imported_objects_are_told_apart_and_other_names_are_kept() {
+    fn unnamed_groups_and_models_are_told_apart_and_other_names_are_kept() {
         use luma_scene::venue::LocalTransform;
 
         let mut graph = VenueGraph::new(Node {
@@ -850,8 +854,9 @@ pub(super) mod tests {
             label: None,
             params: Params::default(),
         });
-        let imported = |id: &str, label: Option<&str>| Node {
-            catalog_ref: Some(format!("mvr:{}/{id}", "a".repeat(64))),
+        let model = format!("glb:{}", "a".repeat(64));
+        let imported = |id: &str, catalog_ref: Option<&String>, label: Option<&str>| Node {
+            catalog_ref: catalog_ref.cloned(),
             label: label.map(str::to_owned),
             ..piece(id, 0.0)
         };
@@ -860,9 +865,10 @@ pub(super) mod tests {
             "57d0d4eb-836f-8c62-b641-d22f6c2f7b21",
         );
         for node in [
-            imported(first, None),
-            imported(second, None),
-            imported("named", Some("Truss Lights")),
+            imported(first, Some(&model), None),
+            imported(second, Some(&model), None),
+            imported("group-one", None, None),
+            imported("named", None, Some("Truss Lights")),
             piece("native", 0.0),
         ] {
             graph.insert_placed(node, Edge::free("venue", LocalTransform::IDENTITY));
@@ -870,7 +876,8 @@ pub(super) mod tests {
         let build = build_of(graph);
 
         assert_ne!(build.label_of(first), build.label_of(second));
-        assert!(!build.label_of(first).contains("mvr:"));
+        assert!(!build.label_of(first).contains("glb:"));
+        assert!(build.label_of("group-one").starts_with("Group "));
         assert_eq!(build.label_of("named"), "Truss Lights");
         assert_eq!(build.label_of("native"), "truss.straight");
     }

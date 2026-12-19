@@ -1,360 +1,335 @@
-//! A venue made from an MVR file, and the MVR made from the venue again.
+//! A venue made from an MVR file. Once it is made, the venue is all there is:
+//! the archive is not kept, and [`super::mvr_export`] writes a new one from the
+//! venue like any other.
 //!
-//! The archive is kept whole, as a venue file that is never rewritten. Each of
-//! its objects is a node of the venue under an id worked out from the venue and
-//! the object's UUID, so which node is which object needs no table: the
-//! archive's plan says it again, on any device. [`export`] writes the stored
-//! places into a copy of the archive, and refuses a venue whose rig differs
-//! from the archive in anything but where things stand.
+//! Every fixture has a node and a fixture row, including lights without an
+//! address. The row names the GDTF even when its mode is unsupported. The
+//! node then draws a model from the scene or a placeholder. Groups have
+//! neither a fixture row nor a model.
 //!
-//! Every light is a fixture node with its row, whether or not the file says
-//! where DMX reaches it: one with no address, with one that does not fit, or on
-//! channels another light has, is a light that is not patched. A light whose
-//! GDTF Luma cannot use is one too: its row says what the file called it and
-//! names no definition. Every other object is a piece held by its transform.
-//! What a piece or such a light looks like is in the archive, so its node's
-//! `catalog_ref`, `mvr:<sha256 of the archive>/<object UUID>`, is no catalog
-//! piece.
-//!
-//! The server refuses a transform until the data is at format 8
-//! (`supabase/migrations/20261218130000_free_placement.sql`) and a light with no
-//! address until it is at format 9
-//! (`supabase/migrations/20261219121000_optional_patch.sql`), so nothing a
-//! person can reach imports before then.
+//! Import writes free transforms and nullable addresses and must wait for
+//! server format 9.
 
-use std::collections::hash_map::Entry;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::Cursor;
 
-use luma_mvr::{Matrix, Mvr};
-use luma_scene::asset::{ModelRef, SceneObject};
-use luma_scene::venue::{Attachment, Edge, NodeKind};
+use luma_mvr::Mvr;
+use luma_scene::asset::ModelRef;
+use luma_scene::patch::Footprint;
+use luma_scene::venue::{Edge, LocalTransform, NodeKind};
 use sha2::{Digest, Sha256};
 use sqlx::SqlitePool;
+use uuid::Uuid;
 
-use crate::database::local::venue_access::{Read, VenueAccess, VenueResource};
-use crate::database::local::{fixtures as fixtures_db, venue_graph as venue_graph_db, venues};
+use crate::database::local::{venue_graph as venue_graph_db, venues};
 use crate::error::CommandError;
+use crate::fixtures::gdtf::Note;
 use crate::fixtures::imported;
-use crate::models::fixtures::{FixtureDefinition, PatchedFixture};
+use crate::models::fixtures::PatchedFixture;
 use crate::models::venue_graph::{VenueGraphRows, VenueNode};
 use crate::models::venues::Venue;
-use crate::mvr_import::{self, Plan, Warning};
-use crate::services::stage_ops;
+use crate::mvr_import::models::{self, Models};
+use crate::mvr_import::{self, Warning};
+use crate::services::stage_ops::{self, MODEL_MEDIA_TYPE};
 use crate::sync::venue_files::{FileHash, VenueFiles};
 use crate::venue_graph;
 
-/// What a venue file holding an MVR is imported as.
-pub const MEDIA_TYPE: &str = "application/x-mvr";
-
 pub struct Imported {
     pub venue: Venue,
-    /// What Luma does not do as the file says, by node id.
-    pub warnings: Vec<(String, Warning)>,
+    pub left_out: LeftOut,
 }
 
-/// A new venue of the signed-in account's holding the rig of `bytes`, with the
-/// archive and the GDTF files its lights use. It exists whole or not at all.
+/// What the venue does not have or do as the file says.
+#[derive(Debug, Default)]
+pub struct LeftOut {
+    /// By object, named for a person.
+    pub objects: Vec<(String, Warning)>,
+    /// What is drawn otherwise than in the file: why, and of what.
+    pub models: BTreeSet<(String, String)>,
+    /// What Luma does not act on in each patched mode, by fixture type.
+    pub notes: Vec<(String, Vec<Note>)>,
+    /// The names of what the scene says besides its objects, and of the files
+    /// in the archive that none of them use.
+    pub ignored: Vec<String>,
+}
+
+/// Create the venue for the account that started the import. Its rig and the
+/// files its lights and pieces name commit together.
 pub async fn import(
     pool: &SqlitePool,
     files: &VenueFiles,
+    owner: &str,
     name: &str,
     bytes: Vec<u8>,
 ) -> Result<Imported, CommandError> {
-    let mvr = read(move || Ok(bytes)).await?;
-    let plan = mvr_import::plan(&mvr).map_err(CommandError::Invalid)?;
-    let archive = files.stage(Cursor::new(mvr.bytes().to_vec())).await?;
-    let mut gdtfs = HashMap::new();
-    for node in &plan.nodes {
-        let (Some(known), Some(spec)) = (known(&plan, node), &node.object.gdtf_spec) else {
-            continue;
-        };
-        if let Entry::Vacant(slot) = gdtfs.entry(known.gdtf) {
-            let data = mvr_import::gdtf_file(&mvr, spec).map_err(invalid)?;
-            slot.insert((spec, files.stage(Cursor::new(data)).await?));
-        }
+    let scene = tokio::task::spawn_blocking(move || Scene::read(bytes))
+        .await
+        .map_err(|error| CommandError::Internal(error.to_string()))?
+        .map_err(CommandError::Invalid)?;
+    let mut staged = Vec::with_capacity(scene.files.len());
+    for file in scene.files {
+        staged.push((
+            files.stage(Cursor::new(file.data)).await?,
+            file.name,
+            file.media_type,
+        ));
     }
 
     let mut access = venues::begin_venue(pool, name, None).await?;
+    if access.principal() != owner {
+        return Err(CommandError::Unauthorized(
+            "The account changed during the MVR import".into(),
+        ));
+    }
     let venue_id = access.venue_id().to_owned();
     let root = venue_graph_db::root_id(&mut access)
         .await?
         .ok_or_else(|| CommandError::Internal("the new venue has no root".into()))?;
-    let rig = Rig::of(&plan, &venue_id, &root, &archive.hash)?;
-    let warnings = plan
-        .nodes
-        .iter()
-        .zip(&rig.rows.nodes[1..])
-        .flat_map(|(planned, node)| {
-            let warnings = planned.warnings.iter().cloned();
-            warnings.map(|warning| (node.id.clone(), warning))
-        })
-        .collect();
-
+    let (rows, patch) = rows(scene.objects, &venue_id, &root);
     // Files before the rows that name them: that is the order they sync in.
-    let file_name = format!("{name}.mvr");
-    files
-        .add(&mut access, archive, &file_name, MEDIA_TYPE)
-        .await?;
-    for (spec, staged) in gdtfs.into_values() {
-        files
-            .add(&mut access, staged, spec, imported::MEDIA_TYPE)
-            .await?;
+    for (staged, name, media_type) in staged {
+        files.add(&mut access, staged, &name, media_type).await?;
     }
-    stage_ops::restore_rows(&mut access, &rig.rows, &rig.patch).await?;
+    stage_ops::restore_rows(&mut access, &rows, &patch).await?;
     let venue = venues::get_venue(&mut access).await?;
     venue_graph::commit_graph(access).await?;
-    Ok(Imported { venue, warnings })
-}
-
-/// The archive the venue was imported from, with its objects where the venue
-/// has them now: the archive's own bytes when nothing has moved.
-///
-/// # Errors
-/// The venue was not imported, or its rig has been changed in a way the
-/// archive cannot be made to say.
-pub async fn export(
-    pool: &SqlitePool,
-    files: &VenueFiles,
-    venue_id: &str,
-) -> Result<Vec<u8>, CommandError> {
-    let kept = files.list(venue_id).await?;
-    let mut archives = kept.iter().filter(|file| file.media_type == MEDIA_TYPE);
-    let (Some(source), None) = (archives.next(), archives.next()) else {
-        return Err(CommandError::Invalid(
-            "This venue was not imported from an MVR file".into(),
-        ));
-    };
-    let path = files.fetch(venue_id, &source.hash).await?;
-    let mvr = read(move || std::fs::read(path)).await?;
-    let plan = mvr_import::plan(&mvr).map_err(CommandError::Invalid)?;
-
-    let mut access = VenueAccess::<Read>::read(pool, VenueResource::Venue(venue_id)).await?;
-    let root = venue_graph_db::root_id(&mut access)
-        .await?
-        .ok_or_else(|| CommandError::Invalid("This venue has not finished syncing".into()))?;
-    let rows = venue_graph_db::get_graph(&mut access).await?;
-    let patch = fixtures_db::get_patched_fixtures(&mut access).await?;
-    drop(access);
-
-    let moves = Rig::of(&plan, venue_id, &root, &source.hash)?
-        .moves(&plan, &rows, &patch)
-        .map_err(|what| {
-            CommandError::Invalid(format!("MVR export can only keep moves, but {what}"))
-        })?;
-    Ok(mvr.with_matrices(&moves).map_err(invalid)?.bytes().to_vec())
-}
-
-fn invalid(error: luma_mvr::Error) -> CommandError {
-    CommandError::Invalid(error.to_string())
-}
-
-async fn read(
-    bytes: impl FnOnce() -> std::io::Result<Vec<u8>> + Send + 'static,
-) -> Result<Mvr, CommandError> {
-    tokio::task::spawn_blocking(move || {
-        let bytes = bytes().map_err(|error| CommandError::Internal(error.to_string()))?;
-        Mvr::read(bytes).map_err(invalid)
-    })
-    .await
-    .map_err(|error| CommandError::Internal(error.to_string()))?
-}
-
-/// What a planned fixture is, when its GDTF says.
-struct Known<'a> {
-    definition: &'a FixtureDefinition,
-    gdtf: FileHash,
-    mode: &'a str,
-}
-
-fn known<'a>(plan: &'a Plan, node: &'a mvr_import::Node) -> Option<Known<'a>> {
-    let id = node.fixture.as_ref()?.definition.as_ref()?;
-    let (gdtf, mode) = id.split_once('/')?;
-    Some(Known {
-        definition: &plan.definitions[id],
-        gdtf: gdtf.parse().ok()?,
-        mode,
+    Ok(Imported {
+        venue,
+        left_out: scene.left_out,
     })
 }
 
-/// What the one mode of an imported definition takes.
-fn channels(definition: &FixtureDefinition) -> i64 {
-    let mode = definition.modes.first();
-    mode.map_or(0, |mode| mode.channels.len() as i64)
+/// An MVR as what a venue holds, before there is a venue.
+struct Scene {
+    /// A parent comes before its children.
+    objects: Vec<Object>,
+    files: Vec<File>,
+    left_out: LeftOut,
 }
 
-/// The same venue and object give the same id on every device, and no two
-/// venues share one.
-fn node_id(venue_id: &str, object: &str) -> String {
-    let digest = Sha256::digest(format!("{venue_id}/{}", object.to_ascii_lowercase()));
-    let mut bytes = [0; 16];
-    bytes.copy_from_slice(&digest[..16]);
-    uuid::Builder::from_custom_bytes(bytes)
-        .into_uuid()
-        .to_string()
+struct Object {
+    uuid: String,
+    label: Option<String>,
+    /// Index into [`Scene::objects`]. The room itself for `None`.
+    parent: Option<usize>,
+    at: LocalTransform,
+    model: Option<String>,
+    light: Option<Light>,
 }
 
-/// The rows an import writes: what the venue holds until someone edits it.
-struct Rig {
-    /// The root, then one node per planned node, in the plan's order.
-    rows: VenueGraphRows,
-    patch: Vec<PatchedFixture>,
+struct Light {
+    gdtf: Option<FileHash>,
+    mode: String,
+    manufacturer: String,
+    model: String,
+    channels: i64,
+    has_definition: bool,
+    footprint: Option<Footprint>,
 }
 
-impl Rig {
-    fn of(plan: &Plan, venue_id: &str, root: &str, archive: &FileHash) -> Result<Self, String> {
-        let node = |id: String, kind: NodeKind, catalog_ref, label, placement| VenueNode {
-            id,
-            venue_id: venue_id.to_owned(),
-            kind: kind.as_str().to_owned(),
-            catalog_ref,
-            label,
-            placement,
-        };
-        let mut nodes = vec![node(root.to_owned(), NodeKind::Venue, None, None, None)];
-        let mut patch = Vec::new();
-        for planned in &plan.nodes {
-            let object = planned.object;
-            let id = node_id(venue_id, &object.uuid);
-            let label = Some(object.name.clone()).filter(|name| !name.is_empty());
-            let parent = object.parent.map_or(root, |p| &nodes[p + 1].id);
-            let edge = Some(Edge::free(parent, planned.local));
+struct File {
+    name: String,
+    media_type: &'static str,
+    data: Vec<u8>,
+}
 
-            let looks = SceneObject::new(archive.clone(), &object.uuid)
-                .ok_or_else(|| format!("a {} has an empty UUID", object.kind))?;
-            let in_archive = ModelRef::Object(looks).to_string();
-            let Some(fixture) = &planned.fixture else {
-                nodes.push(node(id, NodeKind::Piece, Some(in_archive), label, edge));
-                continue;
-            };
-            let row = PatchedFixture {
-                id: id.clone(),
-                uid: None,
-                venue_id: venue_id.to_owned(),
-                universe: fixture.patch.map(|at| at.universe().into()),
-                address: fixture.patch.map(|at| at.address().into()),
-                num_channels: 0,
-                manufacturer: String::new(),
-                model: object.gdtf_spec.clone().unwrap_or_default(),
-                mode_name: object.gdtf_mode.clone().unwrap_or_default(),
-                fixture_path: String::new(),
-                label: label.clone(),
-                // The file's addresses are somebody's choice.
-                address_pinned: fixture.patch.is_some(),
-            };
-            let (row, looks) = match known(plan, planned) {
-                None => (row, in_archive),
-                Some(known) => {
-                    let path = imported::fixture_path(venue_id, &known.gdtf, known.mode);
-                    let row = PatchedFixture {
-                        num_channels: channels(known.definition),
-                        manufacturer: known.definition.manufacturer.clone(),
-                        model: known.definition.model.clone(),
-                        mode_name: known.mode.to_owned(),
-                        fixture_path: path.clone(),
-                        ..row
-                    };
-                    (row, path)
+impl Scene {
+    fn read(bytes: Vec<u8>) -> Result<Self, String> {
+        let mvr = Mvr::read(bytes).map_err(|error| error.to_string())?;
+        let plan = mvr_import::plan(&mvr)?;
+        let Models {
+            files: drawn,
+            of,
+            lost,
+            mut used,
+        } = models::models(&mvr, &plan)?;
+
+        // Files that turn out to be the same are one file of the venue.
+        let mut files = Vec::new();
+        let mut held = HashSet::new();
+        let mut refs = Vec::with_capacity(drawn.len());
+        for file in drawn {
+            let hash = FileHash::of(&file.data);
+            refs.push(ModelRef(hash.clone()).to_string());
+            if held.insert(hash) {
+                files.push(File {
+                    name: file.name,
+                    media_type: MODEL_MEDIA_TYPE,
+                    data: file.data,
+                });
+            }
+        }
+
+        let mut sources = HashMap::new();
+        for (name, data) in plan.files {
+            used.insert(name.clone());
+            let hash = FileHash::of(&data);
+            sources.insert(name.clone(), hash.clone());
+            if held.insert(hash) {
+                files.push(File {
+                    name,
+                    media_type: imported::MEDIA_TYPE,
+                    data,
+                });
+            }
+        }
+
+        let mut notes = BTreeMap::new();
+        let mut objects: Vec<Object> = Vec::new();
+        let mut warnings = Vec::new();
+        for (node, model) in plan.nodes.iter().zip(of) {
+            let object = node.object;
+            let light = node.fixture.as_ref().map(|fixture| {
+                let mode = object.gdtf_mode.clone().unwrap_or_default();
+                let spec = object.gdtf_spec.as_deref().unwrap_or_default();
+                let gdtf = sources
+                    .get(spec)
+                    .or_else(|| sources.get(&format!("{spec}.gdtf")))
+                    .cloned();
+                let definition = fixture.definition.as_ref().map(|id| {
+                    let definition = &plan.definitions[id];
+                    notes.entry(id.clone()).or_insert_with(|| {
+                        let import = definition.library.as_ref()?.import.as_ref()?;
+                        let name = format!("{} ({mode})", definition.model);
+                        Some((name, import.notes.clone()))
+                    });
+                    definition
+                });
+                Light {
+                    gdtf,
+                    mode,
+                    manufacturer: definition
+                        .map(|d| d.manufacturer.clone())
+                        .unwrap_or_default(),
+                    model: definition.map_or_else(|| spec.to_owned(), |d| d.model.clone()),
+                    channels: fixture.channels.unwrap_or_default() as i64,
+                    has_definition: node.has_definition(),
+                    footprint: fixture.patch,
                 }
-            };
-            nodes.push(node(id, NodeKind::Fixture, Some(looks), label, edge));
-            patch.push(row);
-        }
-        let rows = VenueGraphRows {
-            nodes,
-            ..VenueGraphRows::default()
-        };
-        Ok(Self { rows, patch })
-    }
+            });
 
-    /// The matrices that take the archive to the venue's `rows`, or what about
-    /// them no matrix can say.
-    fn moves<'a>(
-        &self,
-        plan: &'a Plan,
-        rows: &VenueGraphRows,
-        patch: &[PatchedFixture],
-    ) -> Result<Vec<(&'a str, Matrix)>, String> {
-        let want = &self.rows.nodes[1..];
-        let held: HashMap<&str, &VenueNode> =
-            rows.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
-        let (patched, wanted) = (addressed(patch), addressed(&self.patch));
+            let name = node.name();
+            let mut warn = |warning| warnings.push((name.clone(), warning));
+            node.warnings.iter().cloned().for_each(&mut warn);
+            if Uuid::try_parse(&object.uuid).map_or(true, |uuid| uuid.is_nil()) {
+                warn(Warning::NewId);
+            }
 
-        if !rows.constraints.is_empty() {
-            return Err("a joint check was added".into());
+            objects.push(Object {
+                uuid: object.uuid.clone(),
+                label: Some(object.name.clone()).filter(|name| !name.is_empty()),
+                parent: object.parent,
+                at: node.local,
+                model: model.map(|i| refs[i].clone()),
+                light,
+            });
         }
 
-        let mut stored = Vec::new();
-        for (planned, want) in plan.nodes.iter().zip(want) {
-            let name = want.label.as_deref().unwrap_or(&planned.object.kind);
-            let Some(have) = held.get(want.id.as_str()) else {
-                return Err(format!("{name} was removed"));
-            };
-            if (&have.kind, &have.catalog_ref, &have.label)
-                != (&want.kind, &want.catalog_ref, &want.label)
-            {
-                return Err(format!("{name} was renamed or replaced"));
-            }
-            if patched.get(want.id.as_str()) != wanted.get(want.id.as_str()) {
-                return Err(format!("{name} was repatched"));
-            }
-            let params = rows.params.get(&want.id);
-            if params.is_some_and(|params| params.values().any(|value| *value != 0.0)) {
-                return Err(format!("{name} was aimed or resized"));
-            }
-            match (&have.placement, &want.placement) {
-                (
-                    Some(Edge {
-                        parent,
-                        attachment: Attachment::Free(transform),
-                    }),
-                    Some(edge),
-                ) if *parent == edge.parent => stored.push(*transform),
-                _ => return Err(format!("{name} was hung somewhere else")),
-            }
-        }
-
-        // Every wanted node is there, so any more are new.
-        if rows.nodes.len() != self.rows.nodes.len() {
-            let ours = |id: &str| self.rows.nodes.iter().any(|n| n.id == id);
-            let added = rows.nodes.iter().find(|n| !ours(&n.id));
-            let name = added.and_then(|n| n.label.as_deref());
-            return Err(format!("{} was added", name.unwrap_or("something")));
-        }
-
-        let mut moves = Vec::new();
-        for (index, (planned, local)) in plan.nodes.iter().zip(stored).enumerate() {
-            let object = planned.object;
-            let matrix = plan
-                .matrix(index, local)
-                .ok_or_else(|| format!("{} cannot be placed in the file", object.name))?;
-            if matrix != object.matrix {
-                // Its matrix is from that part, and the plan has it from the
-                // parent itself. Left where it is on the parent, it goes with
-                // that part wherever the parent goes.
-                if object.child_position.is_some() {
-                    return Err(format!(
-                        "{} is mounted on a part of its parent that Luma does not place",
-                        object.name
-                    ));
-                }
-                moves.push((object.uuid.as_str(), matrix));
-            }
-        }
-        Ok(moves)
-    }
-}
-
-/// What a patch row says that an export would have to write, by node.
-fn addressed(patch: &[PatchedFixture]) -> HashMap<&str, impl PartialEq + '_> {
-    patch
-        .iter()
-        .map(|row| {
-            let place = (row.universe, row.address, row.num_channels);
-            let mode = (row.mode_name.as_str(), row.fixture_path.as_str());
-            (row.id.as_str(), (place, mode, row.label.as_deref()))
+        let entries = mvr.file_names().map_err(|error| error.to_string())?;
+        let mut unused: Vec<_> = entries
+            .into_iter()
+            .filter(|name| name != luma_mvr::SCENE && !name.ends_with('/') && !used.contains(name))
+            .collect();
+        unused.sort();
+        Ok(Self {
+            objects,
+            files,
+            left_out: LeftOut {
+                objects: warnings,
+                models: lost,
+                notes: notes.into_values().flatten().collect(),
+                ignored: mvr.ignored().iter().cloned().chain(unused).collect(),
+            },
         })
-        .collect()
+    }
+}
+
+/// The rows of a venue that holds `objects`.
+fn rows(objects: Vec<Object>, venue_id: &str, root: &str) -> (VenueGraphRows, Vec<PatchedFixture>) {
+    let node = |id: String, kind: NodeKind, catalog_ref, label, placement| VenueNode {
+        id,
+        venue_id: venue_id.to_owned(),
+        kind: kind.as_str().to_owned(),
+        catalog_ref,
+        label,
+        placement,
+    };
+    let mut nodes = vec![node(root.to_owned(), NodeKind::Venue, None, None, None)];
+    let mut patch = Vec::new();
+    for object in objects {
+        let id = across(venue_id, &object.uuid);
+        let parent = object.parent.map_or(root, |p| &nodes[p + 1].id).to_owned();
+        let edge = Some(Edge::free(parent, object.at));
+        let label = object.label;
+        let (kind, catalog_ref) = match object.light {
+            None => (NodeKind::Piece, object.model),
+            Some(light) => {
+                let path = light
+                    .gdtf
+                    .as_ref()
+                    .map(|hash| imported::fixture_path(venue_id, hash, &light.mode));
+                let looks = if light.has_definition {
+                    path.clone()
+                } else {
+                    object.model
+                };
+                patch.push(PatchedFixture {
+                    id: id.clone(),
+                    uid: None,
+                    venue_id: venue_id.to_owned(),
+                    universe: light.footprint.map(|at| at.universe().into()),
+                    address: light.footprint.map(|at| at.address().into()),
+                    num_channels: light.channels,
+                    manufacturer: light.manufacturer,
+                    model: light.model,
+                    mode_name: light.mode,
+                    fixture_path: path.unwrap_or_default(),
+                    label: label.clone(),
+                    // The file's addresses are somebody's choice.
+                    address_pinned: light.footprint.is_some(),
+                });
+                (NodeKind::Fixture, looks)
+            }
+        };
+        nodes.push(node(id, kind, catalog_ref, label, edge));
+    }
+    let rows = VenueGraphRows {
+        nodes,
+        ..VenueGraphRows::default()
+    };
+    (rows, patch)
+}
+
+/// The id in an MVR of the node `id` of a venue, and the id in the venue of the
+/// object `id` of an MVR.
+///
+/// An object keeps its UUID from the file it came in to the files that the
+/// venue goes out in, however the venue is edited, or the programs at either
+/// end could not tell that they speak of one object. It cannot be the node's
+/// own, because the same file may be imported twice and no two nodes share an
+/// id. So each venue turns over bits of its own, and turning them again gives
+/// the UUID back. An id that is not a UUID, which an array's members have too,
+/// is hashed into one for good.
+pub(crate) fn across(venue_id: &str, id: &str) -> String {
+    let digest = |text: String| {
+        let mut bytes = [0; 16];
+        bytes.copy_from_slice(&Sha256::digest(text)[..16]);
+        bytes
+    };
+    match Uuid::try_parse(id) {
+        Ok(uuid) if !uuid.is_nil() => {
+            let mut turned = u128::from_be_bytes(digest(venue_id.to_owned()));
+            // The bits that say which kind of UUID it is.
+            turned &= !(0xf << 76 | 0b11 << 62);
+            Uuid::from_u128(uuid.as_u128() ^ turned)
+        }
+        _ => uuid::Builder::from_custom_bytes(digest(format!(
+            "{venue_id}/{}",
+            id.to_ascii_lowercase()
+        )))
+        .into_uuid(),
+    }
+    .to_string()
 }
 
 #[cfg(test)]

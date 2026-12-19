@@ -580,7 +580,7 @@ pub fn scene(
 mod tests {
     use super::*;
     use crate::visualizer::test_support::{empty_pick, empty_rig, visualizer};
-    use luma_scene::asset::{FileHash, SceneObject};
+    use luma_scene::asset::FileHash;
 
     #[test]
     fn a_reloaded_rig_keeps_the_view_and_is_what_framing_shows() {
@@ -597,7 +597,7 @@ mod tests {
     #[test]
     fn a_venue_model_is_read_once_and_kept_across_reloads() {
         let hash = FileHash::of(b"deck");
-        let model = ModelRef::File(hash.clone());
+        let model = ModelRef(hash.clone());
         let rig = || {
             let mut rig = empty_rig();
             rig.venue
@@ -664,7 +664,7 @@ mod tests {
         let mut more = rig();
         let mut extra = more.venue.nodes.last().unwrap().clone();
         extra.id = "another".into();
-        extra.catalog_ref = Some(ModelRef::File(FileHash::of(b"another")).to_string());
+        extra.catalog_ref = Some(ModelRef(FileHash::of(b"another")).to_string());
         more.venue.nodes.push(extra);
         assert_eq!(state.rig_reloaded(Ok(more)).len(), 2);
         {
@@ -685,33 +685,18 @@ mod tests {
             "removed models are released"
         );
 
-        let [object, group] = ["deck", "group"]
-            .map(|uuid| ModelRef::Object(SceneObject::new(hash.clone(), uuid).unwrap()));
-        let imported = || {
-            let mut imported = rig();
-            let nodes = &mut imported.venue.nodes;
-            let set = nodes.last_mut().unwrap();
-            set.catalog_ref = Some(object.to_string());
-            let mut parent = set.clone();
-            parent.id = "group".into();
-            parent.catalog_ref = Some(group.to_string());
-            nodes.push(parent);
-            imported
-        };
-        let batch = state.rig_reloaded(Ok(imported()));
-        assert_eq!(batch.len(), 2);
-        state.models_landed(
-            &state.model_batch.clone(),
-            BTreeMap::from([(object.clone(), None), (group.clone(), None)]),
-            false,
-        );
         assert!(
             !state.models_landed(&first, BTreeMap::new(), true),
             "a superseded batch is nobody's news"
         );
+        state.models_landed(
+            &state.model_batch.clone(),
+            BTreeMap::from([(model.clone(), None)]),
+            true,
+        );
         assert!(
-            state.rig_reloaded(Ok(imported())).is_empty(),
-            "an empty group must not reload the archive on every move"
+            state.rig_reloaded(Ok(rig())).is_empty(),
+            "a refused mesh is settled"
         );
     }
 }

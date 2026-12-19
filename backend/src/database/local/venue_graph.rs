@@ -141,16 +141,13 @@ fn placement_binds(placement: Option<&Edge>) -> PlacementBinds {
 pub async fn get_graph(access: &mut impl AuthorizedVenue) -> Result<VenueGraphRows, String> {
     let venue_id = access.venue_id().to_string();
 
-    // `catalog_ref` names a node's geometry, and for a light that is its
-    // bundle path. Venues written before that was true stored the patch-row id
-    // — which the node id already is — so the path is read back off the patch
-    // here rather than repaired in place: `venue_nodes` is a table whose
-    // triggers refuse a migration-time write, and a row that is rewritten the
-    // next time it is saved needs no repair anyway. A light with no definition
-    // has no path, and its node says what is drawn for it.
+    // Old fixture nodes stored the fixture id as their geometry. Resolve
+    // those rows only. A fixture can name a GDTF the renderer cannot draw,
+    // in which case the node holds its own model or no geometry at all.
     let nodes = sqlx::query_as::<_, NodeRow>(
         "SELECT node.id, node.venue_id, node.kind,
-                COALESCE(NULLIF(fixture.fixture_path, ''), node.catalog_ref) AS catalog_ref,
+                CASE WHEN node.catalog_ref = fixture.id THEN NULLIF(fixture.fixture_path, '')
+                     ELSE node.catalog_ref END AS catalog_ref,
                 node.label, node.parent_id, node.my_socket, node.their_socket, node.roll,
                 node.transform
          FROM venue_nodes node

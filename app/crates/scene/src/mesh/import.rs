@@ -13,14 +13,14 @@ use std::fmt;
 use std::io::{Cursor, Read};
 use std::sync::Arc;
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{bail, ensure, Context, Result};
 use glam::{Mat3, Mat4, Quat, Vec3};
 use gltf::accessor::{DataType, Dimensions};
 use gltf::json::validation::Validate;
 use gltf::mesh::{Mode, Semantic};
 use gltf::texture::WrappingMode;
 
-use super::{Glb, Image, Maps, Node, Primitive, read_primitive, reversed};
+use super::{read_primitive, reversed, Glb, Image, Maps, Node, Primitive};
 
 /// The largest file read.
 pub const MAX_FILE_BYTES: u64 = 256 * 1024 * 1024;
@@ -145,38 +145,6 @@ impl Default for Budget {
     }
 }
 
-impl Budget {
-    /// Pay for what a model decoded by another reader stores.
-    pub fn store(&mut self, model: &Glb) -> Result<()> {
-        for primitive in &model.primitives {
-            spend(&mut self.vertices, primitive.vertices.len(), "vertices")?;
-            spend(&mut self.indices, primitive.indices.len(), "triangles")?;
-        }
-        Ok(())
-    }
-
-    /// Pay for the indices of a [`Glb::mirrored`] copy.
-    pub fn mirror(&mut self, model: &Glb) -> Result<()> {
-        let indices = model.primitives.iter().map(|p| p.indices.len()).sum();
-        spend(&mut self.indices, indices, "triangles")
-    }
-
-    /// Pay for drawing a decoded model once more.
-    pub fn draw(&mut self, model: &Glb, at: Mat4) -> Result<()> {
-        let (lo, hi) = model.bounds();
-        check_reach(at, lo.abs().max(hi.abs()))?;
-        spend(&mut self.nodes, model.nodes.len(), "nodes")?;
-        for &p in model.nodes.iter().flat_map(|node| &node.primitives) {
-            let primitive = &model.primitives[p];
-            spend(&mut self.draws, 1, "separate parts")?;
-            let drawn = primitive.vertices.len() + primitive.indices.len();
-            spend(&mut self.drawn, drawn, "triangles")?;
-        }
-        Ok(())
-    }
-}
-
-// The same limit applies inside a file and when the rig places a copy.
 fn check_reach(world: Mat4, far: Vec3) -> Result<()> {
     let [x, y, z, origin] = world
         .to_cols_array_2d()
@@ -256,8 +224,6 @@ pub fn import_within(bytes: &[u8], siblings: &Siblings, budget: &mut Budget) -> 
         nodes,
         primitives: importer.primitives,
         images: importer.images,
-        primitive_keys: Vec::new(),
-        image_keys: Vec::new(),
         measured: std::sync::OnceLock::new(),
         node_measured: std::sync::OnceLock::new(),
     };
@@ -840,7 +806,7 @@ fn local_matrix(node: &gltf::Node) -> Result<Mat4> {
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
-    use serde_json::{Value, json};
+    use serde_json::{json, Value};
 
     /// A GLB under construction. Each `add` returns the index of what it added.
     pub(in crate::mesh) struct Model {
@@ -999,21 +965,6 @@ pub(super) mod tests {
 
     fn close(a: Vec3, b: Vec3) -> bool {
         a.abs_diff_eq(b, 1e-5)
-    }
-
-    #[test]
-    fn copies_of_a_model_are_paid_for_until_the_budget_runs_out() {
-        let glb = Model::triangle().import().glb;
-        let huge = Mat4::from_scale(Vec3::splat(1e30));
-        assert!(Budget::default().draw(&glb, huge).is_err());
-        // Three vertices and three indices to a copy.
-        let mut budget = Budget {
-            drawn: 12,
-            ..Budget::default()
-        };
-        assert!(budget.draw(&glb, Mat4::IDENTITY).is_ok());
-        assert!(budget.draw(&glb, Mat4::IDENTITY).is_ok());
-        assert!(budget.draw(&glb, Mat4::IDENTITY).is_err());
     }
 
     #[test]
