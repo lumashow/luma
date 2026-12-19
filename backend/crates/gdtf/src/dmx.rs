@@ -1,17 +1,19 @@
 //! A mode's channels ("DMX Mode Collect") as Luma's [`Control`].
 //!
 //! A channel is driven when its file says exactly what its values do: pan and
-//! tilt in degrees, a level from 0 to 1 across the whole channel, and a
-//! shutter's open, closed and strobe ranges. Any other channel is held at its
-//! default and noted. A mode whose pan or tilt cannot be driven is refused: a
-//! head aimed wrong is worse than one that is not there.
+//! tilt in degrees, a level from 0 to 1 across the whole channel, a shutter's
+//! open, closed and strobe ranges, and the slots of a colour wheel that alone
+//! colours the light. Any other channel is held at its default and noted. A
+//! mode whose pan or tilt cannot be driven is refused: a head aimed wrong is
+//! worse than one that is not there.
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 
 use luma_fixture::control::{
-    Attr, CellRef, Channel as Slot, Control, Entry, Mode, Range, Ranges, State,
+    Attr, CellRef, Channel as Slot, Control, Entry, Mode, Range, Ranges, SlotRef, State, WheelSlot,
 };
+use luma_scene::spectrum::{apply, XYZ_TO_SRGB};
 use roxmltree::Node;
 
 use crate::geometry::{Axis, Rig, Tree};
@@ -21,6 +23,10 @@ use crate::{child, children, name, refuse, text, Note, Refused};
 const UNIVERSE: usize = 512;
 /// `Control` drives a value of at most three bytes.
 const DRIVEN_BYTES: usize = 3;
+/// What [`Control`] calls the one wheel a mode drives.
+const WHEEL: &str = "colour";
+/// A byte selects no more.
+const MAX_SLOTS: usize = 256;
 
 pub struct Channel<'a, 'i> {
     node: Node<'a, 'i>,
@@ -179,6 +185,15 @@ impl Channel<'_, '_> {
         max(self.slots.len())
     }
 
+    /// Whether any of it has a say in the colour of the light.
+    fn colours(&self) -> bool {
+        ["Color", "CTO", "CTC", "CTB", "CIE_", "HSB_", "Tint"]
+            .iter()
+            .any(|a| {
+                !self.slots.is_empty() && self.functions.iter().any(|f| f.attribute.starts_with(a))
+            })
+    }
+
     /// `[from, to]` in coarse units, when both ends fall on a coarse step.
     #[allow(clippy::cast_possible_truncation)]
     fn coarse(&self, [from, to]: [u32; 2]) -> Option<[u8; 2]> {
@@ -322,6 +337,75 @@ impl Channel<'_, '_> {
             .then_some(ranges)
     }
 
+    /// The slots of the wheel this channel turns and the byte that selects
+    /// each, when it is all that colours the light and its file says enough:
+    /// every slot a stated colour, one of them not white, and a default of 0,
+    /// which is what a head that has not been lit yet is sent.
+    fn wheel(&self, fixture: Node) -> Option<(Vec<WheelSlot>, Vec<Range>)> {
+        let main = self.functions.iter().find(|f| selects(f.attribute))?;
+        if self.slots.len() > DRIVEN_BYTES
+            || self.default().ok()? != 0
+            || self.overlaps()
+            || self.functions.iter().any(|f| {
+                f.conditional()
+                    || !(f.attribute == "NoFeature" || f.attribute.starts_with(main.attribute))
+            })
+        {
+            return None;
+        }
+        let link = text(main.node, "Wheel");
+        let wheel =
+            children(child(fixture, "Wheels")?, "Wheel").find(|w| text(*w, "Name") == link)?;
+        let slots: Vec<WheelSlot> = children(wheel, "Slot")
+            .take(MAX_SLOTS)
+            .map(colour_slot)
+            .collect::<Option<_>>()?;
+        let shift = 8 * (self.slots.len() - 1);
+        let (mut ranges, mut starts, mut coloured) = (Vec::new(), BTreeSet::new(), false);
+        for f in self
+            .functions
+            .iter()
+            .filter(|f| f.attribute == main.attribute)
+        {
+            if text(f.node, "Wheel") != link {
+                return None;
+            }
+            for (set, ([from, to], [a, b])) in children(f.node, "ChannelSet").zip(self.sets(f)?) {
+                let index = text(set, "WheelSlotIndex");
+                if matches!(index, "" | "0") {
+                    continue;
+                }
+                let index = index.parse::<u32>().ok()?.checked_sub(1)?;
+                let slot = slots.get(index as usize)?;
+                if !starts.insert(from) {
+                    return None;
+                }
+                // The wheel is on the slot where the physical value is 0.
+                // Where it is never 0, it is between two.
+                if a.min(b) > 0.0 || a.max(b) < 0.0 {
+                    continue;
+                }
+                let along = if a == b { 0.0 } else { a / (a - b) };
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                let at = from + (f64::from(to - from) * along).round() as u32;
+                // Only the coarse byte is driven: the finer ones are sent 0.
+                let coarse = (at >> shift).max(from.div_ceil(1 << shift));
+                if coarse << shift > to {
+                    continue;
+                }
+                let byte = u8::try_from(coarse).ok()?;
+                coloured |= slot.rgb.as_deref() != Some("#ffffff");
+                ranges.push(Range {
+                    state: Some(State::Slot),
+                    slot: Some(SlotRef::One(index)),
+                    ..range([byte, byte])
+                });
+            }
+        }
+        // Never replace an unlabelled open position with a coloured slot.
+        (coloured && ranges.iter().any(|r| r.dmx[0] == 0)).then_some((slots, ranges))
+    }
+
     /// The channel sets of `f`, each with its values and physical ends, or `f`
     /// whole when it has none.
     fn sets(&self, f: &Function) -> Option<Vec<([u32; 2], [f64; 2])>> {
@@ -356,6 +440,50 @@ fn range(dmx: [u8; 2]) -> Range {
     }
 }
 
+/// Whether `attribute` is `Color(n)`, which puts a wheel on a slot.
+fn selects(attribute: &str) -> bool {
+    attribute
+        .strip_prefix("Color")
+        .is_some_and(|n| n.parse::<u32>().is_ok())
+}
+
+/// A wheel slot that is a colour and nothing else, as the sRGB of its CIE xyY
+/// at full brightness, as a library wheel states it.
+fn colour_slot(slot: Node) -> Option<WheelSlot> {
+    if !text(slot, "MediaFileName").is_empty() || slot.children().any(|c| c.is_element()) {
+        return None;
+    }
+    let cie: Vec<f64> = text(slot, "Color")
+        .split(',')
+        .map(|v| v.trim().parse().ok())
+        .collect::<Option<_>>()?;
+    let [x, y, luminance] = cie[..] else {
+        return None;
+    };
+    if !(x >= 0.0 && y > 0.0 && x + y <= 1.0 && luminance.is_finite() && luminance > 0.0) {
+        return None;
+    }
+    let linear = apply(XYZ_TO_SRGB, [x / y, 1.0, (1.0 - x - y) / y]).map(|v| v.max(0.0));
+    let peak = linear.into_iter().fold(0.0, f64::max);
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let [red, green, blue] = linear.map(|v| {
+        let v = v / peak;
+        let encoded = if v <= 0.003_130_8 {
+            12.92 * v
+        } else {
+            1.055 * v.powf(1.0 / 2.4) - 0.055
+        };
+        (encoded * 255.0).round() as u8
+    });
+    Some(WheelSlot {
+        kind: "colour".into(),
+        rgb: Some(format!("#{red:02x}{green:02x}{blue:02x}")),
+        k: None,
+        gobo: None,
+        facets: None,
+    })
+}
+
 /// The attributes ("Annex A") whose physical value is a level, 0 none to 1 full.
 fn level(attribute: &str) -> Option<Attr> {
     Some(match attribute {
@@ -378,7 +506,12 @@ fn level(attribute: &str) -> Option<Attr> {
 }
 
 /// What Luma drives `c` as, with its ranges, or `None` for a channel to hold.
-fn drive(c: &Channel, rig: &Rig) -> Result<Option<(Attr, Vec<Range>)>, Refused> {
+fn drive(
+    c: &Channel,
+    wheel_source: Option<Node>,
+    rig: &Rig,
+    wheels: &mut BTreeMap<String, Vec<WheelSlot>>,
+) -> Result<Option<(Attr, Vec<Range>)>, Refused> {
     Ok(match (c.drives("Pan"), c.drives("Tilt")) {
         (true, true) => return refuse("one channel is both Pan and Tilt"),
         (true, false) => Some((Attr::Pan, c.position("Pan", rig.axis(0)?)?)),
@@ -386,19 +519,35 @@ fn drive(c: &Channel, rig: &Rig) -> Result<Option<(Attr, Vec<Range>)>, Refused> 
         (false, false) => c
             .level()
             .map(|attr| (attr, Vec::new()))
-            .or_else(|| Some((Attr::Shutter, c.shutter()?))),
+            .or_else(|| Some((Attr::Shutter, c.shutter()?)))
+            .or_else(|| {
+                let (slots, ranges) = c.wheel(wheel_source?)?;
+                wheels.insert(WHEEL.into(), slots);
+                Some((Attr::ColourWheel, ranges))
+            }),
     })
 }
 
-/// Whether a driven red lights the cell of `part`. Files also name the flags of
-/// a CMY lamp `ColorAdd_C`, `_M` and `_Y`, so a cyan is an emitter only beside a
-/// red: driven alone, it would be all the light Luma takes the lamp to have.
-fn mixes_red(channels: &[Channel], tree: &Tree, rig: &Rig, part: usize) -> bool {
+/// Whether the mode has what driving `attr` on `part` rests on.
+fn lit(attr: Attr, channels: &[Channel], tree: &Tree, rig: &Rig, part: usize) -> bool {
+    match attr {
+        // Files also name the flags of a CMY lamp `ColorAdd_C`, `_M` and `_Y`,
+        // so a cyan is an emitter only beside a red: driven alone, it would be
+        // all the light Luma takes the lamp to have.
+        Attr::Cyan => reaches(channels, tree, rig, part, "ColorAdd_R"),
+        // A wheel cannot darken its light.
+        Attr::ColourWheel => reaches(channels, tree, rig, part, "Dimmer"),
+        _ => true,
+    }
+}
+
+/// Whether a driven `attribute` level reaches the cell of `part`.
+fn reaches(channels: &[Channel], tree: &Tree, rig: &Rig, part: usize, attribute: &str) -> bool {
     channels
         .iter()
-        .filter(|c| c.drives("ColorAdd_R") && c.level().is_some())
+        .filter(|c| c.drives(attribute) && c.level().is_some())
         .filter_map(|c| rig.cell(tree.find(c.geometry).ok()?).ok())
-        .any(|red| red.is_none() || rig.cell(part).is_ok_and(|cell| cell == red))
+        .any(|level| level.is_none() || rig.cell(part).is_ok_and(|cell| cell == level))
 }
 
 /// From the least to the most of the physical ends of `ranges`.
@@ -411,6 +560,7 @@ fn whole(ranges: &[Range]) -> [f32; 2] {
 }
 
 pub fn control(
+    fixture: Node,
     mode: Node,
     channels: &[Channel],
     tree: &Tree,
@@ -426,6 +576,10 @@ pub fn control(
     let mut travel = [[0.0; 2]; 2];
     let mut seen: BTreeMap<(Option<u32>, Attr), u32> = BTreeMap::new();
     let mut driven: Vec<(&Channel, Attr)> = Vec::new();
+    let mut wheels = BTreeMap::new();
+    // A wheel can choose the colour only if no other channel contributes to it.
+    let wheel_source =
+        (channels.iter().filter(|c| c.colours()).take(2).count() == 1).then_some(fixture);
     for c in channels {
         if c.slots.is_empty() {
             notes.push(Note::Virtual {
@@ -444,8 +598,8 @@ pub fn control(
             }
             continue;
         }
-        let Some((attr, ranges)) = drive(c, rig)?
-            .filter(|(attr, _)| *attr != Attr::Cyan || mixes_red(channels, tree, rig, part))
+        let Some((attr, ranges)) = drive(c, wheel_source, rig, &mut wheels)?
+            .filter(|(attr, _)| lit(*attr, channels, tree, rig, part))
         else {
             hold(c, &mut slots, notes)?;
             continue;
@@ -463,6 +617,7 @@ pub fn control(
                 Attr::Pan => f.attribute == "Pan",
                 Attr::Tilt => f.attribute == "Tilt",
                 Attr::Shutter => matches!(f.attribute, "Shutter1" | "Shutter1Strobe"),
+                Attr::ColourWheel => selects(f.attribute),
                 _ => true,
             };
             (!used).then(|| Note::Unused {
@@ -487,7 +642,7 @@ pub fn control(
     let name = text(mode, "Name");
     let control = Control {
         native_cct_k: None,
-        wheels: BTreeMap::new(),
+        wheels,
         tables: BTreeMap::new(),
         modes: vec![Mode {
             name: name.into(),
@@ -554,10 +709,11 @@ fn plain(attr: Attr) -> Slot {
         attr,
         rank: 0,
         cell: None,
-        wheel: None,
+        wheel: (attr == Attr::ColourWheel).then(|| WHEEL.into()),
         n: None,
         ranges: None,
-        home: None,
+        // A wheel Luma drives rests at its file's default.
+        home: (attr == Attr::ColourWheel).then_some(0.0),
         fade: None,
         emulated: false,
     }

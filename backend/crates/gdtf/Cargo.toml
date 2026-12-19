@@ -10,6 +10,8 @@ description = "Reads a GDTF file into the build and control Luma draws and drive
 [dependencies]
 glam = "0.30"
 luma-fixture = { path = "../luma-fixture" }
+# For the way from CIE XYZ to sRGB.
+luma-scene = { path = "../../../app/crates/scene" }
 # From 0.21.3 an element's attributes are capped: checking them for duplicates
 # takes the square of their number.
 roxmltree = "0.21.3"
@@ -20,4 +22,3 @@ zip = { version = "8.6", default-features = false, features = ["deflate-flate2-z
 # a GDTF's own kinematic chain against both.
 [dev-dependencies]
 fixture-kinematics = { path = "../fixture-kinematics" }
-luma-scene = { path = "../../../app/crates/scene" }
