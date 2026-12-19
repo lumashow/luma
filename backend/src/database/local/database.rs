@@ -7,11 +7,12 @@ use std::path::Path;
 
 /// Highest sync format this build can read. Also recorded in SQLite's
 /// user_version to keep an older binary from opening a newer library.
-pub const SYNC_FORMAT: i64 = 8;
+pub const SYNC_FORMAT: i64 = 9;
 
 /// Raise only when older rows and queued uploads cannot be reused. Format
 /// seven adds optional graph fields and format eight a placement with no
-/// sockets. Every format-six row remains valid.
+/// sockets. Format nine lets fixtures have no address. Every format-six row
+/// remains valid.
 const MIN_REUSABLE_PROJECTION: i64 = 6;
 
 const _: () = assert!(MIN_REUSABLE_PROJECTION <= SYNC_FORMAT);
@@ -818,11 +819,7 @@ mod tests {
         assert_eq!(history(&db).await, expected, "and opens again unchanged");
     }
 
-    /// The table a venue's nodes are in is rebuilt to hold a transform. Every
-    /// node keeps its place, and everything that hangs off the rows stays.
-    #[tokio::test]
-    async fn free_placement_keeps_every_node_where_it_was() {
-        const FREE_PLACEMENT: i64 = 20_261_218_130_000;
+    async fn library_before(version: i64) -> (tempfile::TempDir, SqlitePool) {
         let directory = tempfile::tempdir().unwrap();
         let pool = SqlitePool::connect_with(
             SqliteConnectOptions::new()
@@ -833,9 +830,54 @@ mod tests {
         .await
         .unwrap();
         sqlx::migrate!("./migrations")
-            .run_to(FREE_PLACEMENT - 1, &pool)
+            .run_to(version - 1, &pool)
             .await
             .unwrap();
+        (directory, pool)
+    }
+
+    #[tokio::test]
+    async fn optional_addresses_keep_existing_patches_memberships_and_limits() {
+        let (directory, pool) = library_before(20_261_219_121_000).await;
+        sqlx::raw_sql(
+            "INSERT INTO venues (id, name) VALUES ('v', 'Hall');
+             INSERT INTO fixtures
+                 (id, venue_id, universe, address, address_pinned, num_channels,
+                  manufacturer, model, mode_name, fixture_path)
+             VALUES ('f', 'v', 3, 17, 1, 8, 'Test', 'Spot', '8ch', 'spot'),
+                    ('l', 'v', 1, 1, 0, 0, 'Test', 'Laser', '', 'laser');
+             INSERT INTO fixture_groups (id, venue_id, name) VALUES ('g', 'v', 'front');
+             INSERT INTO fixture_group_members (id, venue_id, group_id, fixture_id)
+             VALUES ('m', 'v', 'g', 'f');
+             INSERT INTO laser_limits (id, venue_id, fixture_id, points)
+             VALUES ('limit', 'v', 'l', '[[1,2]]');",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        pool.close().await;
+
+        let db = init_app_db_at(directory.path()).await.unwrap();
+        let patch: (i64, i64, bool) = sqlx::query_as(
+            "SELECT universe, address, address_pinned FROM fixtures f
+             JOIN fixture_group_members m ON m.fixture_id = f.id WHERE m.group_id = 'g'",
+        )
+        .fetch_one(&db.0)
+        .await
+        .unwrap();
+        assert_eq!(patch, (3, 17, true));
+        let points: String = sqlx::query_scalar(
+            "SELECT points FROM laser_limits l JOIN fixtures f ON f.id = l.fixture_id WHERE f.id = 'l'",
+        ).fetch_one(&db.0).await.unwrap();
+        assert_eq!(points, "[[1,2]]");
+    }
+
+    /// The table a venue's nodes are in is rebuilt to hold a transform. Every
+    /// node keeps its place, and everything that hangs off the rows stays.
+    #[tokio::test]
+    async fn free_placement_keeps_every_node_where_it_was() {
+        const FREE_PLACEMENT: i64 = 20_261_218_130_000;
+        let (directory, pool) = library_before(FREE_PLACEMENT).await;
         sqlx::raw_sql(
             "INSERT INTO venues (id, uid, name) VALUES ('v', 'user-1', 'Hall');
              INSERT INTO venue_nodes (id, uid, venue_id, kind) VALUES ('root', 'user-1', 'v', 'venue');
