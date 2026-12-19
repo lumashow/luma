@@ -100,16 +100,21 @@ pub struct VenueGeometry {
 impl VenueGeometry {
     pub async fn load(
         pool: &sqlx::SqlitePool,
+        files: &VenueFiles,
         resources_root: &Path,
         venue_id: &str,
     ) -> Result<Self, String> {
         let mut access = VenueAccess::<Read>::read(pool, VenueResource::Venue(venue_id))
             .await
             .map_err(|error| format!("the venue is not available: {error}"))?;
-        Self::read(&mut access, resources_root).await
+        let mut geometry = Self::read(&mut access, resources_root).await?;
+        drop(access);
+        geometry.load_models(files).await;
+        Ok(geometry)
     }
 
-    /// [`Self::load`] against an access the caller already holds, so a reader
+    /// Read the rows only. Call [`Self::load_models`] after releasing the access.
+    /// Using the access the caller already holds means a reader
     /// that also resolves a selection sees one venue snapshot rather than two.
     pub async fn read(
         access: &mut VenueAccess<'_, Read>,
