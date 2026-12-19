@@ -4,6 +4,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use luma_lib::dispatch::handlers;
+use luma_lib::fixtures::library::Package;
 use luma_lib::models::distribute::{DistributeLayout, DistributeReport};
 use luma_lib::models::fixtures::{FixtureDefinition, FixtureEntry, GdtfImport, PatchedFixture};
 use luma_lib::models::venue_graph::{PlacementReport, Reach, ResolvedVenue, VenueGraphRows};
@@ -78,6 +79,9 @@ impl Library {
     // touched, so a caller that re-fetched would be asking for a second solve
     // of a graph it was just given.
 
+    /// A page of the fixtures that answer `query` and, once those run out, one
+    /// of the packages the library offers as downloads.
+    ///
     /// `search_fixtures` refuses on an
     /// un-indexed state, and nothing in this binary had ever built one — so
     /// rather than every caller remembering a warmup, the search is the thing
@@ -89,8 +93,9 @@ impl Library {
         venue_id: &str,
         query: &str,
         offset: usize,
+        package_offset: usize,
         limit: usize,
-    ) -> impl Future<Output = Result<Vec<FixtureEntry>, LibraryError>> + use<> {
+    ) -> impl Future<Output = Result<(Vec<FixtureEntry>, Vec<Package>), LibraryError>> + use<> {
         let indexed = Arc::clone(&self.fixtures_indexed);
         let (venue_id, query) = (venue_id.to_owned(), query.to_owned());
         self.task("search_fixtures", move |services| async move {
@@ -101,9 +106,21 @@ impl Library {
                 }
                 built.map_err(refused("initialize_fixtures"))?;
             }
-            handlers::fixtures::search_fixtures(&services, query, offset, limit, Some(venue_id))
-                .await
-                .map_err(refused("search_fixtures"))
+            let venue = Some(venue_id);
+            let fixtures =
+                handlers::fixtures::search_fixtures(&services, query.clone(), offset, limit, venue)
+                    .await
+                    .map_err(refused("search_fixtures"))?;
+            // Never before the fixtures' last page, so no page lands above a
+            // row already listed.
+            let packages = if fixtures.len() < limit {
+                handlers::fixtures::search_fixture_packages(&services, query, package_offset, limit)
+                    .await
+                    .map_err(refused("search_fixture_packages"))?
+            } else {
+                Vec::new()
+            };
+            Ok((fixtures, packages))
         })
     }
 
@@ -118,6 +135,19 @@ impl Library {
         let path = path.to_string_lossy().into_owned();
         self.call("import_gdtf", |services| async move {
             handlers::fixtures::import_gdtf(&services, venue_id, path).await
+        })
+    }
+
+    /// Downloads the package into the venue and imports it, as
+    /// [`Self::import_gdtf`] does a file.
+    pub fn acquire_fixture_package(
+        &self,
+        venue_id: &str,
+        package_id: &str,
+    ) -> impl Future<Output = Result<GdtfImport, LibraryError>> + use<> {
+        let (venue_id, package_id) = (venue_id.to_owned(), package_id.to_owned());
+        self.call("acquire_fixture_package", |services| async move {
+            handlers::fixtures::acquire_fixture_package(&services, venue_id, package_id).await
         })
     }
 

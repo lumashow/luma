@@ -5,6 +5,7 @@
 use std::collections::HashMap;
 
 use luma_core::{LibraryError, Luma};
+use luma_lib::fixtures::library::Package;
 use luma_lib::models::fixtures::FixtureEntry;
 use luma_ui::node::{AgentNode as _, NodeFlags, Role};
 use luma_ui::text_input::{self, TextInput};
@@ -16,6 +17,9 @@ pub(crate) const PAGE: usize = 60;
 
 pub(crate) const FIELD_KEY: &str = "stage/chooser/search";
 
+/// Fixtures that can be placed, and packages that have to be downloaded first.
+pub(crate) type Found = (Vec<FixtureEntry>, Vec<Package>);
+
 pub(crate) struct FixtureLibrary {
     pub(crate) field: TextInput,
     /// What the field says when it is empty, and the name it answers to in the
@@ -25,7 +29,7 @@ pub(crate) struct FixtureLibrary {
     /// The field is the editor; this is what the fetch was issued for.
     query: String,
     entries: Vec<FixtureEntry>,
-    offset: usize,
+    packages: Vec<Package>,
     exhausted: bool,
     loading: bool,
     generation: u64,
@@ -44,8 +48,17 @@ pub(crate) enum Import {
     #[default]
     Idle,
     Running,
+    /// A package of this name is on its way.
+    Downloading(String),
     /// It was refused, or some of its modes were.
     Refused(String),
+}
+
+impl Import {
+    /// One file at a time: the dialog has one line to say how it went.
+    pub(crate) fn busy(&self) -> bool {
+        matches!(self, Self::Running | Self::Downloading(_))
+    }
 }
 
 /// What the chooser's footer says about the library: how current it is and
@@ -84,7 +97,7 @@ impl FixtureLibrary {
             placeholder: placeholder.to_string(),
             query: String::new(),
             entries: Vec::new(),
-            offset: 0,
+            packages: Vec::new(),
             exhausted: false,
             loading: true,
             generation: 0,
@@ -102,6 +115,10 @@ impl FixtureLibrary {
         &self.entries
     }
 
+    pub(crate) fn packages(&self) -> &[Package] {
+        &self.packages
+    }
+
     pub(crate) fn query(&self) -> &str {
         &self.query
     }
@@ -111,7 +128,7 @@ impl FixtureLibrary {
     pub(crate) fn set_query(&mut self, query: String) {
         self.query = query;
         self.entries.clear();
-        self.offset = 0;
+        self.packages.clear();
         self.exhausted = false;
         // A page still flying for the old query lands under the old
         // generation and is dropped, so nothing is in flight for this one.
@@ -130,28 +147,24 @@ impl FixtureLibrary {
     /// `None` when there is nothing left to ask for or a page is already in
     /// flight — which is what makes "call this on scroll" safe to do every
     /// frame.
-    pub(crate) fn next_page(&mut self) -> Option<(String, usize)> {
+    pub(crate) fn next_page(&mut self) -> Option<(String, usize, usize)> {
         if self.exhausted || self.loading {
             return None;
         }
         self.loading = true;
-        Some((self.query.clone(), self.offset))
+        Some((self.query.clone(), self.entries.len(), self.packages.len()))
     }
 
-    pub(crate) fn landed(
-        &mut self,
-        generation: u64,
-        page: Result<Vec<FixtureEntry>, LibraryError>,
-    ) {
+    pub(crate) fn landed(&mut self, generation: u64, page: Result<Found, LibraryError>) {
         if generation != self.generation {
             return;
         }
         self.loading = false;
         match page {
-            Ok(page) => {
-                self.exhausted = page.len() < PAGE;
-                self.offset += page.len();
-                self.entries.extend(page);
+            Ok((fixtures, packages)) => {
+                self.exhausted = fixtures.len() < PAGE && packages.len() < PAGE;
+                self.entries.extend(fixtures);
+                self.packages.extend(packages);
             }
             // A page that did not come is a list that stops short; the
             // dialog has no line of its own for it.
@@ -193,15 +206,27 @@ pub(crate) fn search_field(
 mod tests {
     use super::*;
 
-    fn page(len: usize) -> Result<Vec<FixtureEntry>, LibraryError> {
-        Ok((0..len)
+    fn fixtures(len: usize) -> Vec<FixtureEntry> {
+        (0..len)
             .map(|i| FixtureEntry {
                 manufacturer: "Acme".into(),
                 model: format!("Model {i}"),
                 path: format!("lib:{i}"),
                 library: None,
             })
-            .collect())
+            .collect()
+    }
+
+    fn page(len: usize) -> Result<Found, LibraryError> {
+        Ok((fixtures(len), Vec::new()))
+    }
+
+    fn packages(len: usize) -> Vec<Package> {
+        let package = serde_json::from_value(serde_json::json!({
+            "id": "acme/new", "manufacturer": "Acme", "model": "New", "modes": [],
+            "gdtf": { "sha256": "0".repeat(64), "bytes": 1 },
+        }));
+        vec![package.unwrap(); len]
     }
 
     #[test]
@@ -232,10 +257,10 @@ mod tests {
     #[test]
     fn a_page_is_asked_for_once_while_it_flies() {
         let mut library = library();
-        assert_eq!(library.next_page(), Some((String::new(), 0)));
+        assert_eq!(library.next_page(), Some((String::new(), 0, 0)));
         assert_eq!(library.next_page(), None);
         library.landed(library.generation(), page(PAGE));
-        assert_eq!(library.next_page(), Some((String::new(), PAGE)));
+        assert_eq!(library.next_page(), Some((String::new(), PAGE, 0)));
     }
 
     #[test]
@@ -248,17 +273,30 @@ mod tests {
     }
 
     #[test]
+    fn a_full_page_of_packages_keeps_the_list_going_until_a_short_one() {
+        let mut library = library();
+        library.next_page();
+        library.landed(library.generation(), Ok((fixtures(1), packages(PAGE))));
+        assert_eq!(library.next_page(), Some((String::new(), 1, PAGE)));
+        library.landed(library.generation(), Ok((Vec::new(), packages(1))));
+        assert_eq!(library.next_page(), None);
+        assert_eq!(library.packages().len(), PAGE + 1);
+        library.set_query("aeco".into());
+        assert!(library.packages().is_empty());
+    }
+
+    #[test]
     fn an_imported_list_stands_until_the_next_search() {
         let mut library = library();
         library.next_page();
         let searching = library.generation();
-        library.show(page(2).unwrap());
+        library.show(fixtures(2));
         // A page still flying for the search it replaced is dropped.
         library.landed(searching, page(PAGE));
         assert_eq!(library.entries().len(), 2);
         assert_eq!(library.next_page(), None);
         library.set_query("aeco".into());
-        assert_eq!(library.next_page(), Some(("aeco".into(), 0)));
+        assert_eq!(library.next_page(), Some(("aeco".into(), 0, 0)));
     }
 
     #[test]
@@ -267,7 +305,7 @@ mod tests {
         library.next_page();
         let old = library.generation();
         library.set_query("aeco".into());
-        assert_eq!(library.next_page(), Some(("aeco".into(), 0)));
+        assert_eq!(library.next_page(), Some(("aeco".into(), 0, 0)));
         library.landed(old, page(PAGE));
         assert!(library.entries().is_empty());
     }
