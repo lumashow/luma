@@ -43,3 +43,28 @@ test("only invite visits reach Discord", async () => {
   expect((await visit("/discord", "POST")).status).toBe(405);
   expect(await (await visit("/discord/other")).text()).toBe("Site");
 });
+
+test("a temporary widget failure recovers on the same visit", async () => {
+  for (const first of [
+    () => { throw new Error("connection lost"); },
+    () => new Response(null, { status: 502 }),
+  ]) {
+    const link = "https://discord.com/invite/current";
+    const replies = [first, () => Response.json({ instant_invite: link })];
+    globalThis.fetch = async () => replies.shift()();
+    const result = await visit("/discord");
+    expect(result.headers.get("Location")).toBe(link);
+  }
+});
+
+test("a disabled widget or rate limit stops the visit", async () => {
+  for (const failure of [
+    new Response(null, { status: 403 }),
+    new Response(null, { status: 429 }),
+    new Response(null, { status: 503, headers: { "Retry-After": "60" } }),
+  ]) {
+    const replies = [failure, Response.json({ instant_invite: "https://discord.gg/unused" })];
+    globalThis.fetch = async () => replies.shift();
+    expect((await visit("/discord")).status).toBe(503);
+  }
+});
