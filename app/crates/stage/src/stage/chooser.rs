@@ -242,6 +242,14 @@ fn pick_gdtf(s: &mut Luma, tx: &mut Tx) {
 }
 
 fn import_gdtf(s: &mut Luma, venue: String, path: PathBuf) {
+    // A download can start while the file picker is open.
+    if page_mut(s).library.import.busy() {
+        s.report(format!(
+            "{} not imported: another fixture is still on its way",
+            file_name(&path)
+        ));
+        return;
+    }
     page_mut(s).library.import = Import::Running;
     let pending = s.library.import_gdtf(&venue, &path);
     let file = file_name(&path).into_owned();
@@ -275,10 +283,14 @@ fn adopt(
     pending: impl Future<Output = Result<GdtfImport, LibraryError>> + Send + 'static,
     why_not: impl FnOnce(&LibraryError) -> String + Send + 'static,
 ) {
+    // A new search, a reopened dialog, the other tab or another venue is a
+    // different list from the one asked on, and is left alone.
+    let asked = page_mut(s).library.generation();
     s.spawn(pending, move |s, imported, _| {
         page_mut(s).library.import = Import::Idle;
-        // The chooser on screen belongs to whichever venue is open now.
-        let here = open_venue(s).as_ref() == Some(&venue) && choosing_mut(s).is_some();
+        let here = open_venue(s).as_ref() == Some(&venue)
+            && page_mut(s).library.generation() == asked
+            && choosing_mut(s).is_some_and(|choosing| choosing.offer == Offer::Fixtures);
         let refused = match imported {
             Ok(imported) => {
                 if here {
@@ -595,7 +607,6 @@ impl Previews {
         let view = preview::View::of(subject.clone(), turn);
         match preview::thumbnail(&view) {
             preview::Thumbnail::Ready(path) => {
-                self.rendering = false;
                 self.last = Some((subject, path.clone()));
                 self.pixels(&path)
             }
@@ -608,10 +619,7 @@ impl Previews {
                     .map(|(_, path)| path.clone())?;
                 self.pixels(&path)
             }
-            preview::Thumbnail::Unavailable => {
-                self.rendering = false;
-                None
-            }
+            preview::Thumbnail::Unavailable => None,
         }
     }
 }
@@ -643,6 +651,8 @@ fn chooser_preview(page: &Page, row: Option<&ChooserRow>, turn: i32) -> El {
         .w(CHOOSER_PREVIEW_W)
         .gap(6.0)
         .padding(CHOOSER_PREVIEW_PAD);
+    // Set again below if this row has a picture still on its way.
+    page.previews.borrow_mut().rendering = false;
     let Some(row) = row else {
         return pane.child(float::empty_row("Nothing highlighted"));
     };
