@@ -152,7 +152,8 @@ impl From<crate::services::patch::PatchError> for StageError {
             | PatchError::NoFootprint(_)
             | PatchError::Unpatched(_)
             | PatchError::Breaks(_)
-            | PatchError::NoBreak { .. } => StageError::Refused(message),
+            | PatchError::NoBreak { .. }
+            | PatchError::Layout { .. } => StageError::Refused(message),
             PatchError::Database(_) => StageError::Internal(message),
         }
     }

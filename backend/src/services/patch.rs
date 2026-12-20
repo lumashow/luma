@@ -30,6 +30,7 @@ use thiserror::Error;
 
 use crate::database::local::fixtures as fixtures_db;
 use crate::database::local::venue_access::{AuthorizedVenue, VenueAccess, Write};
+use crate::fixtures::imported;
 use crate::models::fixtures::{Patch, PatchedFixture};
 use crate::models::patch::{AutoPatchReport, PatchNote, UniverseCell};
 
@@ -63,12 +64,17 @@ pub enum PatchError {
     #[error("{0} has no DMX address yet, so name both a universe and an address")]
     Unpatched(String),
 
-    /// The edit is of the fixture's one address, and it has not got one.
-    #[error("{0} has an address for each DMX break, which this cannot change")]
+    /// The edit is of the fixture's one address, and its mode or its patch is
+    /// not of that kind.
+    #[error("{0} takes an address for each DMX break, which this cannot change")]
     Breaks(String),
 
     #[error("{fixture} has no address at DMX break {dmx_break}")]
     NoBreak { fixture: String, dmx_break: u32 },
+
+    /// How many channels an address would take is not known.
+    #[error("{fixture} cannot be given an address: {why}")]
+    Layout { fixture: String, why: String },
 
     #[error("{0}")]
     Database(String),
@@ -86,7 +92,8 @@ impl From<PatchError> for crate::error::CommandError {
             | PatchError::NoFootprint(_)
             | PatchError::Unpatched(_)
             | PatchError::Breaks(_)
-            | PatchError::NoBreak { .. } => Self::Invalid(message),
+            | PatchError::NoBreak { .. }
+            | PatchError::Layout { .. } => Self::Invalid(message),
             PatchError::Database(_) => Self::Internal(message),
         }
     }
@@ -320,6 +327,34 @@ pub(crate) fn one_address(row: &PatchedFixture) -> Result<Option<Footprint>, Pat
     }
 }
 
+/// What has an address of its own in the mode of an imported fixture. `None`
+/// for any other, whose modes are each at one address. Refused when the file
+/// does not tell, or does not agree with what the row holds.
+fn layout(row: &PatchedFixture) -> Result<Option<Vec<(u32, usize)>>, PatchError> {
+    let path = &row.fixture_path;
+    // A row that names a file of another venue is read with no path.
+    if !path.is_empty() && !imported::is_path(path) {
+        return Ok(None);
+    }
+    let unknown = |why| PatchError::Layout {
+        fixture: display_name(row),
+        why,
+    };
+    let layout = imported::layout(path).map_err(unknown)?;
+    let channels: usize = layout.iter().map(|(_, channels)| channels).sum();
+    let mut blocks = row.patch.blocks().iter();
+    if i64::try_from(channels) != Ok(row.num_channels)
+        || !blocks.all(|(n, at)| layout.contains(&(*n, at.channels().into())))
+    {
+        return Err(unknown("its patch is not of the mode in its file".into()));
+    }
+    Ok(Some(layout))
+}
+
+fn at_one_address(layout: &[(u32, usize)]) -> bool {
+    matches!(layout, [(0, _)])
+}
+
 /// Refuses rather than truncates, and the refusal happens before any write, so
 /// a rejected edit leaves the database exactly as it was.
 pub async fn set_address(
@@ -333,8 +368,10 @@ pub async fn set_address(
 }
 
 /// An omitted coordinate stays where it is. A split patch needs an explicit
-/// break number, even if only one break currently has an address. Moving one
-/// pins the entire fixture.
+/// break number, even if only one break currently has an address. A break with
+/// none is given one, at the width its file has for it, but only beside another
+/// of the fixture's: a first one would make a patch that servers before data
+/// format 10 refuse. Moving one pins the entire fixture.
 pub async fn edit_address(
     access: &mut VenueAccess<'_, Write>,
     id: &str,
@@ -361,18 +398,31 @@ pub async fn edit_address(
         )?;
         *old
     } else {
-        if let Some(dmx_break) = dmx_break {
-            return Err(PatchError::NoBreak {
-                fixture: display_name(&row),
-                dmx_break,
-            });
+        let no_break = || PatchError::NoBreak {
+            fixture: display_name(&row),
+            dmx_break: block.dmx_break,
+        };
+        if dmx_break.is_some() && blocks.is_empty() {
+            return Err(no_break());
         }
+        let layout = layout(&row)?;
+        let channels = match (dmx_break, &layout) {
+            (None, Some(layout)) if !at_one_address(layout) => {
+                return Err(PatchError::Breaks(display_name(&row)));
+            }
+            (None, _) => u16::try_from(row.num_channels).ok(),
+            (Some(number), layout) => {
+                let mut breaks = layout.iter().flatten();
+                let (_, channels) = breaks.find(|(n, _)| *n == number).ok_or_else(no_break)?;
+                u16::try_from(*channels).ok()
+            }
+        };
         let (Some(universe), Some(address)) = (universe, address) else {
             return Err(PatchError::Unpatched(display_name(&row)));
         };
-        let channels = u16::try_from(row.num_channels).unwrap_or(u16::MAX);
-        let at = patched.admit(None, universe, address, channels)?;
-        blocks.push((0, at));
+        let at = patched.admit(None, universe, address, channels.unwrap_or(u16::MAX))?;
+        blocks.push((block.dmx_break, at));
+        blocks.sort_unstable_by_key(|(n, _)| *n);
         at
     };
     row.patch = Patch::At(Blocks::new(blocks).ok_or_else(|| "the DMX breaks overlap".to_string())?);
@@ -416,6 +466,10 @@ pub async fn set_mode(
         Patch::NotDmx => Some((1, 1)),
         Patch::At(_) => one_address(&row)?.map(|at| (at.universe(), at.address())),
     };
+
+    if imported::layout(&row.fixture_path).is_ok_and(|layout| !at_one_address(&layout)) {
+        return Err(PatchError::Breaks(display_name(&row)));
+    }
 
     let definition = crate::fixtures::definition(resources_root, &row.fixture_path)
         .map_err(PatchError::Database)?;

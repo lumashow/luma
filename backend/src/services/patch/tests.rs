@@ -1770,3 +1770,188 @@ async fn an_edit_of_one_address_is_refused_for_a_fixture_with_several() {
     assert!(refused.to_string().contains("DMX break"), "{refused}");
     assert_eq!(paperwork(&patched(&pool).await), paperwork(&before));
 }
+
+/// Makes `id` a light of `mode` of `file`, with no address.
+async fn import_as(
+    pool: &SqlitePool,
+    folder: &std::path::Path,
+    id: &str,
+    file: &[u8],
+    mode: &str,
+    channels: i64,
+) {
+    let hash = crate::sync::venue_files::FileHash::of(file);
+    std::fs::create_dir_all(folder.join(VENUE)).unwrap();
+    std::fs::write(folder.join(VENUE).join(hash.as_str()), file).unwrap();
+    imported::read_from(folder.to_owned());
+    rename(pool, id, &imported::fixture_path(VENUE, &hash, mode), mode).await;
+    sqlx::query("UPDATE fixtures SET num_channels = ? WHERE id = ?")
+        .bind(channels)
+        .bind(id)
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+async fn rename(pool: &SqlitePool, id: &str, path: &str, mode: &str) {
+    sqlx::query(
+        "UPDATE fixtures SET universe = NULL, address = NULL, dmx_blocks = NULL,
+             address_pinned = 0, fixture_path = ?, mode_name = ? WHERE id = ?",
+    )
+    .bind(path)
+    .bind(mode)
+    .bind(id)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+async fn row(access: &mut VenueAccess<'_, Write>, id: &str) -> PatchedFixture {
+    let rows = fixtures_db::get_patched_fixtures(access).await.unwrap();
+    rows.into_iter().find(|row| row.id == id).unwrap()
+}
+
+#[tokio::test]
+async fn a_missing_break_is_patched_at_the_width_its_file_has_for_it() {
+    use crate::fixtures::gdtf::tests::breaks::wide_file;
+
+    let (_dir, pool) = seeded().await;
+    let files = tempfile::tempdir().unwrap();
+    let (wide, stray) = (MOVERS[0], MOVERS[1]);
+    import_as(&pool, files.path(), wide, &wide_file(), "Wide", 701).await;
+    import_as(&pool, files.path(), stray, &wide_file(), "Stray", 8).await;
+    assert!(write_blocks(&pool, wide, 701, "[[1,20,101,301]]").await);
+    // Luma cannot light this one.
+    assert!(write_blocks(&pool, stray, 8, "[[0,21,1,1]]").await);
+
+    let mut access = write(&pool).await;
+    set_pinned(&mut access, wide, true).await.unwrap();
+    set_pinned(&mut access, wide, false).await.unwrap();
+    assert_eq!(places(&row(&mut access, wide).await), [(1, 20, 101)]);
+
+    // It holds its channels against the fixture's other break, and needs both
+    // halves of an address.
+    let refused = edit_address(&mut access, wide, Some(0), Some(20), Some(1)).await;
+    assert!(matches!(refused, Err(PatchError::Collision { .. })));
+    let refused = edit_address(&mut access, wide, Some(0), None, Some(1)).await;
+    assert!(matches!(refused, Err(PatchError::Unpatched(_))));
+    let refused = edit_address(&mut access, wide, Some(0), Some(22), Some(114)).await;
+    assert!(matches!(refused, Err(PatchError::OutOfRange { .. })));
+    for (id, number) in [(wide, 2), (stray, 1)] {
+        let refused = edit_address(&mut access, id, Some(number), Some(22), Some(1)).await;
+        assert!(matches!(refused, Err(PatchError::NoBreak { .. })));
+    }
+    for id in [wide, stray] {
+        let refused = edit_address(&mut access, id, None, Some(22), Some(1)).await;
+        assert!(matches!(refused, Err(PatchError::Breaks(_))));
+    }
+    assert_eq!(places(&row(&mut access, wide).await), [(1, 20, 101)]);
+
+    let at = edit_address(&mut access, wide, Some(0), Some(22), Some(113)).await;
+    assert_eq!(at.unwrap().channels(), 400);
+    let at = edit_address(&mut access, stray, Some(2), Some(21), Some(2)).await;
+    assert_eq!(at.unwrap().channels(), 7);
+    let patched = row(&mut access, wide).await;
+    assert_eq!(places(&patched), [(0, 22, 113), (1, 20, 101)]);
+    assert!(patched.address_pinned && patched.num_channels == 701);
+    assert_eq!(
+        places(&row(&mut access, stray).await),
+        [(0, 21, 1), (2, 21, 2)]
+    );
+}
+
+#[tokio::test]
+async fn a_mode_of_several_breaks_is_never_patched_as_one() {
+    use crate::fixtures::gdtf::tests::breaks::wide_file;
+
+    let (_dir, pool) = seeded().await;
+    let files = tempfile::tempdir().unwrap();
+    let root = resources_root();
+    let before = patched(&pool).await.len();
+    for (id, mode, channels) in [(MOVERS[0], "Wide", 701), (MOVERS[1], "Stray", 8)] {
+        import_as(&pool, files.path(), id, &wide_file(), mode, channels).await;
+        let mut access = write(&pool).await;
+        let one = set_address(&mut access, id, 20, 1).await;
+        assert!(matches!(one, Err(PatchError::Breaks(_))), "{one:?}");
+        let mode = set_mode(&mut access, &root, id, mode, true).await;
+        assert!(matches!(mode, Err(PatchError::Breaks(_))), "{mode:?}");
+        // Servers of today would refuse the first of them.
+        let first = edit_address(&mut access, id, Some(0), Some(20), Some(1)).await;
+        assert!(matches!(first, Err(PatchError::NoBreak { .. })));
+        let pin = set_pinned(&mut access, id, true).await;
+        assert!(matches!(pin, Err(PatchError::Unpatched(_))));
+        auto_patch(&mut access, &root).await.unwrap();
+        assert_eq!(row(&mut access, id).await.patch, Patch::Unpatched);
+    }
+    assert_eq!(patched(&pool).await.len(), before);
+}
+
+#[tokio::test]
+async fn no_width_is_guessed_for_a_file_that_is_missing_or_disagrees() {
+    use crate::fixtures::gdtf::tests::breaks::wide_file;
+
+    let (_dir, pool) = seeded().await;
+    let files = tempfile::tempdir().unwrap();
+    let id = MOVERS[0];
+    for (channels, blocks) in [
+        (700, "[[1,20,1,301]]"),
+        (701, "[[1,20,1,300]]"),
+        (701, "[[2,20,1,301]]"),
+    ] {
+        import_as(&pool, files.path(), id, &wide_file(), "Wide", channels).await;
+        assert!(write_blocks(&pool, id, channels, blocks).await);
+        let mut access = write(&pool).await;
+        let refused = edit_address(&mut access, id, Some(0), Some(22), Some(1)).await;
+        assert!(
+            matches!(refused, Err(PatchError::Layout { .. })),
+            "{refused:?}"
+        );
+    }
+
+    let away = crate::sync::venue_files::FileHash::of(b"not here");
+    let away = imported::fixture_path(VENUE, &away, "Wide");
+    rename(&pool, id, &away, "Wide").await;
+    let mut access = write(&pool).await;
+    let refused = set_address(&mut access, id, 22, 1).await.unwrap_err();
+    assert!(refused.to_string().contains("downloaded"), "{refused}");
+    access.commit().await.unwrap();
+
+    // An address it has already is moved without the file.
+    assert!(write_blocks(&pool, id, 701, "[[1,20,1,301]]").await);
+    let mut access = write(&pool).await;
+    let moved = edit_address(&mut access, id, Some(1), None, Some(9)).await;
+    assert_eq!(moved.unwrap().channels(), 301);
+}
+
+#[tokio::test]
+async fn an_import_at_one_address_is_patched_as_before() {
+    use crate::fixtures::gdtf::tests::breaks::{shared_slot_file, wide_file};
+
+    let (_dir, pool) = seeded().await;
+    let files = tempfile::tempdir().unwrap();
+    let par = imported::test_file("Par", &[("Dim", 4)]);
+    for (id, file, mode, channels) in [
+        (MOVERS[0], par, "Dim", 4),
+        (MOVERS[1], shared_slot_file(), "Shared", 9),
+        (MOVERS[2], wide_file(), "Plain", 1),
+    ] {
+        import_as(&pool, files.path(), id, &file, mode, channels).await;
+        let mut access = write(&pool).await;
+        set_address(&mut access, id, 20, 1).await.unwrap();
+        let at = row(&mut access, id).await.footprint().unwrap();
+        assert_eq!(i64::from(at.channels()), channels);
+    }
+    // One of them is still set to the mode it has.
+    import_as(
+        &pool,
+        files.path(),
+        MOVERS[3],
+        &imported::test_file("Par", &[("Dim", 4)]),
+        "Dim",
+        4,
+    )
+    .await;
+    let mut access = write(&pool).await;
+    let set = set_mode(&mut access, &resources_root(), MOVERS[3], "Dim", true).await;
+    assert_eq!(set.unwrap().num_channels, 4);
+}
