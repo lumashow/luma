@@ -475,9 +475,26 @@ pub struct PatchedFixture {
     /// The address was set by hand, so auto-patch derives around it rather than
     /// over it. Local-only.
     pub address_pinned: bool,
+    /// This unit's pan motor runs against its definition, so its pan is sent
+    /// with the DMX value inverted. Only the output knows: the stage, scores
+    /// and poses keep the definition's sense.
+    #[serde(default)]
+    pub invert_pan: bool,
+    #[serde(default)]
+    pub invert_tilt: bool,
 }
 
 impl PatchedFixture {
+    /// Whether channels of this type are sent inverted, coarse and fine alike.
+    #[must_use]
+    pub fn inverts(&self, channel: &ChannelType) -> bool {
+        match channel {
+            ChannelType::Pan => self.invert_pan,
+            ChannelType::Tilt => self.invert_tilt,
+            _ => false,
+        }
+    }
+
     /// The DMX channels the light is on. `None` for one that is not patched,
     /// and for one DMX does not drive, which has no channels.
     #[must_use]

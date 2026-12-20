@@ -477,6 +477,102 @@ async fn an_unsupported_light_can_reserve_its_address_and_keep_its_model() {
     assert_eq!(out["next"].addresses, [518]);
 }
 
+/// A light's inverted axes are part of the light, driven or not, patched or
+/// not, whatever is done to its place, its patch or the venue.
+#[tokio::test]
+async fn inverted_axes_go_through_files_undo_and_a_template() {
+    use crate::mvr_import::tests::archive;
+    use crate::services::venue_template;
+
+    let both = "<DMXInvertPan>true</DMXInvertPan><DMXInvertTilt>true</DMXInvertTilt>";
+    let objects = [
+        fixture("pan", 0.0, 1, "<DMXInvertPan>true</DMXInvertPan>"),
+        fixture("tilt", 100.0, 11, "<DMXInvertTilt>true</DMXInvertTilt>"),
+        fixture("loose", 200.0, 0, both),
+        fixture("lost", 300.0, 21, both).replace("Probe.gdtf", "Other.gdtf"),
+        fixture("plain", 400.0, 31, ""),
+        element("SceneObject", "deck", &at(0.0, 0.0, 0.0), both),
+    ];
+    let layer = element("Layer", "Rig", "", &list(&objects));
+    let xml = format!(
+        r#"<GeneralSceneDescription verMajor="1" verMinor="6"><Scene><Layers>{layer}</Layers></Scene></GeneralSceneDescription>"#
+    );
+    let file = archive(&[
+        ("GeneralSceneDescription.xml", xml.as_bytes()),
+        (
+            "Probe.gdtf",
+            &imported::test_file("Probe", &[("Standard", 4)]),
+        ),
+        (
+            "Other.gdtf",
+            &imported::test_file("Other", &[("Standard", 0)]),
+        ),
+    ]);
+    let want = [
+        ("lost", true, true),
+        ("loose", true, true),
+        ("pan", true, false),
+        ("plain", false, false),
+        ("tilt", false, true),
+    ]
+    .map(|(name, pan, tilt)| (name.to_owned(), pan, tilt));
+    let inverted = |patch: &[PatchedFixture]| {
+        let mut rows: Vec<_> = patch
+            .iter()
+            .map(|row| (row.label.clone().unwrap(), row.invert_pan, row.invert_tilt))
+            .collect();
+        rows.sort();
+        rows
+    };
+    let mut want = want.to_vec();
+    want.sort();
+
+    let directory = tempfile::tempdir().unwrap();
+    let services = library(directory.path()).await;
+    let made = imported(&services, file).await;
+    // Only a light has axes to invert.
+    let about = |object: &str, what: &str| {
+        let warning = (object.to_owned(), Warning::Ignored(what.into()));
+        made.left_out.objects.contains(&warning)
+    };
+    assert!(about("deck", "DMXInvertPan") && about("deck", "DMXInvertTilt"));
+    assert!(!about("pan", "DMXInvertPan"));
+    let venue = made.venue;
+    let before = held(&services, &venue.id).await;
+    assert_eq!(inverted(&before.1), want);
+
+    let resources = resources();
+    let stage = Stage::new(&services.db.0, &resources, &venue.id);
+    let ids: Vec<_> = before.1.iter().map(|row| row.id.clone()).collect();
+    stage.delete_subtrees(&ids).await.unwrap();
+    assert!(held(&services, &venue.id).await.1.is_empty());
+    stage.restore(&before.0, &before.1).await.unwrap();
+    let mut access = write(&services, &venue.id).await;
+    let pan = named(&before.0, "pan").id.clone();
+    fixtures_db::update_fixture_address(&mut access, &pan, 3, 7, true)
+        .await
+        .unwrap();
+    access.commit().await.unwrap();
+    assert_eq!(inverted(&held(&services, &venue.id).await.1), want);
+
+    let file = exported(&services, &venue.id).await;
+    let again = imported(&services, file.clone()).await.venue;
+    assert_eq!(inverted(&held(&services, &again.id).await.1), want);
+    let mvr = Mvr::read(file).unwrap();
+    let deck = mvr.objects().iter().find(|o| o.name == "deck").unwrap();
+    assert!(!deck.invert_pan && !deck.invert_tilt);
+
+    let mut access = VenueAccess::<Read>::read(&services.db.0, VenueResource::Venue(&venue.id))
+        .await
+        .unwrap();
+    let template = venue_template::of(&mut access).await.unwrap();
+    drop(access);
+    let copy = venue_template::create(&services.db.0, template)
+        .await
+        .unwrap();
+    assert_eq!(inverted(&held(&services, &copy.id).await.1), want);
+}
+
 /// Traversal order records the order of layers and siblings. Compare parents
 /// by index so even empty or identically named groups are distinguishable.
 pub(crate) fn hierarchy(bytes: &[u8]) -> Vec<(String, Option<usize>)> {

@@ -61,6 +61,8 @@ fn dmx_at(id: &str, mode: &str, primitives: &[(String, PrimitiveState)], t: f64)
         label: None,
         fixture_number: None,
         address_pinned: false,
+        invert_pan: false,
+        invert_tilt: false,
     };
     let state = UniverseState {
         primitives: primitives
@@ -241,18 +243,22 @@ fn an_asymmetric_pan_maps_home_to_its_own_place() {
         serde_json::json!([{"dmx": [0, 255], "phys": [-270, 360], "unit": "deg"}]);
     let fixture = Fixture::from_json(&spec.to_string()).unwrap();
     let def = lower(&fixture, luma_fixture::build(&fixture).unwrap()).unwrap();
-    let byte = |rank: usize, deg: f32| {
-        def.channels[9 + rank]
-            .lowered
-            .as_ref()
-            .unwrap()
-            .position(deg)
+    let value = |deg: f32, inverted: bool| {
+        u16::from_be_bytes([9, 10].map(|slot| {
+            let lowered = def.channels[slot].lowered.as_ref().unwrap();
+            lowered.position(deg, inverted)
+        }))
     };
-    let word = |deg: f32| f32::from(u16::from(byte(0, deg)) << 8 | u16::from(byte(1, deg)));
+    let word = |deg: f32| f32::from(value(deg, false));
     assert!((word(0.0) / 65535.0 - 270.0 / 630.0).abs() < 1e-3);
     assert!(word(0.0) > word(-90.0) && word(90.0) > word(0.0));
     assert_eq!(word(-400.0), 0.0);
     assert_eq!(word(400.0), 65535.0);
+    // Inverted, home is as far from the other end. Turning the angle round
+    // instead would leave home where it is.
+    for deg in [-400.0, -90.0, 0.0, 90.0, 400.0] {
+        assert_eq!(value(deg, true), u16::MAX - value(deg, false), "{deg}");
+    }
 }
 
 /// Tetra Bar 24ch: per cell red, green, blue, amber, dimmer, shutter.
@@ -664,6 +670,8 @@ fn the_stage_turns_a_head_where_the_wire_sends_it() {
             label: None,
             fixture_number: None,
             address_pinned: false,
+            invert_pan: false,
+            invert_tilt: false,
         };
         let lights = StageLights::new(&[fixture], &HashMap::from([(path, (*def).clone())]));
         let state = UniverseState {
@@ -911,6 +919,8 @@ fn a_cell_the_wire_lights_is_lit_on_the_stage() {
             label: None,
             fixture_number: None,
             address_pinned: false,
+            invert_pan: false,
+            invert_tilt: false,
         };
         let lights = StageLights::new(&[fixture], &HashMap::from([(path, (*def).clone())]));
         for colour in COLOURS {

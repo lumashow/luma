@@ -1,3 +1,4 @@
+use crate::fixtures::library::mirrored;
 use crate::fixtures::light::{
     hex, luma, nearest_slot, ModeLight, Slot, Value, AMBER_EMITTER, LIME_EMITTER, WHITE_EMITTER,
 };
@@ -551,7 +552,12 @@ pub fn generate_dmx(
                     max_dimmer,
                     has_master_dimmer,
                 );
-                apply_intensity_gate(m, channel, head_idx, &strobe_ctx)
+                match apply_intensity_gate(m, channel, head_idx, &strobe_ctx) {
+                    MapAction::Set(v) if fixture.inverts(&channel.get_type()) => {
+                        MapAction::Set(mirrored(v.into(), [0, 255]) as u8)
+                    }
+                    other => other,
+                }
             };
 
             match mapped {
@@ -634,7 +640,8 @@ fn write_library(
                 let cell = crate::fixtures::light::asked(p);
                 let degrees = requests.get(cell).unwrap_or(&requests[0]).position
                     [usize::from(p.attr == Attr::Tilt)];
-                (!degrees.is_nan()).then(|| lowered.position(degrees))
+                let inverted = fixture.inverts(&lowered.channel_type());
+                (!degrees.is_nan()).then(|| lowered.position(degrees, inverted))
             }
             Some(Value::Other) | None => Some(lowered.home()),
         };
@@ -1060,6 +1067,8 @@ mod tests {
             label: None,
             fixture_number: None,
             address_pinned: false,
+            invert_pan: false,
+            invert_tilt: false,
         }];
 
         let mut primitives = HashMap::new();
@@ -1127,6 +1136,8 @@ mod tests {
             label: None,
             fixture_number: None,
             address_pinned: false,
+            invert_pan: false,
+            invert_tilt: false,
         }];
 
         // Only head primitive exists (this matches how the current "select" node emits IDs)
@@ -1260,6 +1271,8 @@ mod tests {
             label: None,
             fixture_number: None,
             address_pinned: false,
+            invert_pan: false,
+            invert_tilt: false,
         }];
 
         let def = FixtureDefinition {
@@ -1365,6 +1378,8 @@ mod tests {
             label: None,
             fixture_number: None,
             address_pinned: false,
+            invert_pan: false,
+            invert_tilt: false,
         }];
 
         // Previous buffer has some pan value already set
@@ -1492,6 +1507,8 @@ mod tests {
             label: None,
             fixture_number: None,
             address_pinned: false,
+            invert_pan: false,
+            invert_tilt: false,
         }
     }
 
@@ -1535,6 +1552,83 @@ mod tests {
         let alone = sent(std::slice::from_ref(&patched));
         assert_eq!(alone[&1].iter().filter(|slot| **slot > 0).count(), 1);
         assert_eq!(sent(&[patched, unpatched]), alone);
+    }
+
+    /// A definition outside the library inverts as one in it does: both bytes
+    /// of the axis, neither of the other, and nothing that is held.
+    #[test]
+    fn an_inverted_axis_mirrors_both_its_bytes_and_holds_still() {
+        let presets = [
+            "PositionPan",
+            "PositionPanFine",
+            "PositionTilt",
+            "PositionTiltFine",
+            "SpeedPanTiltFastSlow",
+        ];
+        let def = FixtureDefinition {
+            library: None,
+            manufacturer: "T".into(),
+            model: "T".into(),
+            type_: "Moving Head".into(),
+            physical: None,
+            channels: presets
+                .map(|preset| Channel {
+                    lowered: None,
+                    name: preset.into(),
+                    preset: Some(preset.into()),
+                    group: None,
+                    capabilities: vec![],
+                })
+                .into(),
+            modes: vec![Mode {
+                name: "M".into(),
+                channels: (0..)
+                    .zip(presets)
+                    .map(|(number, name)| ModeChannel {
+                        number,
+                        name: name.into(),
+                    })
+                    .collect(),
+                heads: vec![],
+            }],
+        };
+        let definitions = HashMap::from([("lib:t/t".to_string(), def)]);
+        let send = |invert_pan, invert_tilt, position, previous: Option<[u8; 512]>| {
+            let fixture = PatchedFixture {
+                invert_pan,
+                invert_tilt,
+                num_channels: 5,
+                ..fixture_at("fx", 508)
+            };
+            let asked = PrimitiveState {
+                position,
+                ..prim(1.0, 1.0, 1.0, 1.0, 0.0)
+            };
+            let state = UniverseState {
+                primitives: HashMap::from([("fx".into(), asked)]),
+                lasers: Vec::new(),
+            };
+            let previous = previous.map(|frame| HashMap::from([(1, frame)]));
+            generate_dmx(
+                &state,
+                &[fixture],
+                &definitions,
+                previous.as_ref(),
+                1.0,
+                0.0,
+            )[&1]
+        };
+        for asked in [[0.0, 0.0], [33.3, -44.4], [-999.0, 999.0]] {
+            let plain = send(false, false, asked, None);
+            let [pan, pan_fine, tilt, tilt_fine, speed] = plain[507..] else {
+                unreachable!()
+            };
+            let panned = send(true, false, asked, None);
+            assert_eq!(panned[507..], [!pan, !pan_fine, tilt, tilt_fine, speed]);
+            let tilted = send(false, true, asked, None);
+            assert_eq!(tilted[507..], [pan, pan_fine, !tilt, !tilt_fine, speed]);
+            assert!(send(true, false, [f32::NAN; 2], Some(panned)) == panned);
+        }
     }
 
     /// Single-head fixture (no <Head> entries) with master Dimmer + Shutter.

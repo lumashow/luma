@@ -163,9 +163,10 @@ impl Lowered {
     }
 
     /// The byte for a head at `degrees` of pan or tilt, through the param's
-    /// degree ranges; past the travel, the nearest end.
+    /// degree ranges; past the travel, the nearest end. `inverted` mirrors the
+    /// whole value, not its degrees, which an asymmetric travel would shift.
     #[must_use]
-    pub fn position(&self, degrees: f32) -> u8 {
+    pub fn position(&self, degrees: f32, inverted: bool) -> u8 {
         let p = &self.param;
         let deg = f64::from(degrees);
         let value = p
@@ -183,7 +184,29 @@ impl Lowered {
                     .map(|(r, end)| p.through(r, end))
             })
             .unwrap_or(p.home);
+        let value = if inverted {
+            mirrored(value, self.positions_around(value))
+        } else {
+            value
+        };
         p.byte(value, self.rank)
+    }
+
+    /// The unbroken run of values around `value` that mean an angle. Another
+    /// function of the channel, such as endless rotation, ends it, so an
+    /// inverted angle is still an angle.
+    fn positions_around(&self, value: u32) -> [u32; 2] {
+        let angles = self.param.ranges.iter();
+        let mut angles: Vec<[u32; 2]> = angles
+            .filter(|r| r.unit.as_deref() == Some("deg"))
+            .map(|r| self.param.widen(r.dmx))
+            .collect();
+        angles.sort_unstable();
+        angles
+            .chunk_by(|[_, end], [start, _]| *start <= end.saturating_add(1))
+            .map(|run| [run[0][0], run[run.len() - 1][1]])
+            .find(|[lo, hi]| (*lo..=*hi).contains(&value))
+            .unwrap_or([value, value])
     }
 
     #[must_use]
@@ -218,6 +241,13 @@ impl Lowered {
         };
         p.byte(value, self.rank)
     }
+}
+
+/// A DMX value inverted: as far from the top of `span` as it was from the
+/// bottom.
+#[must_use]
+pub fn mirrored(value: u32, [lo, hi]: [u32; 2]) -> u32 {
+    hi - (value - lo)
 }
 
 pub use luma_fixture::library::Version;

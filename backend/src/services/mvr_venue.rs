@@ -8,7 +8,7 @@
 //! neither a fixture row nor a model.
 //!
 //! Import writes free transforms and nullable addresses and must wait for
-//! server format 9.
+//! server format 9. A scene that inverts a light's pan or tilt waits for 10.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::Cursor;
@@ -127,6 +127,8 @@ struct Light {
     channels: i64,
     has_definition: bool,
     footprint: Option<Footprint>,
+    invert_pan: bool,
+    invert_tilt: bool,
 }
 
 struct File {
@@ -208,6 +210,8 @@ impl Scene {
                     channels: fixture.channels.unwrap_or_default() as i64,
                     has_definition: node.has_definition(),
                     footprint: fixture.patch,
+                    invert_pan: object.invert_pan,
+                    invert_tilt: object.invert_tilt,
                 }
             });
 
@@ -309,6 +313,8 @@ fn rows(objects: Vec<Object>, venue_id: &str, root: &str) -> (VenueGraphRows, Ve
                     label: label.clone(),
                     // The file's addresses are somebody's choice.
                     address_pinned: light.footprint.is_some(),
+                    invert_pan: light.invert_pan,
+                    invert_tilt: light.invert_tilt,
                 });
                 looks
             }

@@ -77,8 +77,6 @@ pub enum Warning {
     ExtraAddresses,
     /// One more body of another fixture, which Luma cannot drive with it.
     Multipatch,
-    /// DMX pan or tilt is inverted, which Luma does not do.
-    Inverted,
     /// Mounted on this geometry of its parent's GDTF, and placed as if from
     /// the parent itself.
     ChildPosition(String),
@@ -174,9 +172,6 @@ pub fn plan(mvr: &Mvr) -> Result<Plan<'_>, String> {
         if has_definition && !rigid {
             warnings.push(Warning::NotRigid);
         }
-        if object.invert_pan || object.invert_tilt {
-            warnings.push(Warning::Inverted);
-        }
         if let Some(geometry) = &object.child_position {
             warnings.push(Warning::ChildPosition(geometry.clone()));
         }
@@ -212,6 +207,14 @@ fn ignored(object: &Object, has_definition: bool) -> impl Iterator<Item = String
         (
             "FixtureID",
             object.kind != "Fixture" && object.fixture_id.is_some(),
+        ),
+        (
+            "DMXInvertPan",
+            object.kind != "Fixture" && object.invert_pan,
+        ),
+        (
+            "DMXInvertTilt",
+            object.kind != "Fixture" && object.invert_tilt,
         ),
         ("Position", object.position.is_some()),
         // A light is drawn from its GDTF.
