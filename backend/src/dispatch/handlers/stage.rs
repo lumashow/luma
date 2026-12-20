@@ -18,6 +18,7 @@
 
 use std::collections::BTreeMap;
 
+use luma_scene::asset::Dimension;
 use luma_scene::venue::LocalTransform;
 
 use crate::dispatch::AppServices;
@@ -180,6 +181,22 @@ pub async fn move_free(
     moves: Vec<(String, LocalTransform)>,
 ) -> Result<PlacementReport, CommandError> {
     Ok(stage(services, &venue_id).move_free(&moves).await?)
+}
+
+/// Make the model a piece draws `metres` long in one `dimension`, in
+/// proportion. `was` is the `catalog_ref` its size was read from.
+pub async fn resize_model(
+    services: &AppServices,
+    venue_id: String,
+    node_id: String,
+    was: String,
+    dimension: Dimension,
+    metres: f64,
+) -> Result<PlacementReport, CommandError> {
+    let (files, format) = (services.venue_files(), services.active_format());
+    Ok(stage(services, &venue_id)
+        .resize_model(files, format, &node_id, &was, dimension, metres)
+        .await?)
 }
 
 /// Give the venue's room a size, `[width, depth, height]` in metres, so it

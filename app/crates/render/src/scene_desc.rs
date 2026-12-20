@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 
-use luma_scene::asset::{AssetRef, FileHash, Placement};
+use luma_scene::asset::{AssetRef, Dimension, FileHash, Placement, MODEL_SIZE_M};
 use luma_scene::definition::Definition;
 use luma_scene::environment::{HazeAppearance, SkyParams, VenueEnvironment, VenueHaze};
 use luma_scene::mesh::Glb;
@@ -1098,6 +1098,21 @@ impl Model {
     pub fn bounds(&self) -> Option<luma_scene::Aabb> {
         let (min, max) = self.glb.as_ref()?.bounds();
         Some(luma_scene::Aabb::new(min, max).transformed(self.placement.matrix()))
+    }
+
+    /// Its placement once `dimension` measures `metres`. The other two keep
+    /// their proportion to it, and the bottom centre stays where it is.
+    ///
+    /// `None` when it is not loaded, is flat that way, or `metres` is out of
+    /// [`MODEL_SIZE_M`].
+    #[must_use]
+    pub fn resized(&self, dimension: Dimension, metres: f64) -> Option<Placement> {
+        let bounds = self.bounds()?;
+        let factor = metres / dimension.of(&bounds)?;
+        let foot = bounds.center().with_y(bounds.min.y);
+        self.placement
+            .resized(factor as f32, foot)
+            .filter(|_| MODEL_SIZE_M.contains(&metres))
     }
 }
 

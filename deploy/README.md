@@ -337,6 +337,9 @@ after it. A new migration adds its line here.
   This server-only trigger refuses the new `glb:<sha256>@…` spelling below
   format 10. No row or sync rule changes. Publish compatible readers on
   both channels before raising the minimum and enabling import.
+  Resizing a model in the Stage inspector writes this form. Editing becomes
+  available when the server reports format 10 or higher and the client can
+  read that format.
 - `20261220050100_dmx_blocks.sql` — after
   `20261220042000_multipatch.sql` and before deploying the client that uploads
   `dmx_blocks` with every patch, which is refused without it. The sync rules

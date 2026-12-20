@@ -37,7 +37,7 @@ use view_panel::*;
 use viewport::*;
 
 use luma_lib::stage_render::VenueModels;
-use luma_scene::asset::FileHash;
+use luma_scene::asset::{Dimension, FileHash};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::rc::Rc;

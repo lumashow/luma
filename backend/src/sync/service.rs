@@ -5,7 +5,7 @@
 //! one `replica-changed` event.
 
 use std::collections::BTreeSet;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -14,6 +14,7 @@ use luma_sync::powersync::{sdk::SyncOptions, Connections, Database, HttpClient};
 use sqlx::SqlitePool;
 use tokio::sync::{watch, Notify};
 
+use crate::database::local::database::SYNC_FORMAT;
 use crate::database::local::venue_graph;
 use crate::events::{Event, Events};
 use crate::models::sync::{SyncRefusal, SyncStatus};
@@ -50,13 +51,36 @@ struct Observed {
     error: Option<String>,
 }
 
+/// What the server has said of the format of its data.
+#[derive(Default)]
+struct Server {
+    /// Zero until it has answered.
+    format: AtomicI64,
+    /// The server's data is past what this build reads: this service or its
+    /// connector found out, and nothing connects again until the app is
+    /// updated.
+    outdated: Arc<AtomicBool>,
+}
+
+impl Server {
+    fn said(&self, format: i64) {
+        self.format.store(format, Ordering::Release);
+        if format > SYNC_FORMAT {
+            self.outdated.store(true, Ordering::Release);
+        }
+    }
+
+    fn active_format(&self) -> Option<i64> {
+        let format = self.format.load(Ordering::Acquire);
+        (1..=SYNC_FORMAT).contains(&format).then_some(format)
+    }
+}
+
 #[derive(Clone)]
 pub struct Service {
     database: Arc<Database>,
     observed: Arc<Mutex<Observed>>,
-    /// The server's data is past what this build reads: the connector found
-    /// out, and nothing connects again until the app is updated.
-    outdated: Arc<AtomicBool>,
+    server: Arc<Server>,
     session: Arc<Notify>,
     shutdown: watch::Sender<bool>,
 }
@@ -89,7 +113,7 @@ impl Service {
         let service = Self {
             database: Arc::clone(&database),
             observed: Arc::default(),
-            outdated: Arc::default(),
+            server: Arc::default(),
             session: Arc::default(),
             shutdown: shutdown.clone(),
         };
@@ -97,7 +121,7 @@ impl Service {
         let session_database = Arc::clone(&database);
         let session_events = events.clone();
         let session = Arc::clone(&service.session);
-        let outdated = Arc::clone(&service.outdated);
+        let server = Arc::clone(&service.server);
         let session_shutdown = shutdown.subscribe();
         tokio::spawn(async move {
             // Keep the actors through disconnect. Runtime shutdown can cancel
@@ -110,7 +134,7 @@ impl Service {
                 state_pool,
                 session_events,
                 session,
-                outdated,
+                server,
                 &mut lock,
                 session_shutdown,
             )
@@ -129,7 +153,14 @@ impl Service {
     /// build: a test's own connector shares it with the status.
     #[cfg(test)]
     pub(super) fn outdated(&self) -> Arc<AtomicBool> {
-        Arc::clone(&self.outdated)
+        Arc::clone(&self.server.outdated)
+    }
+
+    /// The format of the server's data, once the server has said it and while
+    /// this build reads it. An edit that older builds cannot read waits on it.
+    #[must_use]
+    pub fn active_format(&self) -> Option<i64> {
+        self.server.active_format()
     }
 
     /// This process just signed someone in: connect now, not at the next
@@ -162,7 +193,7 @@ impl Service {
             last_synced_at: observed.last_synced_at.clone(),
             caught_up: observed.caught_up,
             pending_uploads: usize::try_from(pending).unwrap_or(0),
-            update_required: self.outdated.load(Ordering::Acquire),
+            update_required: self.server.outdated.load(Ordering::Acquire),
             refused,
             media: None,
         })
@@ -193,7 +224,7 @@ async fn sessions(
     state_pool: SqlitePool,
     events: Events,
     session: Arc<Notify>,
-    outdated: Arc<AtomicBool>,
+    server: Arc<Server>,
     lock: &mut LibraryLock,
     mut shutdown: watch::Receiver<bool>,
 ) {
@@ -204,7 +235,7 @@ async fn sessions(
         .timeout(Duration::from_secs(20))
         .build()
         .unwrap_or_default();
-    let mut server_asked = tokio::time::Instant::now();
+    let mut server_asked: Option<tokio::time::Instant> = None;
     loop {
         let signed_in = match crate::database::local::auth::get_current_user_id(&state_pool).await {
             Ok(user) => user,
@@ -245,7 +276,7 @@ async fn sessions(
                     database.sync.clone(),
                     database.sql.clone(),
                     state_pool.clone(),
-                    Arc::clone(&outdated),
+                    Arc::clone(&server.outdated),
                 ) {
                     // The sync rules declare `owned`, `venue` and `library`
                     // with `auto_subscribe: true`, and `SyncOptions` includes
@@ -257,10 +288,12 @@ async fn sessions(
             }
         }
         if let Some(principal) = &current {
-            if server_asked.elapsed() >= SERVER_POLL {
-                server_asked = tokio::time::Instant::now();
-                if !outdated.load(Ordering::Acquire) && behind(&http, &state_pool).await {
-                    outdated.store(true, Ordering::Release);
+            if server_asked.is_none_or(|asked| asked.elapsed() >= SERVER_POLL) {
+                server_asked = Some(tokio::time::Instant::now());
+                if !server.outdated.load(Ordering::Acquire) {
+                    if let Some(format) = server_format(&http, &state_pool).await {
+                        server.said(format);
+                    }
                 }
                 // Asked of a build behind the server too: what it holds
                 // back now is not in the queue when it updates.
@@ -269,7 +302,7 @@ async fn sessions(
         }
         // A build behind the server's data would read it wrongly and have
         // every write refused: stop, rather than let the SDK retry forever.
-        if outdated.load(Ordering::Acquire) {
+        if server.outdated.load(Ordering::Acquire) {
             database.sync.disconnect().await;
         }
         announce_revocation(&state_pool, &events, &mut revoked).await;
@@ -287,11 +320,10 @@ async fn sessions(
     database.sync.disconnect().await;
 }
 
-async fn behind(http: &reqwest::Client, state_pool: &SqlitePool) -> bool {
-    let Ok(Some(token)) = crate::database::local::auth::get_current_access_token(state_pool).await
-    else {
-        return false;
-    };
+async fn server_format(http: &reqwest::Client, state_pool: &SqlitePool) -> Option<i64> {
+    let token = crate::database::local::auth::get_current_access_token(state_pool)
+        .await
+        .ok()??;
     super::connector::server_format(
         http,
         &crate::config::postgrest_url(),
@@ -299,7 +331,6 @@ async fn behind(http: &reqwest::Client, state_pool: &SqlitePool) -> bool {
         &token,
     )
     .await
-    .is_some_and(|server| server > crate::database::local::database::SYNC_FORMAT)
 }
 
 async fn follow_chat_choice(state_pool: &SqlitePool, pool: &SqlitePool, principal: &str) {
@@ -576,5 +607,24 @@ async fn replicas(database: Arc<Database>, events: Events, mut shutdown: watch::
         events.emit(Event::ReplicaChanged {
             tables: std::mem::take(&mut changed).into_iter().collect(),
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Edits that wait for a format may not go by one this build cannot read,
+    /// nor by a guess.
+    #[test]
+    fn the_format_is_active_once_said_and_while_this_build_reads_it() {
+        let server = Server::default();
+        assert_eq!(server.active_format(), None);
+        server.said(SYNC_FORMAT);
+        assert_eq!(server.active_format(), Some(SYNC_FORMAT));
+        assert!(!server.outdated.load(Ordering::Acquire));
+        server.said(SYNC_FORMAT + 1);
+        assert_eq!(server.active_format(), None);
+        assert!(server.outdated.load(Ordering::Acquire));
     }
 }

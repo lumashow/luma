@@ -421,6 +421,30 @@ impl Visualizer {
         stage.idle = None;
     }
 
+    /// The model a piece draws, as it is on screen.
+    pub(crate) fn piece_model(&self, id: &str) -> Option<scene_desc::Model> {
+        let stage = self.stage.borrow();
+        let piece = stage.scene.as_ref()?.pieces.iter().find(|p| p.id == id)?;
+        match &piece.geometry {
+            scene_desc::Geometry::Model(model) => Some(model.clone()),
+            _ => None,
+        }
+    }
+
+    /// Draw a piece's model at another size, until the rig is next read.
+    pub(crate) fn preview_model_size(&mut self, id: &str, dimension: Dimension, metres: f64) {
+        let mut stage = self.stage.borrow_mut();
+        let pieces = stage.scene.iter_mut().flat_map(|scene| &mut scene.pieces);
+        for piece in pieces.filter(|piece| piece.id == id) {
+            if let scene_desc::Geometry::Model(model) = &mut piece.geometry
+                && let Some(placement) = model.resized(dimension, metres)
+            {
+                model.placement = placement;
+            }
+        }
+        stage.idle = None;
+    }
+
     /// One dragged piece's or fixture's current *previewed* pose, in the socket layer's
     /// frame — what the gizmo wrote into the scene, read back so the commit
     /// inverts exactly what is on screen.

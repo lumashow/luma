@@ -128,6 +128,7 @@ use crate::models::venues::{Venue, VenueMember};
 use crate::models::waveforms::TrackWaveform;
 
 use crate::settings::AppSettings;
+use luma_scene::asset::Dimension;
 use luma_scene::environment::{VenueEnvironment, VenueHaze};
 use luma_scene::venue::LocalTransform;
 
@@ -390,6 +391,13 @@ commands! {
     stage::move_free(
         venue_id: String,
         moves: Vec<(String, LocalTransform)>,
+    ) -> PlacementReport;
+    stage::resize_model(
+        venue_id: String,
+        node_id: String,
+        was: String,
+        dimension: Dimension,
+        metres: f64,
     ) -> PlacementReport;
     stage::delete_subtrees(venue_id: String, node_ids: Vec<String>) -> ResolvedVenue;
 

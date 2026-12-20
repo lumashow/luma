@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, HashSet};
 use luma_core::{Event, LibraryError, Luma};
 use luma_lib::models::venue_graph::PlacementReport;
 use luma_render::frame::EditorObject;
+use luma_scene::asset::Dimension;
 use luma_scene::venue::{Attachment, LocalTransform, NodeSockets as _};
 use rune::Tx;
 
@@ -202,6 +203,33 @@ pub(super) fn edit_free(
         let pending = s
             .library
             .move_free(&build.venue_id, vec![(node.to_owned(), next)]);
+        verb(s, pending);
+    }
+}
+
+/// A preview changes only what is drawn, so a drag is one write and one undo
+/// step.
+pub(super) fn resize_model(
+    s: &mut Luma,
+    node: &str,
+    dimension: Dimension,
+    metres: f64,
+    preview: bool,
+) {
+    let Some(build) = build_state(s) else { return };
+    if build.committing || build.selected.as_deref() != Some(node) {
+        return;
+    }
+    if preview {
+        if let Some(view) = crate::visualizer_mut(s) {
+            view.preview_model_size(node, dimension, metres);
+        }
+    } else if let Some(node) = build.graph.node(node)
+        && let Some(was) = &node.catalog_ref
+    {
+        let pending = s
+            .library
+            .resize_model(&build.venue_id, &node.id, was, dimension, metres);
         verb(s, pending);
     }
 }

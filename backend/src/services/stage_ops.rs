@@ -28,7 +28,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 
 use glam::{DMat4, DVec3};
-use luma_scene::asset::ModelRef;
+use luma_render::scene_desc::Model;
+use luma_scene::asset::{AssetRef, Dimension, ModelRef};
 use luma_scene::build;
 use luma_scene::catalog::VenueSockets;
 use luma_scene::mesh::import;
@@ -47,6 +48,7 @@ use crate::models::venue_graph::{
     PlacementReport, Reach, ResolvedVenue, StageCatalog, VenueGraphRows, VenueNode,
 };
 use crate::services::{distribute as distribute_service, fixture_create, patch as patch_service};
+use crate::stage_render::load_models;
 use crate::sync::triggers::Attribution;
 use crate::sync::venue_files::{VenueFileError, VenueFiles};
 use crate::venue_graph;
@@ -57,6 +59,17 @@ pub(crate) const MODEL_MEDIA_TYPE: &str = "model/gltf-binary";
 /// The step a truss span is quantized to, in metres — the structural module the
 /// whole authoring surface is on, named once in [`luma_scene::build`].
 pub const LENGTH_STEP_M: f64 = luma_scene::build::MODULE_M;
+
+/// The first sync format whose readers draw a model placed by a matrix, which
+/// is how a resized one is stored. The server refuses one before it.
+const PLACED_MODEL_FORMAT: i64 = 10;
+
+/// Whether models may be resized while the server's data is at `format`
+/// ([`crate::dispatch::AppServices::active_format`]).
+#[must_use]
+pub fn resizes_models(format: Option<i64>) -> bool {
+    format.is_some_and(|format| format >= PLACED_MODEL_FORMAT)
+}
 
 pub const STUB_LENGTH_M: f64 = 0.5;
 
@@ -406,6 +419,62 @@ impl<'a> Stage<'a> {
                 .map(|omission| format!("`{}` is drawn without {omission}", file.name)),
         );
         Ok(report)
+    }
+
+    /// Make the model a piece draws `metres` long in one `dimension`, in
+    /// proportion and standing where it stood ([`Model::resized`]). Only this
+    /// piece changes: not what hangs from it, nor others that draw the file.
+    ///
+    /// `was` is the `catalog_ref` whose size the person saw. Once the piece
+    /// draws anything else the edit is refused, so it never undoes another.
+    pub async fn resize_model(
+        &self,
+        files: &VenueFiles,
+        format: Option<i64>,
+        node_id: &str,
+        was: &str,
+        dimension: Dimension,
+        metres: f64,
+    ) -> Result<PlacementReport> {
+        let refused = |why: &str| StageError::Refused(why.into());
+        if !resizes_models(format) {
+            return Err(refused("models cannot be resized yet"));
+        }
+        let Some(AssetRef::Model(ModelRef { file, placement })) = AssetRef::parse(was) else {
+            return Err(refused("only a model of the venue's own can be resized"));
+        };
+        // Measured before the write, which holds the library.
+        let (mut models, _) =
+            load_models(files, self.venue_id, BTreeSet::from([file.clone()])).await;
+        let model = Model {
+            glb: models.remove(&file).flatten(),
+            file,
+            placement,
+        };
+        if model.glb.is_none() {
+            return Err(refused("the model cannot be read"));
+        }
+        let placement = model
+            .resized(dimension, metres)
+            .ok_or_else(|| refused("the model cannot be made that size"))?;
+
+        let mut access = self.write().await?;
+        let rows = venue_graph_db::get_graph(&mut access).await?;
+        let mut node = rows
+            .nodes
+            .into_iter()
+            .find(|node| node.id == node_id)
+            .ok_or_else(|| StageError::NotFound(format!("node `{node_id}` does not exist")))?;
+        if node.kind != NodeKind::Piece.as_str() {
+            return Err(refused("only a set piece can be resized"));
+        }
+        if node.catalog_ref.as_deref() != Some(was) {
+            return Err(refused("the model has changed since its size was read"));
+        }
+        let file = model.file;
+        node.catalog_ref = Some(ModelRef { file, placement }.to_string());
+        venue_graph_db::update_node(&mut access, &node).await?;
+        self.report(access, node_id).await
     }
 
     /// A **check**, not an edge — it is evaluated after the solve and never

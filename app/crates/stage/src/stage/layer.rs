@@ -544,7 +544,7 @@ pub(crate) fn build_layer(
                             .items_center()
                             .gap(6.0)
                             .padding(4.0)
-                            .child(float::label("Span"))
+                            .child(float::label("Length"))
                             .child(float::scrub(
                                 "stage-held-span",
                                 span,
@@ -556,7 +556,7 @@ pub(crate) fn build_layer(
                                     super::placing::set_held_param(s, "span", value);
                                 },
                             ))
-                            .agent_node(Role::Card, "Held span"),
+                            .agent_node(Role::Card, "Held length"),
                     )),
             );
         }

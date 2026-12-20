@@ -3,11 +3,14 @@ use std::io::Write;
 use std::path::Path;
 
 use glam::{DAffine3, DMat4, DQuat, DVec3, Vec3};
+use luma_render::scene_desc::Geometry;
+use luma_scene::asset::Dimension;
 use luma_scene::definition::LinkError;
 use luma_scene::mesh::export::glb;
 use luma_scene::mesh::{box_mesh, import as mesh_import, Material};
 use luma_scene::patch::Footprint;
 use luma_scene::venue::LocalTransform;
+use serde_json::json;
 use zip::write::SimpleFileOptions;
 use zip::ZipWriter;
 
@@ -15,8 +18,9 @@ use super::*;
 use crate::database::local::fixtures as fixtures_db;
 use crate::database::local::venue_access::{Read, VenueAccess, VenueResource, Write as Writes};
 use crate::dispatch::AppServices;
-use crate::services::stage_ops::{Frame, Stage};
+use crate::services::stage_ops::{Frame, Stage, StageError};
 use crate::services::{mvr_export, patch as patch_service};
+use crate::stage_render::VenueGeometry;
 use crate::test_support::TEST_OWNER;
 
 /// The UUID in [`rig`] of the object called `name`.
@@ -738,6 +742,120 @@ async fn an_imported_venue_reopens_and_goes_out_as_what_came_in() {
         }
         last = next;
     }
+}
+
+/// The box the model of the node called `name` takes up, in its node's axes.
+async fn boxed(services: &AppServices, venue_id: &str, name: &str) -> luma_scene::Aabb {
+    let files = services.venue_files();
+    let geometry = VenueGeometry::load(&services.db.0, files, &resources(), venue_id)
+        .await
+        .unwrap();
+    let (rows, _) = held(services, venue_id).await;
+    let id = &named(&rows, name).id;
+    let (scene, _) = geometry.scene();
+    let piece = scene.pieces.iter().find(|piece| &piece.id == id).unwrap();
+    match &piece.geometry {
+        Geometry::Model(model) => model.bounds().unwrap(),
+        _ => panic!("{name} draws no model of the venue's own"),
+    }
+}
+
+/// The twin draws the riser's file, mirrored and stretched.
+#[tokio::test]
+async fn one_model_is_resized_in_proportion_on_its_foot_and_undone() {
+    let directory = tempfile::tempdir().unwrap();
+    let services = library(directory.path()).await;
+    let venue = imported(&services, rig()).await.venue.id;
+    let (before, patch) = held(&services, &venue).await;
+    let twin = named(&before, "twin");
+    let old = twin.catalog_ref.as_deref().unwrap();
+    let was = boxed(&services, &venue, "twin").await;
+    let riser = boxed(&services, &venue, "riser").await;
+
+    let resources = resources();
+    let stage = Stage::new(&services.db.0, &resources, &venue);
+    let files = services.venue_files();
+    for dimension in Dimension::ALL {
+        let (held_now, _) = held(&services, &venue).await;
+        let current = named(&held_now, "twin").catalog_ref.clone().unwrap();
+        stage
+            .resize_model(files, Some(10), &twin.id, &current, dimension, 3.0)
+            .await
+            .unwrap();
+        let now = boxed(&services, &venue, "twin").await;
+        assert!((dimension.of(&now).unwrap() - 3.0).abs() < 1e-4);
+        let factor = now.size() / was.size();
+        assert!(factor.abs_diff_eq(Vec3::splat(factor.x), 1e-4), "{factor}");
+        let foot = |b: &luma_scene::Aabb| b.center().with_y(b.min.y);
+        assert!(foot(&now).abs_diff_eq(foot(&was), 1e-4));
+    }
+    assert_eq!(boxed(&services, &venue, "riser").await.size(), riser.size());
+
+    // Nothing but the model of that one node.
+    let (mut after, _) = held(&services, &venue).await;
+    let node = after.nodes.iter_mut().find(|n| n.id == twin.id).unwrap();
+    assert_ne!(node.catalog_ref.as_deref(), Some(old));
+    node.catalog_ref = Some(old.into());
+    assert_eq!(json!(after), json!(before));
+
+    stage.restore(&before, &patch).await.unwrap();
+    assert_eq!(json!(held(&services, &venue).await.0), json!(before));
+}
+
+#[tokio::test]
+async fn a_resize_is_refused_early_stale_or_for_anything_but_a_piece() {
+    let directory = tempfile::tempdir().unwrap();
+    let services = library(directory.path()).await;
+    let venue = imported(&services, rig()).await.venue.id;
+    let (before, _) = held(&services, &venue).await;
+    let resources = resources();
+    let stage = Stage::new(&services.db.0, &resources, &venue);
+    let files = services.venue_files();
+    let drawn = |name: &str| named(&before, name).catalog_ref.clone().unwrap();
+    let id = |name: &str| named(&before, name).id.clone();
+    let resize = |format, name: &str, was: String, metres| {
+        let (stage, id) = (&stage, id(name));
+        async move {
+            let wide = Dimension::Width;
+            let made = stage.resize_model(files, format, &id, &was, wide, metres);
+            made.await.map(|_| ())
+        }
+    };
+
+    // No server has said it holds one, or it said it does not.
+    for format in [None, Some(7), Some(9)] {
+        let early = resize(format, "riser", drawn("riser"), 3.0).await;
+        assert!(matches!(early, Err(StageError::Refused(_))), "{format:?}");
+    }
+    let command = json!({
+        "venueId": venue, "nodeId": id("riser"), "was": drawn("riser"),
+        "dimension": "width", "metres": 3.0,
+    });
+    let command = crate::dispatch::dispatch(&services, "resize_model", &command).await;
+    assert!(matches!(command, Err(CommandError::Invalid(_))));
+
+    // The twin's size was read, not the riser's.
+    let stale = resize(Some(10), "riser", drawn("twin"), 3.0).await;
+    assert!(matches!(stale, Err(StageError::Refused(_))), "{stale:?}");
+    // A light that draws a model, a group, and a catalog piece's ref.
+    for (name, was) in [
+        ("undriven", drawn("undriven")),
+        ("set", drawn("riser")),
+        ("riser", "truss/straight".to_owned()),
+    ] {
+        let other = resize(Some(10), name, was, 3.0).await;
+        assert!(matches!(other, Err(StageError::Refused(_))), "{name}");
+    }
+    for metres in [0.0, -1.0, 501.0, f64::NAN, f64::INFINITY] {
+        let size = resize(Some(10), "riser", drawn("riser"), metres).await;
+        assert!(matches!(size, Err(StageError::Refused(_))), "{metres}");
+    }
+    assert_eq!(json!(held(&services, &venue).await.0), json!(before));
+
+    // The same call goes through once nothing is in its way.
+    resize(Some(10), "riser", drawn("riser"), 3.0)
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
