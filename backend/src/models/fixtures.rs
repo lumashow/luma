@@ -471,7 +471,7 @@ pub struct PatchedFixture {
     pub fixture_path: String,
     pub label: Option<String>,
     /// The address was set by hand, so auto-patch derives around it rather than
-    /// over it. Local-only.
+    /// over it.
     pub address_pinned: bool,
 }
 
