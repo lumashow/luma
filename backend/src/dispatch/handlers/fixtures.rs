@@ -145,7 +145,7 @@ pub async fn get_fixture_definition(
             .await?;
     }
     let root = services.resources_root.clone();
-    let definition = tokio::task::spawn_blocking(move || crate::fixtures::definition(&root, &path))
+    let definition = tokio::task::spawn_blocking(move || crate::fixtures::placed(&root, &path))
         .await
         .map_err(|error| CommandError::Internal(error.to_string()))??;
     Ok((*definition).clone())
@@ -351,6 +351,35 @@ mod tests {
         let args = json!({ "venueId": venue });
         let rows = dispatch(services, "get_patched_fixtures", &args).await;
         rows.unwrap().as_array().unwrap().clone()
+    }
+
+    #[tokio::test]
+    async fn the_live_stage_resolves_split_lights_without_offering_them_for_placement() {
+        use crate::fixtures::gdtf::tests::breaks::wide_file;
+        use crate::sync::triggers::Attribution;
+
+        let directory = tempfile::tempdir().unwrap();
+        let resources = crate::resources::source_resources_root().unwrap();
+        let services = crate::test_support::signed_in(directory.path(), resources).await;
+        let room = venue(&services, "Room").await;
+        let file = services
+            .venue_files()
+            .import(
+                &room,
+                "panel.gdtf",
+                imported::MEDIA_TYPE,
+                std::io::Cursor::new(wide_file()),
+                Attribution::PERSON,
+            )
+            .await
+            .unwrap();
+        let path = imported::fixture_path(&room, &file.hash, "Wide");
+        let definition = dispatch(&services, "get_fixture_definition", &json!({"path": path}))
+            .await
+            .unwrap();
+        assert_eq!(definition["modes"][0]["heads"].as_array().unwrap().len(), 3);
+        assert!(patch(&services, &room, &path, "Wide").await.is_err());
+        assert!(patched(&services, &room).await.is_empty());
     }
 
     #[tokio::test]

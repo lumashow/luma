@@ -521,6 +521,7 @@ pub fn scene(
         .venue
         .nodes
         .iter()
+        .filter(|node| !node.drawn_as_piece)
         .map(|node| (node.id.as_str(), node))
         .collect();
     scene_desc::Scene {

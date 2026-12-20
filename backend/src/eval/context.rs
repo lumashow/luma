@@ -430,6 +430,14 @@ mod head_geometry_tests {
             assert!(part[0].1 != part[1].1 && part[1].1 != part[2].1 && part[0].1 != part[2].1);
         }
 
+        // A previously unresolved MVR light stands at the model's origin.
+        // Discovering its GDTF later must not add a second housing there.
+        hang("stand-in", &gdtf("Wide"), "Wide", 0, "").await;
+        sqlx::query("UPDATE venue_nodes SET catalog_ref = NULL WHERE id = 'stand-in'")
+            .execute(pool)
+            .await
+            .unwrap();
+
         // The stage has the same cells, and a group can hold one of them.
         let room = VenueResource::Venue(venue);
         let mut access = VenueAccess::<Write>::write(pool, room).await.unwrap();
@@ -451,6 +459,8 @@ mod head_geometry_tests {
         let row = stage.fixtures.iter().find(|f| f.id == "split").unwrap();
         assert_eq!(stage.cells(row), 3);
         let (scene, _) = stage.scene();
+        assert!(scene.pieces.iter().any(|p| p.id == "stand-in"));
+        assert!(!scene.fixtures.iter().any(|f| f.id == "stand-in"));
         for id in ["split", "split part", "split unpatched"] {
             assert!(scene.fixtures.iter().any(|f| f.id == id));
         }

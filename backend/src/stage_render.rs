@@ -210,7 +210,7 @@ impl VenueGeometry {
                 .iter()
                 .filter(|f| definitions.contains_key(&f.fixture_path))
                 .filter_map(|f| {
-                    let pose = self.venue.pose(&f.id)?;
+                    let pose = self.venue.pose(&f.id).filter(|p| !p.is_drawn_as_piece())?;
                     let (pos, rot) = pose.data_pose();
                     Some(scene_desc::Fixture {
                         id: f.id.clone(),
