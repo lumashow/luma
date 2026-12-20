@@ -79,6 +79,7 @@ pub fn from_slice(bytes: &[u8]) -> Result<Glb> {
         images: Vec::new(),
         measured: std::sync::OnceLock::new(),
         node_measured: std::sync::OnceLock::new(),
+        mirrored: std::sync::OnceLock::new(),
     };
     // Measured here, as the GLB reader does, so frame assembly never waits.
     let _ = (glb.bounds(), glb.node_bounds(0));

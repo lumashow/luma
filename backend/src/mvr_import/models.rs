@@ -1,17 +1,19 @@
 //! The models of a planned scene, each a GLB that stands for itself: what an
-//! object draws becomes one file, drawn where its node stands.
+//! object draws is one file and how that stands in the object's node.
 //!
 //! The scene puts an object together out of `.glb` and `.3ds` entries and of
 //! symbols, each with a matrix that may scale, shear or mirror, under parents
 //! that may as well. A node can only stand and turn, so all of that goes into
-//! its model. Objects that come out alike share one, and a `.glb` placed as it
-//! is keeps its own bytes.
+//! the model's [`Placement`]. One `.glb` keeps its own bytes however it is
+//! placed. Several are put together as one file, in the space of the symbol
+//! that holds them, so everything that places the symbol shares it.
 
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use glam::{DAffine3, DMat3, DMat4, DVec3, Mat4};
-use luma_mvr::{Mvr, Source};
+use luma_mvr::{Geometry, Mvr, Source};
+use luma_scene::asset::Placement;
 use luma_scene::mesh::compose::{compose, outside_pictures};
 use luma_scene::mesh::export::glb;
 use luma_scene::mesh::import::{self, Siblings};
@@ -24,13 +26,14 @@ use super::{affine, Plan};
 const MAX_PLACEMENTS: usize = 100_000;
 /// Symbols inside symbols, which a symbol that places itself runs into.
 const MAX_SYMBOL_DEPTH: usize = 64;
+const TOO_DEEP: &str = "symbols are nested too deeply";
 /// Uncompressed, for the models and pictures together, and again for the
 /// models made of them.
 const MAX_BYTES: u64 = 512 << 20;
 
 /// The object's space from a model's. Both formats load Y-up and in metres,
 /// where MVR's `(x, y, z)` is `(x, z, -y) / 1000`.
-const MVR_FROM_MODEL: DMat3 = DMat3::from_cols(
+pub(crate) const MVR_FROM_MODEL: DMat3 = DMat3::from_cols(
     DVec3::new(1000.0, 0.0, 0.0),
     DVec3::new(0.0, 0.0, 1000.0),
     DVec3::new(0.0, -1000.0, 0.0),
@@ -38,8 +41,9 @@ const MVR_FROM_MODEL: DMat3 = DMat3::from_cols(
 
 pub struct Models {
     pub files: Vec<File>,
-    /// By [`Plan::nodes`] index, the file each node draws.
-    pub of: Vec<Option<usize>>,
+    /// By [`Plan::nodes`] index, the file each node draws and how it stands
+    /// there.
+    pub of: Vec<Option<(usize, Placement)>>,
     /// What is not drawn as the scene has it: why, and of what.
     pub lost: BTreeSet<(String, String)>,
     /// The archive entries that went into [`Self::files`].
@@ -54,7 +58,10 @@ pub struct File {
 /// What the scene places, by index into [`Plan::nodes`], before any of it is
 /// unpacked.
 struct Placements<'a> {
-    /// Archive entries, which the file may lack.
+    /// By node, the space its models are put together in, from a model's to
+    /// the node's.
+    spaces: Vec<DAffine3>,
+    /// Archive entries, which the file may lack, in the space of their node.
     entries: Vec<(usize, Cow<'a, str>, DAffine3)>,
     /// Symbol UUIDs the file does not define.
     undefined: Vec<&'a str>,
@@ -73,6 +80,9 @@ fn placements<'a>(mvr: &'a Mvr, plan: &Plan<'a>) -> Result<Placements<'a>, Strin
             .ok_or("the scene places too much geometry")?;
         Ok::<_, String>(())
     };
+    let from_model = DAffine3::from_mat3(MVR_FROM_MODEL);
+    let to_model = from_model.inverse();
+    let mut spaces = vec![DAffine3::IDENTITY; plan.nodes.len()];
     let mut entries = Vec::new();
     let mut undefined = Vec::new();
 
@@ -81,27 +91,47 @@ fn placements<'a>(mvr: &'a Mvr, plan: &Plan<'a>) -> Result<Placements<'a>, Strin
         if planned.has_definition() {
             continue;
         }
-        let geometry = &planned.object.geometry;
+        let mut geometry = &planned.object.geometry;
         spend(geometry.len())?;
+        // An object that only places a symbol is drawn as the symbol is.
+        let mut space = planned.from_mvr;
+        let mut depth = 0;
+        while let [Geometry {
+            source: Source::Symbol(uuid),
+            matrix,
+        }] = &geometry[..]
+        {
+            let Some(inner) = symbols.get(&uuid.to_ascii_lowercase()) else {
+                break;
+            };
+            if depth == MAX_SYMBOL_DEPTH {
+                return Err(TOO_DEEP.into());
+            }
+            spend(inner.len())?;
+            space *= affine(matrix);
+            geometry = inner;
+            depth += 1;
+        }
+        spaces[node] = space * from_model;
         // Reversed, so that they come off the stack in the file's order.
         let mut pending: Vec<_> = geometry
             .iter()
             .rev()
-            .map(|g| (g, planned.from_mvr, 0))
+            .map(|g| (g, DAffine3::IDENTITY, depth))
             .collect();
         while let Some((geometry, outer, depth)) = pending.pop() {
             let placed = outer * affine(&geometry.matrix);
             match &geometry.source {
                 Source::File(name) => {
-                    let transform = placed * DAffine3::from_mat3(MVR_FROM_MODEL);
-                    if !transform.as_affine3a().is_finite() {
+                    let transform = to_model * placed * from_model;
+                    if !(spaces[node] * transform).as_affine3a().is_finite() {
                         return Err(format!("{name}: placed out of reach"));
                     }
                     entries.push((node, entry(name), transform));
                 }
                 Source::Symbol(uuid) => {
                     if depth == MAX_SYMBOL_DEPTH {
-                        return Err("symbols are nested too deeply".into());
+                        return Err(TOO_DEEP.into());
                     }
                     let Some(inner) = symbols.get(&uuid.to_ascii_lowercase()) else {
                         undefined.push(uuid.as_str());
@@ -113,7 +143,11 @@ fn placements<'a>(mvr: &'a Mvr, plan: &Plan<'a>) -> Result<Placements<'a>, Strin
             }
         }
     }
-    Ok(Placements { entries, undefined })
+    Ok(Placements {
+        spaces,
+        entries,
+        undefined,
+    })
 }
 
 /// `mvr` is the file `plan` was made from.
@@ -122,7 +156,11 @@ fn placements<'a>(mvr: &'a Mvr, plan: &Plan<'a>) -> Result<Placements<'a>, Strin
 /// The scene places too much geometry, nests symbols too deeply or out of
 /// reach, or its models cannot be unpacked or are too large.
 pub fn models(mvr: &Mvr, plan: &Plan) -> Result<Models, String> {
-    let Placements { entries, undefined } = placements(mvr, plan)?;
+    let Placements {
+        mut spaces,
+        entries,
+        undefined,
+    } = placements(mvr, plan)?;
     let mut lost = BTreeSet::new();
     let mut lose = |why: &str, of: &str| {
         lost.insert((why.to_owned(), of.to_owned()));
@@ -174,15 +212,15 @@ pub fn models(mvr: &Mvr, plan: &Plan) -> Result<Models, String> {
         index.insert(name, source);
     }
 
-    let mut copies: Vec<Vec<(usize, Mat4)>> = vec![Vec::new(); plan.nodes.len()];
+    let mut copies: Vec<Vec<(usize, DAffine3)>> = vec![Vec::new(); plan.nodes.len()];
     for (node, name, transform) in &entries {
         let Some(source) = index[name.as_ref()] else {
             continue;
         };
-        let at = snapped(*transform);
+        let at = snapped(spaces[*node] * *transform);
         // Scaled to nothing along some axis, it has no side to light.
         if at.is_finite() && at.inverse().is_finite() {
-            copies[*node].push((source, at));
+            copies[*node].push((source, *transform));
         } else {
             lose("Not drawn, the scene scales it flat", name);
         }
@@ -193,7 +231,7 @@ pub fn models(mvr: &Mvr, plan: &Plan) -> Result<Models, String> {
     let mut made: HashMap<Vec<(usize, [u32; 16])>, Option<usize>> = HashMap::new();
     let mut left = MAX_BYTES;
     let mut of = Vec::with_capacity(plan.nodes.len());
-    for (planned, copies) in plan.nodes.iter().zip(&copies) {
+    for ((planned, copies), space) in plan.nodes.iter().zip(&mut copies).zip(&mut spaces) {
         let mut add = |file: File| {
             left = left
                 .checked_sub(file.data.len() as u64)
@@ -205,18 +243,28 @@ pub fn models(mvr: &Mvr, plan: &Plan) -> Result<Models, String> {
             of.push(None);
             continue;
         }
+        // One model needs no file to stand in.
+        if let [(_, at)] = &mut copies[..] {
+            *space *= std::mem::replace(at, DAffine3::IDENTITY);
+        }
+        let Some(placement) = Placement::new(snapped(*space)) else {
+            lose("Not drawn, the scene puts it out of reach", &planned.name());
+            of.push(None);
+            continue;
+        };
+        let copies: Vec<_> = copies.iter().map(|(s, at)| (*s, snapped(*at))).collect();
         let key = copies
             .iter()
             .map(|(source, at)| (*source, at.to_cols_array().map(f32::to_bits)))
             .collect();
         if let Some(&file) = made.get(&key) {
-            of.push(file);
+            of.push(file.map(|file| (file, placement)));
             continue;
         }
         let (name, data, alone) = &sources[copies[0].0];
         let composed = match copies[..] {
-            [(_, at)] if *alone && at == Mat4::IDENTITY => Ok(data.to_vec()),
-            _ => whole(&bytes, &siblings, copies),
+            [_] if *alone => Ok(data.to_vec()),
+            _ => whole(&bytes, &siblings, &copies),
         };
         let file = match composed {
             Ok(data) => Some(add(File {
@@ -229,7 +277,7 @@ pub fn models(mvr: &Mvr, plan: &Plan) -> Result<Models, String> {
             }
         };
         made.insert(key, file);
-        of.push(file);
+        of.push(file.map(|file| (file, placement)));
     }
     Ok(Models {
         files,
@@ -286,9 +334,10 @@ fn read<'a>(name: &str, data: &'a [u8], siblings: &Siblings) -> Result<Read<'a>,
 
 /// `transform` without the digits its file did not mean. A scene writes a
 /// turned object's axes to about six of them, which leaves each with its own
-/// few millionths of scale and shear. Kept, every object would need a model of
-/// its own. This rounds each axis to five digits, and where it starts from to a
-/// hundredth of a millimetre.
+/// few millionths of scale and shear. Kept, none would draw its model as it
+/// is, and no two symbols put together alike would share a file. This rounds
+/// each axis to five digits, and where it starts from to a hundredth of a
+/// millimetre.
 fn snapped(transform: DAffine3) -> Mat4 {
     let round = |v: DVec3, per_step: f64| {
         // Adding zero makes one zero of the two.

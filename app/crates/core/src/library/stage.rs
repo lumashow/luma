@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::future::Future;
 use std::path::Path;
 use std::sync::Arc;
@@ -9,7 +9,7 @@ use luma_lib::models::distribute::{DistributeLayout, DistributeReport};
 use luma_lib::models::fixtures::{FixtureDefinition, FixtureEntry, GdtfImport, PatchedFixture};
 use luma_lib::models::venue_graph::{PlacementReport, Reach, ResolvedVenue, VenueGraphRows};
 use luma_lib::stage_render::VenueModels;
-use luma_scene::asset::ModelRef;
+use luma_scene::asset::FileHash;
 use luma_scene::environment::{VenueEnvironment, VenueHaze};
 use luma_scene::venue::LocalTransform;
 
@@ -50,7 +50,7 @@ impl Library {
             for path in fixtures
                 .iter()
                 .map(|f| f.fixture_path.clone())
-                .collect::<std::collections::BTreeSet<_>>()
+                .collect::<BTreeSet<_>>()
             {
                 // A venue can outlive a fixture bundle: a definition that no
                 // longer resolves leaves that fixture undrawn rather than
@@ -73,18 +73,18 @@ impl Library {
         })
     }
 
-    /// The models `refs` name among the venue's pieces, downloading what this
+    /// The models in these `files` of the venue, downloading what this
     /// device lacks. One that cannot be had is left out, and the flag says so.
     ///
     /// Apart from [`Self::venue_rig`], so a rig is never held up by a download.
     pub fn venue_models(
         &self,
         venue_id: &str,
-        refs: Vec<ModelRef>,
+        files: BTreeSet<FileHash>,
     ) -> impl Future<Output = Result<(VenueModels, bool), LibraryError>> + use<> {
         let venue_id = venue_id.to_owned();
         self.call("load_models", |services| async move {
-            Ok(luma_lib::stage_render::load_models(services.venue_files(), &venue_id, refs).await)
+            Ok(luma_lib::stage_render::load_models(services.venue_files(), &venue_id, files).await)
         })
     }
 

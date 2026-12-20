@@ -3291,7 +3291,7 @@ async fn an_mvr_round_trips_through_another_members_device() {
         .await
         .unwrap();
     if format < 10 {
-        // The venue uses transforms, unpatched lights and a focus point.
+        // The venue uses transforms, unpatched lights and a stretched model.
         // Even an older server must refuse the import as a whole.
         drained(&a.sql).await;
         let refusals = not_saved(&a.sql).await;
@@ -3335,7 +3335,7 @@ async fn an_mvr_round_trips_through_another_members_device() {
         .await
         .unwrap();
     wait_for_upload(&a.sql).await;
-    assert_eq!(upload_files(&owner, &containers, USER).await, 4);
+    assert_eq!(upload_files(&owner, &containers, USER).await, 3);
     wait_for_upload(&a.sql).await;
     assert_eq!(rpc_join(&containers, OTHER, &code).await, venue);
     let b = device(&at_b, &containers, OTHER).await;
@@ -3343,12 +3343,18 @@ async fn an_mvr_round_trips_through_another_members_device() {
     settles(
         &b.sql,
         &count("venue_files", "venue_id", &venue),
-        "4",
-        "the GDTFs and the models",
+        "3",
+        "both GDTFs and the one shared model",
     )
     .await;
     let before = export(&b.sql, &member).await;
     let tree = mvr_venue::tests::hierarchy(&source);
+    // The two copies use the same bytes but sit and stretch differently.
+    let original = mvr_venue::tests::said(&source);
+    let received = mvr_venue::tests::said(&before);
+    for name in ["riser", "twin"] {
+        original[name].draws(&received[name]);
+    }
     assert_eq!(tree, mvr_venue::tests::hierarchy(&before));
     // The truss on a part of a light is on it, and where it was, at each end.
     let hood = |mvr: &[u8]| mvr_venue::tests::mounting(mvr).remove("hood").unwrap();

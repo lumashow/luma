@@ -8,8 +8,7 @@
 //! neither a fixture row nor a model.
 //!
 //! Import writes free transforms and nullable addresses and must wait for
-//! server format 9. Inversion, multipatch, roles, focus and geometry links
-//! require 10.
+//! server format 10 for roles, geometry links, shared models and fixture settings.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::Cursor;
@@ -115,7 +114,7 @@ struct Object {
     /// Index into [`Scene::objects`]. The room itself for `None`.
     parent: Option<usize>,
     held: Attachment,
-    model: Option<String>,
+    model: Option<ModelRef>,
     role: Option<NodeRole>,
     light: Option<Light>,
 }
@@ -157,10 +156,10 @@ impl Scene {
         // Files that turn out to be the same are one file of the venue.
         let mut files = Vec::new();
         let mut held = HashSet::new();
-        let mut refs = Vec::with_capacity(drawn.len());
+        let mut hashes = Vec::with_capacity(drawn.len());
         for file in drawn {
             let hash = FileHash::of(&file.data);
-            refs.push(ModelRef(hash.clone()).to_string());
+            hashes.push(hash.clone());
             if held.insert(hash) {
                 files.push(File {
                     name: file.name,
@@ -251,7 +250,10 @@ impl Scene {
                     at: node.local,
                     geometry: node.geometry.clone(),
                 },
-                model: model.map(|i| refs[i].clone()),
+                model: model.map(|(file, placement)| ModelRef {
+                    file: hashes[file].clone(),
+                    placement,
+                }),
                 role: node.role,
                 light,
             });
@@ -306,8 +308,9 @@ fn rows(objects: Vec<Object>, venue_id: &str, root: &str) -> (VenueGraphRows, Ve
         let light = object.light.as_ref();
         let focus = light.and_then(|light| light.focus.as_deref());
         let focus = focus.map(|point| across(venue_id, point));
+        let model = object.model.map(|model| model.to_string());
         let catalog_ref = match object.light {
-            None => object.model,
+            None => model,
             Some(light) => {
                 let path = light
                     .gdtf
@@ -316,7 +319,7 @@ fn rows(objects: Vec<Object>, venue_id: &str, root: &str) -> (VenueGraphRows, Ve
                 let looks = if light.has_definition {
                     path.clone()
                 } else {
-                    object.model
+                    model
                 };
                 patch.push(PatchedFixture {
                     id: id.clone(),

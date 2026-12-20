@@ -240,6 +240,7 @@ pub(crate) fn build(
         let Some(piece) = scene.pieces.iter().find(|p| &p.id == id) else {
             continue;
         };
+        let mut placement = Mat4::IDENTITY;
         let (lo, hi) = match &piece.geometry {
             Geometry::MeshPath(path) => {
                 let Ok(glb) = lib.get(path) else {
@@ -263,6 +264,7 @@ pub(crate) fn build(
                 let Some(glb) = &model.glb else {
                     continue;
                 };
+                placement = model.placement.matrix();
                 glb.bounds()
             }
         };
@@ -276,6 +278,7 @@ pub(crate) fn build(
         let model = to_world
             * three_pose_from_data(piece.pos, piece.rot)
             * Mat4::from_scale(Vec3::splat(piece.scale))
+            * placement
             * Mat4::from_translation((lo + hi) * 0.5);
         out.push(Overlay {
             mesh,
@@ -656,8 +659,8 @@ fn footprint_centre(geometry: &Geometry, lib: &mut Library) -> Vec3 {
             }
         }
         Geometry::MissingFixture {} => crate::scene_desc::MISSING_FIXTURE.bounds(),
-        Geometry::Model(model) => match &model.glb {
-            Some(glb) => glb.bounds(),
+        Geometry::Model(model) => match model.bounds() {
+            Some(bounds) => (bounds.min, bounds.max),
             None => return Vec3::ZERO,
         },
         Geometry::Procedural(_) => return Vec3::ZERO,

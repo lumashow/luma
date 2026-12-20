@@ -11,10 +11,11 @@
 //! Anything outside a layer goes into a layer named after the venue.
 //!
 //! Written: fixtures imported from GDTF, with the file's own bytes; pieces
-//! that are one GLB, which is a venue file (`glb:<sha256>`) or a catalog mesh;
+//! that are one GLB, which is a venue file or a catalog mesh;
 //! generated truss, as a GLB of the mesh the stage draws; and pieces with no
 //! shape, as groups. A piece with a role goes by it, drawn or not, and a
-//! fixture names the focus point it is aimed at. Anything else in the room is
+//! fixture names the focus point it is aimed at. A repeated venue model is written once
+//! as a symbol with a placement per use. Anything else in the room is
 //! [`Omitted`], and a file without it is made only for a caller that asks for
 //! one.
 //!
@@ -26,10 +27,12 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use glam::{DAffine3, DMat3, DMat4, DVec3};
-use luma_mvr::{Address, Content, Fixture, Layer, Matrix, Mvr, SceneNode};
+use luma_mvr::{
+    Address, Content, Fixture, Geometry, Layer, Matrix, Mvr, SceneNode, Source, Symdef,
+};
 use luma_render::materials::ALUMINIUM;
-use luma_scene::asset::{AssetRef, ModelRef};
-use luma_scene::catalog::{node_params, Geometry};
+use luma_scene::asset::{AssetRef, Placement};
+use luma_scene::catalog::{self, node_params};
 use luma_scene::mesh::export::glb;
 use luma_scene::venue::{Attachment, Edge, NodeKind, NodePose, Params, Warning};
 use sqlx::SqlitePool;
@@ -41,7 +44,7 @@ use crate::database::local::{
 use crate::fixtures::imported::{self, Modes};
 use crate::models::fixtures::PatchedFixture;
 use crate::models::venue_graph::NodeRole;
-use crate::mvr_import::{stage_from_mvr, HALF_TURN};
+use crate::mvr_import::{models::MVR_FROM_MODEL, stage_from_mvr, HALF_TURN};
 use crate::services::mvr_venue::across;
 use crate::sync::venue_files::{FileHash, VenueFiles};
 use crate::venue_graph;
@@ -119,6 +122,8 @@ pub async fn export(
         archive: BTreeMap::new(),
         named: HashMap::new(),
         modes: HashMap::new(),
+        drawn: HashMap::new(),
+        symdefs: BTreeMap::new(),
     };
 
     // A fixture's GDTF says how far below its clamp it hangs, so the files come
@@ -141,6 +146,11 @@ pub async fn export(
     let rows = venue_graph_db::get_graph(&mut access).await?;
     let patch = fixtures_db::get_patched_fixtures(&mut access).await?;
     drop(access);
+    for pose in solved.poses() {
+        if let Some(AssetRef::Model(model)) = pose.asset() {
+            *assets.drawn.entry(model.file).or_default() += 1;
+        }
+    }
 
     let mut written: Vec<Written> = Vec::new();
     let mut omitted = Vec::new();
@@ -347,7 +357,8 @@ pub async fn export(
     }
     let layers = layers(written, venue_id, venue.name);
     let archive = assets.archive;
-    let mvr = tokio::task::spawn_blocking(move || Mvr::new(&layers, &archive))
+    let symdefs: Vec<_> = assets.symdefs.into_values().collect();
+    let mvr = tokio::task::spawn_blocking(move || Mvr::new(&layers, &symdefs, &archive))
         .await
         .map_err(|error| error.to_string())?
         .map_err(|error| error.to_string())?;
@@ -364,6 +375,10 @@ struct Assets<'a> {
     named: HashMap<String, String>,
     /// Each GDTF of the venue, read once.
     modes: HashMap<FileHash, Result<Modes, String>>,
+    /// How many poses draw each of the venue's models.
+    drawn: HashMap<FileHash, usize>,
+    /// Those that more than one does, once they are in the archive.
+    symdefs: BTreeMap<FileHash, Symdef>,
 }
 
 impl Assets<'_> {
@@ -450,21 +465,50 @@ impl Assets<'_> {
         Ok(modes)
     }
 
-    /// The archive's name for the one GLB an asset draws.
-    async fn model(&mut self, asset: Option<AssetRef>, params: &Params) -> Result<String, Why> {
+    /// What an object that draws an asset is made of.
+    async fn model(&mut self, asset: Option<AssetRef>, params: &Params) -> Result<Geometry, Why> {
         let piece = match asset.ok_or(Why::NoModel)? {
-            AssetRef::Model(ModelRef(hash)) => {
-                if let Some(name) = self.named.get(hash.as_str()) {
-                    return Ok(name.clone());
-                }
-                let (name, path) = self.venue_file(&hash).await.map_err(Why::Unreadable)?;
-                let bytes = read(path).await.map_err(Why::Unreadable)?;
-                return Ok(self.put(hash.as_str(), &name, "glb", bytes));
+            AssetRef::Model(model) => {
+                let source = self.own_model(&model.file).await.map_err(Why::Unreadable)?;
+                let matrix = placed(model.placement);
+                return Ok(Geometry { source, matrix });
             }
             AssetRef::Catalog(piece) => piece,
         };
+        let name = self.catalog_model(piece, params).await?;
+        Ok(whole(name))
+    }
+
+    /// One of the venue's models: its file, or the symbol of it.
+    async fn own_model(&mut self, hash: &FileHash) -> Result<Source, String> {
+        let name = match self.named.get(hash.as_str()) {
+            Some(name) => name.clone(),
+            None => {
+                let (name, path) = self.venue_file(hash).await?;
+                let bytes = read(path).await?;
+                self.put(hash.as_str(), &name, "glb", bytes)
+            }
+        };
+        if self.drawn.get(hash).is_none_or(|&times| times < 2) {
+            return Ok(Source::File(name));
+        }
+        let venue_id = self.venue_id;
+        let symdef = self.symdefs.entry(hash.clone()).or_insert_with(|| Symdef {
+            uuid: across(venue_id, hash.as_str()),
+            name: name.strip_suffix(".glb").unwrap_or(&name).to_owned(),
+            geometry: vec![whole(name)],
+        });
+        Ok(Source::Symbol(symdef.uuid.clone()))
+    }
+
+    /// The archive's name for the one GLB a catalog piece is.
+    async fn catalog_model(
+        &mut self,
+        piece: &catalog::Piece,
+        params: &Params,
+    ) -> Result<String, Why> {
         match piece.geometry {
-            Geometry::Mesh { path } => {
+            catalog::Geometry::Mesh { path } => {
                 if let Some(name) = self.named.get(path) {
                     return Ok(name.clone());
                 }
@@ -473,7 +517,7 @@ impl Assets<'_> {
                     .map_err(Why::Unreadable)?;
                 Ok(self.put(path, path, "glb", bytes))
             }
-            Geometry::Procedural(family) => {
+            catalog::Geometry::Procedural(family) => {
                 let part = node_params(family, params);
                 // Pieces built alike share the key, and so the file.
                 let key = part.mesh_key();
@@ -631,6 +675,21 @@ fn frame(world: DMat4, turn: DMat3, origin: DVec3) -> DAffine3 {
         * DAffine3::from_mat4(world)
         * DAffine3::from_mat3_translation(turn, origin)
         * axes
+}
+
+/// A file as it is.
+fn whole(name: String) -> Geometry {
+    Geometry {
+        source: Source::File(name),
+        matrix: Matrix::default(),
+    }
+}
+
+/// How a model stands in its object, in the object's axes.
+fn placed(placement: Placement) -> Matrix {
+    let axes = DAffine3::from_mat3(MVR_FROM_MODEL);
+    let placement = DAffine3::from_mat4(placement.matrix().as_dmat4());
+    matrix(axes * placement * axes.inverse())
 }
 
 /// `local` without the noise of working it out, so that a file made from a

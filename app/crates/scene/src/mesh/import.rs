@@ -226,6 +226,7 @@ pub fn import_within(bytes: &[u8], siblings: &Siblings, budget: &mut Budget) -> 
         images: importer.images,
         measured: std::sync::OnceLock::new(),
         node_measured: std::sync::OnceLock::new(),
+        mirrored: std::sync::OnceLock::new(),
     };
     // Frame assembly asks for both. Measured here, they are never its wait.
     let _ = (glb.bounds(), glb.node_bounds(0));

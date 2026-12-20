@@ -333,6 +333,10 @@ after it. A new migration adds its line here.
   `SYNC_FORMAT = 10` to both stable and nightly, then raise `data_format()` to
   10 in a separate migration. Until then the server refuses the whole import
   of an MVR that hangs anything from a fixture's geometry (`ChildPosition`).
+- `20261220045000_placed_models.sql` — before any shared model placements.
+  This server-only trigger refuses the new `glb:<sha256>@…` spelling below
+  format 10. No row or sync rule changes. Publish compatible readers on
+  both channels before raising the minimum and enabling import.
 - `20261220050100_dmx_blocks.sql` — after
   `20261220042000_multipatch.sql` and before deploying the client that uploads
   `dmx_blocks` with every patch, which is refused without it. The sync rules

@@ -7,7 +7,10 @@ use std::io::{Cursor, Write as _};
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, DateTime, ZipWriter};
 
-use crate::{error, Address, Error, Matrix, Mvr, MAX_DEPTH, MAX_ENTRIES, MAX_FILE, SCENE};
+use crate::{
+    error, Address, Error, Geometry, Matrix, Mvr, Source, Symdef, MAX_DEPTH, MAX_ENTRIES, MAX_FILE,
+    SCENE,
+};
 
 /// A layer of a new scene. Every UUID is the caller's, so that exporting the
 /// same thing again names it the same.
@@ -35,13 +38,13 @@ pub struct SceneNode {
 #[derive(Debug, Clone)]
 pub enum Content {
     Group,
-    /// A `SceneObject` of these `.glb` files, each at the object's origin.
-    SceneObject(Vec<String>),
+    /// A `SceneObject` of models and symbols.
+    SceneObject(Vec<Geometry>),
     /// As a `SceneObject`, and drawn or not.
-    Truss(Vec<String>),
-    VideoScreen(Vec<String>),
+    Truss(Vec<Geometry>),
+    VideoScreen(Vec<Geometry>),
     /// What a fixture is aimed at. It has nothing under it.
-    FocusPoint(Vec<String>),
+    FocusPoint(Vec<Geometry>),
     Fixture(Fixture),
 }
 
@@ -50,7 +53,7 @@ pub struct Fixture {
     /// The `.gdtf` file that describes it.
     pub gdtf: String,
     /// An explicit model for a light whose housing is unavailable.
-    pub geometry: Option<String>,
+    pub geometry: Option<Geometry>,
     /// The name of a DMX mode in that file.
     pub mode: String,
     /// Empty only for one that goes by the number of its `multipatch`.
@@ -76,17 +79,33 @@ impl Fixture {
 }
 
 impl Mvr {
-    /// A new archive: the scene, and `files` by the names its objects use for
-    /// them. The same input gives the same bytes. The files are stored as they
+    /// A new archive: the scene, the symbols its objects place, and `files` by
+    /// the names both use for them. The same input gives the same bytes. The files are stored as they
     /// are; whether a GDTF has the mode named is not checked.
-    pub fn new(layers: &[Layer], files: &BTreeMap<String, Vec<u8>>) -> Result<Self, Error> {
+    pub fn new(
+        layers: &[Layer],
+        symdefs: &[Symdef],
+        files: &BTreeMap<String, Vec<u8>>,
+    ) -> Result<Self, Error> {
         check_files(files)?;
+        let names = Names { symdefs, files };
         let mut xml = format!(
             "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
              <GeneralSceneDescription verMajor=\"1\" verMinor=\"6\" provider=\"Luma\" \
-             providerVersion=\"{}\"><Scene><Layers>",
+             providerVersion=\"{}\"><Scene>",
             env!("CARGO_PKG_VERSION"),
         );
+        if !symdefs.is_empty() {
+            xml.push_str("<AUXData>");
+            for symdef in symdefs {
+                let (uuid, name) = (guid(&symdef.uuid)?, escape(&symdef.name)?);
+                let _ = write!(xml, "<Symdef uuid=\"{uuid}\" name=\"{name}\"><ChildList>");
+                names.write_geometry(&mut xml, uuid, &symdef.geometry)?;
+                xml.push_str("</ChildList></Symdef>");
+            }
+            xml.push_str("</AUXData>");
+        }
+        xml.push_str("<Layers>");
         for layer in layers {
             let _ = write!(
                 xml,
@@ -97,7 +116,7 @@ impl Mvr {
             if layer.matrix != Matrix::default() {
                 let _ = write!(xml, "<Matrix>{}</Matrix>", layer.matrix);
             }
-            write_children(&mut xml, &layer.children, files, 1)?;
+            write_children(&mut xml, &layer.children, &names, 1)?;
             xml.push_str("</Layer>");
         }
         xml.push_str("</Layers></Scene></GeneralSceneDescription>\n");
@@ -161,15 +180,78 @@ fn check_files(files: &BTreeMap<String, Vec<u8>>) -> Result<(), Error> {
     Ok(())
 }
 
+/// What the scene may refer to.
+struct Names<'a> {
+    symdefs: &'a [Symdef],
+    files: &'a BTreeMap<String, Vec<u8>>,
+}
+
+impl Names<'_> {
+    /// `of` is the UUID of what the file is for.
+    fn file(&self, of: &str, name: &str, kind: &str) -> Result<String, Error> {
+        if name.ends_with(kind) && self.files.contains_key(name) {
+            escape(name)
+        } else {
+            error(format!(
+                "{of} needs {name:?}, which is not a {kind} file given"
+            ))
+        }
+    }
+
+    /// What the object or symbol `of` is drawn as.
+    fn write_geometry(&self, xml: &mut String, of: &str, list: &[Geometry]) -> Result<(), Error> {
+        for geometry in list {
+            let (tag, named) = match &geometry.source {
+                Source::File(name) => {
+                    let name = self.file(of, name, ".glb")?;
+                    ("Geometry3D", format!("fileName=\"{name}\""))
+                }
+                Source::Symbol(symdef) => {
+                    if !self.symdefs.iter().any(|given| given.uuid == *symdef) {
+                        return error(format!("{of} needs the symbol {symdef:?}, not given"));
+                    }
+                    let uuid = symbol_uuid(of, symdef);
+                    ("Symbol", format!("uuid=\"{uuid}\" symdef=\"{symdef}\""))
+                }
+            };
+            let _ = if geometry.matrix == Matrix::default() {
+                write!(xml, "<{tag} {named}/>")
+            } else {
+                let matrix = geometry.matrix;
+                write!(xml, "<{tag} {named}><Matrix>{matrix}</Matrix></{tag}>")
+            };
+        }
+        Ok(())
+    }
+}
+
+/// The UUID of one placing of a symbol, the same on every export: the bits
+/// that the object and the symbol differ in, and those that say which kind of
+/// UUID the object has.
+fn symbol_uuid(object: &str, symdef: &str) -> String {
+    let bits = |uuid: &str| u128::from_str_radix(&uuid.replace('-', ""), 16).unwrap_or_default();
+    let kind = 0xf << 76 | 0b11 << 62;
+    let object = bits(object);
+    let hex = format!("{:032x}", (object ^ bits(symdef)) & !kind | object & kind);
+    [
+        &hex[..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..],
+    ]
+    .join("-")
+}
+
 fn write_children(
     xml: &mut String,
     children: &[SceneNode],
-    files: &BTreeMap<String, Vec<u8>>,
+    names: &Names,
     depth: usize,
 ) -> Result<(), Error> {
     xml.push_str("<ChildList>");
     for child in children {
-        write_node(xml, child, files, depth)?;
+        write_node(xml, child, names, depth)?;
     }
     xml.push_str("</ChildList>");
     Ok(())
@@ -178,7 +260,7 @@ fn write_children(
 fn write_node(
     xml: &mut String,
     node: &SceneNode,
-    files: &BTreeMap<String, Vec<u8>>,
+    names: &Names,
     depth: usize,
 ) -> Result<(), Error> {
     // The reader has the same limit; this one keeps the recursion off the end
@@ -186,16 +268,6 @@ fn write_node(
     if depth > MAX_DEPTH {
         return error("the scene is nested too deeply");
     }
-    let file = |name: &str, kind: &str| {
-        if name.ends_with(kind) && files.contains_key(name) {
-            escape(name)
-        } else {
-            error(format!(
-                "{:?} needs {name:?}, which is not a {kind} file given",
-                node.name
-            ))
-        }
-    };
     let tag = match node.content {
         Content::Group => "GroupObject",
         Content::SceneObject(_) => "SceneObject",
@@ -232,9 +304,7 @@ fn write_node(
         | Content::VideoScreen(geometry)
         | Content::FocusPoint(geometry) => {
             xml.push_str("<Geometries>");
-            for name in geometry {
-                let _ = write!(xml, "<Geometry3D fileName=\"{}\"/>", file(name, ".glb")?);
-            }
+            names.write_geometry(xml, &node.uuid, geometry)?;
             xml.push_str("</Geometries>");
             if !matches!(node.content, Content::FocusPoint(_)) {
                 xml.push_str("<FixtureID/><FixtureIDNumeric>0</FixtureIDNumeric>");
@@ -242,11 +312,9 @@ fn write_node(
         }
         Content::Fixture(fixture) => {
             if let Some(model) = &fixture.geometry {
-                let _ = write!(
-                    xml,
-                    r#"<Geometries><Geometry3D fileName="{}"/></Geometries>"#,
-                    file(model, ".glb")?
-                );
+                xml.push_str("<Geometries>");
+                names.write_geometry(xml, &node.uuid, std::slice::from_ref(model))?;
+                xml.push_str("</Geometries>");
             }
             let unnumbered = fixture.fixture_id.trim().is_empty();
             if fixture.mode.trim().is_empty() || unnumbered != fixture.multipatch.is_some() {
@@ -258,7 +326,7 @@ fn write_node(
             let _ = write!(
                 xml,
                 "<GDTFSpec>{}</GDTFSpec><GDTFMode>{}</GDTFMode>",
-                file(&fixture.gdtf, ".gdtf")?,
+                names.file(&node.uuid, &fixture.gdtf, ".gdtf")?,
                 escape(&fixture.mode)?,
             );
             for (inverted, tag) in [
@@ -307,7 +375,7 @@ fn write_node(
     }
     // A group is nothing but its list, so one with none in it still has one.
     if !node.children.is_empty() || matches!(node.content, Content::Group) {
-        write_children(xml, &node.children, files, depth + 1)?;
+        write_children(xml, &node.children, names, depth + 1)?;
     }
     let _ = write!(xml, "</{tag}>");
     Ok(())

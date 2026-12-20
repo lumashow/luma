@@ -61,9 +61,7 @@ pub use gizmo::{
     apply_rotation, apply_translation, gizmo_scale, hit_test_gizmo, selection_pivot, snap_angle_15,
     Axis, GizmoHandle, GizmoHit, GizmoMode, PivotMode, TransformTarget, RING_RADIUS,
 };
-pub use graph::{
-    MaterialHandle, MeshHandle, Node, NodeContent, NodeFlags, NodeId, SceneGraph, Transform,
-};
+pub use graph::{MaterialHandle, MeshHandle, Node, NodeContent, NodeFlags, NodeId, SceneGraph};
 pub use navigate::{FlyKeys, Surface, SurfaceHit, ZoomLimits};
 pub use selection::Selection;
 pub use snap::{solve_snap, Aim, ScenePiece, SnapInput, SnapMatch, SnapResult, SnapSurface};
