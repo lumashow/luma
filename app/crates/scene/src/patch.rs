@@ -9,7 +9,7 @@
 //!   universe uses one. A universe is a cable and a port on a node; a rig that
 //!   spends one per truss needs a node port per truss to light it.
 //! - Within a run, addresses are **consecutive in physical order along the
-//!   run**: `along(t)` ascending, ties broken by node id so the answer is
+//!   run**: `along(t)` ascending, ties by node id and break so the answer is
 //!   byte-stable. A run is one block, so its fixtures stay together.
 //! - A run whose block will not fit in what is left of the universe **rolls
 //!   whole** to the next one — it never splits across the boundary — and says
@@ -144,21 +144,44 @@ impl Address {
 }
 
 #[derive(Clone, Debug)]
-pub struct Fixture {
-    /// The patch row id. A fixture's venue node carries the same id, which is
-    /// how a placement is found.
-    pub id: String,
-    /// The mode's channel count.
+pub struct Block {
+    pub id: BlockId,
+    /// How many consecutive slots this break needs.
     pub channels: u16,
-    /// The stored address. [`allocate`] honours only its pins;
-    /// [`next_addresses`] honours all of it, because a stored address is what
-    /// the row *collides with* until something moves it.
     pub address: Address,
+}
+
+impl Block {
+    fn assigned(&self, footprint: Footprint, run: Option<String>) -> Assignment {
+        Assignment {
+            block: self.id.clone(),
+            footprint,
+            run,
+            pinned: self.address.pin().is_some(),
+        }
+    }
+}
+
+/// One independently addressed part of a physical fixture. MVR numbers
+/// breaks from zero. The scene still has just one node per fixture.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct BlockId {
+    pub fixture: String,
+    pub dmx_break: u32,
+}
+
+impl BlockId {
+    pub fn new(fixture: impl Into<String>, dmx_break: u32) -> Self {
+        Self {
+            fixture: fixture.into(),
+            dmx_break,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Assignment {
-    pub fixture: String,
+    pub block: BlockId,
     pub footprint: Footprint,
     /// The run this fixture hangs from, and therefore whose universe it took.
     /// `None` for a fixture resting on the floor.
@@ -184,8 +207,8 @@ pub enum Note {
     /// that must span several.
     RunSplit { run: String, universes: Vec<u16> },
     /// There was nowhere left: every universe from the fixture's starting point
-    /// up to [`MAX_UNIVERSE`] was full. The fixture has no assignment.
-    NoRoom { fixture: String },
+    /// up to [`MAX_UNIVERSE`] was full. This break has no assignment.
+    NoRoom { block: BlockId },
 }
 
 /// How far the allocator will roll before giving up. Art-Net's port address is
@@ -194,7 +217,7 @@ pub const MAX_UNIVERSE: u16 = 32_767;
 
 #[derive(Clone, Debug, Default)]
 pub struct Allocation {
-    /// Every fixture that got a place, in the order the rule decided them:
+    /// Every break that got a place, in the order the rule decided them:
     /// **pins first**, in input order, because they are reserved before
     /// anything is derived; then each run in solve order, its fixtures in
     /// along-the-run order; then the run-less ones, by fixture id.
@@ -204,8 +227,10 @@ pub struct Allocation {
 
 impl Allocation {
     #[must_use]
-    pub fn get(&self, fixture: &str) -> Option<&Assignment> {
-        self.assignments.iter().find(|a| a.fixture == fixture)
+    pub fn get(&self, fixture: &str, dmx_break: u32) -> Option<&Assignment> {
+        self.assignments
+            .iter()
+            .find(|a| a.block.fixture == fixture && a.block.dmx_break == dmx_break)
     }
 }
 
@@ -215,8 +240,8 @@ impl Allocation {
 /// of "is this address free" is the bug this type exists to make impossible.
 #[derive(Clone, Debug, Default)]
 pub struct Occupancy {
-    /// Per universe, the claims in that universe sorted by first channel.
-    universes: BTreeMap<u16, Vec<(Footprint, String)>>,
+    /// Claims in each universe, sorted by first channel.
+    universes: BTreeMap<u16, Vec<(Footprint, BlockId)>>,
 }
 
 impl Occupancy {
@@ -224,7 +249,7 @@ impl Occupancy {
     /// anything validated can hold them, and the strip has to show them in red
     /// rather than hide one of them.
     #[must_use]
-    pub fn of(claims: impl IntoIterator<Item = (Footprint, String)>) -> Occupancy {
+    pub fn of(claims: impl IntoIterator<Item = (Footprint, BlockId)>) -> Occupancy {
         let mut occupancy = Occupancy::default();
         for (footprint, owner) in claims {
             occupancy.claim(footprint, owner);
@@ -232,18 +257,18 @@ impl Occupancy {
         occupancy
     }
 
-    pub fn claim(&mut self, footprint: Footprint, owner: impl Into<String>) {
+    pub fn claim(&mut self, footprint: Footprint, owner: BlockId) {
         let slots = self.universes.entry(footprint.universe).or_default();
         let at = slots.partition_point(|(f, _)| f.first < footprint.first);
-        slots.insert(at, (footprint, owner.into()));
+        slots.insert(at, (footprint, owner));
     }
 
-    /// Drop every claim owned by `owner`, so a fixture can be re-addressed
-    /// without colliding with where it already is.
-    pub fn release(&mut self, owner: &str) {
-        for slots in self.universes.values_mut() {
+    /// Free just this break. The fixture's other breaks still occupy their slots.
+    pub fn release(&mut self, owner: &BlockId) {
+        self.universes.retain(|_, slots| {
             slots.retain(|(_, held)| held != owner);
-        }
+            !slots.is_empty()
+        });
     }
 
     #[must_use]
@@ -252,7 +277,7 @@ impl Occupancy {
             .get(&footprint.universe)?
             .iter()
             .find(|(held, _)| held.overlaps(footprint))
-            .map(|(_, owner)| owner.as_str())
+            .map(|(_, owner)| owner.fixture.as_str())
     }
 
     #[must_use]
@@ -286,10 +311,10 @@ impl Occupancy {
         for (held, owner) in slots {
             for address in held.first..=held.last() {
                 let cell = &mut cells[address as usize - 1];
-                if cell.fixture.is_some() {
+                if cell.block.is_some() {
                     cell.collision = true;
                 } else {
-                    cell.fixture = Some(owner.clone());
+                    cell.block = Some(owner.clone());
                     cell.channel = address - held.first;
                 }
             }
@@ -304,11 +329,10 @@ impl Occupancy {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Cell {
-    pub fixture: Option<String>,
-    /// Which channel of that fixture this is, zero-based.
+    pub block: Option<BlockId>,
+    /// Which channel of that break this is, zero-based.
     pub channel: u16,
-    /// Another fixture also claims it. Only reachable from rows written before
-    /// anything validated — nothing can create one now.
+    /// More than one block claims this slot.
     pub collision: bool,
 }
 
@@ -363,7 +387,7 @@ fn on_run(venue: &ResolvedVenue, fixture: &str) -> Option<OnRun> {
 /// assignments out. A fixture on no run still gets an address, and the only
 /// fixture that gets none is one there was genuinely no room for, which is reported as [`Note::NoRoom`].
 #[must_use]
-pub fn allocate(venue: &ResolvedVenue, fixtures: &[Fixture]) -> Allocation {
+pub fn allocate(venue: &ResolvedVenue, fixtures: &[Block]) -> Allocation {
     allocate_scoped(venue, fixtures, None)
 }
 
@@ -373,22 +397,22 @@ pub fn allocate(venue: &ResolvedVenue, fixtures: &[Fixture]) -> Allocation {
 /// Untouched footprints are reservations here, not hand-set pins; the result
 /// contains only this run and preserves its actual pin flags.
 #[must_use]
-pub fn allocate_run(venue: &ResolvedVenue, fixtures: &[Fixture], run: &str) -> Allocation {
+pub fn allocate_run(venue: &ResolvedVenue, fixtures: &[Block], run: &str) -> Allocation {
     allocate_scoped(venue, fixtures, Some(run))
 }
 
-fn allocate_scoped(venue: &ResolvedVenue, fixtures: &[Fixture], run: Option<&str>) -> Allocation {
+fn allocate_scoped(venue: &ResolvedVenue, fixtures: &[Block], run: Option<&str>) -> Allocation {
     let mut allocation = Allocation::default();
     let mut occupancy = Occupancy::default();
-    let fixtures: Vec<&Fixture> = fixtures
+    let fixtures: Vec<&Block> = fixtures
         .iter()
-        .filter(|fixture| {
+        .filter(|part| {
             let selected = run.is_none_or(|run| {
-                on_run(venue, &fixture.id).is_some_and(|placement| placement.run == run)
+                on_run(venue, &part.id.fixture).is_some_and(|placement| placement.run == run)
             });
             if !selected {
-                if let Some(footprint) = fixture.address.footprint() {
-                    occupancy.claim(footprint, fixture.id.clone());
+                if let Some(footprint) = part.address.footprint() {
+                    occupancy.claim(footprint, part.id.clone());
                 }
             }
             selected
@@ -397,32 +421,29 @@ fn allocate_scoped(venue: &ResolvedVenue, fixtures: &[Fixture], run: Option<&str
 
     // Pins first, so every derived block flows around them rather than through
     // them. They are emitted in the input's order and keep their place in the
-    // output by fixture id, not by where the run walk would have put them.
-    for fixture in fixtures.iter().filter(|f| f.address.pin().is_some()) {
-        let footprint = fixture.address.pin().expect("filtered");
-        occupancy.claim(footprint, fixture.id.clone());
-        allocation.assignments.push(Assignment {
-            fixture: fixture.id.clone(),
-            footprint,
-            run: on_run(venue, &fixture.id).map(|p| p.run),
-            pinned: true,
-        });
+    // output by fixture id and break, not by where the run walk would have put them.
+    for part in fixtures.iter().filter(|f| f.address.pin().is_some()) {
+        let footprint = part.address.pin().expect("filtered");
+        occupancy.claim(footprint, part.id.clone());
+        allocation
+            .assignments
+            .push(part.assigned(footprint, on_run(venue, &part.id.fixture).map(|p| p.run)));
     }
 
     // Runs in solve order — depth-first from the root — so universe 1 is the
     // first structure in the rig rather than whichever id sorts first.
     let mut runs: Vec<String> = Vec::new();
-    let mut members: BTreeMap<String, Vec<(&Fixture, f64)>> = BTreeMap::new();
-    let mut loose: Vec<&Fixture> = Vec::new();
-    for fixture in fixtures.iter().filter(|f| f.address.pin().is_none()) {
-        match on_run(venue, &fixture.id) {
+    let mut members: BTreeMap<String, Vec<(&Block, f64)>> = BTreeMap::new();
+    let mut loose: Vec<&Block> = Vec::new();
+    for part in fixtures.iter().filter(|f| f.address.pin().is_none()) {
+        match on_run(venue, &part.id.fixture) {
             Some(OnRun { run, along }) => {
                 if !members.contains_key(&run) {
                     runs.push(run.clone());
                 }
-                members.entry(run).or_default().push((fixture, along));
+                members.entry(run).or_default().push((part, along));
             }
-            None => loose.push(fixture),
+            None => loose.push(part),
         }
     }
     runs.sort_by_key(|run| {
@@ -437,19 +458,18 @@ fn allocate_scoped(venue: &ResolvedVenue, fixtures: &[Fixture], run: Option<&str
     let mut next_universe = 1u16;
     for run in runs {
         let mut on_this_run = members.remove(&run).unwrap_or_default();
-        // Physical order along the run; ties by node id so two fixtures at the
-        // same station still order the same way every solve.
+        // Physical order along the run; ties by fixture id and break.
         on_this_run.sort_by(|(a, along_a), (b, along_b)| {
             along_a
                 .partial_cmp(along_b)
                 .unwrap_or(std::cmp::Ordering::Equal)
                 .then_with(|| a.id.cmp(&b.id))
         });
-        let block: u32 = on_this_run.iter().map(|(f, _)| u32::from(f.channels)).sum();
+        let width: u32 = on_this_run.iter().map(|(f, _)| u32::from(f.channels)).sum();
 
         // The whole block in one universe, or — only if the run is wider than a
         // universe can hold — split across as few as it takes.
-        let placed = u16::try_from(block)
+        let placed = u16::try_from(width)
             .ok()
             .filter(|block| *block <= UNIVERSE_SIZE)
             .and_then(|block| {
@@ -467,38 +487,32 @@ fn allocate_scoped(venue: &ResolvedVenue, fixtures: &[Fixture], run: Option<&str
                     });
                 }
                 let mut address = start;
-                for (fixture, _) in on_this_run {
-                    let footprint = Footprint::new(universe, address, fixture.channels)
+                for (part, _) in on_this_run {
+                    let footprint = Footprint::new(universe, address, part.channels)
                         .expect("the block was checked to fit before it was walked");
-                    occupancy.claim(footprint, fixture.id.clone());
-                    allocation.assignments.push(Assignment {
-                        fixture: fixture.id.clone(),
-                        footprint,
-                        run: Some(run.clone()),
-                        pinned: false,
-                    });
-                    address += fixture.channels;
+                    occupancy.claim(footprint, part.id.clone());
+                    allocation
+                        .assignments
+                        .push(part.assigned(footprint, Some(run.clone())));
+                    address += part.channels;
                 }
                 next_universe = universe;
             }
             None => {
                 let mut universes = Vec::new();
-                for (fixture, _) in on_this_run {
-                    match place(&mut occupancy, next_universe, fixture) {
+                for (part, _) in on_this_run {
+                    match place(&mut occupancy, next_universe, part) {
                         Some(footprint) => {
                             next_universe = footprint.universe();
                             if universes.last() != Some(&next_universe) {
                                 universes.push(next_universe);
                             }
-                            allocation.assignments.push(Assignment {
-                                fixture: fixture.id.clone(),
-                                footprint,
-                                run: Some(run.clone()),
-                                pinned: false,
-                            });
+                            allocation
+                                .assignments
+                                .push(part.assigned(footprint, Some(run.clone())));
                         }
                         None => allocation.notes.push(Note::NoRoom {
-                            fixture: fixture.id.clone(),
+                            block: part.id.clone(),
                         }),
                     }
                 }
@@ -513,16 +527,11 @@ fn allocate_scoped(venue: &ResolvedVenue, fixtures: &[Fixture], run: Option<&str
     // Anything resting on the floor: no run, so no block to keep together —
     // it takes the first free slot from universe 1.
     loose.sort_by(|a, b| a.id.cmp(&b.id));
-    for fixture in loose {
-        match place(&mut occupancy, 1, fixture) {
-            Some(footprint) => allocation.assignments.push(Assignment {
-                fixture: fixture.id.clone(),
-                footprint,
-                run: None,
-                pinned: false,
-            }),
+    for part in loose {
+        match place(&mut occupancy, 1, part) {
+            Some(footprint) => allocation.assignments.push(part.assigned(footprint, None)),
             None => allocation.notes.push(Note::NoRoom {
-                fixture: fixture.id.clone(),
+                block: part.id.clone(),
             }),
         }
     }
@@ -530,12 +539,12 @@ fn allocate_scoped(venue: &ResolvedVenue, fixtures: &[Fixture], run: Option<&str
     allocation
 }
 
-fn place(occupancy: &mut Occupancy, universe: u16, fixture: &Fixture) -> Option<Footprint> {
+fn place(occupancy: &mut Occupancy, universe: u16, part: &Block) -> Option<Footprint> {
     let mut candidate = universe;
     while candidate < MAX_UNIVERSE {
-        if let Some(address) = occupancy.first_free(candidate, 1, fixture.channels) {
-            let footprint = Footprint::new(candidate, address, fixture.channels)?;
-            occupancy.claim(footprint, fixture.id.clone());
+        if let Some(address) = occupancy.first_free(candidate, 1, part.channels) {
+            let footprint = Footprint::new(candidate, address, part.channels)?;
+            occupancy.claim(footprint, part.id.clone());
             return Some(footprint);
         }
         candidate += 1;
@@ -584,7 +593,7 @@ fn place(occupancy: &mut Occupancy, universe: u16, fixture: &Fixture) -> Option<
 #[must_use]
 pub fn next_addresses(
     venue: &ResolvedVenue,
-    fixtures: &[Fixture],
+    fixtures: &[Block],
     run: Option<&str>,
     channels: u16,
     count: usize,
@@ -594,7 +603,7 @@ pub fn next_addresses(
         existing
             .assignments
             .iter()
-            .map(|a| (a.footprint, a.fixture.clone()))
+            .map(|a| (a.footprint, a.block.clone()))
             .chain(
                 fixtures
                     .iter()
@@ -625,8 +634,8 @@ pub fn next_addresses(
 
     let mut out = Vec::with_capacity(count);
     for index in 0..count {
-        let placeholder = Fixture {
-            id: format!("\u{0}pending:{index}"),
+        let placeholder = Block {
+            id: BlockId::new(format!("\u{0}pending:{index}"), 0),
             channels,
             address: Address::Unset,
         };

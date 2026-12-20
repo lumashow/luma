@@ -553,33 +553,9 @@ pub(crate) async fn readdress_run(
     run: &str,
 ) -> Result<(), String> {
     let rows = fixtures_db::get_patched_fixtures(access).await?;
-    let allocation = allocate_run(solved, &patch::inputs(&rows), run);
-    if let Some(luma_scene::patch::Note::NoRoom { fixture }) = allocation
-        .notes
-        .iter()
-        .find(|note| matches!(note, luma_scene::patch::Note::NoRoom { .. }))
-    {
-        return Err(format!("No DMX address available for fixture {fixture}"));
-    }
-    for assignment in &allocation.assignments {
-        if assignment.pinned {
-            continue;
-        }
-        let stands_there = rows.iter().any(|row| {
-            row.id == assignment.fixture && row.footprint() == Some(assignment.footprint)
-        });
-        if stands_there {
-            continue;
-        }
-        fixtures_db::update_fixture_address(
-            access,
-            &assignment.fixture,
-            i64::from(assignment.footprint.universe()),
-            i64::from(assignment.footprint.address()),
-            false,
-        )
-        .await?;
-    }
+    let blocks = patch::inputs(&rows);
+    let allocation = allocate_run(solved, &blocks, run);
+    patch::apply(access, blocks, &allocation).await?;
     Ok(())
 }
 
