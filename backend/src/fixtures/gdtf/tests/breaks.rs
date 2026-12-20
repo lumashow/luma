@@ -56,10 +56,19 @@ const WIDE: &[(u32, usize, &str, &str)] = &[
     (2, 1, "Pixel", "ColorAdd_R"),
 ];
 
-/// `Wide`, of 400 channels and 301, and `Plain`, of one.
+/// `Wide`, of 400 channels and 301; `Plain`, of one; and `Stray`, of one and
+/// seven with none in the break between them, which Luma cannot light.
 pub(crate) fn wide_file() -> Vec<u8> {
     let plain: &[_] = &[(1, 1, "Base", "Dimmer")];
-    file_of(&[("Wide", WIDE), ("Plain", plain)])
+    let stray: &[_] = &[(1, 1, "Base", "Dimmer"), (3, 7, "Wash", "Pan")];
+    file_of(&[("Wide", WIDE), ("Plain", plain), ("Stray", stray)])
+}
+
+/// `Shared`, at one address, whose dimmer has a slot of its tilt: nine channels
+/// that Luma cannot light and that say nothing certain of their break.
+pub(crate) fn shared_slot_file() -> Vec<u8> {
+    let channels = CHANNELS.replace(r#"Offset="6,7""#, r#"Offset="4,5""#);
+    packed(&mode("Shared", &channels))
 }
 
 fn wide() -> FixtureDefinition {

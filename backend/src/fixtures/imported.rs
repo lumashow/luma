@@ -17,6 +17,7 @@ use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
+use luma_gdtf::Breaks;
 use once_cell::sync::Lazy;
 
 use crate::database::local::venue_access::AuthorizedVenue;
@@ -177,21 +178,22 @@ impl Kept {
     }
 }
 
+fn kept() -> std::sync::MutexGuard<'static, Kept> {
+    static KEPT: Lazy<Mutex<Kept>> = Lazy::new(Default::default);
+    KEPT.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 /// The modes of a venue's file, read from this device unless [`Kept`].
 /// Reads a disk and parses: not for the UI thread the first time.
 ///
 /// # Errors
 /// The file is not on this device, or is not a GDTF file.
 fn modes(venue_id: &str, hash: &FileHash, by_break: bool) -> Result<Arc<Modes>, String> {
-    static KEPT: Lazy<Mutex<Kept>> = Lazy::new(Default::default);
-    let kept = || KEPT.lock().unwrap_or_else(PoisonError::into_inner);
     let key = (venue_id.to_owned(), hash.clone(), by_break);
     if let Some(known) = kept().get(&key) {
         return Ok(known);
     }
-    let path = file_on_device(venue_id, hash)
-        .ok_or("this fixture's file has not been downloaded to this device")?;
-    let bytes = read_file(&path).map_err(|error| error.to_string())?;
+    let bytes = bytes_on_device(venue_id, hash)?;
     let read = if by_break {
         File::read_breaks
     } else {
@@ -206,6 +208,12 @@ fn modes(venue_id: &str, hash: &FileHash, by_break: bool) -> Result<Arc<Modes>, 
         .sum();
     kept().insert(key, modes.clone(), bytes);
     Ok(modes)
+}
+
+fn bytes_on_device(venue_id: &str, hash: &FileHash) -> Result<Vec<u8>, String> {
+    let path = file_on_device(venue_id, hash)
+        .ok_or("this fixture's file has not been downloaded to this device")?;
+    read_file(&path).map_err(|error| error.to_string())
 }
 
 fn file_on_device(venue_id: &str, hash: &FileHash) -> Option<PathBuf> {
@@ -239,6 +247,41 @@ pub(super) fn definition(fixture_path: &str) -> Option<Result<Arc<FixtureDefinit
 /// A mode already in the venue may have more than one address.
 pub(super) fn placed(fixture_path: &str) -> Result<Arc<FixtureDefinition>, String> {
     find(fixture_path, true)
+}
+
+/// What has an address of its own in the mode of a fixture in a venue: each DMX
+/// break's number in a patch and its channels. Luma need not be able to light
+/// the mode.
+///
+/// # Errors
+/// As [`placed`], and for a mode whose file does not say where its channels go.
+pub(crate) fn layout(fixture_path: &str) -> Result<Vec<(u32, usize)>, String> {
+    let pairs = |breaks: &Breaks| {
+        let breaks = breaks.as_slice().iter();
+        breaks.map(|b| (b.patch(), b.footprint)).collect()
+    };
+    let named = parse(fixture_path).ok_or("not a path of an imported fixture")?;
+    // Reuse a placed definition, but avoid decoding models just to patch a light.
+    let key = (named.venue_id.to_owned(), named.hash.clone(), true);
+    let cached = kept().get(&key);
+    if let Some(Ok(definition)) = cached.as_ref().and_then(|modes| modes.get(named.mode)) {
+        let library = definition.library.as_ref();
+        if let Some(import) = library.and_then(|source| source.import.as_ref()) {
+            return Ok(pairs(&import.breaks));
+        }
+    }
+    let bytes = bytes_on_device(named.venue_id, &named.hash)?;
+    let file = File::read_breaks(&bytes)?;
+    let mode = file.mode(named.mode)?;
+    match &mode.breaks {
+        Ok(breaks) => Ok(pairs(breaks)),
+        // Channels that share a slot have no certain break, but their span was
+        // always enough to patch a mode at one address.
+        Err(why) => match mode.footprint {
+            Some(channels) => Ok(vec![(0, channels)]),
+            None => Err(why.to_string()),
+        },
+    }
 }
 
 fn find(fixture_path: &str, by_break: bool) -> Result<Arc<FixtureDefinition>, String> {
