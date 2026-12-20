@@ -628,6 +628,7 @@ mod tests {
             fixture_path: "lib:synthetic/par".into(),
             label: None,
             fixture_number: None,
+            multipatch_of: None,
             address_pinned: false,
             invert_pan: false,
             invert_tilt: false,

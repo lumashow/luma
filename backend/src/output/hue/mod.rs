@@ -627,6 +627,7 @@ mod tests {
             fixture_path: crate::models::fixtures::HUE_LIGHT_PATH.into(),
             label: None,
             fixture_number: None,
+            multipatch_of: None,
             address_pinned: false,
             invert_pan: false,
             invert_tilt: false,

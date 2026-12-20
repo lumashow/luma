@@ -131,6 +131,9 @@ fn renamed(
     }
     for row in &mut template.patch {
         id(&mut row.id);
+        if let Some(parent) = &mut row.multipatch_of {
+            id(parent);
+        }
         row.venue_id = venue_id.to_owned();
         row.uid = None;
     }
