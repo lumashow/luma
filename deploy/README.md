@@ -294,6 +294,14 @@ after it. A new migration adds its line here.
   `data_format()` is under 10, because published builds of format 7 to 9
   ignore them and would drive it the wrong way. Raise it to 10 only once
   both channels publish a client with `SYNC_FORMAT = 10`.
+- `20261220043000_object_roles.sql` — before the client that uploads
+  `venue_nodes` with `role` and `focus_id`, which is refused without them. The
+  sync rules select whole rows and no row changes. A build of format 9 or
+  older does not hold either column, so the server refuses a value in them
+  while `data_format()` is under 10. To turn them on, publish a build with
+  `SYNC_FORMAT = 10`, then raise `data_format()` in a separate migration. Until
+  then an MVR with a truss, video screen or focus point imports on the device
+  and does not upload.
 
 `row_model.sql` drops the old sync schema first and builds the row model, so
 the folder starts there and runs on a project that has been reset. On an

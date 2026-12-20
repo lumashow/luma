@@ -32,7 +32,9 @@ use uuid::Uuid;
 use crate::database::local::deletes;
 use crate::database::local::venue_access::{AuthorizedVenue, VenueAccess, Write};
 use crate::fixtures::imported::belongs_to;
-use crate::models::venue_graph::{VenueConstraint, VenueGraphRows, VenueMembership, VenueNode};
+use crate::models::venue_graph::{
+    NodeRole, VenueConstraint, VenueGraphRows, VenueMembership, VenueNode,
+};
 
 static RIG_GENERATION: AtomicU64 = AtomicU64::new(0);
 
@@ -73,6 +75,8 @@ struct NodeRow {
     roll: Option<f64>,
     transform: Option<String>,
     sibling_order: Option<u32>,
+    role: Option<NodeRole>,
+    focus_id: Option<String>,
 }
 
 impl TryFrom<NodeRow> for VenueNode {
@@ -109,6 +113,8 @@ impl TryFrom<NodeRow> for VenueNode {
             venue_id: row.venue_id,
             label: row.label,
             placement,
+            role: row.role,
+            focus: row.focus_id,
         })
     }
 }
@@ -154,7 +160,7 @@ pub async fn get_graph(access: &mut impl AuthorizedVenue) -> Result<VenueGraphRo
                      THEN COALESCE(fixture.fixture_path, node.catalog_ref)
                      ELSE node.catalog_ref END AS catalog_ref,
                 node.label, node.parent_id, node.my_socket, node.their_socket, node.roll,
-                node.transform, node.sibling_order
+                node.transform, node.sibling_order, node.role, node.focus_id
          FROM venue_nodes node
          LEFT JOIN fixtures fixture
                 ON fixture.id = node.id AND node.kind = 'fixture'
@@ -295,6 +301,48 @@ pub async fn update_node(
     .await
     .map_err(|e| format!("Failed to restore venue node: {e}"))?;
     rig_changed();
+    Ok(())
+}
+
+/// Say what a node is for.
+pub async fn set_role(
+    access: &mut VenueAccess<'_, Write>,
+    node_id: &str,
+    role: Option<NodeRole>,
+) -> Result<(), String> {
+    sqlx::query("UPDATE venue_nodes SET role = ? WHERE id = ?")
+        .bind(role)
+        .bind(node_id)
+        .execute(&mut *access.connection())
+        .await
+        .map_err(|e| format!("Failed to set a venue node's role: {e}"))?;
+    Ok(())
+}
+
+/// Aim a light at a focus point, which has its role by now: the server takes
+/// the rows in the order they are written and refuses a link to anything else.
+pub async fn set_focus(
+    access: &mut VenueAccess<'_, Write>,
+    node_id: &str,
+    focus: Option<&str>,
+) -> Result<(), String> {
+    let set = sqlx::query(
+        "UPDATE venue_nodes AS light SET focus_id = ?1
+         WHERE id = ?2 AND (?1 IS NULL OR EXISTS (
+             SELECT 1 FROM venue_nodes point
+             WHERE point.id = ?1 AND point.venue_id = light.venue_id
+               AND point.role = 'focus_point'))",
+    )
+    .bind(focus)
+    .bind(node_id)
+    .execute(&mut *access.connection())
+    .await
+    .map_err(|e| format!("Failed to focus a light: {e}"))?;
+    if set.rows_affected() == 0 {
+        return Err(format!(
+            "`{node_id}` cannot be aimed at {focus:?}: it is not a focus point of this venue"
+        ));
+    }
     Ok(())
 }
 
@@ -475,6 +523,12 @@ pub async fn delete_nodes(
     ids: &[String],
 ) -> Result<(), String> {
     for id in ids.iter().rev() {
+        // What was aimed at it stays, aimed at nothing.
+        sqlx::query("UPDATE venue_nodes SET focus_id = NULL WHERE focus_id = ?")
+            .bind(id)
+            .execute(&mut *access.connection())
+            .await
+            .map_err(|e| format!("Failed to release a focus point: {e}"))?;
         deletes::delete_where(access.connection(), "venue_nodes", "id = ?", &[id.as_str()])
             .await
             .map_err(|e| format!("Failed to delete venue node: {e}"))?;

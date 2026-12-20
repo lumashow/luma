@@ -12,8 +12,10 @@
 //! Written: fixtures imported from GDTF, with the file's own bytes; pieces
 //! that are one GLB, which is a venue file (`glb:<sha256>`) or a catalog mesh;
 //! generated truss, as a GLB of the mesh the stage draws; and pieces with no
-//! shape, as groups. Anything else in the room is [`Omitted`], and a file
-//! without it is made only for a caller that asks for one.
+//! shape, as groups. A piece with a role goes by it, drawn or not, and a
+//! fixture names the focus point it is aimed at. Anything else in the room is
+//! [`Omitted`], and a file without it is made only for a caller that asks for
+//! one.
 //!
 //! The scene holds placements and patch, so what Luma keeps beside those is
 //! not listed: selection groups, the room and its surroundings, and Luma's own
@@ -37,6 +39,7 @@ use crate::database::local::{
 };
 use crate::fixtures::imported::{self, Modes};
 use crate::models::fixtures::PatchedFixture;
+use crate::models::venue_graph::NodeRole;
 use crate::mvr_import::{stage_from_mvr, HALF_TURN};
 use crate::services::mvr_venue::across;
 use crate::sync::venue_files::{FileHash, VenueFiles};
@@ -180,6 +183,12 @@ pub async fn export(
         .map(|node| node.id.as_str())
         .collect();
 
+    let roles: HashMap<&str, NodeRole> = rows
+        .nodes
+        .iter()
+        .filter_map(|node| Some((node.id.as_str(), node.role?)))
+        .collect();
+
     // Each pose so far, as the item of `written` that what is beside it is in
     // and the one that what is held to it is in. Neither for the room's own.
     let mut within: HashMap<&str, (Option<usize>, Option<usize>)> = HashMap::new();
@@ -195,15 +204,27 @@ pub async fn export(
             false => beside,
         };
         let light = lights.get(pose.node.as_str());
+        let role = roles.get(pose.node.as_str());
         let catalog_ref = pose.catalog_ref.as_deref().unwrap_or_default();
         let (name, made) = if let Some((number, row)) = light {
             (row.label.clone(), assets.fixture(row, number, pose).await)
-        } else if pose.is_set_piece() {
+        } else if pose.is_set_piece() || role.is_some() {
             let name = pose.label.clone();
             let name = name.or_else(|| Some(pose.asset()?.piece()?.display_name.to_owned()));
-            let file = assets.model(pose.asset(), &pose.params).await;
-            let made = file.map(|file| (Content::SceneObject(vec![file]), DVec3::ZERO));
-            (name, made)
+            let files = match pose.catalog_ref {
+                None => Ok(vec![]),
+                Some(_) => assets
+                    .model(pose.asset(), &pose.params)
+                    .await
+                    .map(|file| vec![file]),
+            };
+            let content = match role {
+                None => Content::SceneObject,
+                Some(NodeRole::Truss) => Content::Truss,
+                Some(NodeRole::VideoScreen) => Content::VideoScreen,
+                Some(NodeRole::FocusPoint) => Content::FocusPoint,
+            };
+            (name, files.map(|files| (content(files), DVec3::ZERO)))
         } else if is_group(pose) {
             (pose.label.clone(), Ok((Content::Group, DVec3::ZERO)))
         } else {
@@ -233,7 +254,9 @@ pub async fn export(
                 None
             }
         };
-        within.insert(&pose.node, (parent, item.or(parent)));
+        // MVR has nothing under a focus point, so that goes beside it.
+        let inside = item.filter(|_| role != Some(&NodeRole::FocusPoint));
+        within.insert(&pose.node, (parent, inside.or(parent)));
     }
 
     // Rows the solve could not place have no pose to be found by above.
@@ -250,6 +273,28 @@ pub async fn export(
 
     if !allow_omissions && !omitted.is_empty() {
         return Err(ExportError::Omits(omitted));
+    }
+    // A point that is not written is in `omitted`; its lights name none.
+    let points: HashSet<String> = written
+        .iter()
+        .filter(|item| matches!(item.content, Content::FocusPoint(_)))
+        .map(|item| item.uuid.clone())
+        .collect();
+    let aims: HashMap<String, String> = rows
+        .nodes
+        .iter()
+        .filter_map(|node| {
+            Some((
+                across(venue_id, &node.id),
+                across(venue_id, node.focus.as_ref()?),
+            ))
+        })
+        .collect();
+    for item in &mut written {
+        if let Content::Fixture(fixture) = &mut item.content {
+            let point = aims.get(&item.uuid).filter(|point| points.contains(*point));
+            fixture.focus = point.cloned();
+        }
     }
     let layers = layers(written, venue_id, venue.name);
     let archive = assets.archive;
@@ -326,6 +371,8 @@ impl Assets<'_> {
                 geometry,
                 mode: named.mode.to_owned(),
                 fixture_id: number.to_string(),
+                // Set once it is known what is written.
+                focus: None,
                 addresses,
                 invert_pan: row.invert_pan,
                 invert_tilt: row.invert_tilt,

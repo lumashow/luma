@@ -101,6 +101,7 @@ pub(crate) fn rig() -> Vec<u8> {
             &drawing(&format!(r#"<Symbol symdef="{}"/>"#, uuid("block"))),
         ),
         element("GroupObject", "empty", &at(0.0, 100.0, 0.0), &list(&[])),
+        element("FocusPoint", "target", &at(0.0, 500.0, 0.0), ""),
         element("Truss", "prop", &at(0.0, 200.0, 0.0), &model("gone.glb")),
     ]);
     let objects = [
@@ -109,7 +110,10 @@ pub(crate) fn rig() -> Vec<u8> {
             "right",
             1000.0,
             513,
-            &format!("<FixtureID>A001</FixtureID>{flag}"),
+            &format!(
+                "<FixtureID>A001</FixtureID><Focus>{}</Focus>{flag}",
+                uuid("target")
+            ),
         ),
         fixture("shared", 0.0, 3, ""),
         fixture("spare", 2000.0, 0, "<FixtureID>2</FixtureID>"),
@@ -127,6 +131,11 @@ pub(crate) fn rig() -> Vec<u8> {
         element("Layer", "Notes", &at(0.0, 0.0, 10.0), &list(&[])),
     ]
     .concat();
+    packed(&layers)
+}
+
+/// The layers as an archive, with the files they name.
+fn packed(layers: &str) -> Vec<u8> {
     let block = uuid("block");
     let xml = format!(
         r#"<GeneralSceneDescription verMajor="1" verMinor="6"><Scene>
@@ -410,7 +419,6 @@ async fn an_import_makes_native_nodes_and_keeps_no_archive() {
     warned("shared", Warning::Overlap(3));
     warned("spare", Warning::Unpatched);
     warned("hood", Warning::ChildPosition("Head".into()));
-    warned("prop", Warning::Scenery("Truss".into()));
     assert_eq!(made.left_out.ignored, ["notes.vendor"]);
     let lacks: Vec<_> = made.left_out.models.iter().map(|(_, what)| what).collect();
     assert_eq!(lacks, ["gone.glb"]);
@@ -656,6 +664,9 @@ async fn an_imported_venue_reopens_and_goes_out_as_what_came_in() {
         came[name].stands(&went[name]);
         came[name].draws(&went[name]);
     }
+    // A truss is one though its model is lost.
+    assert_eq!(went["prop"].kind, "Truss");
+    came["prop"].stands(&went["prop"]);
     for name in ["shared", "spare", "undriven", "flag", "hood", "prop"] {
         let (came, went) = (&came[name], &went[name]);
         assert_eq!(came.uuid, went.uuid, "{name}");
@@ -979,4 +990,295 @@ async fn a_light_that_is_not_patched_stays_one_through_undo_and_a_template() {
     let copies = held(&services, &again.id).await.1;
     let unpatched = copies.iter().filter(|row| row.address.is_none()).count();
     assert_eq!((copies.len(), unpatched), (7, 4));
+}
+
+/// Trusses, a screen and focus points, drawn and not, with lights aimed at a
+/// point that comes after them, at a truss and at nothing.
+fn roles() -> Vec<u8> {
+    let model = drawing(r#"<Geometry3D fileName="riser.glb"/>"#);
+    let aimed = |name: &str, x: f64, address: u32, at: String| {
+        fixture(name, x, address, &format!("<Focus>{at}</Focus>"))
+    };
+    let turned = "<Matrix>{0,1,0}{-1,0,0}{0,0,1}{0,2000,500}</Matrix>";
+    let objects = [
+        element(
+            "Truss",
+            "bare",
+            turned,
+            &list(&[aimed("key", 100.0, 1, uuid("centre").to_uppercase())]),
+        ),
+        element("Truss", "box", &at(0.0, 0.0, 4000.0), &model),
+        element(
+            "VideoScreen",
+            "wall",
+            turned,
+            &format!(
+                r#"{model}<Sources><Source linkedGeometry="a" type="NDI">x</Source></Sources>"#
+            ),
+        ),
+        element("VideoScreen", "feed", &at(5.0, 0.0, 0.0), ""),
+        element("FocusPoint", "centre", &at(0.0, -3000.0, 1500.0), ""),
+        element("FocusPoint", "cross", &at(1000.0, 0.0, 0.0), &model),
+        aimed("fill", 200.0, 20, uuid("cross")),
+        aimed("at truss", 300.0, 40, uuid("box")),
+        aimed("at nothing", 400.0, 60, uuid("gone")),
+    ];
+    packed(&element("Layer", "Rig", "", &list(&objects)))
+}
+
+/// Each role, and the name of the point each light is aimed at.
+fn purposes(rows: &VenueGraphRows) -> Vec<(String, Option<NodeRole>, Option<String>)> {
+    let label = |id: &String| {
+        let point = rows.nodes.iter().find(|node| node.id == *id);
+        point
+            .expect("a focus is in the venue")
+            .label
+            .clone()
+            .unwrap()
+    };
+    let mut all: Vec<_> = rows
+        .nodes
+        .iter()
+        .filter(|node| node.role.is_some() || node.focus.is_some())
+        .map(|node| {
+            let focus = node.focus.as_ref().map(label);
+            (node.label.clone().unwrap(), node.role, focus)
+        })
+        .collect();
+    all.sort_by(|a, b| a.0.cmp(&b.0));
+    all
+}
+
+/// Each object's kind and what it is aimed at, as a file says it.
+fn kinds(mvr: &[u8]) -> BTreeMap<String, (String, Option<String>)> {
+    let mvr = Mvr::read(mvr.to_vec()).unwrap();
+    let kinds = mvr.objects().iter().map(|object| {
+        let focus = object.focus.as_ref().map(|uuid| uuid.to_lowercase());
+        (object.name.clone(), (object.kind.clone(), focus))
+    });
+    kinds.collect()
+}
+
+#[tokio::test]
+async fn roles_and_focus_points_come_in_and_go_out_drawn_or_not() {
+    let directory = tempfile::tempdir().unwrap();
+    let services = library(directory.path()).await;
+    let made = imported(&services, roles()).await;
+    let (rows, _) = held(&services, &made.venue.id).await;
+    let role = |name: &str, role| (name.to_owned(), Some(role), None);
+    let aim = |name: &str, at: &str| (name.to_owned(), None, Some(at.to_owned()));
+    assert_eq!(
+        purposes(&rows),
+        [
+            role("bare", NodeRole::Truss),
+            role("box", NodeRole::Truss),
+            role("centre", NodeRole::FocusPoint),
+            role("cross", NodeRole::FocusPoint),
+            role("feed", NodeRole::VideoScreen),
+            aim("fill", "cross"),
+            aim("key", "centre"),
+            role("wall", NodeRole::VideoScreen),
+        ]
+    );
+    // What it is for says nothing of what is drawn.
+    for (name, drawn) in [
+        ("bare", false),
+        ("box", true),
+        ("centre", false),
+        ("cross", true),
+    ] {
+        assert_eq!(named(&rows, name).catalog_ref.is_some(), drawn, "{name}");
+    }
+    // What was not kept is said.
+    let warned = |name: &str, warning| made.left_out.objects.contains(&(name.into(), warning));
+    assert!(warned("at truss", Warning::NoFocus(uuid("box"))));
+    assert!(warned("at nothing", Warning::NoFocus(uuid("gone"))));
+    assert!(warned("wall", Warning::Ignored("Sources".into())));
+
+    let mut want = kinds(&roles());
+    want.get_mut("at truss").unwrap().1 = None;
+    want.get_mut("at nothing").unwrap().1 = None;
+    let came = said(&roles());
+    let mut file = exported(&services, &made.venue.id).await;
+    for _ in 0..2 {
+        assert_eq!(kinds(&file), want);
+        let went = said(&file);
+        assert_eq!(came.len(), went.len());
+        for (name, came) in &came {
+            came.same(&went[name]);
+        }
+        let again = imported(&services, file).await.venue;
+        file = exported(&services, &again.id).await;
+    }
+}
+
+/// A light outlives the point it is aimed at, and undo gives it back.
+#[tokio::test]
+async fn a_focus_follows_edits_undo_and_a_template_and_never_dangles() {
+    use crate::services::venue_template;
+
+    let directory = tempfile::tempdir().unwrap();
+    let services = library(directory.path()).await;
+    let venue = imported(&services, roles()).await.venue;
+    let resources = resources();
+    let stage = Stage::new(&services.db.0, &resources, &venue.id);
+    let before = held(&services, &venue.id).await;
+    let id = |name: &str| named(&before.0, name).id.clone();
+
+    // Moved and renamed, it is the same point.
+    let moved = LocalTransform::new(DVec3::new(1.0, 2.0, 3.0), DQuat::IDENTITY).unwrap();
+    stage.move_free(&[(id("centre"), moved)]).await.unwrap();
+    let mut access = write(&services, &venue.id).await;
+    venue_graph_db::set_label(&mut access, &id("centre"), Some("middle"))
+        .await
+        .unwrap();
+    venue_graph::commit_graph(access).await.unwrap();
+    let edited = held(&services, &venue.id).await.0;
+    assert_eq!(named(&edited, "key").focus, Some(id("centre")));
+    assert_eq!(named(&edited, "middle").role, Some(NodeRole::FocusPoint));
+
+    stage.delete_subtrees(&[id("centre")]).await.unwrap();
+    let after = held(&services, &venue.id).await.0;
+    assert_eq!(named(&after, "key").focus, None);
+    assert_eq!(named(&after, "fill").focus, Some(id("cross")));
+    assert_eq!(kinds(&exported(&services, &venue.id).await)["key"].1, None);
+
+    // Undo is the rows as the app keeps them.
+    let kept = serde_json::to_string(&before.0).unwrap();
+    let kept: VenueGraphRows = serde_json::from_str(&kept).unwrap();
+    stage.restore(&kept, &before.1).await.unwrap();
+    let back = held(&services, &venue.id).await.0;
+    assert_eq!(back.nodes, before.0.nodes);
+
+    // Rows aimed past themselves are refused whole.
+    for astray in [id("box"), "gone".to_owned()] {
+        let mut rows = before.0.clone();
+        let key = rows.nodes.iter_mut().find(|node| node.id == id("key"));
+        key.unwrap().focus = Some(astray);
+        assert!(stage.restore(&rows, &before.1).await.is_err());
+    }
+    let mut rows = before.0.clone();
+    let centre = rows.nodes.iter_mut().find(|node| node.id == id("centre"));
+    centre.unwrap().role = None;
+    assert!(stage.restore(&rows, &before.1).await.is_err());
+    assert_eq!(held(&services, &venue.id).await.0.nodes, before.0.nodes);
+
+    // A venue made from this one is aimed at its own points, and not at these.
+    let mut access = VenueAccess::<Read>::read(&services.db.0, VenueResource::Venue(&venue.id))
+        .await
+        .unwrap();
+    let template = venue_template::of(&mut access).await.unwrap();
+    drop(access);
+    let other = venue_template::create(&services.db.0, template)
+        .await
+        .unwrap();
+    let copied = held(&services, &other.id).await.0;
+    assert_eq!(purposes(&copied), purposes(&before.0));
+    let mut access = write(&services, &venue.id).await;
+    let foreign = named(&copied, "centre").id.clone();
+    let refused = venue_graph_db::set_focus(&mut access, &id("key"), Some(&foreign)).await;
+    assert!(refused.is_err(), "a point of another venue");
+}
+
+/// The server takes one write after another and refuses a light aimed at what
+/// is not a focus point yet. So every write holds that, and not just the last.
+#[tokio::test]
+async fn every_write_of_a_focus_is_to_a_point_that_stands() {
+    let directory = tempfile::tempdir().unwrap();
+    let services = library(directory.path()).await;
+    sqlx::raw_sql(
+        "CREATE TRIGGER aimed_when_made BEFORE INSERT ON venue_nodes
+         WHEN NEW.focus_id IS NOT NULL
+         BEGIN SELECT RAISE(ABORT, 'aimed before its point'); END;
+         CREATE TRIGGER aimed BEFORE UPDATE ON venue_nodes
+         WHEN NEW.focus_id IS NOT NULL AND NOT EXISTS (
+             SELECT 1 FROM venue_nodes WHERE id = NEW.focus_id AND role = 'focus_point')
+         BEGIN SELECT RAISE(ABORT, 'aimed before its point'); END;
+         CREATE TRIGGER released BEFORE DELETE ON venue_nodes
+         WHEN EXISTS (SELECT 1 FROM venue_nodes WHERE focus_id = OLD.id)
+         BEGIN SELECT RAISE(ABORT, 'still aimed at'); END;",
+    )
+    .execute(&services.db.0)
+    .await
+    .unwrap();
+    let venue = imported(&services, roles()).await.venue;
+    let resources = resources();
+    let stage = Stage::new(&services.db.0, &resources, &venue.id);
+    let before = held(&services, &venue.id).await;
+    let id = |name: &str| named(&before.0, name).id.clone();
+    // A light goes with its point, and one stays.
+    stage
+        .delete_subtrees(&[id("centre"), id("cross"), id("fill")])
+        .await
+        .unwrap();
+    stage.restore(&before.0, &before.1).await.unwrap();
+    assert_eq!(held(&services, &venue.id).await.0.nodes, before.0.nodes);
+}
+
+/// A copy is for what its source is for, and is aimed within the copy where
+/// the point was copied with it.
+#[tokio::test]
+async fn a_copy_keeps_its_roles_and_is_aimed_at_the_copied_point() {
+    let directory = tempfile::tempdir().unwrap();
+    let services = library(directory.path()).await;
+    let venue = imported(&services, roles()).await.venue;
+    let resources = resources();
+    let stage = Stage::new(&services.db.0, &resources, &venue.id);
+    let (rows, _) = held(&services, &venue.id).await;
+    let id = |name: &str| named(&rows, name).id.clone();
+    let root = rows.nodes.iter().find(|node| node.kind == "venue");
+    let root = root.unwrap().id.clone();
+
+    // Only what stands on a socket is copied, so it all goes on a deck.
+    let [first, deck] = [(); 2].map(|()| Uuid::new_v4().to_string());
+    let mut access = write(&services, &venue.id).await;
+    for (id, label, edge) in [
+        (&first, "first", Edge::mated(&root, "bottom", "floor", 0.0)),
+        (
+            &deck,
+            "deck",
+            Edge::mated(&first, "edge_left", "edge_right", 0.0),
+        ),
+    ] {
+        let catalog_ref = Some("stage_lab/stage_praticavel_2x1x1.glb");
+        let label = Some(label);
+        venue_graph_db::insert_node_with_id(
+            &mut access,
+            id,
+            "stage",
+            catalog_ref,
+            label,
+            Some(&edge),
+        )
+        .await
+        .unwrap();
+    }
+    venue_graph::commit_graph(access).await.unwrap();
+    for name in ["centre", "key", "fill"] {
+        let edge = Edge::free(&deck, LocalTransform::IDENTITY);
+        stage.rehang(&id(name), edge).await.unwrap();
+    }
+    stage
+        .duplicate(&deck, &deck, "edge_right", false)
+        .await
+        .unwrap();
+
+    let (rows, _) = held(&services, &venue.id).await;
+    let copies: Vec<_> = rows
+        .nodes
+        .iter()
+        .filter(|node| {
+            let parent = node.placement.as_ref().map(|edge| &edge.parent);
+            let parent = rows.nodes.iter().find(|n| Some(&n.id) == parent);
+            parent.is_some_and(|n| n.label.as_deref() == Some("deck") && n.id != deck)
+        })
+        .collect();
+    assert_eq!(copies.len(), 3);
+    let point = copies.iter().find(|node| node.role.is_some()).unwrap();
+    assert_eq!(point.role, Some(NodeRole::FocusPoint));
+    let mut aims: Vec<_> = copies.iter().filter_map(|n| n.focus.clone()).collect();
+    aims.sort();
+    let mut want = [point.id.clone(), id("cross")];
+    want.sort();
+    assert_eq!(aims, want);
 }

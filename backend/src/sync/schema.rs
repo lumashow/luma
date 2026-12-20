@@ -270,6 +270,8 @@ pub const SYNCED_TABLES: &[SyncedTable] = &[
             "roll",
             "transform",
             "sibling_order",
+            "role",
+            "focus_id",
             "created_at",
             "updated_at"
         ]

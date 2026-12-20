@@ -172,6 +172,8 @@ mod tests {
                 catalog_ref: catalog_ref.map(Into::into),
                 label: (kind == "venue").then(|| "Golden room".into()),
                 placement: at.map(|(my, parent, their, roll)| Edge::mated(parent, my, their, roll)),
+                role: None,
+                focus: None,
             });
         };
         node("venue", "venue", None, None);

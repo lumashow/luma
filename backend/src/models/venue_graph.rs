@@ -20,6 +20,18 @@ use luma_scene::venue::{
     VenueGraph, Warning,
 };
 
+/// What an object is for, whatever it looks like and however it hangs. Only a
+/// `piece` has one: a built run or tower is truss by its kind.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, sqlx::Type)]
+#[serde(rename_all = "snake_case")]
+#[sqlx(rename_all = "snake_case")]
+pub enum NodeRole {
+    Truss,
+    VideoScreen,
+    /// What a light's [`VenueNode::focus`] names.
+    FocusPoint,
+}
+
 /// One `venue_nodes` row.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -36,6 +48,12 @@ pub struct VenueNode {
     /// Where it hangs. `None` on the root, and only there: the schema refuses
     /// any other node without one.
     pub placement: Option<Edge>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<NodeRole>,
+    /// The focus point of this venue that a light is aimed at, by node id.
+    /// It does not turn the light.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focus: Option<String>,
 }
 
 /// One `venue_constraints` row: a far end, checked after the solve.
@@ -625,6 +643,8 @@ mod tests {
             catalog_ref: None,
             label: None,
             placement: None,
+            role: None,
+            focus: None,
         }
     }
 
@@ -641,6 +661,8 @@ mod tests {
                 their_socket.to_string(),
                 0.0,
             )),
+            role: None,
+            focus: None,
         }
     }
 

@@ -3290,9 +3290,9 @@ async fn an_mvr_round_trips_through_another_members_device() {
         .fetch_one(&server)
         .await
         .unwrap();
-    if format < 9 {
-        // Until a transform and a light with no address are enabled the entire
-        // import must be refused.
+    if format < 10 {
+        // The venue uses transforms, unpatched lights and a focus point.
+        // Even an older server must refuse the import as a whole.
         drained(&a.sql).await;
         let refusals = not_saved(&a.sql).await;
         assert!(
@@ -3307,7 +3307,15 @@ async fn an_mvr_round_trips_through_another_members_device() {
                 "{refusals:?}"
             );
         }
-        eprintln!("Skipping the offline round trip until server format 9");
+        if format == 9 {
+            assert!(
+                refusals
+                    .iter()
+                    .any(|r| r.contains("requires sync format 10")),
+                "{refusals:?}"
+            );
+        }
+        eprintln!("Skipping the offline round trip until server format 10");
         let saved: bool =
             sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM public.venues WHERE id = $1)")
                 .bind(&venue)
@@ -3382,6 +3390,17 @@ async fn an_mvr_round_trips_through_another_members_device() {
     use crate::database::local::venue_access::{Read, VenueAccess, VenueResource};
     let stage = Stage::new(&b.sql, &resources, &venue);
     let rows = stage.rows().await.unwrap();
+    let light = rows.nodes.iter().find(|node| node.id == id).unwrap();
+    let target = rows
+        .nodes
+        .iter()
+        .find(|node| node.label.as_deref() == Some("target"))
+        .unwrap();
+    assert_eq!(
+        target.role,
+        Some(crate::models::venue_graph::NodeRole::FocusPoint)
+    );
+    assert_eq!(light.focus.as_ref(), Some(&target.id));
     let patch = {
         let mut access = VenueAccess::<Read>::read(&b.sql, VenueResource::Venue(&venue))
             .await
