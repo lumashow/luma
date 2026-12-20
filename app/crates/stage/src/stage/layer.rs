@@ -544,7 +544,7 @@ pub(crate) fn build_layer(
                             .items_center()
                             .gap(6.0)
                             .padding(4.0)
-                            .child(float::label("Length"))
+                            .child(float::label("Length (m)"))
                             .child(float::scrub(
                                 "stage-held-span",
                                 span,

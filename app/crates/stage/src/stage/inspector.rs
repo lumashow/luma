@@ -270,7 +270,7 @@ pub(crate) fn selection_controls(s: &Luma, build: &Build) -> Option<(&'static st
     if let Some(span) = selected.span {
         let node = selected.node.clone();
         card = card.child(field(
-            "Length",
+            "Length (m)",
             float::scrub(
                 "stage-span",
                 span,
@@ -364,7 +364,7 @@ fn size_fields(s: &Luma, build: &Build, node: &str) -> Option<El> {
     let model = crate::area(s).visualizer.as_ref()?.piece_model(node)?;
     let bounds = model.bounds()?;
     let open = s.library.resizes_models();
-    let mut size = axes("Size");
+    let mut size = axes("Size (m)");
     for (name, dimension) in ["W", "H", "D"].into_iter().zip(Dimension::ALL) {
         let metres = dimension.of(&bounds);
         let number = if let Some(metres) = metres.filter(|_| open) {
