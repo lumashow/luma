@@ -105,9 +105,14 @@ pub(crate) fn rig() -> Vec<u8> {
     ]);
     let objects = [
         fixture("left", -1000.0, 1, &hood),
-        fixture("right", 1000.0, 513, &flag),
+        fixture(
+            "right",
+            1000.0,
+            513,
+            &format!("<FixtureID>A001</FixtureID>{flag}"),
+        ),
         fixture("shared", 0.0, 3, ""),
-        fixture("spare", 2000.0, 0, ""),
+        fixture("spare", 2000.0, 0, "<FixtureID>2</FixtureID>"),
         fixture("outside", 100., u32::MAX, ""),
         undriven(),
         element(
@@ -192,6 +197,7 @@ pub(crate) struct Said {
     parent: Option<String>,
     /// Where it stands in the file's world, metres.
     pub(crate) at: DAffine3,
+    number: Option<String>,
     addresses: Vec<u32>,
     /// Its mode and its GDTF's bytes.
     fixture: Option<(String, Vec<u8>)>,
@@ -272,6 +278,7 @@ pub(crate) fn said(mvr: &[u8]) -> BTreeMap<String, Said> {
             uuid: object.uuid.clone(),
             parent: parent.map(|p| p.name.clone()),
             at: world,
+            number: object.fixture_id.clone(),
             addresses: object.addresses.iter().map(|a| a.absolute).collect(),
             fixture: object
                 .gdtf_mode
@@ -574,10 +581,7 @@ async fn an_imported_venue_reopens_and_goes_out_as_what_came_in() {
     let mut file = first;
     for _ in 0..3 {
         let made = imported(&services, file).await;
-        let quiet = |w: &Warning| {
-            matches!(w, Warning::Unpatched | Warning::Unresolved(_))
-                || matches!(w, Warning::Ignored(name) if name == "FixtureID")
-        };
+        let quiet = |w: &Warning| matches!(w, Warning::Unpatched | Warning::Unresolved(_));
         let found = &made.left_out;
         assert!(found.objects.iter().all(|(_, w)| quiet(w)), "{found:?}");
         assert!(
@@ -589,6 +593,7 @@ async fn an_imported_venue_reopens_and_goes_out_as_what_came_in() {
         let next = said(&file);
         assert_eq!(last.len(), next.len());
         for (name, last) in &last {
+            assert_eq!(last.number, next[name].number);
             last.same(&next[name]);
         }
         last = next;
@@ -662,6 +667,16 @@ async fn every_edit_is_in_the_next_file_and_comes_back_from_it() {
 
     let file = exported(&services, &venue.id).await;
     let after = said(&file);
+    assert_eq!(after["right"].number.as_deref(), Some("A001"), "repatched");
+    assert_eq!(after["spare"].number.as_deref(), Some("2"), "unpatched");
+    let mut numbers = HashSet::new();
+    for light in after.values().filter(|o| o.kind == "Fixture") {
+        let number = light.number.as_deref().unwrap();
+        assert!(
+            numbers.insert(luma_mvr::Fixture::numeric_id(number)),
+            "{number}"
+        );
+    }
     for gone in ["left", "hood", "empty", "Notes", "riser"] {
         assert!(!after.contains_key(gone), "{gone}");
     }

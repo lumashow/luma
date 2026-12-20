@@ -1058,6 +1058,7 @@ mod tests {
             mode_name: "TestMode".into(),
             fixture_path: "lib:test/test".into(),
             label: None,
+            fixture_number: None,
             address_pinned: false,
         }];
 
@@ -1124,6 +1125,7 @@ mod tests {
             mode_name: "TestMode".into(),
             fixture_path: "lib:test/test".into(),
             label: None,
+            fixture_number: None,
             address_pinned: false,
         }];
 
@@ -1256,6 +1258,7 @@ mod tests {
             mode_name: "TestMode".into(),
             fixture_path: "lib:test/test".into(),
             label: None,
+            fixture_number: None,
             address_pinned: false,
         }];
 
@@ -1360,6 +1363,7 @@ mod tests {
             mode_name: "TestMode".into(),
             fixture_path: "lib:test/test".into(),
             label: None,
+            fixture_number: None,
             address_pinned: false,
         }];
 
@@ -1486,6 +1490,7 @@ mod tests {
             mode_name: "M".into(),
             fixture_path: "lib:t/t".into(),
             label: None,
+            fixture_number: None,
             address_pinned: false,
         }
     }

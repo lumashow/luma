@@ -627,6 +627,7 @@ mod tests {
             mode_name: "Only".into(),
             fixture_path: "lib:synthetic/par".into(),
             label: None,
+            fixture_number: None,
             address_pinned: false,
         };
         let hub = hub(PathBuf::new());

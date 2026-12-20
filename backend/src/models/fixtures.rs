@@ -458,6 +458,8 @@ pub struct PatchedFixture {
     pub id: String,
     pub uid: Option<String>,
     pub venue_id: String,
+    /// Console fixture number (e.g. "A012"), independent of its address and name.
+    pub fixture_number: Option<String>,
     /// With [`Self::address`], `None` for a light nobody has patched. Read the
     /// two through [`Self::footprint`]: the row of a light DMX does not drive
     /// has numbers here that mean nothing.

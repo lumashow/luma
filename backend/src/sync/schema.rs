@@ -202,7 +202,8 @@ pub const SYNCED_TABLES: &[SyncedTable] = &[
             "label",
             "created_at",
             "updated_at",
-            "address_pinned"
+            "address_pinned",
+            "fixture_number"
         ]
     ),
     table!(

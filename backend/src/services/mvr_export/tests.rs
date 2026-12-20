@@ -226,8 +226,8 @@ async fn a_rig_reads_back_where_it_stood_with_its_patch_and_files() {
     }
     for (id, universe, address) in [(&hung, 2, 17), (&free, 1, 100), (&carried, 1, 200)] {
         let read = node(id);
-        // Luma numbers fixtures itself.
-        assert_eq!(read.warnings, [Lost::Ignored("FixtureID".into())]);
+        assert!(read.warnings.is_empty());
+        assert!(read.object.fixture_id.is_some());
         let world = solved.pose(id).unwrap().world;
         let stood = standing(&plan, read);
         assert!(
@@ -498,8 +498,7 @@ async fn a_fixture_with_no_channels_is_written_unpatched() {
     let mvr = export_of(&services, &venue, false).await.unwrap().mvr;
     let plan = plan(&mvr).unwrap();
     assert_eq!(plan.nodes[1].object.addresses, []);
-    let ignored = Lost::Ignored("FixtureID".into());
-    assert_eq!(plan.nodes[1].warnings, [Lost::Unpatched, ignored]);
+    assert_eq!(plan.nodes[1].warnings, [Lost::Unpatched]);
 }
 
 #[tokio::test]

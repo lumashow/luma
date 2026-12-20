@@ -130,7 +130,7 @@ pub async fn export(
     let venue = venues_db::get_venue(&mut access).await?;
     let solved = venue_graph::resolved(&mut access, resources_root).await?;
     let rows = venue_graph_db::get_graph(&mut access).await?;
-    let mut patch = fixtures_db::get_patched_fixtures(&mut access).await?;
+    let patch = fixtures_db::get_patched_fixtures(&mut access).await?;
     drop(access);
 
     let mut written = Vec::new();
@@ -143,11 +143,26 @@ pub async fn export(
         });
     };
 
-    // Fixture IDs count through the patch in address order, omitted or not.
-    patch.sort_by(|a, b| (a.universe, a.address, &a.id).cmp(&(b.universe, b.address, &b.id)));
-    let lights: HashMap<&str, (u32, &PatchedFixture)> = (1..)
-        .zip(&patch)
-        .map(|(number, row)| (row.id.as_str(), (number, row)))
+    // The query orders by persistent id. Repatching or moving a light must
+    // never renumber it or its neighbours. Reserve the numeric part as well
+    // for consoles that read only FixtureIDNumeric.
+    let reserved: HashSet<_> = patch
+        .iter()
+        .filter_map(|row| row.fixture_number.as_deref())
+        .map(Fixture::numeric_id)
+        .collect();
+    let mut free_numbers = (1..).filter(|n| !reserved.contains(n));
+    let lights: HashMap<_, _> = patch
+        .iter()
+        .map(|row| {
+            let number = row.fixture_number.clone().unwrap_or_else(|| {
+                free_numbers
+                    .next()
+                    .expect("one number per fixture")
+                    .to_string()
+            });
+            (row.id.as_str(), (number, row))
+        })
         .collect();
     for row in &patch {
         if solved.pose(&row.id).is_none() {
@@ -182,7 +197,7 @@ pub async fn export(
         let light = lights.get(pose.node.as_str());
         let catalog_ref = pose.catalog_ref.as_deref().unwrap_or_default();
         let (name, made) = if let Some((number, row)) = light {
-            (row.label.clone(), assets.fixture(row, *number, pose).await)
+            (row.label.clone(), assets.fixture(row, number, pose).await)
         } else if pose.is_set_piece() {
             let name = pose.label.clone();
             let name = name.or_else(|| Some(pose.asset()?.piece()?.display_name.to_owned()));
@@ -262,7 +277,7 @@ impl Assets<'_> {
     async fn fixture(
         &mut self,
         row: &PatchedFixture,
-        number: u32,
+        number: &str,
         pose: &NodePose,
     ) -> Result<(Content, DVec3), Why> {
         let named = imported::parse(&row.fixture_path).ok_or(Why::NoGdtf)?;

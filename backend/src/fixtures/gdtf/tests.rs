@@ -105,6 +105,7 @@ fn patched(def: &FixtureDefinition, address: i64) -> PatchedFixture {
         mode_name: def.modes[0].name.clone(),
         fixture_path: id,
         label: None,
+        fixture_number: None,
         address_pinned: false,
     }
 }
