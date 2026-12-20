@@ -20,7 +20,7 @@ use crate::geometry::{Axis, Rig, Tree};
 use crate::value::{dmx, float};
 use crate::{child, children, name, refuse, text, Note, Refused};
 
-const UNIVERSE: usize = 512;
+pub const UNIVERSE: usize = 512;
 /// `Control` drives a value of at most three bytes.
 const DRIVEN_BYTES: usize = 3;
 /// What [`Control`] calls the one wheel a mode drives.
@@ -122,7 +122,7 @@ fn channel<'a, 'i>(node: Node<'a, 'i>) -> Result<Channel<'a, 'i>, Refused> {
 }
 
 /// "None" or nothing is a virtual channel.
-fn slots(offset: &str) -> Result<Vec<usize>, Refused> {
+pub fn slots(offset: &str) -> Result<Vec<usize>, Refused> {
     if matches!(offset.trim(), "" | "None") {
         return Ok(Vec::new());
     }

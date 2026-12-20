@@ -4,7 +4,8 @@
 //!
 //! It reads a single moving head, or matching fixed beams directly on a base,
 //! patched at one address. Every mode is read by itself, and one
-//! this crate cannot drive faithfully is [`Refused`] with the reason. What a
+//! this crate cannot drive faithfully is [`Refused`] with the reason: a mode of
+//! several DMX breaks among them, whose addresses are in [`Mode::breaks`]. What a
 //! readable mode has that Luma does not act on is in [`MovingHead::notes`], so
 //! a caller can show it; no channel is given a meaning its file does not state.
 //!
@@ -41,12 +42,14 @@
     clippy::float_cmp
 )]
 
+mod breaks;
 mod dmx;
 mod geometry;
 mod value;
 
 use std::io::{Cursor, Read};
 
+pub use breaks::{Break, Breaks};
 use glam::Vec3;
 use luma_fixture::control::Control;
 use luma_fixture::Built;
@@ -93,8 +96,12 @@ pub struct Model {
 pub struct Mode {
     pub name: String,
     /// The single address span, if known. Reserving it doesn't require
-    /// understanding the housing, aiming axes or beam.
+    /// understanding the housing, aiming axes or beam. `None` for a mode with
+    /// geometry references or more than one break.
     pub footprint: Option<usize>,
+    /// Its DMX breaks, each patched by itself. Only [`Mode::footprint`] may be
+    /// patched at one address.
+    pub breaks: Result<Breaks, Refused>,
     pub head: Result<MovingHead, Refused>,
 }
 
@@ -305,19 +312,20 @@ fn fixture_type(gdtf: Node) -> Result<FixtureType, Error> {
     if modes.len() > MAX_MODES {
         return Err(malformed("too many modes"));
     }
+    let geometries = breaks::top_level(fixture);
     Ok(FixtureType {
         manufacturer: text(fixture, "Manufacturer").into(),
         name: text(fixture, "Name").into(),
         id: text(fixture, "FixtureTypeID").into(),
         modes: modes
             .into_iter()
-            .map(|mode| read_mode(fixture, mode))
+            .map(|mode| read_mode(fixture, &geometries, mode))
             .collect(),
         models: Vec::new(),
     })
 }
 
-fn read_mode(fixture: Node, mode: Node) -> Mode {
+fn read_mode(fixture: Node, geometries: &breaks::TopLevel, mode: Node) -> Mode {
     let mut footprint = None;
     let head = (|| {
         // Read the tree first. A GeometryReference can repeat a channel
@@ -330,6 +338,7 @@ fn read_mode(fixture: Node, mode: Node) -> Mode {
     Mode {
         name: text(mode, "Name").into(),
         footprint,
+        breaks: breaks::read(geometries, mode),
         head,
     }
 }

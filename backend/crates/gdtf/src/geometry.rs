@@ -10,9 +10,9 @@ use luma_fixture::{
 use roxmltree::Node;
 
 use crate::value::{float, position};
-use crate::{child, name, refuse, text, Beam, Note, Refused};
+use crate::{child, name, refuse, Beam, Note, Refused};
 
-const MAX_GEOMETRIES: usize = 4096;
+pub const MAX_GEOMETRIES: usize = 4096;
 /// How near 1 the cosine between a head's axis and the one Luma turns about
 /// must be: a quarter of a degree.
 const ALIGNED: f64 = 1.0 - 1e-5;
@@ -26,7 +26,7 @@ const HOUSING_FROM_GDTF: DMat3 = DMat3::from_cols(DVec3::X, DVec3::NEG_Z, DVec3:
 /// Every kind of geometry that is a part with a place and nothing Luma must
 /// model to draw and aim the head. `GeometryReference` and `Laser` are not
 /// here: each is light this crate does not read.
-const PARTS: [&str; 16] = [
+pub const PARTS: [&str; 16] = [
     "Geometry",
     "Axis",
     "Beam",
@@ -83,7 +83,7 @@ impl<'a, 'i> Tree<'a, 'i> {
     fn add(&mut self, node: Node<'a, 'i>, parent: Option<usize>) -> Result<(), Refused> {
         let tag = node.tag_name().name();
         if matches!(tag, "GeometryReference" | "Laser") {
-            return refuse(format!("{tag} {:?} is not supported", text(node, "Name")));
+            return refuse(format!("{tag} {:?} is not supported", name(node, "Name")?));
         }
         if !PARTS.contains(&tag) {
             return Ok(());
