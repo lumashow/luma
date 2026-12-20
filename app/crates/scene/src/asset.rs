@@ -11,11 +11,13 @@
 //! name its own model. A definition path is never a set piece.
 
 use std::fmt;
+use std::ops::RangeInclusive;
 use std::str::FromStr;
 
 use glam::{Mat4, Vec3, Vec4};
 use sha2::{Digest, Sha256};
 
+use crate::aabb::Aabb;
 use crate::catalog::{self, Piece};
 use crate::venue::NodeKind;
 
@@ -170,6 +172,30 @@ impl TryFrom<[f32; 12]> for Placement {
             origin.extend(1.0),
         );
         Self::new(matrix).ok_or("a model cannot be flat or out of reach")
+    }
+}
+
+/// What a model may be resized to, in metres along any one [`Dimension`].
+pub const MODEL_SIZE_M: RangeInclusive<f64> = 0.01..=500.0;
+
+/// One of the sizes of a model, along the axes of the node that draws it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Dimension {
+    Width,
+    Height,
+    Depth,
+}
+
+impl Dimension {
+    pub const ALL: [Self; 3] = [Self::Width, Self::Height, Self::Depth];
+
+    /// In metres. `None` for a model under a millimetre this way, which is
+    /// flat: no number here says how big it is.
+    #[must_use]
+    pub fn of(self, bounds: &Aabb) -> Option<f64> {
+        let metres = f64::from(bounds.size()[self as usize]);
+        (metres >= 0.001).then_some(metres)
     }
 }
 

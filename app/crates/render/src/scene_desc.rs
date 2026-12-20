@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 
-use luma_scene::asset::{AssetRef, FileHash, Placement};
+use luma_scene::asset::{AssetRef, Dimension, FileHash, ModelRef, Placement, MODEL_SIZE_M};
 use luma_scene::definition::Definition;
 use luma_scene::environment::{HazeAppearance, SkyParams, VenueEnvironment, VenueHaze};
 use luma_scene::mesh::Glb;
@@ -1084,20 +1084,59 @@ pub struct Model {
     #[serde(rename = "hash")]
     pub file: FileHash,
     #[serde(default, skip_serializing_if = "Placement::is_identity")]
-    pub placement: Placement,
+    pub(crate) placement: Placement,
     /// `None` until it is loaded, and when it cannot be: the piece then draws
     /// nothing.
     #[serde(skip)]
-    pub glb: Option<Arc<Glb>>,
+    pub(crate) glb: Option<Arc<Glb>>,
+    #[serde(skip)]
+    measured: std::sync::OnceLock<luma_scene::Aabb>,
 }
 
 impl Model {
-    /// The box it takes up along its piece's axes, once it is loaded: its
-    /// width, height and depth in metres.
+    #[must_use]
+    pub fn new(model: ModelRef, glb: Option<Arc<Glb>>) -> Self {
+        Self {
+            file: model.file,
+            placement: model.placement,
+            glb,
+            measured: Default::default(),
+        }
+    }
+
+    pub fn load(&mut self, glb: Option<Arc<Glb>>) {
+        self.glb = glb;
+        self.measured.take();
+    }
+
+    /// A rotated or sheared mesh need not reach the corners of its old box.
+    /// Measure the vertices once in the piece's frame.
     #[must_use]
     pub fn bounds(&self) -> Option<luma_scene::Aabb> {
-        let (min, max) = self.glb.as_ref()?.bounds();
-        Some(luma_scene::Aabb::new(min, max).transformed(self.placement.matrix()))
+        let glb = self.glb.as_ref()?;
+        Some(*self.measured.get_or_init(|| {
+            let (min, max) = if self.placement.is_identity() {
+                glb.bounds()
+            } else {
+                glb.measure(self.placement.matrix())
+            };
+            luma_scene::Aabb::new(min, max)
+        }))
+    }
+
+    /// Scale uniformly about the bottom centre. Both extrema follow the
+    /// same positive scale, so a drag never needs another vertex walk.
+    pub fn resize(&mut self, dimension: Dimension, metres: f64) -> Option<Placement> {
+        if !MODEL_SIZE_M.contains(&metres) {
+            return None;
+        }
+        let bounds = self.bounds()?;
+        let factor = (metres / dimension.of(&bounds)?) as f32;
+        let foot = bounds.center().with_y(bounds.min.y);
+        self.placement = self.placement.resized(factor, foot)?;
+        let scale = |p| foot + (p - foot) * factor;
+        self.measured = luma_scene::Aabb::new(scale(bounds.min), scale(bounds.max)).into();
+        Some(self.placement)
     }
 }
 
@@ -1134,13 +1173,7 @@ impl Geometry {
     pub fn of(asset: AssetRef, params: &luma_scene::venue::Params) -> Self {
         use luma_scene::catalog::{node_params, Geometry as Catalogued};
         let piece = match asset {
-            AssetRef::Model(model) => {
-                return Self::Model(Model {
-                    file: model.file,
-                    placement: model.placement,
-                    glb: None,
-                });
-            }
+            AssetRef::Model(model) => return Self::Model(Model::new(model, None)),
             AssetRef::Catalog(piece) => piece,
         };
         match piece.geometry {
@@ -1363,6 +1396,32 @@ fn piece_box(piece: &Piece) -> luma_scene::Aabb {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sizing_a_diamond_measures_its_corners_and_keeps_its_foot() {
+        use glam::{Mat4, Vec3};
+        use luma_scene::mesh::box_mesh;
+
+        // A diamond in the file, a two-metre square once placed. Turning
+        // the diamond's bounding box back would measure four metres.
+        let turn = Mat4::from_rotation_z(std::f32::consts::FRAC_PI_4);
+        let mut glb = Glb::solid(box_mesh(Vec3::splat(2.0)), Default::default());
+        glb.nodes[0].local = turn;
+        let glb = Arc::new(glb);
+        let reference = ModelRef {
+            file: FileHash::of(b"diamond"),
+            placement: Placement::new(turn.inverse()).unwrap(),
+        };
+        let mut model = Model::new(reference, Some(glb.clone()));
+        let before = model.bounds().unwrap();
+        assert!(before.size().abs_diff_eq(Vec3::splat(2.0), 1e-5));
+        let placement = model.resize(Dimension::Width, 4.0).unwrap();
+        let (lo, hi) = glb.measure(placement.matrix());
+        assert!(lo.abs_diff_eq(Vec3::new(-2.0, -1.0, -2.0), 1e-5));
+        assert!(hi.abs_diff_eq(Vec3::new(2.0, 3.0, 2.0), 1e-5));
+        let preview = model.bounds().unwrap();
+        assert!(preview.min.abs_diff_eq(lo, 1e-5) && preview.max.abs_diff_eq(hi, 1e-5));
+    }
 
     #[test]
     fn manual_exposure_starts_where_the_meter_was() {

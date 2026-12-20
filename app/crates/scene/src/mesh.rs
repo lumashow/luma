@@ -246,7 +246,7 @@ impl Glb {
     /// Mirrors three's `Box3.setFromObject`.
     #[must_use]
     pub fn bounds(&self) -> (Vec3, Vec3) {
-        *self.measured.get_or_init(|| self.measure())
+        *self.measured.get_or_init(|| self.measure(Mat4::IDENTITY))
     }
 
     /// Bounds of one node's own primitives in that node's local space, or
@@ -274,8 +274,11 @@ impl Glb {
             .flatten()
     }
 
-    fn measure(&self) -> (Vec3, Vec3) {
-        let worlds = self.world_matrices(Mat4::IDENTITY, &HashMap::new());
+    /// Tight bounds under a placement. This visits every vertex, so the
+    /// caller keeps the result for as long as the placement lasts.
+    #[must_use]
+    pub fn measure(&self, root: Mat4) -> (Vec3, Vec3) {
+        let worlds = self.world_matrices(root, &HashMap::new());
         let mut lo = Vec3::splat(f32::INFINITY);
         let mut hi = Vec3::splat(f32::NEG_INFINITY);
         for (node, world) in self.nodes.iter().zip(&worlds) {

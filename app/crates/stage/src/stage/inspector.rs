@@ -1,7 +1,8 @@
 use glam::{DQuat, EulerRot};
 use luma_core::Luma;
+use luma_scene::asset::{Dimension, MODEL_SIZE_M};
 use luma_scene::coords;
-use luma_scene::venue::{Attachment, LocalTransform, MAX_OFFSET_M};
+use luma_scene::venue::{Attachment, LocalTransform, MAX_OFFSET_M, NodeKind};
 use luma_ui::float;
 use luma_ui::ladder;
 use luma_ui::node::{AgentNode as _, Role};
@@ -50,7 +51,7 @@ pub(crate) fn selection_controls(s: &Luma, build: &Build) -> Option<(&'static st
     let is_light = build
         .graph
         .node(&selected.node)
-        .is_some_and(|node| node.kind == luma_scene::venue::NodeKind::Fixture);
+        .is_some_and(|node| node.kind == NodeKind::Fixture);
     let mut actions = row().items_center().gap(8.0).mt(6.0);
     if is_light {
         actions = actions.child(
@@ -129,7 +130,7 @@ pub(crate) fn selection_controls(s: &Luma, build: &Build) -> Option<(&'static st
     let title = if let Some(edge) = build.graph.edge(&selected.node)
         && let Attachment::Free { at: pose, .. } = &edge.attachment
     {
-        card = card.child(placement_fields(s, &selected.node, *pose));
+        card = card.child(placement_fields(s, build, &selected.node, *pose));
         "Transform"
     } else {
         "Placement"
@@ -269,7 +270,7 @@ pub(crate) fn selection_controls(s: &Luma, build: &Build) -> Option<(&'static st
     if let Some(span) = selected.span {
         let node = selected.node.clone();
         card = card.child(field(
-            "Span",
+            "Length (m)",
             float::scrub(
                 "stage-span",
                 span,
@@ -333,19 +334,70 @@ impl Coordinate {
     }
 }
 
-fn placement_fields(s: &Luma, node: &str, pose: LocalTransform) -> El {
-    let line = |label: &'static str| {
-        row().key(label).items_center().gap(5.0).child(
-            note("label", label.into())
-                .w(49.0)
-                .color(ladder::foreground_alpha(0.75)),
-        )
-    };
-    let mut position = line("Position");
-    let mut rotation = line("Rotation");
+/// A line of numbers, one to an axis.
+fn axes(label: &'static str) -> El {
+    row().key(label).items_center().gap(4.0).child(
+        note("label", label.into())
+            .w(46.0)
+            .color(ladder::foreground_alpha(0.75)),
+    )
+}
+
+fn axis(name: &'static str, number: El) -> El {
+    row()
+        .items_center()
+        .key(name)
+        .gap(1.0)
+        .child(note(name, name.into()).w(11.0))
+        .child(number)
+}
+
+const AXIS_W: f32 = 47.0;
+
+/// How big the model of the venue's own that a piece draws is, in metres along
+/// the piece's axes. Setting one keeps the proportions. A catalog piece is as
+/// big as it is made and a light as its definition says, so neither has this.
+fn size_fields(s: &Luma, build: &Build, node: &str) -> Option<El> {
+    if build.graph.node(node)?.kind != NodeKind::Piece {
+        return None;
+    }
+    let bounds = crate::area(s).visualizer.as_ref()?.model_bounds(node)?;
+    let open = luma_lib::dispatch::handlers::stage::RESIZE_MODELS;
+    let mut size = axes("Size (m)");
+    for (name, dimension) in ["W", "H", "D"].into_iter().zip(Dimension::ALL) {
+        let metres = dimension.of(&bounds);
+        let number = if let Some(metres) = metres.filter(|_| open) {
+            let id = node.to_owned();
+            let edit = move |s: &mut Luma, metres, preview| {
+                super::edit::resize_model(s, &id, dimension, metres, preview);
+            };
+            let preview = edit.clone();
+            ScrubNumber::new(
+                format!("size-{name}-{node}"),
+                metres,
+                MODEL_SIZE_M,
+                0.01,
+                AXIS_W,
+                "m",
+                move |s: &mut Luma, metres, _| edit(s, metres, false),
+            )
+            .compact()
+            .on_preview(move |s, metres, _| preview(s, metres, true))
+            .build(&page(s).scrubs, |s| &mut page_mut(s).scrubs)
+        } else {
+            note("metres", format!("{:.2}", metres.unwrap_or_default())).w(AXIS_W)
+        };
+        size = size.child(axis(name, number));
+    }
+    Some(size)
+}
+
+fn placement_fields(s: &Luma, build: &Build, node: &str, pose: LocalTransform) -> El {
+    let mut position = axes("Position");
+    let mut rotation = axes("Rotation");
     let metres = coords::world_from_three_d(pose.translation());
     let degrees = angles(pose);
-    for (i, axis) in ["X", "Y", "Z"].into_iter().enumerate() {
+    for (i, letter) in ["X", "Y", "Z"].into_iter().enumerate() {
         let control = |coordinate: Coordinate| {
             let (name, value, limit, step, unit) = match coordinate {
                 Coordinate::Position(axis) => ("position", metres[axis], MAX_OFFSET_M, 0.01, "m"),
@@ -357,32 +409,27 @@ fn placement_fields(s: &Luma, node: &str, pose: LocalTransform) -> El {
             };
             let preview = edit.clone();
             let number = ScrubNumber::new(
-                format!("{name}-{axis}-{node}"),
+                format!("{name}-{letter}-{node}"),
                 value,
                 -limit..=limit,
                 step,
-                47.0,
+                AXIS_W,
                 unit,
                 move |s: &mut Luma, value, _| edit(s, value, false),
             )
             .compact()
             .on_preview(move |s, value, _| preview(s, value, true))
             .build(&page(s).scrubs, |s| &mut page_mut(s).scrubs);
-            row()
-                .items_center()
-                .key(axis)
-                .gap(2.0)
-                .child(note(axis, axis.into()).w(8.0))
-                .child(number)
+            axis(letter, number)
         };
         position = position.child(control(Coordinate::Position(i)));
         rotation = rotation.child(control(Coordinate::Rotation(i)));
     }
-    col()
-        .key("placement-fields")
-        .gap(4.0)
-        .child(position)
-        .child(rotation)
+    let mut fields = col().key("placement-fields").gap(4.0);
+    if let Some(size) = size_fields(s, build, node) {
+        fields = fields.child(size);
+    }
+    fields.child(position).child(rotation)
 }
 
 #[cfg(test)]

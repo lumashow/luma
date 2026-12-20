@@ -9,7 +9,7 @@ use luma_lib::models::distribute::{DistributeLayout, DistributeReport};
 use luma_lib::models::fixtures::{FixtureDefinition, FixtureEntry, GdtfImport, PatchedFixture};
 use luma_lib::models::venue_graph::{PlacementReport, Reach, ResolvedVenue, VenueGraphRows};
 use luma_lib::stage_render::VenueModels;
-use luma_scene::asset::FileHash;
+use luma_scene::asset::{Dimension, FileHash};
 use luma_scene::environment::{VenueEnvironment, VenueHaze};
 use luma_scene::venue::LocalTransform;
 
@@ -404,6 +404,23 @@ impl Library {
         let venue_id = venue_id.to_owned();
         self.call("move_free", |services| async move {
             handlers::stage::move_free(&services, venue_id, moves).await
+        })
+    }
+
+    /// Make the model a piece draws `metres` long in one `dimension`. `was` is
+    /// the `catalog_ref` its size was read from.
+    pub fn resize_model(
+        &self,
+        venue_id: &str,
+        node_id: &str,
+        was: &str,
+        dimension: Dimension,
+        metres: f64,
+    ) -> impl Future<Output = Result<PlacementReport, LibraryError>> + use<> {
+        let (venue_id, node_id, was) = (venue_id.to_owned(), node_id.to_owned(), was.to_owned());
+        self.call("resize_model", move |services| async move {
+            handlers::stage::resize_model(&services, venue_id, node_id, was, dimension, metres)
+                .await
         })
     }
 

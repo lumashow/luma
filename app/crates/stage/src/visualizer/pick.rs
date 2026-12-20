@@ -404,11 +404,10 @@ mod tests {
         let camera = Camera::default();
         let scene = deck(
             camera,
-            scene_desc::Geometry::Model(scene_desc::Model {
-                file: FileHash::of(b"sheared"),
-                placement: Default::default(),
-                glb: Some(Arc::new(glb)),
-            }),
+            scene_desc::Geometry::Model(scene_desc::Model::new(
+                FileHash::of(b"sheared").into(),
+                Some(Arc::new(glb)),
+            )),
         );
         let mut library = assets::Library::new("");
         let frame = luma_render::build_frame_with(

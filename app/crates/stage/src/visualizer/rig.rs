@@ -497,7 +497,7 @@ pub(crate) fn load_models(s: &mut Luma, venue: String, wanted: BTreeSet<FileHash
 fn draw_models(scene: &mut scene_desc::Scene, models: &VenueModels) {
     for piece in &mut scene.pieces {
         if let scene_desc::Geometry::Model(model) = &mut piece.geometry {
-            model.glb = models.get(&model.file).cloned().flatten();
+            model.load(models.get(&model.file).cloned().flatten());
         }
     }
 }
@@ -670,7 +670,7 @@ mod tests {
             let scene = stage.scene.as_ref().unwrap();
             assert!(
                 scene.pieces.iter().any(|piece| matches!(&piece.geometry,
-                    scene_desc::Geometry::Model(m) if m.file == model && m.glb.is_some()
+                    scene_desc::Geometry::Model(m) if m.file == model && m.bounds().is_some()
                 )),
                 "the first model stays visible while the next loads"
             );

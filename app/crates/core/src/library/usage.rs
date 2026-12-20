@@ -40,7 +40,7 @@ fn edits(command: &str) -> Option<&'static str> {
     Some(match command {
         "attach" | "place_free" | "constrain" | "set_params" | "extend" | "extend_reach"
         | "duplicate" | "delete_subtrees" | "restore_graph" | "set_room" | "distribute"
-        | "redistribute" | "move_light" | "move_free" => "stage",
+        | "redistribute" | "move_light" | "move_free" | "resize_model" => "stage",
         "auto_patch"
         | "set_fixture_address"
         | "set_fixture_mode"
