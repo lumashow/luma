@@ -1,6 +1,7 @@
-use luma_scene::patch::Footprint;
+use luma_scene::patch::{Blocks, Footprint};
 use serde::{Deserialize, Serialize};
-use sqlx::FromRow;
+
+use super::fixture_row::FixtureRow;
 
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
 pub enum ChannelType {
@@ -452,8 +453,8 @@ pub struct SkippedMode {
 
 /// A light of the venue: what it is, and where DMX reaches it if anything
 /// does. It is in the room whether or not it is patched.
-#[derive(Debug, Serialize, Deserialize, Clone, FromRow)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(try_from = "FixtureRow", into = "FixtureRow")]
 pub struct PatchedFixture {
     pub id: String,
     pub uid: Option<String>,
@@ -463,28 +464,47 @@ pub struct PatchedFixture {
     /// Another fixture whose console number this one uses. It can be absent
     /// from the venue after deletion. Each light keeps its own DMX address.
     pub multipatch_of: Option<String>,
-    /// With [`Self::address`], `None` for a light nobody has patched. Read the
-    /// two through [`Self::footprint`]: the row of a light DMX does not drive
-    /// has numbers here that mean nothing.
-    pub universe: Option<i64>,
-    pub address: Option<i64>,
-    /// What its mode takes, patched or not.
+    pub patch: Patch,
+    /// What its mode takes over all its DMX breaks, patched or not.
     pub num_channels: i64,
     pub manufacturer: String,
     pub model: String,
     pub mode_name: String,
     pub fixture_path: String,
     pub label: Option<String>,
-    /// The address was set by hand, so auto-patch derives around it rather than
-    /// over it.
+    /// Its addresses were set by hand, so auto-patch derives around them rather
+    /// than over them.
     pub address_pinned: bool,
     /// This unit's pan motor runs against its definition, so its pan is sent
     /// with the DMX value inverted. Only the output knows: the stage, scores
     /// and poses keep the definition's sense.
-    #[serde(default)]
     pub invert_pan: bool,
-    #[serde(default)]
     pub invert_tilt: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Patch {
+    /// DMX does not drive it, so it takes no address.
+    NotDmx,
+    Unpatched,
+    At(Blocks),
+}
+
+impl Patch {
+    /// The DMX breaks that have an address, by number.
+    #[must_use]
+    pub fn blocks(&self) -> &[(u32, Footprint)] {
+        match self {
+            Patch::At(blocks) => blocks.as_slice(),
+            Patch::NotDmx | Patch::Unpatched => &[],
+        }
+    }
+}
+
+impl From<Footprint> for Patch {
+    fn from(footprint: Footprint) -> Self {
+        Patch::At(footprint.into())
+    }
 }
 
 impl PatchedFixture {
@@ -498,15 +518,15 @@ impl PatchedFixture {
         }
     }
 
-    /// The DMX channels the light is on. `None` for one that is not patched,
-    /// and for one DMX does not drive, which has no channels.
+    /// The channels of a light whose whole mode is at one address. `None` for
+    /// any other, so a caller that knows one address leaves a light with
+    /// several alone. [`Patch::blocks`] has every address.
     #[must_use]
     pub fn footprint(&self) -> Option<Footprint> {
-        Footprint::new(
-            u16::try_from(self.universe?).ok()?,
-            u16::try_from(self.address?).ok()?,
-            u16::try_from(self.num_channels).ok()?,
-        )
+        match self.patch.blocks() {
+            [(0, at)] if i64::from(at.channels()) == self.num_channels => Some(*at),
+            _ => None,
+        }
     }
 }
 

@@ -180,7 +180,7 @@ mod tests {
                 node.kind,
                 node.catalog_ref,
                 node.label,
-                patch.map(|row| (row.universe, row.address, &row.mode_name, row.num_channels)),
+                patch.map(|row| (&row.patch, &row.mode_name, row.num_channels)),
             )
         };
         let group = |id: &str| {
@@ -208,6 +208,16 @@ mod tests {
                 constraint.my_socket,
                 node(&constraint.target_node),
                 constraint.target_socket
+            ));
+        }
+        for row in &template.patch {
+            lines.push(format!(
+                "light {} {:?} {} {} with {:?}",
+                node(&row.id),
+                row.fixture_number,
+                row.invert_pan,
+                row.invert_tilt,
+                row.multipatch_of.as_deref().map(node),
             ));
         }
         for row in &template.groups {
@@ -291,7 +301,7 @@ mod tests {
             .patch
             .iter()
             .find(|row| row.num_channels > 0)
-            .map(|row| (row.universe, row.address))
+            .map(|row| row.patch.clone())
             .unwrap();
         let other = template
             .patch
@@ -299,7 +309,7 @@ mod tests {
             .filter(|row| row.num_channels > 0)
             .nth(1)
             .unwrap();
-        (other.universe, other.address) = taken;
+        other.patch = taken;
 
         create(&services.db.0, template).await.unwrap_err();
         let venues = venues_db::list_venues(&services.db.0).await.unwrap();
@@ -310,6 +320,16 @@ mod tests {
     async fn a_venue_written_out_and_made_again_is_the_same_venue() {
         let (_directory, services) = library().await;
         let first = create(&services.db.0, demo().unwrap()).await.unwrap();
+        let light = "(SELECT min(id) FROM fixtures WHERE num_channels > 1)";
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE fixtures SET fixture_number = 'A012', invert_tilt = 1, address_pinned = 0,
+                 universe = NULL, address = NULL, dmx_blocks = '[[0,60,1,1],[1,61,1,1]]',
+                 multipatch_of = (SELECT max(id) FROM fixtures)
+             WHERE id = {light}"
+        )))
+        .execute(&services.db.0)
+        .await
+        .unwrap();
         let written = read_back(&services, &first).await;
         // What is written names no account and no venue.
         let text = serde_json::to_string(&written).unwrap();

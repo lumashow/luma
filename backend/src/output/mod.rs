@@ -615,12 +615,12 @@ mod tests {
 
     #[test]
     fn only_lights_in_the_patch_make_a_universe() {
-        let row = |id: &str, at: Option<(i64, i64)>, channels| PatchedFixture {
+        use crate::models::fixtures::Patch;
+        let row = |id: &str, patch, channels| PatchedFixture {
             id: id.into(),
             uid: None,
             venue_id: "venue".into(),
-            universe: at.map(|at| at.0),
-            address: at.map(|at| at.1),
+            patch,
             num_channels: channels,
             manufacturer: "Synthetic".into(),
             model: "Par".into(),
@@ -635,9 +635,13 @@ mod tests {
         };
         let hub = hub(PathBuf::new());
         hub.render.lock().unwrap().patched_fixtures = vec![
-            row("patched", Some((3, 1)), 4),
-            row("not patched", None, 4),
-            row("not a DMX light", Some((1, 1)), 0),
+            row(
+                "patched",
+                luma_scene::patch::Footprint::new(3, 1, 4).unwrap().into(),
+                4,
+            ),
+            row("not patched", Patch::Unpatched, 4),
+            row("not a DMX light", Patch::NotDmx, 0),
         ];
         let universes = hub.health().universes;
         let counted: Vec<_> = universes.iter().map(|u| (u.universe, u.fixtures)).collect();

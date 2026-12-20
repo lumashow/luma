@@ -83,6 +83,8 @@ fn sample(column: &str) -> Option<Option<&'static str>> {
         "parent_message_id" | "head_message_id" => None,
         // Only meaningful next to a particular verdict, so it stays empty.
         "reason" => None,
+        // The sample fixture has one address.
+        "dmx_blocks" => None,
         _ => return None,
     })
 }
@@ -491,6 +493,7 @@ async fn a_downloaded_boolean_becomes_an_integer() {
                 query = query.bind(match *column {
                     "id" => Some("fixture-1"),
                     "universe" | "address" | "num_channels" => Some("1"),
+                    "dmx_blocks" => None,
                     column if column == flag => sent,
                     column if BOOLEAN_COLUMNS.contains(&column) => Some("false"),
                     _ => Some("x"),
@@ -603,6 +606,7 @@ async fn an_absent_address_is_absent_on_both_sides() {
                 "universe" | "address" => sent,
                 "address_pinned" => Some("false"),
                 "num_channels" => Some("4"),
+                "dmx_blocks" => None,
                 _ => Some("x"),
             });
         }
@@ -633,6 +637,61 @@ async fn an_absent_address_is_absent_on_both_sides() {
             "{column}"
         );
     }
+}
+
+/// A patch by DMX break takes the place of the address on both sides, and any
+/// edit of it sends all of it: the server lays a patch over the row it has.
+#[tokio::test]
+async fn a_patch_by_dmx_break_travels_whole() {
+    let (_directory, pool) = database("breaks.db").await;
+    let mut connection = writer(&pool).await;
+    let fixtures = table("fixtures").expect("fixtures is synced");
+    let (put, _) = statements(fixtures);
+    let breaks = "[[0,1,1,3],[1,2,1,1]]";
+    let held = "SELECT address, dmx_blocks FROM fixtures WHERE id = 'fixture-1'";
+    for (address, blocks) in [(Some("1"), None), (None, Some(breaks)), (Some("3"), None)] {
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(put.clone()));
+        for column in fixtures.columns {
+            query = query.bind(match *column {
+                "id" => Some("fixture-1"),
+                "universe" | "address" => address,
+                "address_pinned" => Some("true"),
+                "num_channels" => Some("4"),
+                "dmx_blocks" => blocks,
+                _ => Some("x"),
+            });
+        }
+        query.execute(&mut *connection).await.expect("put");
+        let stored: (Option<i64>, Option<String>) = sqlx::query_as(held)
+            .fetch_one(&mut *connection)
+            .await
+            .expect("read");
+        let sent = address.map(|sent| sent.parse().unwrap());
+        assert_eq!(stored, (sent, blocks.map(str::to_owned)));
+    }
+
+    sqlx::raw_sql("DELETE FROM powersync_crud")
+        .execute(&mut *connection)
+        .await
+        .expect("drain");
+    sqlx::query(
+        "UPDATE fixtures SET universe = NULL, address = NULL, dmx_blocks = ? WHERE id = 'fixture-1'",
+    )
+    .bind(breaks)
+    .execute(&mut *connection)
+    .await
+    .expect("patch");
+    let entries = queue(&mut connection, "fixtures").await;
+    let mut patch: serde_json::Value =
+        serde_json::from_str(entries[0].3.as_deref().expect("patch")).expect("json");
+    patch.as_object_mut().unwrap().remove("updated_at");
+    assert_eq!(
+        patch,
+        serde_json::json!({
+            "mode_name": "x", "num_channels": 4, "universe": null, "address": null,
+            "address_pinned": true, "dmx_blocks": breaks,
+        })
+    );
 }
 
 #[tokio::test]

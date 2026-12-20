@@ -553,9 +553,8 @@ pub(crate) async fn readdress_run(
     run: &str,
 ) -> Result<(), String> {
     let rows = fixtures_db::get_patched_fixtures(access).await?;
-    let blocks = patch::inputs(&rows);
-    let allocation = allocate_run(solved, &blocks, run);
-    patch::apply(access, blocks, &allocation).await?;
+    let allocation = allocate_run(solved, &patch::inputs(&rows), run);
+    patch::apply(access, rows, &allocation).await?;
     Ok(())
 }
 

@@ -14,8 +14,8 @@ use super::*;
 use crate::database::local::fixtures as fixtures_db;
 use crate::database::local::venue_access::{Read, VenueAccess, VenueResource, Write as Writes};
 use crate::dispatch::AppServices;
-use crate::services::mvr_export;
 use crate::services::stage_ops::{Frame, Stage};
+use crate::services::{mvr_export, patch as patch_service};
 use crate::test_support::TEST_OWNER;
 
 /// The UUID in [`rig`] of the object called `name`.
@@ -331,7 +331,12 @@ async fn an_import_makes_native_nodes_and_keeps_no_archive() {
 
     let mut addresses: Vec<_> = patch
         .iter()
-        .map(|row| (row.label.as_deref().unwrap(), row.universe.zip(row.address)))
+        .map(|row| {
+            (
+                row.label.as_deref().unwrap(),
+                row.footprint().map(|at| (at.universe(), at.address())),
+            )
+        })
         .collect();
     addresses.sort();
     assert_eq!(
@@ -350,7 +355,7 @@ async fn an_import_makes_native_nodes_and_keeps_no_archive() {
         let node = named(&rows, row.label.as_deref().unwrap());
         assert_eq!(node.kind, "fixture");
         assert_eq!(node.id, row.id);
-        assert_eq!(row.address_pinned, row.address.is_some());
+        assert_eq!(row.address_pinned, row.footprint().is_some());
         if row.label.as_deref() == Some("undriven") {
             assert_eq!(row.num_channels, 0);
             assert!(imported::parse(&row.fixture_path).is_some());
@@ -474,7 +479,10 @@ async fn an_unsupported_light_can_reserve_its_address_and_keep_its_model() {
         .unwrap();
     assert_eq!(row.num_channels, 5);
     assert!(row.address_pinned);
-    assert_eq!(row.universe.zip(row.address), Some((2, 1)));
+    assert_eq!(
+        row.footprint().map(|at| (at.universe(), at.address())),
+        Some((2, 1))
+    );
     assert_eq!(
         named(&rows, "prop").catalog_ref,
         Some(format!("glb:{}", FileHash::of(&riser())))
@@ -566,7 +574,7 @@ async fn inverted_axes_go_through_files_undo_and_a_template() {
     stage.restore(&before.0, &before.1).await.unwrap();
     let mut access = write(&services, &venue.id).await;
     let pan = named(&before.0, "pan").id.clone();
-    fixtures_db::update_fixture_address(&mut access, &pan, 3, 7, true)
+    patch_service::set_address(&mut access, &pan, 3, 7)
         .await
         .unwrap();
     access.commit().await.unwrap();
@@ -778,7 +786,7 @@ async fn every_edit_is_in_the_next_file_and_comes_back_from_it() {
     venue_graph_db::set_label(&mut access, &id("riser"), Some("drum riser"))
         .await
         .unwrap();
-    fixtures_db::update_fixture_address(&mut access, &id("right"), 4, 33, true)
+    patch_service::set_address(&mut access, &id("right"), 4, 33)
         .await
         .unwrap();
     venue_graph::commit_graph(access).await.unwrap();
@@ -849,7 +857,10 @@ async fn every_edit_is_in_the_next_file_and_comes_back_from_it() {
     let (_, patch) = held(&services, &again.id).await;
     let mut patched: Vec<_> = patch
         .iter()
-        .filter_map(|p| Some((p.label.clone().unwrap(), p.universe?, p.address?)))
+        .filter_map(|p| {
+            let at = p.footprint()?;
+            Some((p.label.clone().unwrap(), at.universe(), at.address()))
+        })
         .collect();
     patched.sort();
     assert_eq!(
@@ -1012,7 +1023,10 @@ async fn a_light_that_is_not_patched_stays_one_through_undo_and_a_template() {
         .await
         .unwrap();
     let copies = held(&services, &again.id).await.1;
-    let unpatched = copies.iter().filter(|row| row.address.is_none()).count();
+    let unpatched = copies
+        .iter()
+        .filter(|row| row.footprint().is_none())
+        .count();
     assert_eq!((copies.len(), unpatched), (7, 4));
 }
 
@@ -1336,11 +1350,11 @@ async fn console_identity_follows_the_parent_but_addresses_are_independent() {
                 .unwrap()
         };
         let parent = light("parent");
-        assert_eq!(parent.address, Some(1));
+        assert_eq!(parent.footprint().map(|at| at.address()), Some(1));
         assert_eq!(parent.fixture_number.as_deref(), Some("A007"));
         for (name, address) in [("apart", Some(101)), ("dark", None)] {
             assert_eq!(light(name).multipatch_of.as_ref(), Some(&parent.id));
-            assert_eq!(light(name).address, address);
+            assert_eq!(light(name).footprint().map(|at| at.address()), address);
         }
     };
     check(&patch);

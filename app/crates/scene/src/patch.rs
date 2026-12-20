@@ -107,6 +107,37 @@ impl Footprint {
     }
 }
 
+/// The addresses of one fixture's DMX breaks, each with its number: at least
+/// one, ascending, and no two on the same channels. A break with no address is
+/// not among them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Blocks(Vec<(u32, Footprint)>);
+
+impl Blocks {
+    const MAX: usize = 64;
+
+    #[must_use]
+    pub fn new(blocks: Vec<(u32, Footprint)>) -> Option<Blocks> {
+        let apart = blocks.iter().enumerate().all(|(i, (number, at))| {
+            let mut before = blocks[..i].iter();
+            before.all(|(other, held)| other < number && !held.overlaps(at))
+        });
+        ((1..=Self::MAX).contains(&blocks.len()) && apart).then_some(Blocks(blocks))
+    }
+
+    #[must_use]
+    pub fn as_slice(&self) -> &[(u32, Footprint)] {
+        &self.0
+    }
+}
+
+/// A fixture with one address has break 0 there.
+impl From<Footprint> for Blocks {
+    fn from(footprint: Footprint) -> Blocks {
+        Blocks(vec![(0, footprint)])
+    }
+}
+
 /// One field with three states rather than an address beside a flag: a pin
 /// *is* an address, and "pinned but nowhere" is not a patch anybody can write,
 /// so it should not be a value anybody can construct.

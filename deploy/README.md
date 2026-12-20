@@ -337,6 +337,19 @@ after it. A new migration adds its line here.
   This server-only trigger refuses the new `glb:<sha256>@…` spelling below
   format 10. No row or sync rule changes. Publish compatible readers on
   both channels before raising the minimum and enabling import.
+- `20261220050100_dmx_blocks.sql` — after
+  `20261220042000_multipatch.sql` and before deploying the client that uploads
+  `dmx_blocks` with every patch, which is refused without it. The sync rules
+  select whole rows. No row changes and no format bump. The server refuses a
+  fixture patched by DMX break while `data_format()` is under 10: a format 9
+  build may lack the column or leave the fixture dark. To turn it on, publish
+  a build that drives one, with `SYNC_FORMAT = 10`, to both stable and
+  nightly, then raise `data_format()` in a separate migration. Until then no
+  migration may fill the column in. Before activating, test replay of queued
+  fixture edits from older builds. A mode change without `dmx_blocks`
+  can join a new mode to a previous mode's addresses. The format check
+  sees the build replaying the edit. Refuse incompatible edits as a unit
+  and verify the output skips any blocks whose widths disagree with the mode.
 
 `row_model.sql` drops the old sync schema first and builds the row model, so
 the folder starts there and runs on a project that has been reset. On an

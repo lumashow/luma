@@ -229,7 +229,7 @@ impl Patch {
     pub(crate) fn dmx(&self) -> impl Iterator<Item = &PatchedFixture> {
         self.rows()
             .iter()
-            .filter(|row| row.num_channels > 0 || row.address.is_none())
+            .filter(|row| row.patch != luma_lib::models::fixtures::Patch::NotDmx)
     }
 
     pub(crate) fn rows(&self) -> &[PatchedFixture] {
@@ -437,9 +437,8 @@ impl Patch {
                 // Lights that are not in the patch come after it.
                 data.fixtures.sort_by_cached_key(|row| {
                     (
-                        row.address.is_none(),
-                        row.universe,
-                        row.address,
+                        row.patch.blocks().is_empty(),
+                        row.patch.blocks().first().map(|(_, at)| *at),
                         row.id.clone(),
                     )
                 });

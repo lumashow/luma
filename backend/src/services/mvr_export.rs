@@ -416,13 +416,20 @@ impl Assets<'_> {
                 .map_or(DVec3::ZERO, |import| import.drawn.base_plate.as_dvec3())
         };
         let addresses = row
-            .footprint()
-            .map(|at| Address {
-                dmx_break: 0,
-                absolute: (u32::from(at.universe()) - 1) * 512 + u32::from(at.address()),
+            .patch
+            .blocks()
+            .iter()
+            .map(|(dmx_break, at)| {
+                // MVR counts channels from the first of universe 1.
+                let before = u32::from(at.universe()).checked_sub(1);
+                let before =
+                    before.ok_or_else(|| Why::Unreadable("an MVR has no DMX universe 0".into()))?;
+                Ok(Address {
+                    dmx_break: *dmx_break,
+                    absolute: before * 512 + u32::from(at.address()),
+                })
             })
-            .into_iter()
-            .collect();
+            .collect::<Result<_, _>>()?;
         let geometry = if let Some(asset) = pose.asset() {
             Some(self.model(Some(asset), &pose.params).await?)
         } else {

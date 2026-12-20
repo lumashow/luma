@@ -25,7 +25,7 @@ use crate::database::local::{venue_graph as venue_graph_db, venues};
 use crate::error::CommandError;
 use crate::fixtures::gdtf::Note;
 use crate::fixtures::imported;
-use crate::models::fixtures::PatchedFixture;
+use crate::models::fixtures::{Patch, PatchedFixture};
 use crate::models::venue_graph::{NodeRole, VenueGraphRows, VenueNode};
 use crate::models::venues::Venue;
 use crate::mvr_import::models::{self, Models};
@@ -327,8 +327,7 @@ fn rows(objects: Vec<Object>, venue_id: &str, root: &str) -> (VenueGraphRows, Ve
                     fixture_number: light.number,
                     multipatch_of: light.multipatch.map(|of| across(venue_id, &of)),
                     venue_id: venue_id.to_owned(),
-                    universe: light.footprint.map(|at| at.universe().into()),
-                    address: light.footprint.map(|at| at.address().into()),
+                    patch: light.footprint.map_or(Patch::Unpatched, Patch::from),
                     num_channels: light.channels,
                     manufacturer: light.manufacturer,
                     model: light.model,

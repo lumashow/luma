@@ -873,6 +873,63 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn dmx_blocks_keep_every_column_and_row_of_the_fixtures_they_join() {
+        let (directory, pool) = library_before(20_261_220_050_100).await;
+        sqlx::raw_sql(
+            "INSERT INTO venues (id, name) VALUES ('v', 'Hall');
+             INSERT INTO fixtures
+                 (id, uid, venue_id, universe, address, address_pinned, num_channels,
+                  manufacturer, model, mode_name, fixture_path, label, created_at, updated_at,
+                  fixture_number, invert_pan, invert_tilt, multipatch_of)
+             VALUES ('b', 'u', 'v', 3, 17, 1, 8, 'Test', 'Spot', '8ch', 'spot', 'Left',
+                     '2026-01-01', '2026-01-02', 'A012', 1, 0, 'gone'),
+                    ('a', NULL, 'v', NULL, NULL, 0, 8, 'Test', 'Spot', '8ch', 'spot', NULL,
+                     '2026-01-01', '2026-01-03', NULL, 0, 1, 'b');
+             INSERT INTO fixture_groups (id, venue_id, name) VALUES ('g', 'v', 'front');
+             INSERT INTO fixture_group_members (id, venue_id, group_id, fixture_id)
+             VALUES ('m', 'v', 'g', 'b');",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        // Columns as they are declared, so one that a rebuild forgets is missed.
+        let columns =
+            "SELECT name || ' ' || type || ' ' || \"notnull\" || ' ' || ifnull(dflt_value, '')
+             FROM pragma_table_info('fixtures') ORDER BY cid";
+        let before: Vec<String> = sqlx::query_scalar(columns).fetch_all(&pool).await.unwrap();
+        let names: Vec<_> = before.iter().filter_map(|c| c.split(' ').next()).collect();
+        let rows = format!(
+            "SELECT json_array({}) FROM fixtures ORDER BY rowid",
+            names.join(", ")
+        );
+        let held: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(rows.clone()))
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        let objects = "SELECT name FROM sqlite_master WHERE tbl_name = 'fixtures'";
+        let on_table: Vec<String> = sqlx::query_scalar(objects).fetch_all(&pool).await.unwrap();
+        pool.close().await;
+
+        let db = init_app_db_at(directory.path()).await.unwrap();
+        let after: Vec<String> = sqlx::query_scalar(columns).fetch_all(&db.0).await.unwrap();
+        assert_eq!(after[..before.len()], before);
+        let kept: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(rows))
+            .fetch_all(&db.0)
+            .await
+            .unwrap();
+        assert_eq!(kept, held);
+        let now: Vec<String> = sqlx::query_scalar(objects).fetch_all(&db.0).await.unwrap();
+        assert!(on_table.iter().all(|name| now.contains(name)), "{now:?}");
+        let member: String = sqlx::query_scalar(
+            "SELECT f.fixture_number FROM fixture_group_members m JOIN fixtures f ON f.id = m.fixture_id",
+        )
+        .fetch_one(&db.0)
+        .await
+        .unwrap();
+        assert_eq!(member, "A012");
+    }
+
+    #[tokio::test]
     async fn adding_layers_keeps_existing_free_placements_unordered() {
         let (directory, pool) = library_before(20_261_219_160_000).await;
         sqlx::raw_sql(
