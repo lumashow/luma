@@ -267,7 +267,7 @@ after it. A new migration adds its line here.
   they select whole rows. No row changes and no format bump. The server
   refuses a placement by transform while `data_format()` is under 8, because
   a format 7 build's own table requires the sockets and cannot hold one. Enable
-  these placements only after the reader cutover below. An earlier format 8 nightly can
+  these placements only after the reader cutover described above. An earlier format 8 nightly can
   read a light carrying other lights but leaves their fixture rows behind
   when it deletes the carrier.
 - `20261219121000_optional_patch.sql` — any time before `data_format()` reaches

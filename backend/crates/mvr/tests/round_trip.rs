@@ -193,3 +193,18 @@ fn many_entries_are_read_within_one_limit() {
     assert_eq!(files["notes.vendor"], b"unknown\0\xff");
     assert!(mvr.files(wanted, 25).is_err());
 }
+
+#[test]
+fn a_numeric_console_id_fills_a_blank_and_never_replaces_a_name() {
+    for (id, expected, lost) in [
+        ("", "101", false),
+        ("A0101", "A0101", false),
+        ("Spot", "Spot", true),
+    ] {
+        let xml = XML.replace(">101A<", &format!(">{id}<"));
+        let mvr = Mvr::read(sample(&xml)).unwrap();
+        let spot = &mvr.objects()[2];
+        assert_eq!(spot.fixture_id.as_deref(), Some(expected));
+        assert_eq!(spot.ignored.contains("FixtureIDNumeric"), lost);
+    }
+}

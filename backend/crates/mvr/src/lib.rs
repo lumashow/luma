@@ -433,6 +433,17 @@ impl Reader {
             }
             let owned = |name| text(node, name).map(str::to_owned);
             let mut ignored = unread(node, &["uuid", "name", "multipatch"], &READ);
+            let mut fixture_id = owned("FixtureID");
+            if let Some(number) = text(node, "FixtureIDNumeric") {
+                match (number.parse::<u32>(), fixture_id.as_deref()) {
+                    (Ok(0), _) => {}
+                    (Ok(_), None) => fixture_id = Some(number.to_owned()),
+                    (Ok(n), Some(id)) if Fixture::numeric_id(id) == n => {}
+                    _ => {
+                        ignored.insert("FixtureIDNumeric".into());
+                    }
+                }
+            }
             let geometry = geometry(child(node, "Geometries"), &mut ignored)?;
             let index = self.objects.len();
             self.objects.push(Object {
@@ -444,7 +455,7 @@ impl Reader {
                 multipatch: node.attribute("multipatch").map(str::to_owned),
                 gdtf_spec: owned("GDTFSpec"),
                 gdtf_mode: owned("GDTFMode"),
-                fixture_id: owned("FixtureID"),
+                fixture_id,
                 addresses,
                 position: text(node, "Position")
                     .and_then(|id| self.positions.get(&id.to_ascii_lowercase()))
