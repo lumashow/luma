@@ -2,12 +2,9 @@
 //! definition a patch sends.
 
 use luma_fixture::control::Attr;
-use luma_render::frame::FixtureCone;
-use luma_scene::definition::{Beam, Definition};
-use luma_scene::luminaire::{profile_solid_angle, LUMENS_PER_UNIT};
 use luma_scene::patch::{Address, Block, BlockId};
 
-use super::models::{frame, glb, grey};
+use super::models::{glb, grey};
 use super::*;
 
 /// A wash beside two pixels of narrower optics that a reference each places,
@@ -135,82 +132,91 @@ fn every_beam_keeps_its_optics_and_every_reference_its_model() {
     assert_eq!(on, ["Left", "Right"]);
 }
 
-/// What the stage is given of [`wide`], each beam through `change`.
-fn wide_with(change: impl FnMut(Beam) -> Option<Beam>) -> Definition {
-    let mut def = Definition::from(&wide());
-    let drawn = def.imported.as_ref().unwrap();
-    def.imported = Some(Arc::new(Imported {
-        base_plate: drawn.base_plate,
-        models: Vec::new(),
-        beams: drawn.beams.iter().copied().filter_map(change).collect(),
-    }));
-    def
-}
+mod optics {
+    use luma_render::frame::FixtureCone;
+    use luma_scene::definition::{Beam, Definition};
+    use luma_scene::luminaire::{profile_solid_angle, LUMENS_PER_UNIT};
 
-/// Lumens, and degrees across at half of the peak and where the light ends.
-fn light(cone: &FixtureCone) -> [f32; 3] {
-    let across = |cos: f32| 2.0 * cos.acos().to_degrees();
-    let solid_angle = profile_solid_angle(cone.cos_beam, cone.cos_field);
-    [
-        cone.intensity * solid_angle * LUMENS_PER_UNIT,
-        across(cone.cos_beam),
-        across(cone.cos_field),
-    ]
-}
+    use super::super::models::frame;
+    use super::*;
 
-/// The wash's light and the two pixels'.
-fn lights(def: Definition) -> [[f32; 3]; 3] {
-    let built = def.built.clone().unwrap();
-    let cones = frame(def, [0.0; 2], 3).fixture_cones;
-    assert_eq!(cones.len(), 3);
-    ["Wash", "Left", "Right"].map(|name| {
-        let is = |head: &luma_fixture::Head| built.nodes[head.node].name == name;
-        light(&cones[built.heads.iter().position(is).unwrap()])
-    })
-}
+    /// What the stage is given of [`wide`], each beam through `change`.
+    fn wide_with(change: impl FnMut(Beam) -> Option<Beam>) -> Definition {
+        let mut def = Definition::from(&wide());
+        let drawn = def.imported.as_ref().unwrap();
+        def.imported = Some(Arc::new(Imported {
+            base_plate: drawn.base_plate,
+            models: Vec::new(),
+            beams: drawn.beams.iter().copied().filter_map(change).collect(),
+        }));
+        def
+    }
 
-#[test]
-fn beams_that_differ_each_light_by_their_own_optics() {
-    let close = |got: [f32; 3], want: [f32; 3]| {
-        let near = |(a, b): (&f32, &f32)| (a - b).abs() < 1e-2 * b;
-        assert!(got.iter().zip(&want).all(near), "{got:?} for {want:?}");
-    };
-    // The file leaves every field at 25 degrees, which the wash's beam is
-    // already wider than.
-    let [wash, left, right] = lights((&wide()).into());
-    close(wash, [5000.0, 60.0, 120.0]);
-    close(left, [1000.0, 10.0, 25.0]);
-    close(right, left);
+    /// Lumens, and degrees across at half of the peak and where the light ends.
+    fn light(cone: &FixtureCone) -> [f32; 3] {
+        let across = |cos: f32| 2.0 * cos.acos().to_degrees();
+        let solid_angle = profile_solid_angle(cone.cos_beam, cone.cos_field);
+        [
+            cone.intensity * solid_angle * LUMENS_PER_UNIT,
+            across(cone.cos_beam),
+            across(cone.cos_field),
+        ]
+    }
 
-    // A pixel nobody measured has its share of what its class puts out, and
-    // takes nothing from the beam that was measured.
-    let [wash, left, right] = lights(wide_with(|mut beam| {
-        if beam.beam_angle < 60.0 {
-            beam.lumens = 0.0;
-        }
-        Some(beam)
-    }));
-    close(wash, [5000.0, 60.0, 120.0]);
-    assert!(left[0] > 0.0);
-    close(right, left);
+    /// The wash's light and the two pixels'.
+    fn lights(def: Definition) -> [[f32; 3]; 3] {
+        let built = def.built.clone().unwrap();
+        let cones = frame(def, [0.0; 2], 3).fixture_cones;
+        assert_eq!(cones.len(), 3);
+        ["Wash", "Left", "Right"].map(|name| {
+            let is = |head: &luma_fixture::Head| built.nodes[head.node].name == name;
+            light(&cones[built.heads.iter().position(is).unwrap()])
+        })
+    }
 
-    // One beam lit is that beam, not the fixture's light in one beam.
-    let alone = frame((&wide()).into(), [0.0; 2], 1).fixture_cones;
-    assert_eq!(alone.len(), 1);
-    assert!(light(&alone[0])[0] < 5001.0);
-}
+    #[test]
+    fn beams_that_differ_each_light_by_their_own_optics() {
+        let close = |got: [f32; 3], want: [f32; 3]| {
+            let near = |(a, b): (&f32, &f32)| (a - b).abs() < 1e-2 * b;
+            assert!(got.iter().zip(&want).all(near), "{got:?} for {want:?}");
+        };
+        // The file leaves every field at 25 degrees, which the wash's beam is
+        // already wider than.
+        let [wash, left, right] = lights((&wide()).into());
+        close(wash, [5000.0, 60.0, 120.0]);
+        close(left, [1000.0, 10.0, 25.0]);
+        close(right, left);
 
-/// Beams alike are the whole fixture's, as of a file that says nothing more of
-/// them than its definition does.
-#[test]
-fn beams_that_are_alike_light_as_the_definition_says() {
-    let alike = wide_with(|mut beam| {
-        (beam.beam_angle, beam.field_angle) = (10.0, 11.0);
-        beam.lumens = 1000.0;
-        Some(beam)
-    });
-    let cones = |def| format!("{:?}", frame(def, [0.0; 2], 3).fixture_cones);
-    assert_eq!(cones(alike), cones(wide_with(|_| None)));
+        // A pixel nobody measured has its share of what its class puts out, and
+        // takes nothing from the beam that was measured.
+        let [wash, left, right] = lights(wide_with(|mut beam| {
+            if beam.beam_angle < 60.0 {
+                beam.lumens = 0.0;
+            }
+            Some(beam)
+        }));
+        close(wash, [5000.0, 60.0, 120.0]);
+        assert!(left[0] > 0.0);
+        close(right, left);
+
+        // One beam lit is that beam, not the fixture's light in one beam.
+        let alone = frame((&wide()).into(), [0.0; 2], 1).fixture_cones;
+        assert_eq!(alone.len(), 1);
+        assert!(light(&alone[0])[0] < 5001.0);
+    }
+
+    /// Beams alike are the whole fixture's, as of a file that says nothing more of
+    /// them than its definition does.
+    #[test]
+    fn beams_that_are_alike_light_as_the_definition_says() {
+        let alike = wide_with(|mut beam| {
+            (beam.beam_angle, beam.field_angle) = (10.0, 11.0);
+            beam.lumens = 1000.0;
+            Some(beam)
+        });
+        let cones = |def| format!("{:?}", frame(def, [0.0; 2], 3).fixture_cones);
+        assert_eq!(cones(alike), cones(wide_with(|_| None)));
+    }
 }
 
 /// A caller with one address has the definitions it always had, and the same
