@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use glam::{Mat4, Vec3};
+use luma_fixture::Built;
 use serde::{Deserialize, Serialize};
 
 use crate::aabb::Aabb;
@@ -73,6 +74,57 @@ pub struct Imported {
     /// The middle of the base plate in housing space: where it is mounted.
     pub base_plate: Vec3,
     pub models: Vec<Model>,
+}
+
+impl Imported {
+    /// The node of `built`, the build this housing is drawn over, that
+    /// `link` names: what an MVR `ChildPosition` says a child is held by. A
+    /// link is the names down from the mode's top geometry, joined by dots.
+    /// A lone name is read too, since a file's geometry names are unique.
+    ///
+    /// Only an imported build's nodes have the names its file gave them, so
+    /// only one can be asked.
+    ///
+    /// # Errors
+    /// Not exactly one geometry of this mode goes by `link`.
+    pub fn geometry(&self, built: &Built, link: &str) -> Result<usize, LinkError> {
+        // Node 0 is the housing, which the file has no name for, and it may
+        // leave a geometry nameless.
+        let mut named = (1..built.nodes.len()).filter(|&node| {
+            let name = &built.nodes[node].name;
+            !name.is_empty() && (name == link || is_path(built, node, link))
+        });
+        match (named.next(), named.next()) {
+            (Some(node), None) => Ok(node),
+            (Some(_), Some(_)) => Err(LinkError::Ambiguous),
+            (None, _) => Err(LinkError::Unknown),
+        }
+    }
+}
+
+/// Whether `link` is every name from the top geometry down to `node`. Read
+/// from the end, so a dot inside a name is not taken for a step.
+fn is_path(built: &Built, mut node: usize, mut link: &str) -> bool {
+    while let Some(above) = link.strip_suffix(built.nodes[node].name.as_str()) {
+        match built.nodes[node].parent {
+            None | Some(0) => return above.is_empty(),
+            Some(parent) => node = parent,
+        }
+        let Some(rest) = above.strip_suffix('.') else {
+            return false;
+        };
+        link = rest;
+    }
+    false
+}
+
+/// Why a link to a geometry names no one place to hold a child.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LinkError {
+    /// The mode has no such geometry, though another mode of its file may.
+    Unknown,
+    /// More than one geometry goes by it.
+    Ambiguous,
 }
 
 /// A model on one node of a build.

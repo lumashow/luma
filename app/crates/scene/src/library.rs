@@ -124,6 +124,19 @@ pub fn aimed(built: &Built, heads: &[[f32; 2]], aim: [f32; 2]) -> (Mat4, Vec<Mat
     )
 }
 
+/// Where `node` is under the pose of a fixture whose heads are at `heads`
+/// degrees and whose rest aim is `aim`: what post-multiplies the pose to give
+/// the frame a thing held by that node rides in. It is the frame [`aimed`]
+/// draws the node in, so what is held stays on what is drawn.
+///
+/// An imported build's node keeps its geometry's GDTF axes, which are the
+/// ones an MVR child's matrix is in.
+#[must_use]
+pub fn held_by(built: &Built, node: usize, heads: &[[f32; 2]], aim: [f32; 2]) -> Mat4 {
+    let (back, worlds) = aimed(built, heads, aim);
+    back * worlds[node]
+}
+
 /// `angles` are the joint angles the motors are already at. The aim turns the
 /// whole fixture in the solve, so the beam it asks for is that turn applied to
 /// where the motors point. With the base back on its mount the same beam is
