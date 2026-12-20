@@ -1,6 +1,8 @@
 use std::collections::BTreeMap;
 
-use luma_mvr::{Address, Content, Fixture, Layer, Matrix, Mvr, SceneNode, Source};
+use luma_mvr::{
+    Address, Content, Fixture, Geometry, Layer, Matrix, Mvr, SceneNode, Source, Symdef,
+};
 
 fn uuid(n: u32) -> String {
     format!("00000000-0000-4000-8000-{n:012x}")
@@ -26,6 +28,13 @@ fn group(n: u32, name: &str, children: Vec<SceneNode>) -> SceneNode {
     SceneNode {
         children,
         ..node(n, name, Content::Group)
+    }
+}
+
+fn drawn(file: &str) -> Geometry {
+    Geometry {
+        source: Source::File(file.into()),
+        matrix: Matrix::default(),
     }
 }
 
@@ -72,9 +81,9 @@ fn what_is_written_reads_back() {
         children: vec![node(
             7,
             "Case",
-            Content::SceneObject(vec!["deck.glb".into()]),
+            Content::SceneObject(vec![drawn("deck.glb")]),
         )],
-        ..node(6, "Deck", Content::SceneObject(vec!["deck.glb".into()]))
+        ..node(6, "Deck", Content::SceneObject(vec![drawn("deck.glb")]))
     };
     let bar = group(
         2,
@@ -100,7 +109,7 @@ fn what_is_written_reads_back() {
         children: vec![],
     };
     let input = [layer(vec![bar]), shifted.clone()];
-    let mvr = Mvr::new(&input, &files()).unwrap();
+    let mvr = Mvr::new(&input, &[], &files()).unwrap();
 
     let [root, bar, inner, spot, spare, deck, case, empty] = mvr.objects() else {
         panic!("{:?}", mvr.objects());
@@ -148,7 +157,10 @@ fn what_is_written_reads_back() {
         assert_eq!(mvr.file(&name).unwrap(), data);
     }
 
-    assert_eq!(Mvr::new(&input, &files()).unwrap().bytes(), mvr.bytes());
+    assert_eq!(
+        Mvr::new(&input, &[], &files()).unwrap().bytes(),
+        mvr.bytes()
+    );
 }
 
 /// Each axis of each light is its own.
@@ -165,6 +177,7 @@ fn an_inverted_axis_reads_back_as_that_axis() {
                 node(2, "a", Content::Fixture(light)),
                 node(3, "b", Content::Fixture(fixture(&[(0, 100)]))),
             ])],
+            &[],
             &files(),
         )
         .unwrap();
@@ -183,7 +196,7 @@ fn a_role_reads_back_drawn_or_not_and_a_fixture_names_its_focus_point() {
         focus: Some(uuid(9)),
         ..fixture(&[])
     };
-    let drawn = || vec!["deck.glb".to_owned()];
+    let drawn = || vec![drawn("deck.glb")];
     let children = vec![
         SceneNode {
             children: vec![node(3, "Spot", Content::Fixture(aimed))],
@@ -193,7 +206,7 @@ fn a_role_reads_back_drawn_or_not_and_a_fixture_names_its_focus_point() {
         node(5, "Wall", Content::VideoScreen(drawn())),
         node(9, "Centre", Content::FocusPoint(vec![])),
     ];
-    let mvr = Mvr::new(&[layer(children)], &files()).unwrap();
+    let mvr = Mvr::new(&[layer(children)], &[], &files()).unwrap();
     let read: Vec<_> = mvr.objects()[1..]
         .iter()
         .map(|o| (o.kind.as_str(), o.geometry.len(), o.focus.clone()))
@@ -214,7 +227,9 @@ fn a_role_reads_back_drawn_or_not_and_a_fixture_names_its_focus_point() {
 #[test]
 fn refuses_what_would_lose_or_garble_something() {
     let refused = |children, files: &BTreeMap<String, Vec<u8>>| {
-        Mvr::new(&[layer(children)], files).unwrap_err().to_string()
+        Mvr::new(&[layer(children)], &[], files)
+            .unwrap_err()
+            .to_string()
     };
     let one = |content| refused(vec![node(2, "a", content)], &files());
     let patched = |edit: fn(&mut Fixture)| {
@@ -225,7 +240,7 @@ fn refuses_what_would_lose_or_garble_something() {
 
     assert!(patched(|f| f.gdtf = "Other.gdtf".into()).contains("not a .gdtf file given"));
     assert!(patched(|f| f.gdtf = "deck.glb".into()).contains("not a .gdtf file given"));
-    let missing = Content::SceneObject(vec!["gone.glb".into()]);
+    let missing = Content::SceneObject(vec![drawn("gone.glb")]);
     assert!(one(missing).contains("not a .glb file given"));
     // Nothing has the first UUID, and the second is the layer's.
     assert!(patched(|f| f.focus = Some(uuid(3))).contains("focus point"));
@@ -292,7 +307,7 @@ fn a_multipatch_names_its_fixture_and_needs_no_number() {
     let scene = |child| {
         let parent = node(2, "Parent", Content::Fixture(fixture(&[(0, 1)])));
         let child = node(3, "Child", Content::Fixture(child));
-        Mvr::new(&[layer(vec![parent, child])], &files())
+        Mvr::new(&[layer(vec![parent, child])], &[], &files())
     };
     assert!(scene(child(None)).is_err());
     assert!(scene(child(Some("2".into()))).is_err());
@@ -315,12 +330,12 @@ fn a_place_on_a_parents_geometry_is_written_where_the_format_has_one() {
         ..node
     };
     let lamp = node(3, "Lamp", Content::Fixture(fixture(&[])));
-    let rail = node(4, "Rail", Content::Truss(vec!["deck.glb".into()]));
+    let rail = node(4, "Rail", Content::Truss(vec![drawn("deck.glb")]));
     let carrier = SceneNode {
         children: vec![on(lamp), on(rail)],
         ..node(2, "Head", Content::Fixture(fixture(&[])))
     };
-    let mvr = Mvr::new(&[layer(vec![carrier])], &files()).unwrap();
+    let mvr = Mvr::new(&[layer(vec![carrier])], &[], &files()).unwrap();
     let [_, head, lamp, rail] = mvr.objects() else {
         panic!("{:?}", mvr.objects());
     };
@@ -332,7 +347,7 @@ fn a_place_on_a_parents_geometry_is_written_where_the_format_has_one() {
     }
     for other in [
         Content::Group,
-        Content::SceneObject(vec!["deck.glb".into()]),
+        Content::SceneObject(vec![drawn("deck.glb")]),
         Content::VideoScreen(vec![]),
         Content::FocusPoint(vec![]),
     ] {
@@ -343,9 +358,55 @@ fn a_place_on_a_parents_geometry_is_written_where_the_format_has_one() {
                 children: vec![child],
                 ..head
             };
-            Mvr::new(&[layer(vec![head])], &files())
+            Mvr::new(&[layer(vec![head])], &[], &files())
         };
         assert!(scene(other.clone()).is_ok());
         assert!(scene(on(other)).is_err());
     }
+}
+
+#[test]
+fn a_symbol_is_written_once_and_placed_by_each_matrix() {
+    let symdef = Symdef {
+        uuid: uuid(20),
+        name: "Deck & rail".into(),
+        geometry: vec![drawn("deck.glb")],
+    };
+    let used = |matrix| Geometry {
+        source: Source::Symbol(symdef.uuid.clone()),
+        matrix,
+    };
+    let bent = Matrix([[-2., 0., 0.], [0.25, 1., 0.], [0., 0., 1.], [0., 0.5, 7.]]);
+    let light = Fixture {
+        geometry: Some(used(bent)),
+        ..fixture(&[])
+    };
+    let input = [layer(vec![
+        node(2, "a", Content::SceneObject(vec![used(Matrix::default())])),
+        node(3, "b", Content::SceneObject(vec![used(bent)])),
+        node(4, "c", Content::Fixture(light)),
+    ])];
+    let mvr = Mvr::new(&input, std::slice::from_ref(&symdef), &files()).unwrap();
+    assert_eq!(mvr.symdefs(), [symdef.clone()]);
+    for (object, matrix) in mvr.objects()[1..]
+        .iter()
+        .zip([Matrix::default(), bent, bent])
+    {
+        assert_eq!(object.geometry, [used(matrix)]);
+    }
+    assert!(mvr.objects().iter().all(|o| o.ignored.is_empty()));
+    // Each placing has an id of its own.
+    let xml = mvr.file("GeneralSceneDescription.xml").unwrap();
+    let doc = roxmltree::Document::parse(std::str::from_utf8(&xml).unwrap()).unwrap();
+    let mut ids: Vec<_> = doc
+        .descendants()
+        .filter_map(|n| n.attribute("uuid"))
+        .collect();
+    let all = ids.len();
+    ids.sort_unstable();
+    ids.dedup();
+    assert_eq!((all, ids.len()), (8, 8));
+
+    let error = Mvr::new(&input, &[], &files()).unwrap_err().to_string();
+    assert!(error.contains("symbol"), "{error}");
 }

@@ -162,6 +162,8 @@ pub struct Glb {
     measured: std::sync::OnceLock<(Vec3, Vec3)>,
     /// [`Self::node_bounds`], measured once for the same reason.
     node_measured: std::sync::OnceLock<Vec<Option<(Vec3, Vec3)>>>,
+    /// [`Self::indices`] of a mirrored copy, wound once for all of them.
+    mirrored: std::sync::OnceLock<Vec<Arc<[u32]>>>,
 }
 
 impl Glb {
@@ -191,6 +193,7 @@ impl Glb {
             images: Vec::new(),
             measured: Default::default(),
             node_measured: Default::default(),
+            mirrored: Default::default(),
         }
     }
 
@@ -215,6 +218,21 @@ impl Glb {
             out.push(parent * local);
         }
         out
+    }
+
+    /// The triangles of a primitive, wound for a copy of the file that is
+    /// `mirrored` or not: a mirror turns a face's winding around, and the
+    /// shader tells its front by that.
+    #[must_use]
+    pub fn indices(&self, primitive: usize, mirrored: bool) -> Arc<[u32]> {
+        if !mirrored {
+            return Arc::clone(&self.primitives[primitive].indices);
+        }
+        let all = self.mirrored.get_or_init(|| {
+            let indices = self.primitives.iter().map(|p| reversed(&p.indices));
+            indices.collect()
+        });
+        Arc::clone(&all[primitive])
     }
 
     #[must_use]
@@ -373,6 +391,7 @@ pub fn load(path: &Path) -> anyhow::Result<Glb> {
         images,
         measured: std::sync::OnceLock::new(),
         node_measured: std::sync::OnceLock::new(),
+        mirrored: std::sync::OnceLock::new(),
     })
 }
 

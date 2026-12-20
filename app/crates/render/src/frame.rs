@@ -471,7 +471,8 @@ pub(crate) fn piece_draws(
             editor_object,
         ),
         Geometry::Model(model) => model.glb.as_ref().map_or_else(Vec::new, |glb| {
-            let asset = format!("model:{}", model.source);
+            let asset = format!("model:{}", model.file);
+            let root = root * model.placement.matrix();
             glb_draws(bank, &asset, glb, root, editor_object)
         }),
         // Each part is the mesh case again, at the layout's transform. Every
@@ -503,11 +504,12 @@ fn glb_draws(
     editor_object: Option<EditorObject>,
 ) -> Vec<Draw> {
     let worlds = glb.world_matrices(root, &HashMap::new());
+    let mirrored = root.determinant() < 0.0;
     glb.nodes
         .iter()
         .zip(&worlds)
         .flat_map(|(node, world)| node.primitives.iter().map(move |&p| (p, *world)))
-        .map(|(p, world)| glb_draw(bank, asset, glb, p, world, editor_object.clone()))
+        .map(|(p, world)| glb_draw(bank, asset, glb, p, mirrored, world, editor_object.clone()))
         .collect()
 }
 
@@ -608,6 +610,7 @@ pub(crate) fn housing_draws(
                 &mesh_rel,
                 glb,
                 p,
+                false,
                 *world,
                 editor_object.clone(),
             ));
@@ -698,14 +701,16 @@ pub(crate) fn glb_draw(
     asset: &str,
     glb: &Glb,
     p: usize,
+    mirrored: bool,
     model: Mat4,
     editor_object: Option<EditorObject>,
 ) -> Draw {
     let prim = &glb.primitives[p];
-    let mesh = bank.insert(format!("{asset}#{p}"), || MeshData {
+    let side = if mirrored { "#mirrored" } else { "" };
+    let mesh = bank.insert(format!("{asset}#{p}{side}"), || MeshData {
         key: String::new(),
         vertices: Arc::clone(&prim.vertices),
-        indices: Arc::clone(&prim.indices),
+        indices: glb.indices(p, mirrored),
     });
     let mut image = |i: usize| {
         bank.insert_image(format!("{asset}#img{i}"), || Image {
@@ -1584,9 +1589,13 @@ pub fn build_at(
             match &piece.geometry {
                 // A model keeps its own measure. Its vertices can be millions,
                 // too many to read every frame.
-                Geometry::Model(Model { glb: Some(glb), .. }) => {
+                Geometry::Model(Model {
+                    glb: Some(glb),
+                    placement,
+                    ..
+                }) => {
                     let (min, max) = glb.bounds();
-                    bodies.add_box(Aabb::new(min, max).transformed(root));
+                    bodies.add_box(Aabb::new(min, max).transformed(root * placement.matrix()));
                 }
                 // Measured off the draws rather than the catalog: an
                 // assembly's real extent is its parts at their layout
@@ -1924,7 +1933,8 @@ mod tests {
             })
         };
         let model = Geometry::Model(Model {
-            source: luma_scene::asset::ModelRef(luma_scene::asset::FileHash::of(b"speaker")),
+            file: luma_scene::asset::FileHash::of(b"speaker"),
+            placement: luma_scene::asset::Placement::IDENTITY,
             glb: Some(Arc::new(glb)),
         });
         let shipped = cables(Geometry::mesh(SPEAKER), true);

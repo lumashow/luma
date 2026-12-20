@@ -23,7 +23,7 @@ use glam::Vec3;
 use luma_render::frame::Moment;
 use luma_render::scene_desc::{self, RenderSettings};
 use luma_render::{assets, build_frame_at, footage, Renderer, DEFAULT_SUBFRAMES};
-use luma_scene::asset::{AssetRef, ModelRef};
+use luma_scene::asset::AssetRef;
 use luma_scene::coords;
 use luma_scene::environment::{VenueEnvironment, VenueHaze};
 use luma_scene::mesh::import::{self, Budget};
@@ -41,7 +41,7 @@ use crate::models::selection::Selection;
 use crate::models::universe::{PrimitiveState, UniverseState};
 use crate::models::venue_graph::ResolvedNode;
 use crate::services::groups::{self, ResolvedFixture};
-use crate::sync::venue_files::VenueFiles;
+use crate::sync::venue_files::{FileHash, VenueFiles};
 
 /// Vertical field of view every derived camera uses. Matches the desktop
 /// viewport, so `view="front"` offscreen is the pose the operator would see.
@@ -148,16 +148,16 @@ impl VenueGeometry {
 
     /// [`load_models`] for the venue's pieces, so [`Self::pieces`] draws them.
     pub async fn load_models(&mut self, files: &VenueFiles) {
-        let refs = self
+        let wanted = self
             .venue
             .poses()
             .filter(|pose| pose.is_drawn_as_piece())
             .filter_map(|pose| match pose.asset()? {
-                AssetRef::Model(model) => Some(model),
+                AssetRef::Model(model) => Some(model.file),
                 AssetRef::Catalog(_) => None,
             })
             .collect();
-        self.models = load_models(files, &self.venue_id, refs).await.0;
+        self.models = load_models(files, &self.venue_id, wanted).await.0;
     }
 
     #[must_use]
@@ -288,7 +288,7 @@ impl VenueGeometry {
             .filter_map(|pose| piece_of(&ResolvedNode::from(pose)))
             .map(|mut piece| {
                 if let scene_desc::Geometry::Model(model) = &mut piece.geometry {
-                    model.glb = self.models.get(&model.source).cloned().flatten();
+                    model.glb = self.models.get(&model.file).cloned().flatten();
                 }
                 piece
             })
@@ -297,20 +297,19 @@ impl VenueGeometry {
 }
 
 /// A missing key can be retried. A present key with no mesh is settled.
-pub type VenueModels = BTreeMap<ModelRef, Option<Arc<Glb>>>;
+pub type VenueModels = BTreeMap<FileHash, Option<Arc<Glb>>>;
 
-/// The models `refs` name. What this device lacks is downloaded; what cannot
+/// The models in the `wanted` files. What this device lacks is downloaded; what cannot
 /// be had is logged and absent, and the flag says that some geometry was lost
 /// that way.
 pub async fn load_models(
     files: &VenueFiles,
     venue_id: &str,
-    refs: Vec<ModelRef>,
+    wanted: BTreeSet<FileHash>,
 ) -> (VenueModels, bool) {
-    let hashes: BTreeSet<_> = refs.into_iter().map(|m| m.0).collect();
     let mut lost = false;
     let mut paths = Vec::new();
-    for hash in hashes {
+    for hash in wanted {
         match files.fetch(venue_id, &hash).await {
             Ok(path) => paths.push((hash, path)),
             Err(error) => {
@@ -329,7 +328,7 @@ pub async fn load_models(
             let model =
                 model.map_err(|error| log::warn!("[stage] model {hash} is not drawn: {error}"));
             lost |= model.is_err();
-            models.insert(ModelRef(hash), model.ok().map(|m| Arc::new(m.glb)));
+            models.insert(hash, model.ok().map(|m| Arc::new(m.glb)));
         }
         (models, lost)
     })

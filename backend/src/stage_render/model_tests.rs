@@ -278,6 +278,23 @@ async fn an_imported_scene_draws_its_models_shared_and_facing_out() {
             "inward faces in {name}"
         );
     }
+    // The whole scene has the one file, and the copies its vertices.
+    let files = services.venue_files().list(&imported.venue.id).await;
+    let glbs = files.unwrap().into_iter();
+    let glbs = glbs.filter(|file| file.media_type == "model/gltf-binary");
+    assert_eq!(glbs.count(), 1);
+    let vertices = |name| frame.meshes[meshes(name)[0]].vertices.as_ptr();
+    assert_eq!(vertices("first"), vertices("mirrored"));
+    // The view is fitted to what is drawn, whatever its model is put through.
+    let (scene, definitions) = geometry.scene();
+    let framed = scene.framing(&definitions).bounds();
+    for draw in frame.draws.iter().filter(|d| d.editor_object.is_some()) {
+        for vertex in frame.meshes[draw.mesh].vertices.iter() {
+            let at = draw.model.transform_point3(vertex.position.into());
+            let slack = Vec3::splat(1e-3);
+            assert!(at.cmpge(framed.min - slack).all() && at.cmple(framed.max + slack).all());
+        }
+    }
     // Three metres along the file's X, which is the room's other way.
     let x = |name| drawn(name)[0].model.w_axis.x;
     assert!((x("second") - x("first") + 6.0).abs() < 1e-4);
@@ -327,9 +344,9 @@ async fn a_scene_whose_model_is_broken_comes_in_without_it() {
 async fn a_batch_says_when_it_loses_geometry() {
     let directory = tempfile::tempdir().unwrap();
     let (services, venue, _) = reopened(directory.path()).await;
-    let own = ModelRef(FileHash::of(&two_boxes()));
-    let gone = ModelRef(FileHash::of(b"never imported"));
-    let load = |refs| load_models(services.venue_files(), &venue, refs);
+    let own = FileHash::of(&two_boxes());
+    let gone = FileHash::of(b"never imported");
+    let load = |refs| load_models(services.venue_files(), &venue, BTreeSet::from_iter(refs));
     assert!(!load(vec![own.clone()]).await.1);
     let (models, lost) = load(vec![own, gone]).await;
     assert!(lost, "no file");

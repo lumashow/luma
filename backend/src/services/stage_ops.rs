@@ -385,7 +385,7 @@ impl<'a> Stage<'a> {
         let root = venue_graph_db::root_id(&mut access)
             .await?
             .ok_or_else(|| StageError::NotFound("this venue has no graph root".into()))?;
-        let catalog_ref = ModelRef(file.hash).to_string();
+        let catalog_ref = ModelRef::from(file.hash).to_string();
         let node_id = self
             .insert(
                 &mut access,
