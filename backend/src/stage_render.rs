@@ -1406,6 +1406,7 @@ mod tests {
                 own: false,
                 limit: None,
                 window_m: [0.1, 0.04],
+                rides: false,
             }],
             window: None,
             shared: Settings::default(),

@@ -8,7 +8,8 @@
 //! neither a fixture row nor a model.
 //!
 //! Import writes free transforms and nullable addresses and must wait for
-//! server format 9. Inversion, multipatch, roles and focus links require 10.
+//! server format 9. Inversion, multipatch, roles, focus and geometry links
+//! require 10.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::Cursor;
@@ -16,7 +17,7 @@ use std::io::Cursor;
 use luma_mvr::Mvr;
 use luma_scene::asset::ModelRef;
 use luma_scene::patch::Footprint;
-use luma_scene::venue::{Edge, LocalTransform, NodeKind};
+use luma_scene::venue::{Attachment, Edge, NodeKind};
 use sha2::{Digest, Sha256};
 use sqlx::SqlitePool;
 use uuid::Uuid;
@@ -113,7 +114,7 @@ struct Object {
     label: Option<String>,
     /// Index into [`Scene::objects`]. The room itself for `None`.
     parent: Option<usize>,
-    at: LocalTransform,
+    held: Attachment,
     model: Option<String>,
     role: Option<NodeRole>,
     light: Option<Light>,
@@ -246,7 +247,10 @@ impl Scene {
                 uuid: object.uuid.clone(),
                 label: Some(object.name.clone()).filter(|name| !name.is_empty()),
                 parent: object.parent,
-                at: node.local,
+                held: Attachment::Free {
+                    at: node.local,
+                    geometry: node.geometry.clone(),
+                },
                 model: model.map(|i| refs[i].clone()),
                 role: node.role,
                 light,
@@ -292,8 +296,11 @@ fn rows(objects: Vec<Object>, venue_id: &str, root: &str) -> (VenueGraphRows, Ve
     for object in objects {
         let id = across(venue_id, &object.uuid);
         let parent = object.parent.map_or(0, |p| p + 1);
-        let mut edge = Edge::free(&nodes[parent].id, object.at);
-        edge.sibling_order = Some(next[parent]);
+        let edge = Edge {
+            parent: nodes[parent].id.clone(),
+            attachment: object.held,
+            sibling_order: Some(next[parent]),
+        };
         next[parent] += 1;
         let label = object.label;
         let light = object.light.as_ref();

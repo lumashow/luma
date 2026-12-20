@@ -3,9 +3,10 @@ use std::io::Write;
 use std::path::Path;
 
 use glam::{DAffine3, DMat4, DQuat, DVec3, Vec3};
+use luma_scene::definition::LinkError;
 use luma_scene::mesh::export::glb;
 use luma_scene::mesh::{box_mesh, import as mesh_import, Material};
-use luma_scene::venue::Attachment;
+use luma_scene::venue::LocalTransform;
 use zip::write::SimpleFileOptions;
 use zip::ZipWriter;
 
@@ -13,7 +14,7 @@ use super::*;
 use crate::database::local::fixtures as fixtures_db;
 use crate::database::local::venue_access::{Read, VenueAccess, VenueResource, Write as Writes};
 use crate::dispatch::AppServices;
-use crate::services::stage_ops::Stage;
+use crate::services::stage_ops::{Frame, Stage};
 use crate::services::{mvr_export, patch as patch_service};
 use crate::test_support::TEST_OWNER;
 
@@ -67,18 +68,18 @@ fn undriven() -> String {
     .replace("Probe.gdtf", "Other.gdtf")
 }
 
-/// Two patched lights, one with an object hung from it and one with an object
-/// mounted on its head, a light on channels already taken and one with no
+/// Two patched lights, one with an object hung from it and one with a truss
+/// mounted on its lens, a light on channels already taken and one with no
 /// address, and one whose GDTF Luma cannot drive. A turned group with a riser, its mirrored and stretched twin, an
 /// empty group and a prop whose model is not in the file. A second layer with
 /// nothing in it.
 pub(crate) fn rig() -> Vec<u8> {
     let hood = drawing(r#"<Geometry3D fileName="lamp.glb"/>"#)
         + &list(&[element(
-            "SceneObject",
+            "Truss",
             "hood",
             &at(0.0, 0.0, -200.0),
-            "<ChildPosition>Head</ChildPosition>",
+            "<ChildPosition>Base.Beam</ChildPosition>",
         )]);
     let flag = list(&[element(
         "SceneObject",
@@ -304,7 +305,7 @@ pub(crate) fn said(mvr: &[u8]) -> BTreeMap<String, Said> {
 fn local(node: &VenueNode) -> DMat4 {
     match &node.placement {
         Some(Edge {
-            attachment: Attachment::Free(from),
+            attachment: Attachment::Free { at: from, .. },
             ..
         }) => from.matrix(),
         _ => panic!("{node:?}"),
@@ -423,7 +424,10 @@ async fn an_import_makes_native_nodes_and_keeps_no_archive() {
     };
     warned("shared", Warning::Overlap(3));
     warned("spare", Warning::Unpatched);
-    warned("hood", Warning::ChildPosition("Head".into()));
+    assert!(
+        !made.left_out.objects.iter().any(|(name, _)| name == "hood"),
+        "the part it is on is there and does not move"
+    );
     assert_eq!(made.left_out.ignored, ["notes.vendor"]);
     let lacks: Vec<_> = made.left_out.models.iter().map(|(_, what)| what).collect();
     assert_eq!(lacks, ["gone.glb"]);
@@ -666,12 +670,13 @@ async fn an_imported_venue_reopens_and_goes_out_as_what_came_in() {
     came["rider"].same(&went["rider"]);
     came["undriven"].draws(&went["undriven"]);
     // Shapeless scenery is a group in the native graph.
-    for name in ["flag", "hood"] {
-        assert_eq!(went[name].kind, "GroupObject");
+    for (name, kind) in [("flag", "GroupObject"), ("hood", "Truss")] {
+        assert_eq!(went[name].kind, kind);
         assert_eq!(came[name].parent, went[name].parent);
         came[name].stands(&went[name]);
         came[name].draws(&went[name]);
     }
+    assert_eq!(mounting(&rig())["hood"], mounting(&first)["hood"]);
     // A truss is one though its model is lost.
     assert_eq!(went["prop"].kind, "Truss");
     came["prop"].stands(&went["prop"]);
@@ -1364,4 +1369,385 @@ async fn console_identity_follows_the_parent_but_addresses_are_independent() {
         .await
         .unwrap();
     check(&held(&services, &copy.id).await.1);
+}
+
+/// A light with one on its head, a truss on its base and one on a part it does
+/// not have, which each carry another light, and scenery and a group, which
+/// cannot be on any.
+fn mounted() -> Vec<u8> {
+    let on = |link: &str| format!("<ChildPosition>{link}</ChildPosition>");
+    let model = drawing(r#"<Geometry3D fileName="riser.glb"/>"#);
+    let eye = r#"<GDTFSpec>Probe.gdtf</GDTFSpec><GDTFMode>Standard</GDTFMode>"#;
+    let turned = "<Matrix>{0,1,0}{-1,0,0}{0,0,1}{50,0,-200}</Matrix>";
+    let carried = |name| list(&[fixture(name, 20.0, 0, "")]);
+    let held = list(&[
+        element(
+            "Fixture",
+            "eye",
+            turned,
+            &(on("Base.Yoke.Head") + eye + &model),
+        ),
+        element(
+            "Truss",
+            "pole",
+            &at(0.0, 0.0, 100.0),
+            &(on("Base") + &model + &carried("rider")),
+        ),
+        element(
+            "Truss",
+            "lost",
+            &at(0.0, 0.0, 100.0),
+            &(on("Base.Nope") + &model + &carried("adrift")),
+        ),
+        element(
+            "SceneObject",
+            "box",
+            &at(0.0, 0.0, 100.0),
+            &(on("Base.Yoke.Head") + &model),
+        ),
+        element(
+            "GroupObject",
+            "set",
+            &at(0.0, 0.0, 100.0),
+            &(on("Head") + &list(&[])),
+        ),
+    ]);
+    let layer = element(
+        "Layer",
+        "Rig",
+        "",
+        &list(&[fixture("left", -1000.0, 1, &held)]),
+    );
+    let xml = format!(
+        r#"<GeneralSceneDescription verMajor="1" verMinor="6"><Scene><Layers>{layer}</Layers></Scene></GeneralSceneDescription>"#
+    );
+    crate::mvr_import::tests::archive(&[
+        ("GeneralSceneDescription.xml", xml.as_bytes()),
+        ("Probe.gdtf", &crate::mvr_import::tests::head()),
+        ("riser.glb", &riser()),
+    ])
+}
+
+/// Each object's place by what it is in and on, as the file writes it.
+pub(crate) fn mounting(mvr: &[u8]) -> BTreeMap<String, (Option<String>, luma_mvr::Matrix)> {
+    let mvr = Mvr::read(mvr.to_vec()).unwrap();
+    let objects = mvr.objects().iter();
+    objects
+        .map(|o| (o.name.clone(), (o.child_position.clone(), o.matrix)))
+        .collect()
+}
+
+#[track_caller]
+fn near(at: [f64; 3], want: [f64; 3]) {
+    let (at, want) = (DVec3::from(at), DVec3::from(want));
+    assert!(at.distance(want) < 1e-6, "{at} for {want}");
+}
+
+#[tokio::test]
+async fn what_is_on_a_part_of_a_light_stays_on_it_through_files_edits_and_undo() {
+    let directory = tempfile::tempdir().unwrap();
+    let services = library(directory.path()).await;
+    let made = imported(&services, mounted()).await;
+    let warned = |name: &str, warning: Warning| {
+        let found = &made.left_out.objects;
+        assert!(found.contains(&(name.into(), warning)), "{found:?}");
+    };
+    warned("eye", Warning::Rides("Base.Yoke.Head".into()));
+    let nope = "Base.Nope".to_owned();
+    warned("lost", Warning::ChildPosition(nope, LinkError::Unknown));
+    for name in ["box", "set"] {
+        warned(name, Warning::Ignored("ChildPosition".into()));
+    }
+    assert!(!made.left_out.objects.iter().any(|(name, _)| name == "pole"));
+
+    let venue = made.venue.id;
+    let resources = resources();
+    let stage = Stage::new(&services.db.0, &resources, &venue);
+    let (rows, patch) = held(&services, &venue).await;
+    let id = |name: &str| named(&rows, name).id.clone();
+    let place = async |name: &str| {
+        let solved = stage.resolved().await.unwrap();
+        let node = solved.nodes.into_iter().find(|n| n.id == id(name));
+        node.unwrap().position
+    };
+    // The head is 0.4 m under the base, and a light is placed by its own
+    // head, as far under its own base. The stage's X is the file's turned over.
+    near(place("eye").await, [0.95, 0.0, 2.0]);
+    near(place("pole").await, [1.0, 0.0, 3.1]);
+    near(place("lost").await, [1.0, 0.0, 3.1]);
+    near(place("set").await, [1.0, 0.0, 3.1]);
+    near(place("box").await, [1.0, 0.0, 3.1]);
+
+    // Every matrix goes out from the part it came in from.
+    let came = mounting(&mounted());
+    let first = exported(&services, &venue).await;
+    let went = mounting(&first);
+    for (name, (on, matrix)) in &came {
+        let on = on.as_ref().filter(|_| !["box", "set"].contains(&&**name));
+        assert_eq!(on, went[name].0.as_ref(), "{name}");
+        for (a, b) in matrix.0.iter().zip(went[name].1 .0) {
+            assert!(DVec3::from(*a).distance(b.into()) < 1e-6, "{name}");
+        }
+    }
+    assert_eq!(hierarchy(&mounted()), hierarchy(&first));
+    let kinds = said(&first);
+    for (name, came) in said(&mounted()) {
+        assert_eq!(came.kind, kinds[&name].kind, "{name}");
+    }
+    let again = imported(&services, first.clone()).await.venue;
+    assert_eq!(went, mounting(&exported(&services, &again.id).await));
+
+    // Aiming the light takes along what is on its head, in the same place on
+    // the head, and leaves what is on its base.
+    let aim = [("pan", 0.4), ("tilt", 0.9)].map(|(k, v)| (k.to_owned(), v));
+    stage
+        .set_params(&id("left"), aim.into(), None, Frame::Stored)
+        .await
+        .unwrap();
+    near(place("pole").await, [1.0, 0.0, 3.1]);
+    assert!(DVec3::from(place("eye").await).distance(DVec3::new(0.95, 0.0, 2.0)) > 0.1);
+    let aimed = mounting(&exported(&services, &venue).await);
+    assert_eq!(aimed["eye"], went["eye"]);
+    let unaimed = ["pan", "tilt"].map(|k| (k.to_owned(), 0.0));
+    stage
+        .set_params(&id("left"), unaimed.into(), None, Frame::Stored)
+        .await
+        .unwrap();
+
+    // Moved, it is still on the part. With no part there is nothing to
+    // measure a move from, and nothing can be put on one.
+    let to = LocalTransform::new(DVec3::X, DQuat::IDENTITY).unwrap();
+    stage.move_free(&[(id("eye"), to)]).await.unwrap();
+    let on = |rows: &VenueGraphRows, name: &str| match &named(rows, name).placement {
+        Some(Edge {
+            attachment: Attachment::Free { at, geometry },
+            ..
+        }) => (*at, geometry.clone()),
+        other => panic!("{other:?}"),
+    };
+    let (moved, _) = held(&services, &venue).await;
+    assert_eq!(on(&moved, "eye"), (to, Some("Base.Yoke.Head".into())));
+    assert!(stage.move_free(&[(id("lost"), to)]).await.is_err());
+    let mut edge = named(&rows, "pole").placement.clone().unwrap();
+    edge.attachment = Attachment::Free {
+        at: to,
+        geometry: Some("Nope".into()),
+    };
+    assert!(stage.rehang(&id("pole"), edge.clone()).await.is_err());
+    // Nor can scenery be on one, by an edit or by the rows of one.
+    edge.attachment = Attachment::Free {
+        at: to,
+        geometry: Some("Base".into()),
+    };
+    for name in ["box", "set"] {
+        assert!(stage.rehang(&id(name), edge.clone()).await.is_err());
+        let mut rows = rows.clone();
+        let node = rows.nodes.iter_mut().find(|node| node.id == id(name));
+        node.unwrap().placement = Some(edge.clone());
+        assert!(stage.restore(&rows, &patch).await.is_err());
+    }
+    stage.rehang(&id("pole"), edge).await.unwrap();
+
+    // Undo, of that and of deleting the light, puts every link back.
+    stage.restore(&rows, &patch).await.unwrap();
+    assert_eq!(first, exported(&services, &venue).await);
+    stage.delete_subtrees(&[id("left")]).await.unwrap();
+    stage.restore(&rows, &patch).await.unwrap();
+    assert_eq!(first, exported(&services, &venue).await);
+
+    // Hung on the light itself it is on no part, and a copy is on the copy.
+    stage
+        .rehang(&id("pole"), Edge::free(id("left"), to))
+        .await
+        .unwrap();
+    let (rows, _) = held(&services, &venue).await;
+    assert_eq!(on(&rows, "pole"), (to, None));
+    stage.delete_subtrees(&[id("lost")]).await.unwrap();
+    let root = rows.nodes.iter().find(|n| n.kind == "venue").unwrap();
+    let floor = luma_scene::venue::FLOOR_SOCKET;
+    let clamp = luma_scene::catalog::FIXTURE_CLAMP_SOCKET;
+    stage
+        .rehang(&id("left"), Edge::mated(&root.id, clamp, floor, 0.0))
+        .await
+        .unwrap();
+    let copy = stage
+        .duplicate(&id("left"), &root.id, floor, false)
+        .await
+        .unwrap();
+    let (rows, _) = held(&services, &venue).await;
+    let copied = rows.nodes.iter().filter_map(|n| n.placement.as_ref());
+    let copied: Vec<_> = copied.filter(|e| e.parent == copy.node_id).collect();
+    assert!(copied.iter().any(|edge| matches!(&edge.attachment,
+        Attachment::Free { geometry: Some(link), .. } if link == "Base.Yoke.Head")));
+}
+
+/// A light whose file or mode Luma cannot read still keeps what is on its
+/// parts on them, for a build that can.
+#[tokio::test]
+async fn a_part_of_a_light_that_cannot_be_read_is_kept_by_name() {
+    let mvr = Mvr::read(mounted()).unwrap();
+    let xml = String::from_utf8(mvr.file(luma_mvr::SCENE).unwrap()).unwrap();
+    // The first is the mode of the light that the others are on.
+    let xml = xml.replacen("Standard", "Unheard of", 1);
+    assert!(xml.contains("Unheard of"));
+    let file = crate::mvr_import::tests::archive(&[
+        (luma_mvr::SCENE, xml.as_bytes()),
+        ("Probe.gdtf", &crate::mvr_import::tests::head()),
+        ("riser.glb", &riser()),
+    ]);
+    let directory = tempfile::tempdir().unwrap();
+    let services = library(directory.path()).await;
+    let made = imported(&services, file.clone()).await;
+    let went = mounting(&exported(&services, &made.venue.id).await);
+    for (name, (on, matrix)) in mounting(&file) {
+        if !["box", "set"].contains(&&*name) {
+            assert_eq!(went[&name].0, on, "{name}");
+        }
+        for (a, b) in matrix.0.iter().zip(went[&name].1 .0) {
+            assert!(DVec3::from(*a).distance(b.into()) < 1e-6, "{name}");
+        }
+    }
+}
+
+/// Scenery clamped to a truss on a part of a light goes with it, which no MVR
+/// can say. It is never written as if it did without a word.
+#[tokio::test]
+async fn scenery_that_goes_with_a_part_of_a_light_is_not_written_silently() {
+    let directory = tempfile::tempdir().unwrap();
+    let services = library(directory.path()).await;
+    let venue = imported(&services, mounted()).await.venue.id;
+    let (rows, _) = held(&services, &venue).await;
+    let [arm, shelf] = [(); 2].map(|()| Uuid::new_v4().to_string());
+    let on = Edge {
+        parent: named(&rows, "left").id.clone(),
+        sibling_order: None,
+        attachment: Attachment::Free {
+            at: LocalTransform::IDENTITY,
+            geometry: Some("Base".into()),
+        },
+    };
+    let mut access = write(&services, &venue).await;
+    for (id, label, edge) in [
+        (&arm, "arm", on),
+        (
+            &shelf,
+            "shelf",
+            Edge::mated(&arm, "edge_left", "edge_right", 0.0),
+        ),
+    ] {
+        let catalog_ref = Some("stage_lab/stage_praticavel_2x1x1.glb");
+        venue_graph_db::insert_node_with_id(
+            &mut access,
+            id,
+            "piece",
+            catalog_ref,
+            Some(label),
+            Some(&edge),
+        )
+        .await
+        .unwrap();
+    }
+    venue_graph_db::set_role(&mut access, &arm, Some(NodeRole::Truss))
+        .await
+        .unwrap();
+    venue_graph::commit_graph(access).await.unwrap();
+
+    let (files, resources) = (services.venue_files(), resources());
+    let strict = mvr_export::export(&services.db.0, files, &resources, &venue, false).await;
+    let Err(mvr_export::ExportError::Omits(told)) = strict else {
+        panic!("{strict:?}");
+    };
+    let told: Vec<_> = told.iter().map(|o| (o.name.as_str(), &o.why)).collect();
+    assert_eq!(told, [("shelf", &mvr_export::Why::OnGeometry)]);
+    let partial = mvr_export::export(&services.db.0, files, &resources, &venue, true)
+        .await
+        .unwrap();
+    let went = mounting(partial.mvr.bytes());
+    assert_eq!(went["arm"].0.as_deref(), Some("Base"));
+    assert_eq!(went["shelf"].0, None);
+    let kinds = said(partial.mvr.bytes());
+    assert_eq!(
+        (&*kinds["arm"].kind, &*kinds["shelf"].kind),
+        ("Truss", "SceneObject")
+    );
+}
+
+/// The solve has what rides on a moving part, or on one that is not there,
+/// only at rest. An aim worked out from that would point it somewhere else.
+#[tokio::test]
+async fn only_a_light_that_stays_where_it_is_solved_is_aimed() {
+    let directory = tempfile::tempdir().unwrap();
+    let services = library(directory.path()).await;
+    let venue = imported(&services, mounted()).await.venue.id;
+    let (rows, _) = held(&services, &venue).await;
+    let head = |name: &str| format!("{}:0", named(&rows, name).id);
+    let all = ["left", "rider", "eye", "adrift"].map(head);
+    let mut access = VenueAccess::<Read>::read(&services.db.0, VenueResource::Venue(&venue))
+        .await
+        .unwrap();
+    let ids = all.iter().map(String::as_str);
+    let rig = crate::eval::aim::Rig::load(&mut access, &resources(), ids)
+        .await
+        .unwrap();
+    let aimed = all.map(|id| rig.head(&id).is_some());
+    assert_eq!(aimed, [true, true, false, false]);
+}
+
+/// A projector on a moving part is not where the solve has it once the show
+/// runs, so it gives no light, not even a test pattern.
+#[tokio::test]
+async fn a_laser_on_a_part_that_moves_stays_dark() {
+    use crate::laser::LaserRig;
+    use crate::models::fixtures::LASER_PROJECTOR_PATH;
+
+    let directory = tempfile::tempdir().unwrap();
+    let services = library(directory.path()).await;
+    let venue = imported(&services, mounted()).await.venue.id;
+    let (rows, _) = held(&services, &venue).await;
+    let left = &named(&rows, "left").id;
+    // The light's own front is upstage, so facing the house is behind it.
+    let turn = DQuat::from_rotation_x(-std::f64::consts::FRAC_PI_2);
+    let house = LocalTransform::new(DVec3::ZERO, turn).unwrap();
+    let mut lasers = Vec::new();
+    let mut access = write(&services, &venue).await;
+    for (link, dark) in [
+        (None, false),
+        (Some("Base"), false),
+        (Some("Head"), true),
+        (Some("Base.Nope"), true),
+    ] {
+        let placement = Edge {
+            parent: left.clone(),
+            sibling_order: None,
+            attachment: Attachment::Free {
+                at: house,
+                geometry: link.map(str::to_owned),
+            },
+        };
+        let laser = crate::services::fixture_create::create(
+            &mut access,
+            &mut Default::default(),
+            crate::services::fixture_create::NewFixture {
+                manufacturer: "Luma",
+                model: "Laser",
+                mode_name: "",
+                fixture_path: LASER_PROJECTOR_PATH,
+                catalog_ref: Some(LASER_PROJECTOR_PATH),
+                channels: 0,
+                footprint: None,
+                pinned: false,
+                name: crate::services::fixture_create::Naming::Minted(None),
+                placement,
+            },
+        )
+        .await
+        .unwrap();
+        lasers.push((laser.id, link, dark));
+    }
+    let rig = LaserRig::load(&mut access, &resources()).await.unwrap();
+    assert_eq!(rig.projectors.len(), lasers.len());
+    for (id, link, dark) in lasers {
+        let frames = rig.solve_testing_at(&Default::default(), Some(&id), 0.0);
+        assert_eq!(frames.is_empty(), dark, "{link:?}");
+    }
 }

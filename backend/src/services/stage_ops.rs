@@ -937,6 +937,9 @@ impl<'a> Stage<'a> {
             .collect();
         self.admit(&mut access, node, &edge).await?;
         venue_graph_db::set_placement(&mut access, node_id, &edge).await?;
+        venue_graph_db::check_geometry_links(&mut access)
+            .await
+            .map_err(StageError::Refused)?;
         let cleared = SEAT_PARAMS.map(|key| (key.to_string(), None)).into();
         venue_graph_db::set_params(&mut access, node_id, &cleared).await?;
         self.report(access, node_id).await
@@ -944,7 +947,9 @@ impl<'a> Stage<'a> {
 
     /// Move nodes that already hang by a transform, each still on its parent,
     /// as one edit. A node on a socket is refused: no socketed node becomes a
-    /// free one here, which the server would not accept before format 8.
+    /// free one here, which the server would not accept before format 8. One
+    /// from a geometry of its parent stays on it, and is refused while that
+    /// cannot be found: there is nothing to measure the move from.
     ///
     /// The report is about the last node named.
     pub async fn move_free(
@@ -955,14 +960,19 @@ impl<'a> Stage<'a> {
         let ids: Vec<&str> = moves.iter().map(|(id, _)| id.as_str()).collect();
         require_in_venue(&mut access, &ids).await?;
         let graph = venue_graph::graph(&mut access).await?;
+        let supply = venue_graph::sockets(self.resources_root)?;
         for (node_id, transform) in moves {
-            let Some(edge) = graph.edge(node_id).filter(|edge| edge.mate().is_none()) else {
+            let mut edge = graph.edge(node_id).cloned();
+            let Some(Attachment::Free { at, .. }) = edge.as_mut().map(|e| &mut e.attachment) else {
                 return Err(StageError::Refused(format!(
                     "`{node_id}` is not held by a transform"
                 )));
             };
-            let mut edge = edge.clone();
-            edge.attachment = Attachment::Free(*transform);
+            *at = *transform;
+            let edge = edge.expect("it has an attachment");
+            graph
+                .check_edge(node_id, &edge, supply)
+                .map_err(|e| StageError::Refused(e.to_string()))?;
             venue_graph_db::set_placement(&mut access, node_id, &edge).await?;
         }
         let Some(last) = ids.last() else {
@@ -1456,6 +1466,9 @@ pub(crate) async fn restore_rows(
             venue_graph_db::set_focus(access, &node.id, node.focus.as_deref()).await?;
         }
     }
+    venue_graph_db::check_geometry_links(access)
+        .await
+        .map_err(StageError::Refused)?;
     for node in &rows.nodes {
         let desired = rows.params.get(&node.id);
         let existing = current.params.get(&node.id);
@@ -2301,17 +2314,17 @@ pub fn duplicate_plan(
                     mate.their_socket = their_socket.to_string();
                 }
             }
-            Attachment::Free(_) if is_root => {
+            Attachment::Free { .. } if is_root => {
                 return Err(StageError::Refused(format!(
                     "`{id}` is held by no socket, so a copy of it has none to land by"
                 )));
             }
-            Attachment::Free(_) if flip => {
+            Attachment::Free { .. } if flip => {
                 return Err(StageError::Refused(format!(
                     "`{id}` is held by a transform, which cannot be mirrored"
                 )));
             }
-            Attachment::Free(_) => {}
+            Attachment::Free { .. } => {}
         }
         steps.push(CopyStep {
             source: id.clone(),

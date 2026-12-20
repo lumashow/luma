@@ -4,10 +4,11 @@
 //! MVR as for one that did not.
 //!
 //! Something held by its transform is written under what it is held to, which
-//! keeps the tree of an imported scene. Something mated to a socket is written
-//! beside its host: the mate is Luma's, and some readers ignore the matrix of a
-//! parent when they place a fixture. Anything outside a layer goes into a
-//! layer named after the venue.
+//! keeps the tree of an imported scene. What hangs from a part of a fixture is
+//! written as just where it is on that part, whatever the fixture's rest aim.
+//! Something mated to a socket is written beside its host: the mate is Luma's,
+//! and some readers ignore the matrix of a parent when they place a fixture.
+//! Anything outside a layer goes into a layer named after the venue.
 //!
 //! Written: fixtures imported from GDTF, with the file's own bytes; pieces
 //! that are one GLB, which is a venue file (`glb:<sha256>`) or a catalog mesh;
@@ -30,7 +31,7 @@ use luma_render::materials::ALUMINIUM;
 use luma_scene::asset::{AssetRef, ModelRef};
 use luma_scene::catalog::{node_params, Geometry};
 use luma_scene::mesh::export::glb;
-use luma_scene::venue::{Attachment, NodeKind, NodePose, Params, Warning};
+use luma_scene::venue::{Attachment, Edge, NodeKind, NodePose, Params, Warning};
 use sqlx::SqlitePool;
 
 use crate::database::local::venue_access::{Read, VenueAccess, VenueResource};
@@ -67,6 +68,9 @@ pub enum Why {
     NoGdtf,
     /// Its console number comes from a fixture missing from the export.
     MissingMultipatch,
+    /// It goes with a part of a fixture, which in an MVR only a fixture or a
+    /// truss can: it is written where that part rests and does not follow.
+    OnGeometry,
     /// It is an assembly of models, or a catalog ref this build does not know.
     NoModel,
     /// The solved venue gives it no place.
@@ -138,7 +142,7 @@ pub async fn export(
     let patch = fixtures_db::get_patched_fixtures(&mut access).await?;
     drop(access);
 
-    let mut written = Vec::new();
+    let mut written: Vec<Written> = Vec::new();
     let mut omitted = Vec::new();
     let mut omit = |node: &str, name: String, why| {
         omitted.push(Omitted {
@@ -175,14 +179,10 @@ pub async fn export(
             omit(&row.id, name, Why::NotInRoom);
         }
     }
-    let free: HashSet<&str> = rows
+    let edges: HashMap<&str, &Edge> = rows
         .nodes
         .iter()
-        .filter(|node| {
-            let held = node.placement.as_ref().map(|edge| &edge.attachment);
-            matches!(held, Some(Attachment::Free(_)))
-        })
-        .map(|node| node.id.as_str())
+        .filter_map(|node| Some((node.id.as_str(), node.placement.as_ref()?)))
         .collect();
 
     let roles: HashMap<&str, NodeRole> = rows
@@ -191,19 +191,32 @@ pub async fn export(
         .filter_map(|node| Some((node.id.as_str(), node.role?)))
         .collect();
 
-    // Each pose so far, as the item of `written` that what is beside it is in
-    // and the one that what is held to it is in. Neither for the room's own.
-    let mut within: HashMap<&str, (Option<usize>, Option<usize>)> = HashMap::new();
+    // Each pose so far, as where what is beside it is written and where what
+    // is held to it is. Neither for the room's own.
+    let mut within: HashMap<&str, (Option<Place>, Option<Place>)> = HashMap::new();
     for pose in solved.poses() {
         let array = pose.array_index.and(pose.node.rsplit_once('#'));
         let host = array.map_or(pose.parent.as_deref(), |(array, _)| Some(array));
         let (beside, held) = host
             .and_then(|host| within.get(host))
-            .copied()
+            .cloned()
             .unwrap_or_default();
-        let parent = match free.contains(pose.node.as_str()) {
-            true => held,
-            false => beside,
+        let edge = edges.get(pose.node.as_str());
+        let place = match edge.map(|edge| (&edge.parent, &edge.attachment)) {
+            Some((parent, Attachment::Free { at, geometry })) => held.map(|held| Place {
+                // Only the fixture itself has the geometry, not what it is in
+                // when it is omitted.
+                on: geometry
+                    .as_ref()
+                    .filter(|_| written[held.item].uuid == across(venue_id, parent))
+                    .map(|link| {
+                        let from = pose.mount() * at.matrix().inverse();
+                        (link.clone(), frame(from, HALF_TURN, DVec3::ZERO))
+                    })
+                    .or(held.on),
+                item: held.item,
+            }),
+            _ => beside,
         };
         let light = lights.get(pose.node.as_str());
         let role = roles.get(pose.node.as_str());
@@ -230,7 +243,7 @@ pub async fn export(
         } else if is_group(pose) {
             (pose.label.clone(), Ok((Content::Group, DVec3::ZERO)))
         } else {
-            within.insert(&pose.node, (parent, parent));
+            within.insert(&pose.node, (place.clone(), place));
             continue;
         };
         let item = match made {
@@ -240,15 +253,23 @@ pub async fn export(
                     Content::Group => frame(pose.world, DMat3::IDENTITY, origin),
                     _ => frame(pose.world, HALF_TURN, origin),
                 };
+                let name = name.unwrap_or_default();
+                let mut place = place.clone();
+                let linked = matches!(content, Content::Fixture(_) | Content::Truss(_));
+                let on = place.as_mut().filter(|_| !linked);
+                if on.and_then(|place| place.on.take()).is_some() {
+                    omit(&pose.node, name.clone(), Why::OnGeometry);
+                }
                 written.push(Written {
                     is_layer: pose.kind == NodeKind::Layer,
                     uuid: across(venue_id, &pose.node),
-                    name: name.unwrap_or_default(),
+                    name,
                     world,
                     content,
-                    parent,
+                    place,
                 });
-                Some(written.len() - 1)
+                let item = written.len() - 1;
+                Some(Place { item, on: None })
             }
             Err(why) => {
                 let fallback = light.map_or(catalog_ref, |(_, row)| &row.model);
@@ -258,7 +279,7 @@ pub async fn export(
         };
         // MVR has nothing under a focus point, so that goes beside it.
         let inside = item.filter(|_| role != Some(&NodeRole::FocusPoint));
-        within.insert(&pose.node, (parent, inside.or(parent)));
+        within.insert(&pose.node, (place.clone(), inside.or(place)));
     }
 
     // A multipatch can only name a numbered fixture actually in this file.
@@ -512,6 +533,16 @@ impl Assets<'_> {
     }
 }
 
+/// Where something is written.
+#[derive(Clone)]
+struct Place {
+    /// What it is in, of what is [`Written`] already.
+    item: usize,
+    /// The geometry of that fixture it is on, and where that is in the file's
+    /// world while the motors are home.
+    on: Option<(String, DAffine3)>,
+}
+
 /// Something the file will have, before it is known what is in it.
 struct Written {
     is_layer: bool,
@@ -520,8 +551,8 @@ struct Written {
     /// Where it stands in the file's world.
     world: DAffine3,
     content: Content,
-    /// The one before it that it is in.
-    parent: Option<usize>,
+    /// None for what is in a layer of the venue's own.
+    place: Option<Place>,
 }
 
 /// Only explicit layers become layers. A loose group stays a group.
@@ -535,8 +566,11 @@ fn layers(written: Vec<Written>, venue_id: &str, venue: String) -> Vec<Layer> {
     for (index, item) in written.into_iter().enumerate().rev() {
         let mut inside = std::mem::take(&mut children[index]);
         inside.reverse();
-        let from = item.parent.map_or(DAffine3::IDENTITY, |p| worlds[p]);
-        let matrix = matrix(from.inverse() * item.world);
+        let parent = item.place.as_ref().map(|place| place.item);
+        let on = item.place.and_then(|place| place.on);
+        let (child_position, on) = on.unzip();
+        let from = on.or_else(|| Some(worlds[parent?]));
+        let matrix = matrix(from.map_or(item.world, |from| from.inverse() * item.world));
         let node = match (item.is_layer, item.content) {
             (true, Content::Group) => {
                 layers.push(Layer {
@@ -551,11 +585,12 @@ fn layers(written: Vec<Written>, venue_id: &str, venue: String) -> Vec<Layer> {
                 uuid: item.uuid,
                 name: item.name,
                 matrix,
+                child_position,
                 content,
                 children: inside,
             },
         };
-        match item.parent {
+        match parent {
             Some(parent) => children[parent].push(node),
             None => loose.push(node),
         }

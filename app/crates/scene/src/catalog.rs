@@ -37,7 +37,7 @@
 
 use crate::aabb::{Aabb, DAabb};
 use crate::asset::AssetRef;
-use crate::definition::Definition;
+use crate::definition::{Definition, Hold};
 use crate::luminaire::{is_procedural, model_kind, ModelKind};
 use crate::mesh::MeshBounds;
 use crate::snap::SocketLookup;
@@ -1274,6 +1274,21 @@ impl NodeSockets for VenueSockets {
     fn is_known(&self, node: &Node) -> bool {
         // A fixture can be placed even without a definition.
         node.kind == NodeKind::Fixture || node.catalog_ref.is_none() || node.asset().is_some()
+    }
+
+    fn geometry(&self, node: &Node, link: &str) -> Hold {
+        let path = node
+            .catalog_ref
+            .as_deref()
+            .filter(|_| node.kind == NodeKind::Fixture && node.asset().is_none());
+        let definition = path.and_then(|path| self.housings.definitions.definition(path));
+        let parts = definition
+            .as_ref()
+            .and_then(|def| def.built.as_ref().zip(def.imported.as_ref()));
+        let aim = crate::venue::ANGLE_PARAMS.map(|key| node.params.get(key, 0.0) as f32);
+        parts.map_or(Hold::UNREAD, |(built, imported)| {
+            imported.hold(built, link, aim)
+        })
     }
 
     fn sockets(&self, node: &Node) -> Vec<ResolvedSocket> {

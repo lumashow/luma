@@ -100,6 +100,7 @@ fn root_placement(synced: &super::schema::SyncedTable, column: &str) -> bool {
                 | "their_socket"
                 | "roll"
                 | "transform"
+                | "parent_geometry"
                 | "sibling_order"
                 | "role"
                 | "focus_id"
@@ -273,12 +274,15 @@ async fn a_placement_uploads_whole_whichever_part_of_it_changed() {
     let far = "[11.0,0.0,0.0,0.0,0.0,0.0,1.0]";
     let mated = |parent: &str, roll: f64| {
         json!({"parent_id": parent, "my_socket": "bottom", "their_socket": "top",
-               "roll": roll, "transform": null, "sibling_order": null})
+               "roll": roll, "transform": null, "parent_geometry": null,
+               "sibling_order": null})
     };
-    let free = |parent: &str, transform: &str| {
+    let held = |parent: &str, transform: &str, geometry: Option<&str>| {
         json!({"parent_id": parent, "my_socket": null, "their_socket": null,
-               "roll": null, "transform": transform, "sibling_order": null})
+               "roll": null, "transform": transform, "parent_geometry": geometry,
+               "sibling_order": null})
     };
+    let free = |parent: &str, transform: &str| held(parent, transform, None);
     for (edit, uploaded) in [
         ("label = 'Deck'".to_owned(), json!({"label": "Deck"})),
         ("roll = 0.5".to_owned(), mated("root", 0.5)),
@@ -288,6 +292,14 @@ async fn a_placement_uploads_whole_whichever_part_of_it_changed() {
             free("truss", near),
         ),
         (format!("transform = '{far}'"), free("truss", far)),
+        (
+            "parent_geometry = 'Base.Head'".to_owned(),
+            held("truss", far, Some("Base.Head")),
+        ),
+        (
+            "parent_geometry = NULL".to_owned(),
+            held("truss", far, None),
+        ),
         ("parent_id = 'root'".to_owned(), free("root", far)),
         ("label = NULL".to_owned(), json!({"label": null})),
         (

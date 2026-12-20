@@ -324,6 +324,15 @@ after it. A new migration adds its line here.
   `20261220043000_object_roles.sql` and before `data_format()` reaches 10.
   Without it, deleting what carries both a focus point and a light aimed at it
   is refused. Server only; there is no local migration.
+- `20261220044000_geometry_links.sql` — before the client that has
+  `venue_nodes.parent_geometry`, which it uploads with every placement and is
+  refused without. The sync rules do not change and no row does. It lets a
+  node hang from a named part of a fixture, and refuses such a row while
+  `data_format()` is under 10, because builds of format 9 were published that
+  do not know the column. To turn it on, publish a build with
+  `SYNC_FORMAT = 10` to both stable and nightly, then raise `data_format()` to
+  10 in a separate migration. Until then the server refuses the whole import
+  of an MVR that hangs anything from a fixture's geometry (`ChildPosition`).
 - `20261220050100_dmx_blocks.sql` — after
   `20261220042000_multipatch.sql` and before deploying the client that uploads
   `dmx_blocks` with every patch, which is refused without it. The sync rules

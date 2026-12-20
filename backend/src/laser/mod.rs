@@ -111,6 +111,10 @@ pub struct Projector {
     /// (`Definition::exit_window_m`).
     #[serde(default)]
     pub window_m: [f64; 2],
+    /// Whether it rides a part that moves, or one that cannot be found, so
+    /// `basis` is not where it points. It gives no light.
+    #[serde(default)]
+    pub rides: bool,
 }
 
 impl Projector {
@@ -314,6 +318,7 @@ impl LaserRig {
                     own: Settings::has_kind(&pose.params),
                     limit: limits.get(&fixture.id).cloned(),
                     window_m: body.exit_window_m().map(f64::from),
+                    rides: pose.rides,
                 })
             })
             .collect();
@@ -438,6 +443,7 @@ pub(crate) mod tests {
             own: false,
             limit: None,
             window_m: [0.1, 0.04],
+            rides: false,
         }
     }
 

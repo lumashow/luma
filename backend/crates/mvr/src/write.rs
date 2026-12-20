@@ -25,6 +25,9 @@ pub struct SceneNode {
     pub name: String,
     /// In MVR space, relative to the parent. See [`Matrix`].
     pub matrix: Matrix,
+    /// The geometry of the parent's GDTF that `matrix` is relative to instead.
+    /// Only for a fixture or a truss: nothing else may say so in an MVR.
+    pub child_position: Option<String>,
     pub content: Content,
     pub children: Vec<SceneNode>,
 }
@@ -295,6 +298,12 @@ fn write_node(
             }
             xml.push_str("<UnitNumber>0</UnitNumber>");
         }
+    }
+    if let Some(geometry) = &node.child_position {
+        if !matches!(node.content, Content::Fixture(_) | Content::Truss(_)) {
+            return error(format!("{:?} is a {tag} on a geometry", node.name));
+        }
+        let _ = write!(xml, "<ChildPosition>{}</ChildPosition>", escape(geometry)?);
     }
     // A group is nothing but its list, so one with none in it still has one.
     if !node.children.is_empty() || matches!(node.content, Content::Group) {

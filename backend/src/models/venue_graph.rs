@@ -342,6 +342,17 @@ fn describe(warning: &Warning) -> String {
         Warning::UnknownKind(kind) => format!("`{kind}` is not a node kind"),
         Warning::UnknownCatalogRef(id) => format!("`{id}` is not in the catalog"),
         Warning::MissingSocket(name) => format!("no socket `{name}`"),
+        Warning::MissingGeometry { link, why } => {
+            format!(
+                "it hangs from its parent itself and not from `{link}`: {why}. \
+                 A light on it stays home, and a laser on it stays dark"
+            )
+        }
+        Warning::MovingGeometry(link) => format!(
+            "`{link}` moves, and neither the stage nor any aim follows it yet: \
+             this stays where that rests, a light on it stays home, \
+             and a laser on it stays dark"
+        ),
         Warning::RollClamped { requested, applied } => {
             format!("this joint does not turn: {requested} rad became {applied}")
         }

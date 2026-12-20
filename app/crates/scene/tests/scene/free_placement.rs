@@ -250,11 +250,11 @@ fn a_light_carries_its_children_by_its_mount_and_not_its_aim() {
         let solved = resolve(&graph, catalog());
         for id in ["flag", "rider", "third"] {
             let edge = graph.edge(id).unwrap();
-            let Attachment::Free(transform) = &edge.attachment else {
+            let Attachment::Free { at, .. } = &edge.attachment else {
                 panic!("{edge:?}");
             };
             let mount = |id: &str| solved.pose(id).unwrap().mount();
-            assert!(mount(id).abs_diff_eq(mount(&edge.parent) * transform.matrix(), 1e-12));
+            assert!(mount(id).abs_diff_eq(mount(&edge.parent) * at.matrix(), 1e-12));
         }
         solved
     };
@@ -428,14 +428,28 @@ fn only_a_finite_rigid_transform_is_a_placement() {
 fn a_placement_reads_back_as_itself_and_a_mixed_one_does_not_read() {
     let free = Edge::free("deck", askew(0.1, 1.0 / 3.0, -2.0));
     let mated = Edge::mated("deck", "bottom", "top", 0.25);
-    for edge in [&free, &mated] {
+    let held = Edge {
+        attachment: Attachment::Free {
+            at: askew(0.1, 1.0 / 3.0, -2.0),
+            geometry: Some("Base.Head".into()),
+        },
+        ..free.clone()
+    };
+    for edge in [&free, &held, &mated] {
         let text = serde_json::to_string(edge).unwrap();
         let back: Edge = serde_json::from_str(&text).unwrap();
         assert_eq!(back.parent, edge.parent);
         match (&back.attachment, &edge.attachment) {
             // JSON holds a number to its last bit but one.
-            (Attachment::Free(back), Attachment::Free(sent)) => {
+            (
+                Attachment::Free { at: back, geometry },
+                Attachment::Free {
+                    at: sent,
+                    geometry: on,
+                },
+            ) => {
                 assert!(back.matrix().abs_diff_eq(sent.matrix(), 1e-15));
+                assert_eq!(geometry, on);
             }
             (back, sent) => assert_eq!(back, sent),
         }
@@ -449,6 +463,7 @@ fn a_placement_reads_back_as_itself_and_a_mixed_one_does_not_read() {
         r#"{"transform":[0,0,0,0,0,0,1]}"#,
         r#"{"parent":"deck","mySocket":"bottom","theirSocket":"top"}"#,
         r#"{"parent":"deck","roll":0.0,"transform":[0,0,0,0,0,0,1]}"#,
+        r#"{"parent":"deck","mySocket":"bottom","theirSocket":"top","roll":0.25,"parentGeometry":"Head"}"#,
         r#"{"parent":"deck","transform":[0,0,0,0,0,1]}"#,
         r#"{"parent":"deck","transform":[0,0,0,0,0,0,0]}"#,
         r#"{"parent":"deck","transform":[null,0,0,0,0,0,1]}"#,
