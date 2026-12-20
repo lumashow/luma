@@ -467,7 +467,10 @@ pub async fn set_mode(
         Patch::At(_) => one_address(&row)?.map(|at| (at.universe(), at.address())),
     };
 
-    if imported::layout(&row.fixture_path).is_ok_and(|layout| !at_one_address(&layout)) {
+    if matches!(row.patch, Patch::Unpatched)
+        && row.num_channels > 0
+        && imported::layout(&row.fixture_path).is_ok_and(|layout| !at_one_address(&layout))
+    {
         return Err(PatchError::Breaks(display_name(&row)));
     }
 
