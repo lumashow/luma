@@ -15,7 +15,7 @@ use super::*;
 const TRIANGLE: [[f32; 3]; 3] = [[0.2, 0.0, 0.0], [0.0, 0.3, 0.0], [0.0, 0.0, 0.4]];
 
 /// A GLB drawing [`TRIANGLE`] in `material` from each of `nodes` nodes.
-fn glb(material: &Value, nodes: usize) -> Vec<u8> {
+pub(super) fn glb(material: &Value, nodes: usize) -> Vec<u8> {
     let mut bin: Vec<u8> = TRIANGLE
         .iter()
         .flatten()
@@ -63,7 +63,7 @@ fn glb(material: &Value, nodes: usize) -> Vec<u8> {
 }
 
 /// A matte material of one grey, which tells the parts' draws apart.
-fn grey(shade: f32) -> Value {
+pub(super) fn grey(shade: f32) -> Value {
     json!({ "pbrMetallicRoughness": { "baseColorFactor": [shade, shade, shade, 1],
         "metallicFactor": 0.25, "roughnessFactor": 0.75 } })
 }

@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use glam::{Mat4, Vec3, Vec3Swizzles, Vec4};
 pub use luma_gdtf::Note;
-use luma_gdtf::{Beam, FixtureType};
+use luma_gdtf::{Beam, Breaks, FixtureType};
 use luma_scene::definition::{Imported, Model};
 use luma_scene::mesh::import::{self, Budget, Omission};
 use luma_scene::mesh::Glb;
@@ -33,9 +33,14 @@ const MAX_REACH: f32 = 100.0;
 pub struct Import {
     /// The base plate and the models the stage draws.
     pub drawn: Arc<Imported>,
-    /// The file's optics whole: a definition's lens is the beam angle alone,
-    /// and takes the field to be twice that.
-    pub beam: Beam,
+    /// The file's optics whole, for each head of the build: a definition's lens
+    /// is the range of the beam angles alone, and takes the field to be twice
+    /// that.
+    pub beams: Vec<Beam>,
+    /// Where the mode's channels go: a channel's number in the definition is
+    /// its index in the flat list of these. From [`File::read`] there is one,
+    /// and the number is the offset from the fixture's address.
+    pub breaks: Breaks,
     /// What in the mode Luma does not act on, to show whoever patches it.
     pub notes: Vec<Note>,
 }
@@ -91,12 +96,26 @@ struct Decoded {
 }
 
 impl File {
+    /// For a caller that patches a fixture at one address: a mode that needs
+    /// more has no definition.
     pub fn read(bytes: &[u8]) -> Result<Self, String> {
-        Ok(Self {
-            fixture: luma_gdtf::read(bytes).map_err(|e| e.to_string())?,
+        Ok(Self::of(luma_gdtf::read(bytes).map_err(|e| e.to_string())?))
+    }
+
+    /// For a caller that gives every one of [`Import::breaks`] an address, and
+    /// sends each channel from that of the break it is in.
+    pub fn read_breaks(bytes: &[u8]) -> Result<Self, String> {
+        Ok(Self::of(
+            luma_gdtf::read_breaks(bytes).map_err(|e| e.to_string())?,
+        ))
+    }
+
+    fn of(fixture: FixtureType) -> Self {
+        Self {
+            fixture,
             budget: Budget::fixture(),
             decoded: HashMap::new(),
-        })
+        }
     }
 
     pub(crate) fn mode(&self, mode: &str) -> Result<&luma_gdtf::Mode, String> {
@@ -124,17 +143,26 @@ impl File {
 /// The file has no such mode or two of them, or Luma cannot drive it.
 pub fn definition(source: &mut File, key: &str, mode: &str) -> Result<FixtureDefinition, String> {
     let found = source.mode(mode)?;
-    let head = found
-        .head
-        .clone()
-        .map_err(|why| format!("{} {mode:?}: {why}", source.fixture.name))?;
+    let refused = |why| format!("{} {mode:?}: {why}", source.fixture.name);
+    let head = found.head.clone().map_err(refused)?;
+    let breaks = found.breaks.clone().map_err(refused)?;
     let mut notes = head.notes;
     let drawn = Arc::new(Imported {
         base_plate: head.base_plate,
         models: models(source, key, &mut notes),
     });
     #[allow(clippy::cast_possible_truncation)]
-    let [beam, lumens] = [head.beam.beam_angle, head.beam.lumens].map(|v| v as f32);
+    let angles = head
+        .beams
+        .iter()
+        .map(|beam| beam.beam_angle as f32)
+        .fold([f32::INFINITY, 0.0], |[lo, hi], angle| {
+            [lo.min(angle), hi.max(angle)]
+        });
+    // Nobody measured a beam of no lumens, and so not the fixture either.
+    let measured = head.beams.iter().all(|beam| beam.lumens > 0.0);
+    #[allow(clippy::cast_possible_truncation)]
+    let lumens = head.beams.iter().map(|beam| beam.lumens).sum::<f64>() as f32;
     let profile = Profile {
         id: format!("{key}/{mode}"),
         manufacturer: source.fixture.manufacturer.clone(),
@@ -150,11 +178,12 @@ pub fn definition(source: &mut File, key: &str, mode: &str) -> Result<FixtureDef
             .into(),
         ),
         control: head.control,
-        lumens: (lumens > 0.0).then_some(lumens * head.built.sources.len() as f32),
-        beam: Some([beam; 2]),
+        lumens: measured.then_some(lumens),
+        beam: Some(angles),
         import: Some(Import {
             drawn,
-            beam: head.beam,
+            beams: head.beams,
+            breaks,
             notes,
         }),
     };
