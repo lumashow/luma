@@ -16,7 +16,7 @@ mod splash;
 mod terms;
 
 pub use menu::{venue_crumb, welcome_sign_out};
-pub use picker::welcome_page;
+pub use picker::{sync_overlay as restore_picker, welcome_page};
 
 pub const AREA: Area = Area::new("onboarding")
     .install(install)

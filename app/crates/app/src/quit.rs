@@ -17,6 +17,12 @@ pub struct QuitSync {
 }
 
 pub fn request(s: &mut Luma, tx: &mut Tx) {
+    // Release a prepared scene and invalidate any late read before the quit
+    // dialog takes its place. An in-flight write owns the dialog until it ends.
+    if transferring(s) && !s.dismiss_overlay(tx) {
+        s.report("Wait for the MVR file to finish saving before quitting");
+        return;
+    }
     if !s.library.cloud_sync_enabled() {
         return leave(s, tx);
     }
@@ -25,13 +31,15 @@ pub fn request(s: &mut Luma, tx: &mut Tx) {
     }
     let read = s.library.sync_status();
     s.spawn(read, |s, status, tx| match status {
+        // A new transfer started while we looked up the queue.
+        _ if transferring(s) => {}
         Ok(status) if status.unsynced() > 0 => {
             s.area_mut::<Status>().sync.status = status;
             *s.area_mut::<QuitSync>() = QuitSync::default();
             s.open_overlay(AreaOverlay {
                 context: context::QUIT_SYNC,
                 view,
-                dismiss: Some(|s, _| s.shell.overlay = None),
+                dismiss: Some(cancel),
             });
             sync_changed(s, tx);
         }
@@ -49,6 +57,19 @@ pub fn sync_changed(s: &mut Luma, tx: &mut Tx) {
     if left == 0 {
         leave(s, tx);
     }
+}
+
+fn cancel(s: &mut Luma, _: &mut Tx) {
+    s.shell.overlay = None;
+    // The initial picker can be the only way into a venue.
+    luma_onboarding::restore_picker(s);
+}
+
+fn transferring(s: &Luma) -> bool {
+    s.shell
+        .overlay
+        .as_ref()
+        .is_some_and(|overlay| overlay.context() == context::MVR)
 }
 
 fn showing(s: &Luma) -> bool {
@@ -109,10 +130,7 @@ fn view(s: &Luma, _: &mut Cx<Luma>) -> El {
     let answers = row()
         .justify_end()
         .gap(8.0)
-        .child(
-            float::btn("Cancel", "quit-sync-cancel")
-                .on_press(|s: &mut Luma| s.shell.overlay = None),
-        )
+        .child(float::btn("Cancel", "quit-sync-cancel").on_press_tx(cancel))
         .child(
             float::btn_primary(words.quit)
                 .key("quit-sync-quit")

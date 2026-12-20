@@ -301,11 +301,11 @@ fn next_generation(s: &mut Luma) -> u64 {
     me.picker_generation
 }
 
-pub(super) fn sync_overlay(s: &mut Luma) {
+pub fn sync_overlay(s: &mut Luma) {
     if s.shell
         .overlay
         .as_ref()
-        .is_some_and(|overlay| overlay.context() == context::MVR)
+        .is_some_and(|overlay| matches!(overlay.context(), context::MVR | context::QUIT_SYNC))
     {
         return;
     }
