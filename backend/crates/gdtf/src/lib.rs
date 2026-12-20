@@ -5,7 +5,7 @@
 //! It reads a single moving head, or matching fixed beams directly on a base,
 //! patched at one address. Every mode is read by itself, and one
 //! this crate cannot drive faithfully is [`Refused`] with the reason: a mode of
-//! several DMX breaks among them, which only [`drives`] lowers. What a
+//! several DMX breaks among them, which only [`read_breaks`] lowers. What a
 //! readable mode has that Luma does not act on is in [`MovingHead::notes`], so
 //! a caller can show it; no channel is given a meaning its file does not state.
 //!
@@ -47,6 +47,7 @@ mod dmx;
 mod geometry;
 mod value;
 
+use std::cell::Cell;
 use std::io::{Cursor, Read};
 
 pub use breaks::{Break, Breaks};
@@ -69,6 +70,10 @@ const MAX_NAME: usize = 256;
 /// The most unpacked from a file's models, all together.
 const MAX_MODEL_BYTES: u64 = 64 << 20;
 const MAX_MODELS: usize = 256;
+/// About the bytes one mode and all of a file's modes may take once names are
+/// spelled out and references followed. Neither is bounded by the file's size.
+const MAX_MODE_BYTES: usize = 16 << 20;
+const MAX_LOWERED_BYTES: usize = 64 << 20;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct FixtureType {
@@ -97,10 +102,11 @@ pub struct Mode {
     pub name: String,
     /// The single address span, if known. Reserving it doesn't require
     /// understanding the housing, aiming axes or beam. `None` for a mode with
-    /// geometry references or more than one break.
+    /// geometry references or more than one break, and from [`read_breaks`],
+    /// whose modes are patched by their breaks.
     pub footprint: Option<usize>,
-    /// Its DMX breaks, each patched by itself. Only [`Mode::footprint`] may be
-    /// patched at one address.
+    /// Its DMX breaks, each patched by itself, also where the head is refused.
+    /// Only [`Mode::footprint`] may be patched at one address.
     pub breaks: Result<Breaks, Refused>,
     pub head: Result<MovingHead, Refused>,
 }
@@ -123,9 +129,13 @@ pub struct MovingHead {
     /// is in its meshes: the models are [`Note::Undrawn`] until the caller
     /// draws them.
     pub built: Built,
-    /// This mode alone, under its GDTF name.
+    /// This mode alone, under its GDTF name. Every DMX offset in it and in
+    /// `notes` is an index in the flat list of the mode's [`Breaks`], which of
+    /// a mode with one address is the offset from it.
     pub control: Control,
-    pub beam: Beam,
+    /// The optics of each of the build's heads. [`read`] gives only fixtures
+    /// whose beams are alike.
+    pub beams: Vec<Beam>,
     /// The middle of the base plate in housing space: where the fixture is
     /// mounted, and what an MVR matrix places. The build's bounds do not reach
     /// it: the base is not in its meshes.
@@ -147,26 +157,11 @@ pub struct Beam {
     pub radius: f64,
 }
 
-/// A mode with an address for each of its DMX breaks, lowered for a patch that
-/// gives it all of them.
-///
-/// It is not for a caller that sends one run of channels from one address.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Drive {
-    pub breaks: Breaks,
-    /// Every DMX offset in it, in its [`Control`] and in its notes, is an index
-    /// in the flat list of `breaks`: [`Breaks::locate`] gives the address to
-    /// count from and the slot. Its `beam` is the first of `beams`.
-    pub flat: MovingHead,
-    /// The optics of each of the build's heads, which can differ.
-    pub beams: Vec<Beam>,
-}
-
 /// Something in a readable mode that Luma does not act on.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Note {
     /// A channel nothing drives: it is sent `value`, its default in the file.
-    /// `slots` are offsets from the fixture's address, most significant first.
+    /// `slots` are offsets like those of the control, most significant first.
     Held {
         attribute: String,
         geometry: String,
@@ -255,45 +250,22 @@ impl std::error::Error for Error {
 /// Reads the fixture type in a `.gdtf` file's bytes. The file is untrusted:
 /// only `description.xml` and the GLB models it names are unpacked, and their
 /// sizes, the XML's nodes and what is built from it are bounded.
+///
+/// It gives a head for the modes a caller with one address can drive. A caller
+/// that patches every break by itself asks [`read_breaks`].
 pub fn read(gdtf: &[u8]) -> Result<FixtureType, Error> {
-    open(gdtf, |archive, gdtf| {
-        let mut file = fixture_type(gdtf)?;
-        file.models = models(archive, gdtf);
-        Ok(file)
-    })
+    lowered(gdtf, true)
 }
 
-/// Reads every mode of a file, in the order of [`FixtureType::modes`], as a
-/// [`Drive`]: also one of several DMX breaks, one whose geometries are
-/// referenced and one of several beams on a moving head, which [`read`]
-/// refuses. A mode [`read`] has a head for has the same one here.
-pub fn drives(gdtf: &[u8]) -> Result<Vec<Result<Drive, Refused>>, Error> {
-    open(gdtf, |_, gdtf| {
-        let (fixture, modes) = modes(gdtf)?;
-        let geometries = geometry::top_level(fixture);
-        let drive = |mode| {
-            let tree = geometry::Tree::read(&geometries, name(mode, "Geometry")?)?;
-            let breaks = breaks::read(&tree, mode)?;
-            tree.drawable(false)?;
-            let channels = dmx::channels(mode, |c| dmx::Place::every(&tree, &breaks, c))?;
-            let (flat, beams) = moving_head(fixture, mode, &tree, &channels, false)?;
-            Ok(Drive {
-                breaks,
-                flat,
-                beams,
-            })
-        };
-        Ok(modes.into_iter().map(drive).collect())
-    })
+/// [`read`] for a caller that gives every one of [`Mode::breaks`] an address.
+/// It gives a head for more modes: also for one of several breaks, one whose
+/// geometries are referenced and one of several beams on a moving head. A mode
+/// [`read`] has a head for has the same one here.
+pub fn read_breaks(gdtf: &[u8]) -> Result<FixtureType, Error> {
+    lowered(gdtf, false)
 }
 
-type Archive<'a> = zip::ZipArchive<Cursor<&'a [u8]>>;
-
-/// `then` of an archive and the root of its description.
-fn open<'a, T>(
-    gdtf: &'a [u8],
-    then: impl FnOnce(&mut Archive<'a>, Node) -> Result<T, Error>,
-) -> Result<T, Error> {
+fn lowered(gdtf: &[u8], single: bool) -> Result<FixtureType, Error> {
     let mut archive = zip::ZipArchive::new(Cursor::new(gdtf)).map_err(Error::Archive)?;
     let description = archive.by_name("description.xml").map_err(Error::Archive)?;
     let mut text = String::new();
@@ -312,12 +284,14 @@ fn open<'a, T>(
         ..ParsingOptions::default()
     };
     let document = Document::parse_with_options(&text, options).map_err(Error::Xml)?;
-    then(&mut archive, document.root_element())
+    let mut file = fixture_type(document.root_element(), single)?;
+    file.models = models(&mut archive, document.root_element());
+    Ok(file)
 }
 
 /// A model that is missing, of another format or past the bounds is left out,
 /// and its geometries stay [`Note::Undrawn`].
-fn models(archive: &mut Archive, gdtf: Node) -> Vec<Model> {
+fn models(archive: &mut zip::ZipArchive<Cursor<&[u8]>>, gdtf: Node) -> Vec<Model> {
     let mut left = MAX_MODEL_BYTES;
     child(gdtf, "FixtureType")
         .and_then(|fixture| child(fixture, "Models"))
@@ -346,8 +320,7 @@ fn models(archive: &mut Archive, gdtf: Node) -> Vec<Model> {
         .collect()
 }
 
-/// The `FixtureType` of a description and its modes.
-fn modes<'a, 'i>(gdtf: Node<'a, 'i>) -> Result<(Node<'a, 'i>, Vec<Node<'a, 'i>>), Error> {
+fn fixture_type(gdtf: Node, single: bool) -> Result<FixtureType, Error> {
     let malformed = |why: &str| Error::Malformed(why.into());
     if !gdtf.has_tag_name("GDTF") {
         return Err(malformed("the root is not GDTF"));
@@ -364,11 +337,10 @@ fn modes<'a, 'i>(gdtf: Node<'a, 'i>) -> Result<(Node<'a, 'i>, Vec<Node<'a, 'i>>)
     if modes.len() > MAX_MODES {
         return Err(malformed("too many modes"));
     }
-    Ok((fixture, modes))
-}
-
-fn fixture_type(gdtf: Node) -> Result<FixtureType, Error> {
-    let (fixture, modes) = modes(gdtf)?;
+    let budget = Budget {
+        file: Cell::new(MAX_LOWERED_BYTES),
+        mode: Cell::new(0),
+    };
     let geometries = geometry::top_level(fixture);
     Ok(FixtureType {
         manufacturer: text(fixture, "Manufacturer").into(),
@@ -376,40 +348,73 @@ fn fixture_type(gdtf: Node) -> Result<FixtureType, Error> {
         id: text(fixture, "FixtureTypeID").into(),
         modes: modes
             .into_iter()
-            .map(|mode| read_mode(fixture, &geometries, mode))
+            .map(|mode| read_mode(fixture, &geometries, mode, single, &budget))
             .collect(),
         models: Vec::new(),
     })
 }
 
-fn read_mode(fixture: Node, geometries: &geometry::TopLevel, mode: Node) -> Mode {
+/// What the modes of a file may still take up.
+struct Budget {
+    file: Cell<usize>,
+    mode: Cell<usize>,
+}
+
+impl Budget {
+    fn spend(&self, bytes: usize) -> Result<(), Refused> {
+        let left = |of: &Cell<usize>| of.get().checked_sub(bytes);
+        let (Some(file), Some(mode)) = (left(&self.file), left(&self.mode)) else {
+            return refuse("the file's modes take up too much");
+        };
+        self.file.set(file);
+        self.mode.set(mode);
+        Ok(())
+    }
+}
+
+fn read_mode(
+    fixture: Node,
+    geometries: &geometry::TopLevel,
+    mode: Node,
+    single: bool,
+    budget: &Budget,
+) -> Mode {
+    budget.mode.set(MAX_MODE_BYTES);
     let mut footprint = None;
     let tree = name(mode, "Geometry").and_then(|top| geometry::Tree::read(geometries, top));
-    let head = tree.as_ref().map_err(Refused::clone).and_then(|tree| {
+    let breaks = (tree.as_ref().map_err(Refused::clone)).and_then(|tree| breaks::read(tree, mode));
+    let head = tree.and_then(|tree| {
         // Before the channels: a GeometryReference can repeat one at offsets
         // that the DMXChannels alone do not describe.
-        tree.drawable(true)?;
-        let channels = dmx::channels(mode, |c| dmx::Place::single(tree, c))?;
-        footprint = dmx::footprint(&channels);
-        moving_head(fixture, mode, tree, &channels, true).map(|(head, _)| head)
+        tree.drawable(single)?;
+        let channels = if single {
+            let channels = dmx::channels(mode, budget, |c| dmx::Place::single(&tree, c))?;
+            footprint = dmx::footprint(&channels);
+            channels
+        } else {
+            let breaks = breaks.as_ref().map_err(Refused::clone)?;
+            dmx::channels(mode, budget, |c| dmx::Place::every(&tree, breaks, c))?
+        };
+        moving_head(fixture, mode, &tree, &channels, single, budget)
     });
     Mode {
         name: text(mode, "Name").into(),
         footprint,
-        breaks: tree.and_then(|tree| breaks::read(&tree, mode)),
+        breaks,
         head,
     }
 }
 
-/// A mode and the optics of each of its beams. `single` holds it to what
-/// [`read`] promises of one with one address.
+/// `single` holds a mode to what [`read`] promises of one with one address.
 fn moving_head(
     fixture: Node,
     mode: Node,
     tree: &geometry::Tree,
     channels: &[dmx::Channel],
     single: bool,
-) -> Result<(MovingHead, Vec<Beam>), Refused> {
+    budget: &Budget,
+) -> Result<MovingHead, Refused> {
+    budget.spend(tree.weight())?;
     let mut notes = Vec::new();
     // A fixed light can have a yoke or a virtual tilt for a hand-adjusted bracket.
     let rig = if channels.iter().any(|c| c.drives("Pan") || c.drives("Tilt")) {
@@ -422,22 +427,21 @@ fn moving_head(
     } else {
         geometry::Rig::fixed(tree, single)?
     };
-    let patch = dmx::control(fixture, mode, channels, &rig, &mut notes)?;
+    let patch = dmx::control(fixture, mode, channels, &rig, budget, &mut notes)?;
     let (built, base_plate) = rig.build(tree, patch.travel);
     tree.note_models(&mut notes);
-    let beam = rig.beams[0];
-    let alike = rig.beams.iter().all(|b| b.kelvin == beam.kelvin);
-    let head = MovingHead {
+    let kelvin = rig.beams[0].kelvin;
+    let alike = rig.beams.iter().all(|beam| beam.kelvin == kelvin);
+    Ok(MovingHead {
         built,
         control: Control {
-            native_cct_k: alike.then_some(beam.kelvin),
+            native_cct_k: alike.then_some(kelvin),
             ..patch.control
         },
-        beam,
+        beams: rig.beams,
         base_plate,
         notes,
-    };
-    Ok((head, rig.beams))
+    })
 }
 
 fn refuse<T>(why: impl Into<String>) -> Result<T, Refused> {

@@ -26,6 +26,14 @@ pub struct Break {
     pub start: usize,
 }
 
+impl Break {
+    /// Its number in a patch, which counts from 0 as MVR does.
+    #[must_use]
+    pub fn patch(&self) -> u32 {
+        self.number - 1
+    }
+}
+
 /// The breaks of a mode, by number.
 ///
 /// Laid end to end they make the flat channel list. That is an index and not
