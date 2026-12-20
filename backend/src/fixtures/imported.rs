@@ -128,7 +128,7 @@ pub fn lower(bytes: &[u8], hash: &FileHash) -> Result<Modes, String> {
     Ok(modes_of(File::read(bytes)?, hash))
 }
 
-fn modes_of(mut file: File, hash: &FileHash) -> Modes {
+pub(crate) fn modes_of(mut file: File, hash: &FileHash) -> Modes {
     let names: Vec<_> = file.mode_names().map(str::to_owned).collect();
     names
         .into_iter()

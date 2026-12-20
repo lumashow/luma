@@ -15,7 +15,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use glam::{DAffine3, DMat3, DMat4, DVec3};
 use luma_mvr::{Matrix, Mvr, Object};
 use luma_scene::definition::{Hold, LinkError};
-use luma_scene::patch::{BlockId, Footprint, Occupancy, MAX_UNIVERSE};
+use luma_scene::patch::{BlockId, Blocks, Footprint, Occupancy, MAX_UNIVERSE};
 use luma_scene::venue::LocalTransform;
 use sha2::{Digest, Sha256};
 
@@ -64,8 +64,8 @@ pub struct Fixture {
     /// The id in [`Plan::definitions`].
     pub definition: Option<String>,
     /// Slots reserved even for a fixture Luma cannot drive.
-    pub channels: Option<usize>,
-    pub patch: Option<Footprint>,
+    pub channels: usize,
+    pub patch: Option<Blocks>,
     /// The focus point it is aimed at, as an index into [`Plan::nodes`].
     pub focus: Option<usize>,
 }
@@ -77,11 +77,16 @@ pub enum Warning {
     Unpatched,
     /// The footprint does not fit at this absolute address.
     BadAddress(u32),
-    /// A fixture earlier in the file has some of the channels from this
-    /// absolute address, and Luma patches no two to one.
+    /// Another fixture already claims channels at this absolute address.
     Overlap(u32),
-    /// Only the address of the lowest DMX break is patched.
+    /// Addresses outside the mode's known breaks were ignored.
     ExtraAddresses,
+    /// Duplicate break identifiers or overlapping addresses within the light.
+    ConflictingBreaks,
+    /// Some of the fixture's breaks have no address.
+    PartialPatch,
+    /// The file used the GDTF numbers directly. Export starts at zero.
+    RenumberedBreaks,
     /// This fixture uses another fixture's console number.
     Multipatch,
     /// The link names no independently numbered fixture.
@@ -200,7 +205,9 @@ pub fn plan(mvr: &Mvr) -> Result<Plan<'_>, String> {
 
         let fixture = is_fixture.then(|| {
             let mode = named(object).map(|name| &ids[&name]);
-            let channels = mode.as_ref().ok().and_then(|m| m.channels);
+            let channels = mode
+                .as_ref()
+                .map_or(0, |m| m.breaks.iter().map(|(_, width)| width).sum());
             let definition = mode
                 .and_then(|m| m.definition.clone())
                 .map_err(|why| warnings.push(Warning::Unresolved(why)))
@@ -264,21 +271,20 @@ pub fn plan(mvr: &Mvr) -> Result<Plan<'_>, String> {
             warnings,
         });
     }
-    // Give a numbered fixture first claim on its channels, even when one of
-    // its multipatches comes first in the file. Keep scene order intact.
+    // Numbered lights have first claim, regardless of scene order.
     let mut patched = Occupancy::of([]);
     for linked in [false, true] {
         for node in &mut nodes {
-            if node.object.multipatch.is_some() == linked {
-                if let Some(light) = &mut node.fixture {
-                    light.patch = patch(
-                        node.object,
-                        light.channels,
-                        &mut patched,
-                        &mut node.warnings,
-                    );
-                }
+            if node.object.multipatch.is_some() != linked {
+                continue;
             }
+            let Some(light) = &mut node.fixture else {
+                continue;
+            };
+            let Ok(name) = named(node.object) else {
+                continue;
+            };
+            light.patch = patch(node.object, &ids[&name], &mut patched, &mut node.warnings);
         }
     }
     Ok(Plan {
@@ -399,7 +405,8 @@ fn named(object: &Object) -> Result<(&str, &str), String> {
 
 struct Mode {
     definition: Result<String, String>,
-    channels: Option<usize>,
+    /// Zero-based break number and slot count, in ascending order.
+    breaks: Vec<(u32, usize)>,
 }
 
 #[derive(Default)]
@@ -439,7 +446,8 @@ fn define(mvr: &Mvr, mut left: usize) -> Result<Definitions<'_>, String> {
             raw.remove(&name)
                 .ok_or_else(|| format!("{name} is missing"))
                 .and_then(|bytes| {
-                    let file = gdtf::File::read(&bytes).map_err(|why| format!("{name}: {why}"))?;
+                    let file =
+                        gdtf::File::read_breaks(&bytes).map_err(|why| format!("{name}: {why}"))?;
                     let hash = format!("{:x}", Sha256::digest(&bytes));
                     out.files.insert(name, bytes);
                     Ok((hash, file))
@@ -467,15 +475,27 @@ fn define(mvr: &Mvr, mut left: usize) -> Result<Definitions<'_>, String> {
                 });
             // Every fixture in the mode repeats it, and it quotes the file.
             let id = id.map_err(|why| why.chars().take(200).collect());
-            let channels = file
+            // A missing housing or an unsupported beam arrangement need not
+            // prevent a fixture reserving its channels. The single-address
+            // reader can know a footprint even when a geometry is missing.
+            let breaks = file
                 .as_ref()
                 .ok()
-                .and_then(|(_, file)| file.mode(mode).ok()?.footprint);
+                .and_then(|(_, file)| file.mode(mode).ok())
+                .map(|mode| match &mode.breaks {
+                    Ok(layout) => layout
+                        .as_slice()
+                        .iter()
+                        .map(|b| (b.patch(), b.footprint))
+                        .collect(),
+                    Err(_) => mode.footprint.into_iter().map(|width| (0, width)).collect(),
+                })
+                .unwrap_or_default();
             out.ids.insert(
                 (spec, mode),
                 Mode {
                     definition: id,
-                    channels,
+                    breaks,
                 },
             );
         }
@@ -483,42 +503,85 @@ fn define(mvr: &Mvr, mut left: usize) -> Result<Definitions<'_>, String> {
     Ok(out)
 }
 
+/// Use the break identifiers, never the order of the addresses in the file.
+/// Claim only after every addressed break fits, including against its peers.
 fn patch(
     object: &Object,
-    channels: Option<usize>,
+    mode: &Mode,
     patched: &mut Occupancy,
     warnings: &mut Vec<Warning>,
-) -> Option<Footprint> {
-    // Address 0 is how a file says there is none.
-    let mut addresses = object.addresses.clone();
-    addresses.sort_by_key(|a| a.dmx_break);
-    let mut addresses = addresses.iter().map(|a| a.absolute);
-    let first = addresses.next().unwrap_or(0);
-    if addresses.any(|a| a > 0) {
-        warnings.push(Warning::ExtraAddresses);
-    }
-    if first == 0 {
+) -> Option<Blocks> {
+    if object.addresses.iter().all(|a| a.absolute == 0) {
         warnings.push(Warning::Unpatched);
         return None;
     }
-    let channels = u16::try_from(channels?).ok()?;
-    let footprint = u16::try_from((first - 1) / 512 + 1)
-        .ok()
-        .filter(|&universe| universe <= MAX_UNIVERSE)
-        .and_then(|universe| {
-            let address = u16::try_from((first - 1) % 512 + 1).ok()?;
-            Footprint::new(universe, address, channels)
-        });
-    let Some(footprint) = footprint else {
-        warnings.push(Warning::BadAddress(first));
-        return None;
-    };
-    if patched.conflict(&footprint).is_some() {
-        warnings.push(Warning::Overlap(first));
+    let layout = &mode.breaks;
+    if layout.is_empty() {
+        // Unknown modes already report why their addresses could not be used.
+        if mode.definition.is_ok() {
+            warnings.push(Warning::ExtraAddresses);
+        }
         return None;
     }
-    patched.claim(footprint, BlockId::new(&object.uuid, 0));
-    Some(footprint)
+
+    // Accept one-based exports only when the *whole* set matches and the
+    // zero-based interpretation is impossible, including unaddressed slots.
+    let mut addresses = object.addresses.clone();
+    addresses.sort_by_key(|a| a.dmx_break);
+    let one_based = addresses
+        .iter()
+        .map(|a| a.dmx_break)
+        .eq(layout.iter().map(|(n, _)| n + 1));
+    if one_based {
+        warnings.push(Warning::RenumberedBreaks);
+    }
+    let mut blocks = Vec::new();
+    let mut extra = false;
+    for address in addresses.iter().filter(|a| a.absolute != 0) {
+        let number = address.dmx_break - u32::from(one_based);
+        let Some(&(_, width)) = layout.iter().find(|(n, _)| *n == number) else {
+            extra = true;
+            continue;
+        };
+        let first = address.absolute;
+        let base = (first - 1) / 512 + 1;
+        let slot = (first - 1) % 512 + 1;
+        let at = u16::try_from(base)
+            .ok()
+            .filter(|&u| u <= MAX_UNIVERSE)
+            .and_then(|u| Footprint::new(u, slot.try_into().ok()?, width.try_into().ok()?));
+        let Some(at) = at else {
+            warnings.push(Warning::BadAddress(first));
+            return None;
+        };
+        if patched.conflict(&at).is_some() {
+            warnings.push(Warning::Overlap(first));
+            return None;
+        }
+        if blocks.len() == layout.len() {
+            warnings.push(Warning::ConflictingBreaks);
+            return None;
+        }
+        blocks.push((number, at));
+    }
+    if extra {
+        warnings.push(Warning::ExtraAddresses);
+    }
+    if blocks.is_empty() {
+        warnings.push(Warning::Unpatched);
+        return None;
+    }
+    let Some(blocks) = Blocks::new(blocks) else {
+        warnings.push(Warning::ConflictingBreaks);
+        return None;
+    };
+    if blocks.as_slice().len() < layout.len() {
+        warnings.push(Warning::PartialPatch);
+    }
+    for &(number, at) in blocks.as_slice() {
+        patched.claim(at, BlockId::new(&object.uuid, number));
+    }
+    Some(blocks)
 }
 
 #[cfg(test)]

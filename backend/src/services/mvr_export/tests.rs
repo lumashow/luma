@@ -235,7 +235,10 @@ async fn a_rig_reads_back_where_it_stood_with_its_patch_and_files() {
             "{id}: {stood} is not {world}"
         );
         let fixture = read.fixture.as_ref().unwrap();
-        assert_eq!(fixture.patch, Footprint::new(universe, address, 5));
+        assert_eq!(
+            fixture.patch,
+            Footprint::new(universe, address, 5).map(Into::into)
+        );
         assert_eq!(
             fixture.definition,
             Some(format!("{hash}/Standard")),
@@ -324,8 +327,8 @@ async fn generated_truss_reads_back_as_the_mesh_the_stage_draws() {
         plan.nodes.iter().find(|n| n.object.uuid == uuid).unwrap()
     };
     let fixture = node(&hung);
-    let patched = fixture.fixture.as_ref().unwrap().patch;
-    assert_eq!(patched, Footprint::new(1, 100, 5));
+    let patched = &fixture.fixture.as_ref().unwrap().patch;
+    assert_eq!(patched, &Footprint::new(1, 100, 5).map(Into::into));
     let stood = solved.pose(&hung).unwrap().world;
     assert!(standing(&plan, fixture).abs_diff_eq(stood, 1e-9));
 

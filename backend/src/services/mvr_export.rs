@@ -460,7 +460,7 @@ impl Assets<'_> {
     async fn gdtf(&mut self, hash: &FileHash) -> Result<Modes, String> {
         let (name, path) = self.venue_file(hash).await?;
         let bytes = read(path).await?;
-        let modes = imported::lower(&bytes, hash)?;
+        let modes = imported::modes_of(crate::fixtures::gdtf::File::read_breaks(&bytes)?, hash);
         self.put(hash.as_str(), &name, "gdtf", bytes);
         Ok(modes)
     }
