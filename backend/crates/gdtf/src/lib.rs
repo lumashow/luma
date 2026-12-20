@@ -54,6 +54,7 @@ pub use breaks::{Break, Breaks};
 use glam::Vec3;
 use luma_fixture::control::Control;
 use luma_fixture::Built;
+pub use luma_scene::definition::Beam;
 use roxmltree::{Document, Node, ParsingOptions};
 
 /// The largest `description.xml` read. The biggest published files, pixel
@@ -141,20 +142,6 @@ pub struct MovingHead {
     /// it: the base is not in its meshes.
     pub base_plate: Vec3,
     pub notes: Vec<Note>,
-}
-
-/// The `Beam` geometry's optics, with the specification's defaults for what
-/// the file leaves out.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Beam {
-    /// Degrees across.
-    pub beam_angle: f64,
-    /// Degrees across.
-    pub field_angle: f64,
-    pub lumens: f64,
-    pub kelvin: f64,
-    /// Metres, at the lens.
-    pub radius: f64,
 }
 
 /// Something in a readable mode that Luma does not act on.

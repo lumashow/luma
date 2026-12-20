@@ -4,7 +4,7 @@
 //! comes from the definition's `Physical.Lens`; the per-kind table is a
 //! fallback for definitions that omit it, and it is the only such table.
 
-use crate::definition::Definition;
+use crate::definition::{Beam, Definition};
 use fixture_kinematics::{aim, Articulation, Mount};
 use glam::Vec3;
 
@@ -428,17 +428,61 @@ fn smoothstep01(edge0: f32, edge1: f32, x: f32) -> f32 {
 /// hotter, whiter and throws further; everything below follows from that.
 #[must_use]
 pub fn cone_from_opening(l: Luminaire) -> Cone {
-    // Concentration reference: a 30 degree spot has gain 1.5.
-    let reference = cone_solid_angle(30.0);
     let field_deg = clamp_opening(l.field_angle_deg);
-    // Same energy through a smaller solid angle = hotter, whiter, longer throw.
-    let concentration = reference / cone_solid_angle(field_deg);
     // Wide openings scatter near-isotropically and develop a soft shoulder;
     // the beam:field ratio narrows continuously as the cone opens.
     let wash = smoothstep01(20.0, 80.0, field_deg);
     let beam_ratio = 0.6 - 0.25 * wash;
     let half = field_deg.to_radians() / 2.0;
-    let (cos_field, cos_beam) = (half.cos(), (half * beam_ratio).cos());
+    cone(half * beam_ratio, half, field_deg, l.lumens)
+}
+
+/// Narrowest beam of [`cone_from_opening`], degrees: that of the narrowest
+/// opening.
+const MIN_BEAM_DEG: f32 = 2.4;
+/// Least field per beam. A hard edge is sharper yet, but the light fades to
+/// nothing between the two, so they may not meet.
+const MIN_FIELD_PER_BEAM: f32 = 1.1;
+
+/// The cone of one `beam` of a fixture whose beams differ, by that beam's own
+/// optics. `share` is its part of [`luminaire_for`]'s lumens, which it puts
+/// out if nobody measured it.
+///
+/// About half of the beams in files have a field no wider than them, which says
+/// nothing of the field: it is then [`FIELD_PER_BEAM`].
+#[must_use]
+#[allow(clippy::cast_possible_truncation)]
+pub fn cone_of_beam(beam: &Beam, share: f32) -> Cone {
+    let (beam_deg, field_deg) = (beam.beam_angle as f32, beam.field_angle as f32);
+    let usual = beam_deg * FIELD_PER_BEAM;
+    let field_deg = clamp_opening(if field_deg > beam_deg {
+        field_deg
+    } else {
+        usual
+    });
+    let beam_deg = beam_deg.clamp(MIN_BEAM_DEG, field_deg / MIN_FIELD_PER_BEAM);
+    let lumens = if beam.lumens > 0.0 {
+        beam.lumens as f32 / LUMENS_PER_UNIT
+    } else {
+        share
+    };
+    cone(
+        beam_deg.to_radians() / 2.0,
+        field_deg.to_radians() / 2.0,
+        // A faint wide field does not shorten the throw of a narrow beam.
+        field_deg.min(clamp_opening(usual)),
+        lumens,
+    )
+}
+
+/// `lumens` inside two half angles, reaching as far as an opening of
+/// `throw_deg` does.
+fn cone(half_beam: f32, half_field: f32, throw_deg: f32, lumens: f32) -> Cone {
+    // Concentration reference: a 30 degree spot has gain 1.5.
+    let reference = cone_solid_angle(30.0);
+    // Same energy through a smaller solid angle = hotter, whiter, longer throw.
+    let concentration = reference / cone_solid_angle(throw_deg);
+    let (cos_field, cos_beam) = (half_field.cos(), half_beam.cos());
     Cone {
         cos_field,
         cos_beam,
@@ -446,7 +490,7 @@ pub fn cone_from_opening(l: Luminaire) -> Cone {
         // Wide washes still illuminate distant surfaces; cutting their support
         // to three metres produced a visible glowing ball around the lens.
         range: (30.0 * concentration.sqrt()).clamp(24.0, 60.0),
-        gain: l.lumens / profile_solid_angle(cos_beam, cos_field),
+        gain: lumens / profile_solid_angle(cos_beam, cos_field),
     }
 }
 
@@ -787,5 +831,53 @@ mod tests {
         assert!(spot.gain > wash.gain && spot.range >= wash.range);
         assert!((cone(30.0, 2.0).gain - 2.0 * wash.gain).abs() < 1e-5);
         assert!((wash.cos_field - 15f32.to_radians().cos()).abs() < 1e-6);
+    }
+
+    fn beam(beam_angle: f64, field_angle: f64, lumens: f64) -> Beam {
+        Beam {
+            beam_angle,
+            field_angle,
+            lumens,
+            kelvin: 6000.0,
+            radius: 0.05,
+        }
+    }
+
+    /// The full angle of a cosine of half of it, degrees.
+    fn across(cos: f32) -> f32 {
+        2.0 * cos.acos().to_degrees()
+    }
+
+    #[test]
+    fn a_beam_opens_as_its_file_says_where_that_says_a_field() {
+        for (angle, field) in [(60.0, 80.0), (10.0, 12.0), (4.5, 36.0)] {
+            let cone = cone_of_beam(&beam(angle, field, 1000.0), 0.0);
+            assert!((across(cone.cos_beam) - angle as f32).abs() < 0.05);
+            assert!((across(cone.cos_field) - field as f32).abs() < 0.05);
+        }
+        for field in [5.0, 20.0] {
+            let cone = cone_of_beam(&beam(20.0, field, 1000.0), 0.0);
+            assert!((across(cone.cos_field) - 40.0).abs() < 0.05);
+        }
+        // The same beam with a faint skirt reaches as far.
+        let range = |field| cone_of_beam(&beam(6.0, field, 1000.0), 0.0).range;
+        assert_eq!(range(60.0), range(12.0));
+    }
+
+    /// Every angle the reader lets through is a cone the shaders can fade
+    /// across, and puts out the beam's lumens.
+    #[test]
+    fn a_beam_of_any_optics_emits_its_lumens() {
+        let angles = [1e-6, 0.5, 4.0, 4.1, 25.0, 90.0, 159.0, 170.0, 180.0];
+        for (angle, field) in angles.iter().flat_map(|&a| angles.map(|f| (a, f))) {
+            for (lumens, want) in [(5000.0, 0.5), (0.0, 0.2)] {
+                let cone = cone_of_beam(&beam(angle, field, lumens), 0.2);
+                let what = format!("{angle} in {field}: {cone:?}");
+                assert!(cone.cos_beam - cone.cos_field > 1e-5, "{what}");
+                assert!(cone.cos_field > 0.0 && cone.range > 0.0, "{what}");
+                let out = cone.gain * profile_solid_angle(cone.cos_beam, cone.cos_field);
+                assert!((out - want).abs() < 1e-4, "{what}");
+            }
+        }
     }
 }

@@ -66,6 +66,7 @@ fn fixture(head: &str, base: &str) -> Vec<(Built, Imported)> {
             let imported = Imported {
                 base_plate: head.base_plate,
                 models: Vec::new(),
+                beams: head.beams,
             };
             (head.built, imported)
         })

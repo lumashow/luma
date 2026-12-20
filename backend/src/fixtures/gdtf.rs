@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use glam::{Mat4, Vec3, Vec3Swizzles, Vec4};
 pub use luma_gdtf::Note;
-use luma_gdtf::{Beam, Breaks, FixtureType};
+use luma_gdtf::{Breaks, FixtureType};
 use luma_scene::definition::{Imported, Model};
 use luma_scene::mesh::import::{self, Budget, Omission};
 use luma_scene::mesh::Glb;
@@ -31,12 +31,8 @@ const MAX_REACH: f32 = 100.0;
 /// What an imported mode has that a definition has no field for.
 #[derive(Debug, Clone)]
 pub struct Import {
-    /// The base plate and the models the stage draws.
+    /// The base plate, the models and the optics the stage draws.
     pub drawn: Arc<Imported>,
-    /// The file's optics whole, for each head of the build: a definition's lens
-    /// is the range of the beam angles alone, and takes the field to be twice
-    /// that.
-    pub beams: Vec<Beam>,
     /// Where the mode's channels go: a channel's number in the definition is
     /// its index in the flat list of these. From [`File::read`] there is one,
     /// and the number is the offset from the fixture's address.
@@ -147,10 +143,6 @@ pub fn definition(source: &mut File, key: &str, mode: &str) -> Result<FixtureDef
     let head = found.head.clone().map_err(refused)?;
     let breaks = found.breaks.clone().map_err(refused)?;
     let mut notes = head.notes;
-    let drawn = Arc::new(Imported {
-        base_plate: head.base_plate,
-        models: models(source, key, &mut notes),
-    });
     #[allow(clippy::cast_possible_truncation)]
     let angles = head
         .beams
@@ -163,6 +155,11 @@ pub fn definition(source: &mut File, key: &str, mode: &str) -> Result<FixtureDef
     let measured = head.beams.iter().all(|beam| beam.lumens > 0.0);
     #[allow(clippy::cast_possible_truncation)]
     let lumens = head.beams.iter().map(|beam| beam.lumens).sum::<f64>() as f32;
+    let drawn = Arc::new(Imported {
+        base_plate: head.base_plate,
+        models: models(source, key, &mut notes),
+        beams: head.beams,
+    });
     let profile = Profile {
         id: format!("{key}/{mode}"),
         manufacturer: source.fixture.manufacturer.clone(),
@@ -182,7 +179,6 @@ pub fn definition(source: &mut File, key: &str, mode: &str) -> Result<FixtureDef
         beam: Some(angles),
         import: Some(Import {
             drawn,
-            beams: head.beams,
             breaks,
             notes,
         }),
