@@ -287,6 +287,13 @@ after it. A new migration adds its line here.
   can read the complete venue and the separate server cutover has run.
   Test nightlies on a copy of the library. Older apps refuse a database
   with a newer SQLite migration even at the same sync format.
+- `20261220041000_fixture_inversion.sql` — before the client that has
+  `invert_pan` and `invert_tilt`, which uploads both with every new fixture
+  and is refused without them. Additive: no row changes, no sync rule changes
+  and no format bump. The server refuses a light with either set while
+  `data_format()` is under 10, because published builds of format 7 to 9
+  ignore them and would drive it the wrong way. Raise it to 10 only once
+  both channels publish a client with `SYNC_FORMAT = 10`.
 
 `row_model.sql` drops the old sync schema first and builds the row model, so
 the folder starts there and runs on a project that has been reset. On an

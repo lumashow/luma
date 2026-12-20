@@ -107,6 +107,8 @@ fn patched(def: &FixtureDefinition, address: i64) -> PatchedFixture {
         label: None,
         fixture_number: None,
         address_pinned: false,
+        invert_pan: false,
+        invert_tilt: false,
     }
 }
 
@@ -381,6 +383,96 @@ fn an_angle_nobody_asks_for_is_left_where_it_was() {
         assert_eq!(word(&after, coarse, fine), word(&before, coarse, fine));
     }
     assert_ne!(word(&after, 6, 7), word(&before, 6, 7));
+}
+
+/// The frame for one `asked` head patched at `address`, each axis as `invert`
+/// has it, after `previous`.
+fn send_inverted(
+    def: &FixtureDefinition,
+    address: usize,
+    invert: [bool; 2],
+    asked: [f32; 2],
+    previous: Option<[u8; 512]>,
+) -> [u8; 512] {
+    let fixture = PatchedFixture {
+        invert_pan: invert[0],
+        invert_tilt: invert[1],
+        ..patched(def, address as i64)
+    };
+    let state = UniverseState {
+        primitives: HashMap::from([(fixture.id.clone(), white(1.0, asked))]),
+        lasers: Vec::new(),
+    };
+    let definitions = HashMap::from([(fixture.fixture_path.clone(), def.clone())]);
+    let previous = previous.map(|frame| HashMap::from([(1, frame)]));
+    generate_dmx(
+        &state,
+        &[fixture],
+        &definitions,
+        previous.as_ref(),
+        1.0,
+        0.0,
+    )[&1]
+}
+
+/// An inverted axis is the same 16-bit value counted from the other end, at
+/// any address it fits at, and no other slot of the universe changes.
+#[test]
+fn an_inverted_axis_mirrors_its_whole_value_and_nothing_else() {
+    let def = read(CHANNELS);
+    for address in [1, 512 - FOOTPRINT + 1] {
+        for asked in [[0.0, 0.0], [33.3, -44.4], [270.0, -130.0], [-999.0, 999.0]] {
+            let plain = send_inverted(&def, address, [false; 2], asked, None);
+            for invert in [[true, false], [false, true], [true, true]] {
+                let sent = send_inverted(&def, address, invert, asked, None);
+                let mut want = plain;
+                for (inverted, slots) in invert.into_iter().zip([[0, 2], [1, 3]]) {
+                    if inverted {
+                        let [coarse, fine] = slots.map(|slot| address - 1 + slot);
+                        let value = u16::from_be_bytes([plain[coarse], plain[fine]]);
+                        [want[coarse], want[fine]] = (u16::MAX - value).to_be_bytes();
+                    }
+                }
+                assert!(sent == want, "{asked:?} at {address}, inverted {invert:?}");
+            }
+        }
+    }
+}
+
+/// A held value has been inverted already.
+#[test]
+fn an_inverted_head_that_is_asked_nothing_holds_still() {
+    let def = read(CHANNELS);
+    let mut frame = send_inverted(&def, 1, [true; 2], [33.0, 44.0], None);
+    let before = frame;
+    for _ in 0..3 {
+        frame = send_inverted(&def, 1, [true; 2], [f32::NAN; 2], Some(frame));
+        assert!(frame == before);
+    }
+}
+
+/// Pan in two functions over the lower half of its channel, and endless
+/// rotation above: inverted, an angle is mirrored over both and never reaches
+/// the rotation.
+#[test]
+fn an_inverted_angle_stays_among_the_angles() {
+    let pan = r#"<ChannelFunction Attribute="Pan" Default="32768/2" PhysicalFrom="-270" PhysicalTo="270"/>"#;
+    let shared = CHANNELS.replace(
+        pan,
+        r#"<ChannelFunction Attribute="Pan" DMXFrom="0/2" Default="16384/2" PhysicalFrom="-100" PhysicalTo="0"/>
+<ChannelFunction Attribute="Pan" DMXFrom="16384/2" PhysicalFrom="0" PhysicalTo="200"/>
+<ChannelFunction Attribute="PanRotate" DMXFrom="32768/2" PhysicalFrom="-1" PhysicalTo="1"/>"#,
+    );
+    assert_ne!(shared, CHANNELS);
+    let def = read(&shared);
+    let pan = |invert: bool, deg: f32| {
+        let frame = send_inverted(&def, ADDRESS, [invert, false], [deg, 0.0], None);
+        word(&frame, 1, 3)
+    };
+    for deg in [-400.0, -100.0, -12.3, 0.0, 77.7, 200.0, 400.0] {
+        assert!(pan(false, deg) < 32768);
+        assert_eq!(pan(true, deg), 32767 - pan(false, deg), "{deg}");
+    }
 }
 
 /// Two modes of one file are two definitions, and a rig can hold both.

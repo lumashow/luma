@@ -461,8 +461,8 @@ impl Reader {
                     .and_then(|id| self.positions.get(&id.to_ascii_lowercase()))
                     .cloned(),
                 child_position: owned("ChildPosition"),
-                invert_pan: text(node, "DMXInvertPan") == Some("true"),
-                invert_tilt: text(node, "DMXInvertTilt") == Some("true"),
+                invert_pan: flag(node, "DMXInvertPan"),
+                invert_tilt: flag(node, "DMXInvertTilt"),
                 geometry,
                 ignored,
             });
@@ -487,6 +487,10 @@ fn child<'a, 'input>(node: Node<'a, 'input>, name: &str) -> Option<Node<'a, 'inp
 fn text<'a>(node: Node<'a, '_>, name: &str) -> Option<&'a str> {
     let text = child(node, name)?.text()?.trim();
     (!text.is_empty()).then_some(text)
+}
+
+fn flag(node: Node, name: &str) -> bool {
+    text(node, name).is_some_and(|s| s == "1" || s.eq_ignore_ascii_case("true"))
 }
 
 fn attribute(node: Node, name: &str) -> String {

@@ -203,7 +203,9 @@ pub const SYNCED_TABLES: &[SyncedTable] = &[
             "created_at",
             "updated_at",
             "address_pinned",
-            "fixture_number"
+            "fixture_number",
+            "invert_pan",
+            "invert_tilt"
         ]
     )
     // The mode sets the width and the pin belongs to this address.
@@ -758,7 +760,7 @@ pub fn table(name: &str) -> Option<&'static SyncedTable> {
 /// They need coercion in both directions. PostgREST will not accept a JSON `0`
 /// for a boolean, and `CAST('true' AS INTEGER)` is 0 in SQLite — so neither end
 /// can be left to convert implicitly.
-pub const BOOLEAN_COLUMNS: &[&str] = &["address_pinned", "invert"];
+pub const BOOLEAN_COLUMNS: &[&str] = &["address_pinned", "invert", "invert_pan", "invert_tilt"];
 
 /// The column a `*_updated_at` trigger writes and nothing else means.
 ///

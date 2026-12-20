@@ -395,23 +395,34 @@ async fn a_downloaded_boolean_becomes_an_integer() {
     let mut connection = pool.acquire().await.expect("acquire");
     let fixtures = table("fixtures").expect("fixtures is synced");
     let (put, _) = statements(fixtures);
-    for (sent, expected) in [("true", 1), ("false", 0), ("1", 1), ("0", 0)] {
-        let mut query = sqlx::query(sqlx::AssertSqlSafe(put.clone()));
-        for column in fixtures.columns {
-            query = query.bind(match *column {
-                "id" => "fixture-1",
-                "address_pinned" => sent,
-                "universe" | "address" | "num_channels" => "1",
-                _ => "x",
-            });
+    for flag in ["address_pinned", "invert_pan", "invert_tilt"] {
+        // A server without the column yet sends nothing for it.
+        for (sent, expected) in [
+            (Some("true"), 1),
+            (Some("false"), 0),
+            (Some("1"), 1),
+            (Some("0"), 0),
+            (None, 0),
+        ] {
+            let mut query = sqlx::query(sqlx::AssertSqlSafe(put.clone()));
+            for column in fixtures.columns {
+                query = query.bind(match *column {
+                    "id" => Some("fixture-1"),
+                    "universe" | "address" | "num_channels" => Some("1"),
+                    column if column == flag => sent,
+                    column if BOOLEAN_COLUMNS.contains(&column) => Some("false"),
+                    _ => Some("x"),
+                });
+            }
+            query.execute(&mut *connection).await.expect("put");
+            let stored: (i64, i64) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+                "SELECT {flag}, address_pinned + invert_pan + invert_tilt FROM fixtures"
+            )))
+            .fetch_one(&mut *connection)
+            .await
+            .expect("read");
+            assert_eq!(stored, (expected, expected), "{flag}: {sent:?}");
         }
-        query.execute(&mut *connection).await.expect("put");
-        let stored: i64 =
-            sqlx::query_scalar("SELECT address_pinned FROM fixtures WHERE id = 'fixture-1'")
-                .fetch_one(&mut *connection)
-                .await
-                .expect("read");
-        assert_eq!(stored, expected, "{sent} became {stored}");
     }
 }
 
@@ -469,10 +480,17 @@ async fn an_uploaded_boolean_is_a_json_boolean() {
         .execute(&mut *connection)
         .await
         .expect("update");
+    sqlx::query("UPDATE fixtures SET invert_tilt = 1 WHERE id = 'fixture-1'")
+        .execute(&mut *connection)
+        .await
+        .expect("update");
     let entries = queue(&mut connection, "fixtures").await;
     let put: serde_json::Value =
         serde_json::from_str(entries[0].3.as_deref().expect("put")).expect("json");
-    assert_eq!(put["address_pinned"], serde_json::Value::Bool(false));
+    // A row that says nothing of them has neither axis inverted.
+    for flag in ["address_pinned", "invert_pan", "invert_tilt"] {
+        assert_eq!(put[flag], serde_json::Value::Bool(false), "{flag}");
+    }
     let patch: serde_json::Value =
         serde_json::from_str(entries[1].3.as_deref().expect("patch")).expect("json");
     assert_eq!(
@@ -480,6 +498,10 @@ async fn an_uploaded_boolean_is_a_json_boolean() {
         serde_json::Value::Bool(true),
         "a PATCH keeps the JSON boolean through re-aggregation"
     );
+    let patch: serde_json::Value =
+        serde_json::from_str(entries[2].3.as_deref().expect("patch")).expect("json");
+    assert_eq!(patch["invert_tilt"], serde_json::Value::Bool(true));
+    assert!(patch.get("invert_pan").is_none(), "{patch}");
 }
 
 /// A light with no address arrives as one, and one that leaves the patch is

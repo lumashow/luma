@@ -327,6 +327,8 @@ impl Assets<'_> {
                 mode: named.mode.to_owned(),
                 fixture_id: number.to_string(),
                 addresses,
+                invert_pan: row.invert_pan,
+                invert_tilt: row.invert_tilt,
             }),
             base_plate,
         ))

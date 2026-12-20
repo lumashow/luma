@@ -48,6 +48,8 @@ pub struct Fixture {
     pub fixture_id: String,
     /// One per DMX break. None for a fixture that is not patched.
     pub addresses: Vec<Address>,
+    pub invert_pan: bool,
+    pub invert_tilt: bool,
 }
 
 impl Fixture {
@@ -200,10 +202,19 @@ fn write_node(
             }
             let _ = write!(
                 xml,
-                "<GDTFSpec>{}</GDTFSpec><GDTFMode>{}</GDTFMode><Addresses>",
+                "<GDTFSpec>{}</GDTFSpec><GDTFMode>{}</GDTFMode>",
                 file(&fixture.gdtf, ".gdtf")?,
                 escape(&fixture.mode)?,
             );
+            for (inverted, tag) in [
+                (fixture.invert_pan, "DMXInvertPan"),
+                (fixture.invert_tilt, "DMXInvertTilt"),
+            ] {
+                if inverted {
+                    let _ = write!(xml, "<{tag}>true</{tag}>");
+                }
+            }
+            xml.push_str("<Addresses>");
             let mut breaks = HashSet::new();
             for &Address {
                 dmx_break,

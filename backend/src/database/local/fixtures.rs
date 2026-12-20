@@ -56,6 +56,8 @@ pub async fn insert_fixture(
         label: label.map(|s| s.to_string()),
         fixture_number: None,
         address_pinned,
+        invert_pan: false,
+        invert_tilt: false,
     })
 }
 
@@ -68,8 +70,8 @@ pub async fn insert_fixture_row(
     let venue_id = access.venue_id().to_owned();
     let uid = access.principal().to_owned();
     sqlx::query(
-        "INSERT INTO fixtures (id, uid, venue_id, universe, address, num_channels, manufacturer, model, mode_name, fixture_path, label, address_pinned, fixture_number)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO fixtures (id, uid, venue_id, universe, address, num_channels, manufacturer, model, mode_name, fixture_path, label, address_pinned, fixture_number, invert_pan, invert_tilt)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&row.id)
     .bind(&uid)
@@ -84,6 +86,8 @@ pub async fn insert_fixture_row(
     .bind(&row.label)
     .bind(i64::from(row.address_pinned))
     .bind(&row.fixture_number)
+    .bind(row.invert_pan)
+    .bind(row.invert_tilt)
     .execute(&mut *access.connection())
     .await
     .map_err(|e| format!("Failed to restore fixture: {e}"))?;
@@ -214,7 +218,7 @@ pub async fn get_patched_fixtures(
     access: &mut impl AuthorizedVenue,
 ) -> Result<Vec<PatchedFixture>, String> {
     sqlx::query_as::<_, PatchedFixture>(
-        "SELECT id, uid, venue_id, universe, address, num_channels, manufacturer, model, mode_name, fixture_path, label, address_pinned, fixture_number
+        "SELECT id, uid, venue_id, universe, address, num_channels, manufacturer, model, mode_name, fixture_path, label, address_pinned, fixture_number, invert_pan, invert_tilt
          FROM fixtures WHERE venue_id = ? ORDER BY id ASC",
     )
     .bind(access.venue_id().to_owned())

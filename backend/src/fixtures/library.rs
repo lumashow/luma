@@ -65,6 +65,8 @@ pub struct Lowered {
     /// Which of the mode's params it is: its place in [`ModeLight`]'s values.
     pub index: usize,
     pub rank: u8,
+    /// Contiguous angle spans for inversion, excluding other functions like spin.
+    angles: Box<[[u32; 2]]>,
 }
 
 impl Lowered {
@@ -163,9 +165,10 @@ impl Lowered {
     }
 
     /// The byte for a head at `degrees` of pan or tilt, through the param's
-    /// degree ranges; past the travel, the nearest end.
+    /// degree ranges; past the travel, the nearest end. `inverted` mirrors the
+    /// whole value, not its degrees, which an asymmetric travel would shift.
     #[must_use]
-    pub fn position(&self, degrees: f32) -> u8 {
+    pub fn position(&self, degrees: f32, inverted: bool) -> u8 {
         let p = &self.param;
         let deg = f64::from(degrees);
         let value = p
@@ -183,7 +186,43 @@ impl Lowered {
                     .map(|(r, end)| p.through(r, end))
             })
             .unwrap_or(p.home);
+        if inverted {
+            if let Some(&span) = self
+                .angles
+                .iter()
+                .find(|[lo, hi]| (*lo..=*hi).contains(&value))
+            {
+                return p.byte(mirrored(value, span), self.rank);
+            }
+        }
         p.byte(value, self.rank)
+    }
+
+    fn new(param: Arc<Param>, index: usize, rank: u8) -> Self {
+        let mut angles = Vec::new();
+        if matches!(param.attr, Attr::Pan | Attr::Tilt) {
+            angles.extend(
+                param
+                    .ranges
+                    .iter()
+                    .filter(|r| r.unit.as_deref() == Some("deg"))
+                    .map(|r| param.widen(r.dmx)),
+            );
+            angles.sort_unstable();
+            angles.dedup_by(|[start, end], [_, prev]| {
+                if *start > prev.saturating_add(1) {
+                    return false;
+                }
+                *prev = (*prev).max(*end);
+                true
+            });
+        }
+        Self {
+            param,
+            index,
+            rank,
+            angles: angles.into_boxed_slice(),
+        }
     }
 
     #[must_use]
@@ -218,6 +257,13 @@ impl Lowered {
         };
         p.byte(value, self.rank)
     }
+}
+
+/// A DMX value inverted: as far from the top of `span` as it was from the
+/// bottom.
+#[must_use]
+pub fn mirrored(value: u32, [lo, hi]: [u32; 2]) -> u32 {
+    hi - (value - lo)
 }
 
 pub use luma_fixture::library::Version;
@@ -512,7 +558,7 @@ fn lower_mode(
             preset: None,
             group: None,
             capabilities,
-            lowered: Some(Box::new(Lowered { param, index, rank })),
+            lowered: Some(Box::new(Lowered::new(param, index, rank))),
         });
         mode_channels.push(ModeChannel {
             number: offset as u32,

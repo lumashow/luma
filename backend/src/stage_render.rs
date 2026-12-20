@@ -1056,6 +1056,8 @@ mod tests {
             label: None,
             fixture_number: None,
             address_pinned: false,
+            invert_pan: false,
+            invert_tilt: false,
         }
     }
 

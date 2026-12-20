@@ -41,6 +41,8 @@ fn fixture(addresses: &[(u32, u32)]) -> Fixture {
                 absolute,
             })
             .collect(),
+        invert_pan: false,
+        invert_tilt: false,
     }
 }
 
@@ -144,6 +146,32 @@ fn what_is_written_reads_back() {
     }
 
     assert_eq!(Mvr::new(&input, &files()).unwrap().bytes(), mvr.bytes());
+}
+
+/// Each axis of each light is its own.
+#[test]
+fn an_inverted_axis_reads_back_as_that_axis() {
+    for (invert_pan, invert_tilt) in [(false, false), (true, false), (false, true), (true, true)] {
+        let light = Fixture {
+            invert_pan,
+            invert_tilt,
+            ..fixture(&[(0, 1)])
+        };
+        let mvr = Mvr::new(
+            &[layer(vec![
+                node(2, "a", Content::Fixture(light)),
+                node(3, "b", Content::Fixture(fixture(&[(0, 100)]))),
+            ])],
+            &files(),
+        )
+        .unwrap();
+        let [_, a, b] = mvr.objects() else {
+            panic!("{:?}", mvr.objects());
+        };
+        assert_eq!((a.invert_pan, a.invert_tilt), (invert_pan, invert_tilt));
+        assert!(!b.invert_pan && !b.invert_tilt);
+        assert_eq!(a.addresses[0].absolute, 1);
+    }
 }
 
 #[test]
