@@ -3,17 +3,23 @@
 use glam::{DMat3, DMat4, DQuat, DVec3, DVec4};
 use roxmltree::Node;
 
-use crate::{refuse, Refused};
+use crate::{refuse, Refused, MAX_NAME};
 
 /// How far a printed rotation may be from a true one. Files carry six decimals.
 const RIGID: f64 = 1e-4;
 /// Metres: past this a position is not a part of a fixture.
 const REACH: f64 = 100.0;
+/// Bytes of a `Position`, which a reference reads again. Published ones are
+/// under three hundred.
+const MAX_POSITION: usize = 1024;
 
 pub fn float(node: Node, attribute: &str, default: f64) -> Result<f64, Refused> {
     let Some(text) = node.attribute(attribute) else {
         return Ok(default);
     };
+    if text.len() > MAX_NAME {
+        return refuse(format!("{attribute} is too long"));
+    }
     match text.trim().parse::<f64>() {
         Ok(v) if v.is_finite() => Ok(v),
         _ => refuse(format!("{attribute}={text:?} is not a number")),
@@ -27,6 +33,9 @@ pub fn position(node: Node) -> Result<DMat4, Refused> {
     let Some(text) = node.attribute("Position") else {
         return Ok(DMat4::IDENTITY);
     };
+    if text.len() > MAX_POSITION {
+        return refuse("a Position is too long");
+    }
     let bad = || Refused(format!("Position {text:?} is not a rigid transform"));
     let rows = rows(text).ok_or_else(bad)?;
     let matrix = DMat4::from_cols(rows[0], rows[1], rows[2], rows[3]).transpose();

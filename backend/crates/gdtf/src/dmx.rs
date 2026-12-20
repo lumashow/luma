@@ -9,6 +9,7 @@
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
 
 use luma_fixture::control::{
     Attr, CellRef, Channel as Slot, Control, Entry, Mode, Range, Ranges, SlotRef, State, WheelSlot,
@@ -16,6 +17,7 @@ use luma_fixture::control::{
 use luma_scene::spectrum::{apply, XYZ_TO_SRGB};
 use roxmltree::Node;
 
+use crate::breaks::{places, Breaks};
 use crate::geometry::{Axis, Rig, Tree};
 use crate::value::{dmx, float};
 use crate::{child, children, name, refuse, text, Note, Refused};
@@ -27,14 +29,66 @@ const DRIVEN_BYTES: usize = 3;
 const WHEEL: &str = "colour";
 /// A byte selects no more.
 const MAX_SLOTS: usize = 256;
+/// The [`weight`] of what references repeat.
+const MAX_REPEATED: usize = 1 << 24;
 
+/// A `DMXChannel` at one of its places.
 pub struct Channel<'a, 'i> {
     node: Node<'a, 'i>,
-    pub geometry: &'a str,
-    /// Offsets from the fixture's address, most significant first. Empty for a
-    /// virtual channel.
+    geometry: &'a str,
+    place: Place,
+    functions: Rc<[Function<'a, 'i>]>,
+}
+
+/// Where a channel is in the [`Tree`] and the mode's channel list.
+pub struct Place {
+    part: Result<usize, Refused>,
+    /// Most significant first. Empty for a virtual channel.
     slots: Vec<usize>,
-    functions: Vec<Function<'a, 'i>>,
+}
+
+impl Place {
+    const VIRTUAL: Self = Self {
+        part: Ok(0),
+        slots: Vec::new(),
+    };
+
+    /// The one place of a channel in a mode with one address, whose channel
+    /// list is the offsets from it.
+    pub fn single(tree: &Tree, node: Node) -> Result<Vec<Self>, Refused> {
+        let geometry = name(node, "Geometry")?;
+        let slots = slots(text(node, "Offset"))?;
+        if slots.is_empty() {
+            return Ok(vec![Self::VIRTUAL]);
+        }
+        match node.attribute("DMXBreak").unwrap_or("1") {
+            "1" => Ok(vec![Self {
+                part: tree.find(geometry),
+                slots,
+            }]),
+            other => refuse(format!(
+                "a channel of {geometry:?} is patched at DMX break {other}: only a \
+                 fixture with one address is supported"
+            )),
+        }
+    }
+
+    /// Every place of a channel, in the flat list of `breaks`.
+    pub fn every(tree: &Tree, breaks: &Breaks, node: Node) -> Result<Vec<Self>, Refused> {
+        let mut found = Vec::new();
+        for place in places(tree, node)? {
+            let flat = |&slot: &usize| breaks.flat(place.number, slot);
+            found.push(Self {
+                part: Ok(place.part),
+                slots: (place.slots.iter().map(flat).collect::<Option<_>>())
+                    .ok_or_else(|| Refused("a channel is outside its break".into()))?,
+            });
+        }
+        if found.is_empty() {
+            found.push(Self::VIRTUAL);
+        }
+        Ok(found)
+    }
 }
 
 struct Function<'a, 'i> {
@@ -69,29 +123,53 @@ pub struct Patch {
     pub travel: [[f32; 2]; 2],
 }
 
-pub fn channels<'a, 'i>(mode: Node<'a, 'i>) -> Result<Vec<Channel<'a, 'i>>, Refused> {
+/// The channels of `mode`, each as often as `place` puts it.
+pub fn channels<'a, 'i>(
+    mode: Node<'a, 'i>,
+    place: impl Fn(Node) -> Result<Vec<Place>, Refused>,
+) -> Result<Vec<Channel<'a, 'i>>, Refused> {
     let Some(all) = child(mode, "DMXChannels") else {
         return refuse("no DMXChannels");
     };
-    children(all, "DMXChannel").map(channel).collect()
-}
-
-fn channel<'a, 'i>(node: Node<'a, 'i>) -> Result<Channel<'a, 'i>, Refused> {
-    let geometry = name(node, "Geometry")?;
-    let slots = slots(text(node, "Offset"))?;
-    if !slots.is_empty() {
-        match node.attribute("DMXBreak").unwrap_or("1") {
-            "1" => {}
-            other => {
-                return refuse(format!(
-                    "a channel of {geometry:?} is patched at DMX break {other}: only a \
-                     fixture with one address is supported"
-                ))
+    let (mut channels, mut repeated) = (Vec::new(), 0);
+    for node in children(all, "DMXChannel") {
+        let geometry = name(node, "Geometry")?;
+        let places = place(node)?;
+        let functions = functions(node, geometry, places.first().map_or(0, |p| p.slots.len()))?;
+        if places.len() > 1 {
+            repeated += weight(node).saturating_mul(places.len() - 1);
+            if repeated > MAX_REPEATED {
+                return refuse("references repeat too many functions");
             }
         }
+        channels.extend(places.into_iter().map(|place| Channel {
+            node,
+            geometry,
+            place,
+            functions: functions.clone(),
+        }));
     }
+    Ok(channels)
+}
+
+/// About the bytes a channel takes at each of its places, where every function
+/// can leave a note.
+fn weight(channel: Node) -> usize {
+    let attributes = |node: Node| -> usize { node.attributes().map(|a| 8 + a.value().len()).sum() };
+    channel
+        .descendants()
+        .map(|node| 64 + attributes(node))
+        .sum()
+}
+
+/// The functions of a channel of `slots` bytes.
+fn functions<'a, 'i>(
+    node: Node<'a, 'i>,
+    geometry: &str,
+    slots: usize,
+) -> Result<Rc<[Function<'a, 'i>]>, Refused> {
     // A virtual channel has no width of its own. Its values are never sent.
-    let width = if slots.is_empty() { 4 } else { slots.len() };
+    let width = if slots == 0 { 4 } else { slots };
     let mut functions = Vec::new();
     let mut first = None;
     for logical in children(node, "LogicalChannel") {
@@ -113,12 +191,7 @@ fn channel<'a, 'i>(node: Node<'a, 'i>) -> Result<Channel<'a, 'i>, Refused> {
         }
     }
     until_next(functions.iter_mut().map(|f| &mut f.dmx), max(width));
-    Ok(Channel {
-        node,
-        geometry,
-        slots,
-        functions,
-    })
+    Ok(functions.into())
 }
 
 /// "None" or nothing is a virtual channel.
@@ -159,11 +232,11 @@ fn until_next<'a>(spans: impl Iterator<Item = &'a mut [u32; 2]>, last: u32) {
     }
 }
 
-/// The geometry of the one patched channel that has an `attribute` function.
-pub fn driver<'a>(channels: &[Channel<'a, '_>], attribute: &str) -> Result<&'a str, Refused> {
+/// The part of the one patched channel that has an `attribute` function.
+pub fn driver(channels: &[Channel], attribute: &str) -> Result<usize, Refused> {
     let mut found = channels.iter().filter(|c| c.drives(attribute));
     match (found.next(), found.next()) {
-        (Some(c), None) => Ok(c.geometry),
+        (Some(c), None) => c.place.part.clone(),
         (None, _) => refuse(format!("no {attribute} channel")),
         (Some(_), Some(_)) => refuse(format!("more than one {attribute} channel")),
     }
@@ -171,7 +244,7 @@ pub fn driver<'a>(channels: &[Channel<'a, '_>], attribute: &str) -> Result<&'a s
 
 impl Channel<'_, '_> {
     pub fn drives(&self, attribute: &str) -> bool {
-        !self.slots.is_empty() && self.functions.iter().any(|f| f.attribute == attribute)
+        !self.place.slots.is_empty() && self.functions.iter().any(|f| f.attribute == attribute)
     }
 
     /// Whether two functions start on one value, so that neither says which
@@ -182,7 +255,7 @@ impl Channel<'_, '_> {
     }
 
     fn last(&self) -> u32 {
-        max(self.slots.len())
+        max(self.place.slots.len())
     }
 
     /// Whether any of it has a say in the colour of the light.
@@ -190,14 +263,15 @@ impl Channel<'_, '_> {
         ["Color", "CTO", "CTC", "CTB", "CIE_", "HSB_", "Tint"]
             .iter()
             .any(|a| {
-                !self.slots.is_empty() && self.functions.iter().any(|f| f.attribute.starts_with(a))
+                !self.place.slots.is_empty()
+                    && self.functions.iter().any(|f| f.attribute.starts_with(a))
             })
     }
 
     /// `[from, to]` in coarse units, when both ends fall on a coarse step.
     #[allow(clippy::cast_possible_truncation)]
     fn coarse(&self, [from, to]: [u32; 2]) -> Option<[u8; 2]> {
-        let shift = 8 * (self.slots.len() - 1);
+        let shift = 8 * (self.place.slots.len() - 1);
         let fine = (1 << shift) - 1;
         (from & fine == 0 && to & fine == fine)
             .then(|| [(from >> shift) as u8, (to >> shift) as u8])
@@ -217,7 +291,7 @@ impl Channel<'_, '_> {
             .and_then(|f| f.node.attribute("Default"))
             .or_else(|| self.node.attribute("Default"))
             .ok_or_else(|| Refused(format!("{} has no default", what())))
-            .and_then(|value| dmx(value, self.slots.len()))
+            .and_then(|value| dmx(value, self.place.slots.len()))
     }
 
     fn attribute(&self) -> &str {
@@ -229,7 +303,7 @@ impl Channel<'_, '_> {
         let mut ranges = Vec::new();
         let default = self.default()?;
         let mut at_rest = None;
-        for f in &self.functions {
+        for f in &*self.functions {
             if f.conditional() {
                 return refuse(format!(
                     "{} depends on another channel or a DMX profile",
@@ -285,7 +359,7 @@ impl Channel<'_, '_> {
         (f.dmx == [0, self.last()]
             && f.phys == [0.0, 1.0]
             && !f.conditional()
-            && self.slots.len() <= DRIVEN_BYTES)
+            && self.place.slots.len() <= DRIVEN_BYTES)
             .then(|| level(f.attribute))?
     }
 
@@ -293,7 +367,7 @@ impl Channel<'_, '_> {
     /// between open and closed, or an effect, is left out: nothing selects it.
     /// A channel that also dims is none: holding it open would hold it at full.
     fn shutter(&self) -> Option<Vec<Range>> {
-        if self.slots.len() > DRIVEN_BYTES
+        if self.place.slots.len() > DRIVEN_BYTES
             || self.drives("Dimmer")
             || self.overlaps()
             || self.functions.iter().any(Function::conditional)
@@ -301,7 +375,7 @@ impl Channel<'_, '_> {
             return None;
         }
         let mut ranges = Vec::new();
-        for f in &self.functions {
+        for f in &*self.functions {
             match f.attribute {
                 "Shutter1" => {
                     for (dmx, phys) in self.sets(f)? {
@@ -343,7 +417,7 @@ impl Channel<'_, '_> {
     /// which is what a head that has not been lit yet is sent.
     fn wheel(&self, fixture: Node) -> Option<(Vec<WheelSlot>, Vec<Range>)> {
         let main = self.functions.iter().find(|f| selects(f.attribute))?;
-        if self.slots.len() > DRIVEN_BYTES
+        if self.place.slots.len() > DRIVEN_BYTES
             || self.default().ok()? != 0
             || self.overlaps()
             || self.functions.iter().any(|f| {
@@ -360,7 +434,7 @@ impl Channel<'_, '_> {
             .take(MAX_SLOTS)
             .map(colour_slot)
             .collect::<Option<_>>()?;
-        let shift = 8 * (self.slots.len() - 1);
+        let shift = 8 * (self.place.slots.len() - 1);
         let (mut ranges, mut starts, mut coloured) = (Vec::new(), BTreeSet::new(), false);
         for f in self
             .functions
@@ -411,7 +485,11 @@ impl Channel<'_, '_> {
     fn sets(&self, f: &Function) -> Option<Vec<([u32; 2], [f64; 2])>> {
         let mut sets = Vec::new();
         for set in children(f.node, "ChannelSet") {
-            let from = dmx(set.attribute("DMXFrom").unwrap_or("0/1"), self.slots.len()).ok()?;
+            let from = dmx(
+                set.attribute("DMXFrom").unwrap_or("0/1"),
+                self.place.slots.len(),
+            )
+            .ok()?;
             let phys = [
                 float(set, "PhysicalFrom", f.phys[0]).ok()?,
                 float(set, "PhysicalTo", f.phys[1]).ok()?,
@@ -529,25 +607,31 @@ fn drive(
 }
 
 /// Whether the mode has what driving `attr` on `part` rests on.
-fn lit(attr: Attr, channels: &[Channel], tree: &Tree, rig: &Rig, part: usize) -> bool {
+fn lit(attr: Attr, channels: &[Channel], rig: &Rig, part: usize) -> bool {
     match attr {
         // Files also name the flags of a CMY lamp `ColorAdd_C`, `_M` and `_Y`,
         // so a cyan is an emitter only beside a red: driven alone, it would be
         // all the light Luma takes the lamp to have.
-        Attr::Cyan => reaches(channels, tree, rig, part, "ColorAdd_R"),
+        Attr::Cyan => reaches(channels, rig, part, "ColorAdd_R"),
         // A wheel cannot darken its light.
-        Attr::ColourWheel => reaches(channels, tree, rig, part, "Dimmer"),
+        Attr::ColourWheel => reaches(channels, rig, part, "Dimmer"),
         _ => true,
     }
 }
 
-/// Whether a driven `attribute` level reaches the cell of `part`.
-fn reaches(channels: &[Channel], tree: &Tree, rig: &Rig, part: usize, attribute: &str) -> bool {
+/// Whether a driven `attribute` level reaches every cell of `part`.
+fn reaches(channels: &[Channel], rig: &Rig, part: usize, attribute: &str) -> bool {
     channels
         .iter()
         .filter(|c| c.drives(attribute) && c.level().is_some())
-        .filter_map(|c| rig.cell(tree.find(c.geometry).ok()?).ok())
-        .any(|level| level.is_none() || rig.cell(part).is_ok_and(|cell| cell == level))
+        .filter_map(|c| rig.cell(c.place.part.clone().ok()?).ok())
+        .any(|level| {
+            let Some([first, last]) = level.map(CellRef::span) else {
+                return true;
+            };
+            let cell = rig.cell(part).ok().flatten().map(CellRef::span);
+            cell.is_some_and(|[a, b]| first <= a && b <= last)
+        })
 }
 
 /// From the least to the most of the physical ends of `ranges`.
@@ -563,7 +647,7 @@ fn whole(ranges: &[Range]) -> [f32; 2] {
 pub fn footprint(channels: &[Channel]) -> Option<usize> {
     channels
         .iter()
-        .flat_map(|c| &c.slots)
+        .flat_map(|c| &c.place.slots)
         .max()
         .map(|last| last + 1)
 }
@@ -572,39 +656,39 @@ pub fn control(
     fixture: Node,
     mode: Node,
     channels: &[Channel],
-    tree: &Tree,
     rig: &Rig,
     notes: &mut Vec<Note>,
 ) -> Result<Patch, Refused> {
     let footprint = footprint(channels).unwrap_or_default();
     let mut slots: Vec<Option<Slot>> = vec![None; footprint];
     let mut travel = [[0.0; 2]; 2];
-    let mut seen: BTreeMap<(Option<u32>, Attr), u32> = BTreeMap::new();
+    let mut seen: BTreeMap<(Option<[u32; 2]>, Attr), u32> = BTreeMap::new();
     let mut driven: Vec<(&Channel, Attr)> = Vec::new();
     let mut wheels = BTreeMap::new();
     // A wheel can choose the colour only if no other channel contributes to it.
     let wheel_source =
         (channels.iter().filter(|c| c.colours()).take(2).count() == 1).then_some(fixture);
     for c in channels {
-        if c.slots.is_empty() {
+        let bytes = &c.place.slots;
+        if bytes.is_empty() {
             notes.push(Note::Virtual {
                 attribute: c.attribute().into(),
                 geometry: c.geometry.into(),
             });
             continue;
         }
-        let part = tree.find(c.geometry)?;
+        let part = c.place.part.clone()?;
         if c.functions.is_empty() {
             // A reserved channel: its slots are claimed, and nothing is said
             // about what they do.
-            for &slot in &c.slots {
+            for &slot in bytes {
                 claim(&mut slots, slot, plain(Attr::None))?;
                 notes.push(Note::Unassigned { slot });
             }
             continue;
         }
         let Some((attr, ranges)) = drive(c, wheel_source, rig, &mut wheels)?
-            .filter(|(attr, _)| lit(*attr, channels, tree, rig, part))
+            .filter(|(attr, _)| lit(*attr, channels, rig, part))
         else {
             hold(c, &mut slots, notes)?;
             continue;
@@ -614,8 +698,8 @@ pub fn control(
             Attr::Tilt => travel[1] = whole(&ranges),
             _ => {}
         }
-        if c.slots.len() > DRIVEN_BYTES {
-            return refuse(format!("{} is {} bytes wide", c.attribute(), c.slots.len()));
+        if bytes.len() > DRIVEN_BYTES {
+            return refuse(format!("{} is {} bytes wide", c.attribute(), bytes.len()));
         }
         notes.extend(c.functions.iter().filter_map(|f| {
             let used = match attr {
@@ -630,12 +714,12 @@ pub fn control(
             })
         }));
         let cell = rig.cell(part)?;
-        let count = seen.entry((cell, attr)).or_default();
+        let count = seen.entry((cell.map(CellRef::span), attr)).or_default();
         *count += 1;
-        for (rank, &slot) in (0..).zip(&c.slots) {
+        for (rank, &slot) in (0..).zip(bytes) {
             let channel = Slot {
                 rank,
-                cell: cell.map(CellRef::One),
+                cell,
                 n: (*count > 1).then_some(*count),
                 ranges: (rank == 0 && !ranges.is_empty()).then(|| Ranges::Inline(ranges.clone())),
                 ..plain(attr)
@@ -672,7 +756,7 @@ pub fn control(
         if !resolved
             .params
             .iter()
-            .any(|p| p.attr == *attr && p.bytes == c.slots)
+            .any(|p| p.attr == *attr && p.bytes == c.place.slots)
         {
             return refuse(format!("the bytes of {} are out of order", c.attribute()));
         }
@@ -685,8 +769,8 @@ pub fn control(
 /// width and any order exactly.
 fn hold(c: &Channel, slots: &mut [Option<Slot>], notes: &mut Vec<Note>) -> Result<(), Refused> {
     let value = c.default()?;
-    let bytes = &value.to_be_bytes()[4 - c.slots.len()..];
-    for (&slot, &byte) in c.slots.iter().zip(bytes) {
+    let bytes = &value.to_be_bytes()[4 - c.place.slots.len()..];
+    for (&slot, &byte) in c.place.slots.iter().zip(bytes) {
         let channel = Slot {
             home: Some(f64::from(byte)),
             ..plain(Attr::Other)
@@ -696,7 +780,7 @@ fn hold(c: &Channel, slots: &mut [Option<Slot>], notes: &mut Vec<Note>) -> Resul
     notes.push(Note::Held {
         attribute: c.attribute().into(),
         geometry: c.geometry.into(),
-        slots: c.slots.clone(),
+        slots: c.place.slots.clone(),
         value,
     });
     Ok(())
@@ -731,7 +815,7 @@ fn relations(mode: Node, driven: &[(&Channel, Attr)], notes: &mut Vec<Note>) {
     };
     let reached: BTreeSet<&str> = driven
         .iter()
-        .flat_map(|(c, _)| &c.functions)
+        .flat_map(|(c, _)| &*c.functions)
         .map(|f| f.link.as_str())
         .collect();
     for relation in children(all, "Relation") {
