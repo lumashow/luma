@@ -671,29 +671,18 @@ impl VenueHost {
     async fn patch(&self, request: PatchRequest) -> Result<Value, HostCallError> {
         let invalid = |error: String| HostCallError::new("invalid_patch", error);
         let mut access = self.write_access().await.map_err(invalid)?;
-        let rows = crate::database::local::fixtures::get_patched_fixtures(&mut access)
-            .await
-            .map_err(invalid)?;
-        let row = rows
-            .iter()
-            .find(|row| row.id == request.fixture)
-            .ok_or_else(|| invalid(format!("no fixture `{}` in this venue", request.fixture)))?;
-        let stands = row.footprint();
-        let (Some(universe), Some(address)) = (
-            request.universe.or(stands.map(|at| at.universe())),
-            request.address.or(stands.map(|at| at.address())),
-        ) else {
-            return Err(invalid(format!(
-                "`{}` has no DMX address yet, so name both a universe and an address",
-                request.fixture
-            )));
-        };
-        crate::services::patch::set_address(&mut access, &request.fixture, universe, address)
-            .await
-            .map_err(|error| invalid(error.to_string()))?;
+        let at = crate::services::patch::edit_address(
+            &mut access,
+            &request.fixture,
+            request.dmx_break,
+            request.universe,
+            request.address,
+        )
+        .await
+        .map_err(|error| invalid(error.to_string()))?;
         access.commit().await.map_err(invalid)?;
         crate::database::local::venue_graph::rig_changed();
-        Ok(json!({ "universe": universe, "address": address, "pinned": true }))
+        Ok(json!({ "universe": at.universe(), "address": at.address(), "pinned": true }))
     }
 
     /// Delete a collection by name. A selection that named it keeps it listed
@@ -1707,6 +1696,7 @@ struct LaserSettingsRequest {
 #[serde(deny_unknown_fields)]
 struct PatchRequest {
     fixture: String,
+    dmx_break: Option<u32>,
     universe: Option<u16>,
     address: Option<u16>,
 }

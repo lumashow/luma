@@ -1433,9 +1433,10 @@ class Venue:
     @property
     def fixtures(self) -> list[Any]:
         """The patch, read now: every fixture with its id, label, mode,
-        universe, address and where it is. `universe` and `address` are `None`
-        for a fixture that is not patched. Read again after a change and it
-        shows the change."""
+        universe, address and where it is. A split or partial patch has
+        `blocks` instead of a single address. Each block has a zero-based
+        `dmx_break`, universe, address and channel count (`channels`).
+        Unpatched fixtures have no blocks and no address."""
         host_call = object.__getattribute__(self, "_host_call")
         if host_call is None or not object.__getattribute__(self, "_active"):
             return object.__getattribute__(self, "_values")["fixtures"]
@@ -1444,16 +1445,21 @@ class Venue:
         return [LumaRecord(row, f"luma.venue.fixtures[{i}]") for i, row in enumerate(rows)]
 
     def patch(
-        self, fixture: Any, *, universe: int | None = None, address: int | None = None
+        self, fixture: Any, *, universe: int | None = None, address: int | None = None,
+        dmx_break: int | None = None,
     ) -> dict[str, Any]:
         """Put `fixture` at a DMX `universe` and `address` (1 to 512) and pin
         it there, so later placements work round it. Either left out keeps
-        where it stands, so a fixture that is not patched needs both. Refused,
-        with the reason, if it runs off the end of the universe or lands on
-        another fixture."""
+        where it stands, so a fixture that is not patched needs both. For a
+        split patch, choose a `dmx_break` from the fixture's `blocks`. Only
+        that block moves and the whole fixture is pinned. Overlaps and
+        addresses past the end of the universe are refused."""
         self._require_active()
+        if dmx_break is not None and (type(dmx_break) is not int or dmx_break < 0):
+            raise ValueError("dmx_break must be a non-negative integer")
         return dict(self._verb("venue.patch", {
             "fixture": _node(fixture),
+            **({"dmx_break": dmx_break} if dmx_break is not None else {}),
             "universe": None if universe is None else int(universe),
             "address": None if address is None else int(address),
         }))

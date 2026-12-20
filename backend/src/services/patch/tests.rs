@@ -1687,18 +1687,22 @@ async fn every_dmx_break_is_patched_and_they_are_written_together() {
     assert_eq!((cells[10].dmx_break, cells[10].channel), (Some(2), 0));
     assert!(cells.iter().all(|cell| !cell.collision));
     for (dmx_break, address) in [(0, 11), (2, 17), (2, 5)] {
-        let block = BlockId::new(MOVERS[7], dmx_break);
-        let refused = set_break_address(&mut access, &block, 1, address).await;
+        let refused =
+            edit_address(&mut access, MOVERS[7], Some(dmx_break), None, Some(address)).await;
         assert!(
             matches!(refused, Err(PatchError::Collision { .. })),
             "{refused:?}"
         );
     }
-    let missing = set_break_address(&mut access, &BlockId::new(MOVERS[7], 1), 9, 1).await;
+    let missing = edit_address(&mut access, MOVERS[7], Some(1), Some(9), Some(1)).await;
     assert!(matches!(missing, Err(PatchError::NoBreak { .. })));
 
     // Moving one pins the fixture, and then nothing moves either.
-    set_break_address(&mut access, &BlockId::new(MOVERS[7], 2), 4, 100)
+    let moved = edit_address(&mut access, MOVERS[7], Some(2), Some(4), None)
+        .await
+        .unwrap();
+    assert_eq!((moved.universe(), moved.address()), (4, 11));
+    edit_address(&mut access, MOVERS[7], Some(2), None, Some(100))
         .await
         .unwrap();
     auto_patch(&mut access, &resources_root()).await.unwrap();
