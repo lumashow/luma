@@ -59,6 +59,7 @@ fn dmx_at(id: &str, mode: &str, primitives: &[(String, PrimitiveState)], t: f64)
         mode_name: mode.into(),
         fixture_path: fixture_path(id),
         label: None,
+        fixture_number: None,
         address_pinned: false,
     };
     let state = UniverseState {
@@ -661,6 +662,7 @@ fn the_stage_turns_a_head_where_the_wire_sends_it() {
             mode_name: mode.clone(),
             fixture_path: path.clone(),
             label: None,
+            fixture_number: None,
             address_pinned: false,
         };
         let lights = StageLights::new(&[fixture], &HashMap::from([(path, (*def).clone())]));
@@ -907,6 +909,7 @@ fn a_cell_the_wire_lights_is_lit_on_the_stage() {
             mode_name: mode.clone(),
             fixture_path: path.clone(),
             label: None,
+            fixture_number: None,
             address_pinned: false,
         };
         let lights = StageLights::new(&[fixture], &HashMap::from([(path, (*def).clone())]));

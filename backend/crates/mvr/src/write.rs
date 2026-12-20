@@ -50,6 +50,16 @@ pub struct Fixture {
     pub addresses: Vec<Address>,
 }
 
+impl Fixture {
+    /// The number written alongside a console id such as A101 or 101A.
+    #[must_use]
+    pub fn numeric_id(id: &str) -> u32 {
+        id.trim_matches(|c: char| !c.is_ascii_digit())
+            .parse()
+            .unwrap_or(0)
+    }
+}
+
 impl Mvr {
     /// A new archive: the scene, and `files` by the names its objects use for
     /// them. The same input gives the same bytes. The files are stored as they
@@ -208,16 +218,12 @@ fn write_node(
                 }
                 let _ = write!(xml, "<Address break=\"{dmx_break}\">{absolute}</Address>");
             }
-            // Preserve the full ID and expose the numeric part of IDs like A101 or 101A.
-            let number = fixture
-                .fixture_id
-                .trim_matches(|c: char| !c.is_ascii_digit());
             let _ = write!(
                 xml,
                 "</Addresses><FixtureID>{}</FixtureID><FixtureIDNumeric>{}</FixtureIDNumeric>\
                  <UnitNumber>0</UnitNumber>",
                 escape(&fixture.fixture_id)?,
-                number.parse::<u32>().unwrap_or(0),
+                Fixture::numeric_id(&fixture.fixture_id),
             );
         }
     }

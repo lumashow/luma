@@ -119,6 +119,7 @@ struct Object {
 }
 
 struct Light {
+    number: Option<String>,
     gdtf: Option<FileHash>,
     mode: String,
     manufacturer: String,
@@ -197,6 +198,7 @@ impl Scene {
                     definition
                 });
                 Light {
+                    number: object.fixture_id.clone(),
                     gdtf,
                     mode,
                     manufacturer: definition
@@ -295,6 +297,7 @@ fn rows(objects: Vec<Object>, venue_id: &str, root: &str) -> (VenueGraphRows, Ve
                 patch.push(PatchedFixture {
                     id: id.clone(),
                     uid: None,
+                    fixture_number: light.number,
                     venue_id: venue_id.to_owned(),
                     universe: light.footprint.map(|at| at.universe().into()),
                     address: light.footprint.map(|at| at.address().into()),

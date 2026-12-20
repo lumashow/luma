@@ -626,6 +626,7 @@ mod tests {
             mode_name: "Bulb".into(),
             fixture_path: crate::models::fixtures::HUE_LIGHT_PATH.into(),
             label: None,
+            fixture_number: None,
             address_pinned: false,
         }
     }

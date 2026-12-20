@@ -1054,6 +1054,7 @@ mod tests {
             mode_name: "Standard".into(),
             fixture_path: "lib:test/fixture".into(),
             label: None,
+            fixture_number: None,
             address_pinned: false,
         }
     }

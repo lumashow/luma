@@ -209,7 +209,10 @@ pub fn plan(mvr: &Mvr) -> Result<Plan<'_>, String> {
 /// What `object` says that a venue has no place for, by the file's names.
 fn ignored(object: &Object, has_definition: bool) -> impl Iterator<Item = String> + '_ {
     let more = [
-        ("FixtureID", object.fixture_id.is_some()),
+        (
+            "FixtureID",
+            object.kind != "Fixture" && object.fixture_id.is_some(),
+        ),
         ("Position", object.position.is_some()),
         // A light is drawn from its GDTF.
         ("Geometries", has_definition && !object.geometry.is_empty()),

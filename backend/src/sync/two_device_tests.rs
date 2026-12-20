@@ -3394,6 +3394,8 @@ async fn an_mvr_round_trips_through_another_members_device() {
         .iter()
         .filter(|row| row.address.is_none() && row.universe.is_none());
     assert_eq!(unpatched.count(), 4);
+    assert!(patch.iter().any(|row| row.label.as_deref() == Some("right")
+        && row.fixture_number.as_deref() == Some("A001")));
     let lost = patch
         .iter()
         .find(|row| row.label.as_deref() == Some("undriven"))
