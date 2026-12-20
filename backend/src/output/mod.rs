@@ -246,15 +246,15 @@ impl OutputHub {
     pub fn find_missing_definitions(&self) {
         let (root, missing) = {
             let render = self.render.lock().unwrap_or_else(|e| e.into_inner());
-            let paths = render.patched_fixtures.iter().map(|f| &f.fixture_path);
-            let missing: BTreeSet<String> = paths
-                .filter(|path| !render.fixture_definitions.contains_key(*path))
-                .cloned()
+            let patched = render.patched_fixtures.iter();
+            let missing: BTreeSet<_> = patched
+                .filter(|f| !render.fixture_definitions.contains_key(&f.fixture_path))
+                .map(|f| f.fixture_path.clone())
                 .collect();
             (render.resources_root.clone(), missing)
         };
         for path in missing {
-            if let Ok(def) = crate::fixtures::definition(&root, &path) {
+            if let Ok(def) = crate::fixtures::placed(&root, &path) {
                 let mut render = self.render.lock().unwrap_or_else(|e| e.into_inner());
                 render.fixture_definitions.insert(path, (*def).clone());
             }
@@ -322,8 +322,10 @@ impl OutputHub {
             .unwrap_or_else(|e| e.into_inner())
             .patched_fixtures
         {
-            if let Some(footprint) = fixture.footprint() {
-                *counts.entry(footprint.universe().into()).or_default() += 1;
+            let blocks = fixture.patch.blocks().iter();
+            // Once in a universe, however many of its breaks are there.
+            for universe in blocks.map(|(_, at)| at.universe()).collect::<BTreeSet<_>>() {
+                *counts.entry(universe.into()).or_default() += 1;
             }
         }
         let routes = self.shared.routes();
@@ -525,7 +527,10 @@ pub async fn reload_settings(hub: &OutputHub, pool: &sqlx::SqlitePool) -> Result
 
 #[cfg(test)]
 mod tests {
+    use luma_scene::patch::{Blocks, Footprint};
+
     use super::*;
+    use crate::models::fixtures::Patch;
     use crate::models::patch::DeviceKind;
 
     fn route(universe: i64, device: &str) -> DmxRoute {
@@ -613,10 +618,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn only_lights_in_the_patch_make_a_universe() {
-        use crate::models::fixtures::Patch;
-        let row = |id: &str, patch, channels| PatchedFixture {
+    fn row(id: &str, path: &str, mode: &str, patch: Patch, channels: i64) -> PatchedFixture {
+        PatchedFixture {
             id: id.into(),
             uid: None,
             venue_id: "venue".into(),
@@ -624,28 +627,101 @@ mod tests {
             num_channels: channels,
             manufacturer: "Synthetic".into(),
             model: "Par".into(),
-            mode_name: "Only".into(),
-            fixture_path: "lib:synthetic/par".into(),
+            mode_name: mode.into(),
+            fixture_path: path.into(),
             label: None,
             fixture_number: None,
             multipatch_of: None,
             address_pinned: false,
             invert_pan: false,
             invert_tilt: false,
-        };
+        }
+    }
+
+    /// Breaks from 0 at `(universe, address, channels)`.
+    fn breaks(at: &[(u16, u16, u16)]) -> Patch {
+        let blocks = (0..)
+            .zip(at)
+            .map(|(number, &(universe, address, channels))| {
+                let at = Footprint::new(universe, address, channels).unwrap();
+                (number, at)
+            });
+        Patch::At(Blocks::new(blocks.collect()).unwrap())
+    }
+
+    #[test]
+    fn a_light_counts_once_in_each_universe_it_is_patched_in() {
+        let light = |id, patch, channels| row(id, "lib:synthetic/par", "Only", patch, channels);
         let hub = hub(PathBuf::new());
         hub.render.lock().unwrap().patched_fixtures = vec![
-            row(
-                "patched",
-                luma_scene::patch::Footprint::new(3, 1, 4).unwrap().into(),
-                4,
-            ),
-            row("not patched", Patch::Unpatched, 4),
-            row("not a DMX light", Patch::NotDmx, 0),
+            light("one address", breaks(&[(3, 1, 4)]), 4),
+            light("two universes", breaks(&[(3, 5, 4), (4, 1, 4)]), 8),
+            light("one universe", breaks(&[(4, 9, 4), (4, 5, 4)]), 8),
+            light("part of it", breaks(&[(5, 1, 4)]), 8),
+            light("not patched", Patch::Unpatched, 4),
+            light("not a DMX light", Patch::NotDmx, 0),
         ];
         let universes = hub.health().universes;
         let counted: Vec<_> = universes.iter().map(|u| (u.universe, u.fixtures)).collect();
-        assert_eq!(counted, [(3, 1)]);
+        assert_eq!(counted, [(3, 2), (4, 2), (5, 1)]);
+    }
+
+    /// Which modes Luma drives at one address does not depend on what else is
+    /// patched.
+    #[test]
+    fn a_mode_of_several_breaks_is_sent_to_a_light_with_an_address_for_each() {
+        use crate::fixtures::{gdtf::tests::breaks::wide_file, imported};
+        use crate::models::universe::PrimitiveState;
+        use crate::sync::venue_files::FileHash;
+
+        let (file, folder) = (wide_file(), tempfile::tempdir().unwrap());
+        let hash = FileHash::of(&file);
+        let venue = uuid::Uuid::new_v4().to_string();
+        std::fs::create_dir(folder.path().join(&venue)).unwrap();
+        std::fs::write(folder.path().join(&venue).join(hash.as_str()), file).unwrap();
+        imported::read_from(folder.path().to_owned());
+
+        let light = |id, mode, patch, channels| {
+            let path = imported::fixture_path(&venue, &hash, mode);
+            row(id, &path, mode, patch, channels)
+        };
+        let split = light("split", "Wide", breaks(&[(1, 1, 400), (2, 1, 301)]), 701);
+        // The file places `Plain` by references, which only the reader of
+        // breaks follows.
+        let plain = light("plain", "Plain", breaks(&[(3, 1, 1)]), 1);
+        let odd = light("odd", "Plain", breaks(&[(4, 1, 1), (4, 2, 1)]), 2);
+        // One address, with the path of the light of two.
+        let single = light("single", "Wide", breaks(&[(5, 1, 400)]), 400);
+
+        let lit = PrimitiveState {
+            dimmer: 1.0,
+            color: [1.0; 3],
+            strobe: 0.0,
+            position: [0.0; 2],
+            speed: 1.0,
+            aim: None,
+        };
+        let ids = ["split", "plain", "odd", "single"];
+        let state = UniverseState {
+            primitives: ids.map(|id| (id.into(), lit.clone())).into(),
+            lasers: Vec::new(),
+        };
+        let hub = hub(PathBuf::new());
+        let sent = |patch: Vec<PatchedFixture>| {
+            hub.update_patch(patch);
+            hub.publish(&state);
+            let universes = &hub.shared.frames.latest().1.universes;
+            let lit = universes
+                .iter()
+                .filter(|(_, slots)| slots.iter().any(|&b| b > 0));
+            lit.map(|(&universe, _)| universe).collect::<BTreeSet<_>>()
+        };
+        assert_eq!(
+            sent(vec![split.clone(), plain, odd, single.clone()]),
+            BTreeSet::from([1, 2])
+        );
+        // The definition the other light brought is not enough.
+        assert_eq!(sent(vec![split, single]), BTreeSet::from([1, 2]));
     }
 
     /// The patch is read once, before the file is here, and by nobody after.

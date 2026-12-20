@@ -645,7 +645,7 @@ fn occupied(
 }
 
 pub(crate) fn width_of(resources_root: &Path, fixture_path: &str) -> f64 {
-    crate::fixtures::definition(resources_root, fixture_path)
+    crate::fixtures::placed(resources_root, fixture_path)
         .map_or(DEFAULT_FIXTURE_WIDTH_M, |definition| {
             body_width_m(&definition)
         })

@@ -254,7 +254,7 @@ impl std::error::Error for Error {
 /// It gives a head for the modes a caller with one address can drive. A caller
 /// that patches every break by itself asks [`read_breaks`].
 pub fn read(gdtf: &[u8]) -> Result<FixtureType, Error> {
-    lowered(gdtf, true)
+    lowered(gdtf, Reader::Single)
 }
 
 /// [`read`] for a caller that gives every one of [`Mode::breaks`] an address.
@@ -262,10 +262,23 @@ pub fn read(gdtf: &[u8]) -> Result<FixtureType, Error> {
 /// geometries are referenced and one of several beams on a moving head. A mode
 /// [`read`] has a head for has the same one here.
 pub fn read_breaks(gdtf: &[u8]) -> Result<FixtureType, Error> {
-    lowered(gdtf, false)
+    lowered(gdtf, Reader::Every)
 }
 
-fn lowered(gdtf: &[u8], single: bool) -> Result<FixtureType, Error> {
+/// A venue may contain both kinds of fixture. Keep single-address modes
+/// on [`read`]'s rules and use [`read_breaks`] only where the layout needs it.
+pub fn read_placed(gdtf: &[u8]) -> Result<FixtureType, Error> {
+    lowered(gdtf, Reader::Placed)
+}
+
+#[derive(Clone, Copy)]
+enum Reader {
+    Single,
+    Every,
+    Placed,
+}
+
+fn lowered(gdtf: &[u8], reader: Reader) -> Result<FixtureType, Error> {
     let mut archive = zip::ZipArchive::new(Cursor::new(gdtf)).map_err(Error::Archive)?;
     let description = archive.by_name("description.xml").map_err(Error::Archive)?;
     let mut text = String::new();
@@ -284,7 +297,7 @@ fn lowered(gdtf: &[u8], single: bool) -> Result<FixtureType, Error> {
         ..ParsingOptions::default()
     };
     let document = Document::parse_with_options(&text, options).map_err(Error::Xml)?;
-    let mut file = fixture_type(document.root_element(), single)?;
+    let mut file = fixture_type(document.root_element(), reader)?;
     file.models = models(&mut archive, document.root_element());
     Ok(file)
 }
@@ -320,7 +333,7 @@ fn models(archive: &mut zip::ZipArchive<Cursor<&[u8]>>, gdtf: Node) -> Vec<Model
         .collect()
 }
 
-fn fixture_type(gdtf: Node, single: bool) -> Result<FixtureType, Error> {
+fn fixture_type(gdtf: Node, reader: Reader) -> Result<FixtureType, Error> {
     let malformed = |why: &str| Error::Malformed(why.into());
     if !gdtf.has_tag_name("GDTF") {
         return Err(malformed("the root is not GDTF"));
@@ -348,7 +361,7 @@ fn fixture_type(gdtf: Node, single: bool) -> Result<FixtureType, Error> {
         id: text(fixture, "FixtureTypeID").into(),
         modes: modes
             .into_iter()
-            .map(|mode| read_mode(fixture, &geometries, mode, single, &budget))
+            .map(|mode| read_mode(fixture, &geometries, mode, reader, &budget))
             .collect(),
         models: Vec::new(),
     })
@@ -376,13 +389,20 @@ fn read_mode(
     fixture: Node,
     geometries: &geometry::TopLevel,
     mode: Node,
-    single: bool,
+    reader: Reader,
     budget: &Budget,
 ) -> Mode {
     budget.mode.set(MAX_MODE_BYTES);
     let mut footprint = None;
     let tree = name(mode, "Geometry").and_then(|top| geometry::Tree::read(geometries, top));
     let breaks = (tree.as_ref().map_err(Refused::clone)).and_then(|tree| breaks::read(tree, mode));
+    let single = match reader {
+        Reader::Single => true,
+        Reader::Every => false,
+        Reader::Placed => breaks
+            .as_ref()
+            .map_or(true, |b| b.as_slice().is_empty() || b.at_one_address()),
+    };
     let head = tree.and_then(|tree| {
         // Before the channels: a GeometryReference can repeat one at offsets
         // that the DMXChannels alone do not describe.

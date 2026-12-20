@@ -2,7 +2,7 @@
 //! definition a patch sends.
 
 use luma_fixture::control::Attr;
-use luma_scene::patch::{Address, Block, BlockId};
+use luma_scene::patch::{Address, Block, BlockId, Blocks, Footprint};
 
 use super::models::{glb, grey};
 use super::*;
@@ -56,8 +56,14 @@ const WIDE: &[(u32, usize, &str, &str)] = &[
     (2, 1, "Pixel", "ColorAdd_R"),
 ];
 
+/// `Wide`, of 400 channels and 301, and `Plain`, of one.
+pub(crate) fn wide_file() -> Vec<u8> {
+    let plain: &[_] = &[(1, 1, "Base", "Dimmer")];
+    file_of(&[("Wide", WIDE), ("Plain", plain)])
+}
+
 fn wide() -> FixtureDefinition {
-    let mut file = File::read_breaks(&file_of(&[("Wide", WIDE)])).unwrap();
+    let mut file = File::read_breaks(&wide_file()).unwrap();
     definition(&mut file, "plate", "Wide").unwrap()
 }
 
@@ -165,4 +171,195 @@ fn only_a_caller_that_patches_every_break_is_given_a_mode_of_several() {
 
 fn imported_par() -> Vec<u8> {
     crate::fixtures::imported::test_file("Par", &[("Dim", 4)])
+}
+
+/// `def` with each `(number, universe, address, channels)` patched.
+fn patched_at(def: &FixtureDefinition, blocks: &[(u32, u16, u16, u16)]) -> PatchedFixture {
+    let blocks = blocks.iter().map(|&(number, universe, address, channels)| {
+        let at = Footprint::new(universe, address, channels).unwrap();
+        (number, at)
+    });
+    let source = def.library.as_ref().unwrap();
+    PatchedFixture {
+        patch: crate::models::fixtures::Patch::At(Blocks::new(blocks.collect()).unwrap()),
+        num_channels: def.modes[0].channels.len() as i64,
+        mode_name: def.modes[0].name.clone(),
+        fixture_path: source.id.clone(),
+        ..patched(&dim(), 1)
+    }
+}
+
+/// A light of four channels at one address.
+fn dim() -> FixtureDefinition {
+    definition(&mut File::read(&imported_par()).unwrap(), "par", "Dim").unwrap()
+}
+
+type Frame = HashMap<i64, [u8; 512]>;
+
+/// What each of `lights` is sent, asked for its primitive.
+fn sent(
+    lights: &[(&PatchedFixture, &FixtureDefinition, PrimitiveState)],
+    previous: Option<&Frame>,
+) -> Frame {
+    let (mut fixtures, mut definitions, mut primitives) =
+        (Vec::new(), HashMap::new(), HashMap::new());
+    for (n, (row, def, asked)) in lights.iter().enumerate() {
+        let id = format!("light {n}");
+        primitives.insert(id.clone(), asked.clone());
+        definitions.insert(row.fixture_path.clone(), (*def).clone());
+        fixtures.push(PatchedFixture {
+            id,
+            ..(*row).clone()
+        });
+    }
+    let state = UniverseState {
+        primitives,
+        lasers: Vec::new(),
+    };
+    generate_dmx(&state, &fixtures, &definitions, previous, 1.0, 0.0)
+}
+
+/// The slots, from 0, that are not zero.
+fn lit(frame: &Frame) -> Vec<(i64, usize)> {
+    let mut lit: Vec<_> = frame
+        .iter()
+        .flat_map(|(&universe, slots)| {
+            (0..512)
+                .filter(|&slot| slots[slot] > 0)
+                .map(move |slot| (universe, slot))
+        })
+        .collect();
+    lit.sort_unstable();
+    lit
+}
+
+#[test]
+fn every_break_is_sent_from_its_own_address() {
+    let def = wide();
+    let full = || white(1.0, [0.0; 2]);
+    // Its dimmer and the wash's red, then the red of each pixel.
+    let both = patched_at(&def, &[(0, 1, 101, 400), (1, 2, 212, 301)]);
+    assert_eq!(
+        lit(&sent(&[(&both, &def, full())], None)),
+        [(1, 100), (1, 499), (2, 211), (2, 511)]
+    );
+    let second = patched_at(&def, &[(1, 7, 1, 301)]);
+    let frame = sent(&[(&second, &def, full())], None);
+    assert_eq!(lit(&frame), [(7, 0), (7, 300)]);
+    assert_eq!(frame.len(), 1, "nothing is sent for the break left out");
+}
+
+/// `CHANNELS` without its zoom, pan in one break and tilt and dimmer in two
+/// others. No channel is in break 3.
+fn split() -> FixtureDefinition {
+    let channels = CHANNELS
+        .replace(r#"Offset="2,4""#, r#"DMXBreak="2" Offset="2,4""#)
+        .replace(r#"Offset="6,7""#, r#"DMXBreak="4" Offset="6,7""#);
+    let (channels, _zoom) = channels.split_once(r#"<DMXChannel Offset="8,9""#).unwrap();
+    let mut file = File::read_breaks(&packed(&mode("Split", channels))).unwrap();
+    definition(&mut file, "split", "Split").unwrap()
+}
+
+/// The oracle is the same head at one address: each pair of bytes is the same
+/// from wherever its break is.
+#[test]
+fn a_head_of_several_breaks_moves_as_the_same_head_at_one_address() {
+    let (one, def) = (read(CHANNELS), split());
+    // Apart, one behind the other in one universe, and out of order.
+    for at in [
+        [(1, 510), (2, 509), (9, 506)],
+        [(3, 1), (3, 4), (3, 8)],
+        [(3, 200), (4, 1), (3, 100)],
+    ] {
+        let [(pan_u, pan), (tilt_u, tilt), (dim_u, dim)] = at;
+        let blocks = [(0, pan_u, pan, 3), (1, tilt_u, tilt, 4), (3, dim_u, dim, 7)];
+        for invert in [[false, false], [true, false], [false, true], [true, true]] {
+            let row = PatchedFixture {
+                invert_pan: invert[0],
+                invert_tilt: invert[1],
+                ..patched_at(&def, &blocks)
+            };
+            let pair =
+                |frame: &Frame, (universe, address): (u16, u16), coarse: usize, fine: usize| {
+                    let slots = &frame[&i64::from(universe)][usize::from(address) - 1..];
+                    u16::from_be_bytes([slots[coarse - 1], slots[fine - 1]])
+                };
+            let axes = |frame: &Frame| [pair(frame, at[0], 1, 3), pair(frame, at[1], 2, 4)];
+            let asked = [33.3, -44.4];
+            let frame = sent(&[(&row, &def, white(0.7, asked))], None);
+            let same = send_inverted(&one, ADDRESS, invert, asked, None);
+            assert_eq!(axes(&frame), [word(&same, 1, 3), word(&same, 2, 4)]);
+            let dimmer = word(&send(&one, white(0.7, asked)), 6, 7);
+            assert_eq!(pair(&frame, at[2], 6, 7), dimmer);
+
+            // An angle nobody asks for holds what its own universe was sent.
+            let hold = white(1.0, [f32::NAN; 2]);
+            let held = sent(&[(&row, &def, hold)], Some(&frame));
+            assert_eq!(axes(&held), axes(&frame));
+            assert_ne!(pair(&held, at[2], 6, 7), dimmer);
+        }
+    }
+}
+
+/// An app that knows one address can change the mode and leave the addresses.
+#[test]
+fn addresses_of_another_mode_send_nothing_to_any_light() {
+    let (def, neighbour) = (wide(), dim());
+    let next = patched(&neighbour, 401);
+    let full = || white(1.0, [0.0; 2]);
+    let alone = sent(&[(&next, &neighbour, full())], None);
+    assert_eq!(lit(&alone), [(1, 400)]);
+
+    let whole = patched_at(&def, &[(0, 1, 1, 400), (1, 2, 1, 301)]);
+    let total = |row: &PatchedFixture, num_channels| PatchedFixture {
+        num_channels,
+        ..row.clone()
+    };
+    let one_address = patched_at(&def, &[(0, 1, 1, 400)]);
+    let stale = PatchedFixture {
+        mode_name: neighbour.modes[0].name.clone(),
+        fixture_path: neighbour.library.as_ref().unwrap().id.clone(),
+        ..total(&whole, 4)
+    };
+    for (what, row, def) in [
+        ("another width", patched_at(&def, &[(0, 1, 1, 399)]), &def),
+        (
+            "widths of each other",
+            patched_at(&def, &[(0, 1, 1, 301), (1, 2, 1, 400)]),
+            &def,
+        ),
+        (
+            "a break the mode lacks",
+            patched_at(&def, &[(0, 1, 1, 400), (2, 2, 1, 301)]),
+            &def,
+        ),
+        ("fewer channels", total(&whole, 700), &def),
+        ("more channels", total(&whole, 702), &def),
+        ("one address for two breaks", total(&one_address, 400), &def),
+        ("a mode of one address", stale, &neighbour),
+    ] {
+        let frame = sent(&[(&row, def, full()), (&next, &neighbour, full())], None);
+        assert_eq!(lit(&frame), lit(&alone), "{what}");
+    }
+    // Its universes are sent dark, so that no device holds its last look.
+    let fewer = total(&whole, 700);
+    assert!(sent(&[(&fewer, &def, full())], None).contains_key(&2));
+}
+
+/// An old patch can still name a definition that has grown. Its extra
+/// channels must never overwrite the next fixture.
+#[test]
+fn a_wider_definition_cannot_write_past_its_single_address_patch() {
+    let (def, neighbour) = (read(CHANNELS), dim());
+    let next = patched(&neighbour, 6);
+    let lit_next = || (&next, &neighbour, white(0.4, [0.0; 2]));
+    let alone = sent(&[lit_next()], None);
+    assert!(alone[&1][5] > 0);
+    let row = PatchedFixture {
+        num_channels: 5,
+        patch: Footprint::new(1, 1, 5).unwrap().into(),
+        ..patched(&def, 1)
+    };
+    let frame = sent(&[lit_next(), (&row, &def, white(1.0, [0.0; 2]))], None);
+    assert_eq!(&frame[&1][5..], &alone[&1][5..]);
 }

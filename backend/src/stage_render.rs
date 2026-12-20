@@ -127,7 +127,7 @@ impl VenueGeometry {
             .map(|fixture| fixture.fixture_path.clone())
             .collect::<BTreeSet<_>>()
         {
-            if let Ok(definition) = crate::fixtures::definition(resources_root, &path) {
+            if let Ok(definition) = crate::fixtures::placed(resources_root, &path) {
                 definitions.insert(path, (*definition).clone());
             }
         }

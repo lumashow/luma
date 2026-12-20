@@ -150,7 +150,7 @@ async fn get_cached_venue_fixtures(
 /// unreadable definition should cost the venue one fixture's classification, not
 /// the whole tree.
 fn definition(resource_path: &Path, fixture: &PatchedFixture) -> Option<Arc<FixtureDefinition>> {
-    crate::fixtures::definition(resource_path, &fixture.fixture_path).ok()
+    crate::fixtures::placed(resource_path, &fixture.fixture_path).ok()
 }
 
 /// The mode a fixture is patched in, falling back to the definition's first —
