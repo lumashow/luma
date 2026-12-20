@@ -8,7 +8,7 @@ use glam::DVec3;
 
 use super::*;
 use crate::sockets::{ResolvedSocket, SocketMode, SocketType};
-use crate::venue::{resolve, Edge, Node, NodeSockets, Params, VenueGraph};
+use crate::venue::{Edge, Node, NodeSockets, Params, VenueGraph, resolve};
 
 #[derive(Default)]
 struct Table(HashMap<String, Vec<ResolvedSocket>>);
@@ -75,7 +75,7 @@ fn table() -> Table {
 
 struct Rig {
     graph: VenueGraph,
-    fixtures: Vec<Fixture>,
+    fixtures: Vec<Block>,
 }
 
 impl Rig {
@@ -120,8 +120,8 @@ impl Rig {
             },
             Edge::mated(run, "clamp", "under", 0.0),
         );
-        self.fixtures.push(Fixture {
-            id: id.into(),
+        self.fixtures.push(Block {
+            id: BlockId::new(id, 0),
             channels,
             address: Address::Unset,
         });
@@ -139,8 +139,8 @@ impl Rig {
             },
             Edge::mated("venue", "clamp", crate::venue::FLOOR_SOCKET, 0.0),
         );
-        self.fixtures.push(Fixture {
-            id: id.into(),
+        self.fixtures.push(Block {
+            id: BlockId::new(id, 0),
             channels,
             address: Address::Unset,
         });
@@ -167,7 +167,7 @@ impl Rig {
         let fixture = self
             .fixtures
             .iter_mut()
-            .find(|f| f.id == id)
+            .find(|f| f.id.fixture == id)
             .expect("the address names a fixture the rig has");
         let footprint = Footprint::new(universe, address, fixture.channels)
             .expect("the address has to be addressable");
@@ -255,7 +255,11 @@ fn scoped_allocation_reserves_stored_addresses_without_turning_them_into_pins() 
         .stored("loose", 1, 101);
     let venue = resolve(&rig.graph, &table());
     let full = allocate(&venue, &rig.fixtures);
-    let held = rig.fixtures.iter().find(|f| f.id == "untouched").unwrap();
+    let held = rig
+        .fixtures
+        .iter()
+        .find(|f| f.id.fixture == "untouched")
+        .unwrap();
     assert!(at(&full, "left").overlaps(&held.address.footprint().unwrap()));
 
     let scoped = allocate_run(&venue, &rig.fixtures, "a");
@@ -263,10 +267,10 @@ fn scoped_allocation_reserves_stored_addresses_without_turning_them_into_pins() 
     assert_eq!(at(&scoped, "left").address(), 121);
     assert_eq!(at(&scoped, "middle").address(), 139);
     assert_eq!(at(&scoped, "right").address(), 157);
-    assert!(scoped.get("real-pin").unwrap().pinned);
+    assert!(scoped.get("real-pin", 0).unwrap().pinned);
     assert_eq!(at(&scoped, "real-pin").address(), 400);
-    assert!(scoped.get("untouched").is_none());
-    assert!(scoped.get("loose").is_none());
+    assert!(scoped.get("untouched", 0).is_none());
+    assert!(scoped.get("loose", 0).is_none());
     assert_eq!(
         held.address,
         Address::Derived(Footprint::new(1, 1, 100).unwrap())
@@ -281,12 +285,12 @@ fn order_in(allocation: &Allocation, universe: u16) -> Vec<&str> {
         .filter(|a| a.footprint.universe() == universe)
         .collect();
     rows.sort_by_key(|a| a.footprint.address());
-    rows.iter().map(|a| a.fixture.as_str()).collect()
+    rows.iter().map(|a| a.block.fixture.as_str()).collect()
 }
 
 fn at(allocation: &Allocation, fixture: &str) -> Footprint {
     allocation
-        .get(fixture)
+        .get(fixture, 0)
         .unwrap_or_else(|| panic!("{fixture} was allocated"))
         .footprint
 }
@@ -298,9 +302,9 @@ fn assert_disjoint(allocation: &Allocation) {
             assert!(
                 !a.footprint.overlaps(&b.footprint),
                 "{} {:?} overlaps {} {:?}",
-                a.fixture,
+                a.block.fixture,
                 a.footprint,
-                b.fixture,
+                b.block.fixture,
                 b.footprint
             );
         }
@@ -375,8 +379,8 @@ fn addresses_within_a_run_are_contiguous() {
             pair[1].footprint.address(),
             pair[0].footprint.last() + 1,
             "{} does not follow {} without a gap",
-            pair[1].fixture,
-            pair[0].fixture
+            pair[1].block.fixture,
+            pair[0].block.fixture
         );
     }
 }
@@ -507,7 +511,7 @@ fn a_run_wider_than_a_universe_is_the_only_thing_that_splits() {
     // Split or not, physical order still runs through the whole rig.
     let mut rows: Vec<&Assignment> = allocation.assignments.iter().collect();
     rows.sort_by_key(|a| (a.footprint.universe(), a.footprint.address()));
-    let names: Vec<&str> = rows.iter().map(|a| a.fixture.as_str()).collect();
+    let names: Vec<&str> = rows.iter().map(|a| a.block.fixture.as_str()).collect();
     let mut expected = names.clone();
     expected.sort_unstable();
     assert_eq!(names, expected, "the split lost physical order");
@@ -536,7 +540,7 @@ fn straight_corner_straight_is_two_runs_and_two_blocks() {
 
     let run_of = |id: &str| {
         allocation
-            .get(id)
+            .get(id, 0)
             .unwrap_or_else(|| panic!("{id} was allocated"))
             .run
             .clone()
@@ -578,7 +582,7 @@ fn fixtures_on_no_run_fill_the_gaps_the_runs_left_starting_at_universe_one() {
         loose.address() > at(&allocation, "b").last(),
         "the floor fixture landed inside the run's block"
     );
-    assert!(allocation.get("loose").expect("allocated").run.is_none());
+    assert!(allocation.get("loose", 0).expect("allocated").run.is_none());
     assert_disjoint(&allocation);
 }
 
@@ -597,8 +601,8 @@ fn a_pinned_address_is_kept_and_the_derived_block_flows_around_it() {
     let pinned = rig.allocate();
 
     assert_eq!(at(&pinned, "b").address(), untouched.address() + 100);
-    assert!(pinned.get("b").expect("allocated").pinned);
-    assert!(!pinned.get("a").expect("allocated").pinned);
+    assert!(pinned.get("b", 0).expect("allocated").pinned);
+    assert!(!pinned.get("a", 0).expect("allocated").pinned);
     // a and c keep their derived, contiguous block; only b sits out.
     assert_eq!(at(&pinned, "c").address(), at(&pinned, "a").last() + 1);
     assert_disjoint(&pinned);
@@ -642,7 +646,7 @@ fn a_footprint_that_would_run_past_the_end_of_a_universe_does_not_exist() {
 #[test]
 fn occupancy_names_the_fixture_already_holding_a_channel() {
     let held = Footprint::new(3, 100, 16).expect("addressable");
-    let occupancy = Occupancy::of([(held, "mover_4".to_string())]);
+    let occupancy = Occupancy::of([(held, BlockId::new("mover_4", 0))]);
 
     let straddles_the_start = Footprint::new(3, 90, 16).expect("addressable");
     let straddles_the_end = Footprint::new(3, 115, 16).expect("addressable");
@@ -663,23 +667,26 @@ fn occupancy_names_the_fixture_already_holding_a_channel() {
 fn occupancy_cells_carry_the_footprint_and_report_a_pre_existing_overlap() {
     let a = Footprint::new(1, 10, 4).expect("addressable");
     let b = Footprint::new(1, 12, 4).expect("addressable");
-    let cells = Occupancy::of([(a, "a".to_string()), (b, "b".to_string())]).cells(1);
+    let cells = Occupancy::of([(a, BlockId::new("a", 0)), (b, BlockId::new("b", 0))]).cells(1);
 
     assert_eq!(cells.len(), UNIVERSE_SIZE as usize);
-    assert_eq!(cells[8].fixture, None, "address 9 is free");
-    assert_eq!(cells[9].fixture.as_deref(), Some("a"));
+    assert_eq!(cells[8].block, None, "address 9 is free");
+    assert_eq!(
+        cells[9].block.as_ref().map(|b| b.fixture.as_str()),
+        Some("a")
+    );
     assert_eq!(cells[9].channel, 0);
     assert_eq!(cells[10].channel, 1, "address 11 is a's second channel");
     assert!(cells[11].collision, "address 12 is claimed by a and b");
     assert!(cells[12].collision, "address 13 too");
     assert!(!cells[9].collision);
     assert_eq!(
-        cells[14].fixture.as_deref(),
+        cells[14].block.as_ref().map(|b| b.fixture.as_str()),
         Some("b"),
         "address 15 is b's last channel, past a's end"
     );
     assert_eq!(cells[14].channel, 3);
-    assert_eq!(cells[15].fixture, None, "address 16 is past both");
+    assert_eq!(cells[15].block, None, "address 16 is past both");
 }
 
 /// The answer is a function of the *venue*, not of the order the rows came
@@ -706,7 +713,14 @@ fn the_input_order_of_the_fixture_list_does_not_reach_the_answer() {
         let mut rows: Vec<(String, Footprint, Option<String>, bool)> = allocation
             .assignments
             .iter()
-            .map(|a| (a.fixture.clone(), a.footprint, a.run.clone(), a.pinned))
+            .map(|a| {
+                (
+                    a.block.fixture.clone(),
+                    a.footprint,
+                    a.run.clone(),
+                    a.pinned,
+                )
+            })
             .collect();
         rows.sort();
         rows
@@ -765,7 +779,7 @@ fn next_addresses_never_offers_a_stored_slot() {
         Some(at(&rig.allocate(), "wash-0")),
         rig.fixtures
             .iter()
-            .find(|f| f.id == "wash-0")
+            .find(|f| f.id.fixture == "wash-0")
             .and_then(|f| f.address.footprint()),
         "the rule puts the first run first; the rows do not"
     );
@@ -873,30 +887,37 @@ fn every_fixture_gets_one_footprint_and_each_run_is_one_block_in_hanging_order()
         assert_disjoint(&allocation);
         for fixture in &rig.fixtures {
             let assignment = allocation
-                .get(&fixture.id)
-                .unwrap_or_else(|| panic!("{} has no address", fixture.id));
+                .get(&fixture.id.fixture, 0)
+                .unwrap_or_else(|| panic!("{} has no address", fixture.id.fixture));
             assert_eq!(assignment.footprint.channels(), fixture.channels);
             assert_eq!(
                 assignment.pinned.then_some(assignment.footprint),
                 fixture.address.pin(),
                 "{}: a pin is kept exactly, and nothing else is pinned",
-                fixture.id
+                fixture.id.fixture
             );
         }
 
         let mut runs: HashMap<&str, Vec<(f64, &str)>> = HashMap::new();
         for fixture in rig.fixtures.iter().filter(|f| f.address.pin().is_none()) {
-            let run = rig.graph.edge(&fixture.id).expect("hung").parent.as_str();
+            let run = rig
+                .graph
+                .edge(&fixture.id.fixture)
+                .expect("hung")
+                .parent
+                .as_str();
             if run == "venue" {
                 continue;
             }
             let along = rig
                 .graph
-                .node(&fixture.id)
+                .node(&fixture.id.fixture)
                 .expect("hung")
                 .params
                 .get("u", 0.0);
-            runs.entry(run).or_default().push((along, &fixture.id));
+            runs.entry(run)
+                .or_default()
+                .push((along, &fixture.id.fixture));
         }
         for (run, mut hung) in runs {
             hung.sort_by(|a, b| a.partial_cmp(b).expect("finite"));
@@ -912,4 +933,40 @@ fn every_fixture_gets_one_footprint_and_each_run_is_one_block_in_hanging_order()
             }
         }
     }
+}
+
+#[test]
+fn breaks_of_one_light_share_a_run_but_have_their_own_addresses() {
+    let mut rig = Rig::new().run("front").fixture("wash", "front", 0.0, 23);
+    let pixels = BlockId::new("wash", 1);
+    let fixed = Footprint::new(1, 1, 76).unwrap();
+    rig.fixtures.push(Block {
+        id: pixels.clone(),
+        channels: 76,
+        address: Address::Pinned(fixed),
+    });
+    let allocation = rig.allocate();
+    let head = allocation.get("wash", 0).unwrap();
+    let cells = allocation.get("wash", 1).unwrap();
+    assert_eq!(head.run.as_deref(), Some("front"));
+    assert_eq!(cells.run, head.run);
+    assert_eq!(cells.footprint, fixed);
+    assert_eq!(head.footprint.address(), 77);
+
+    let mut taken = Occupancy::of(
+        allocation
+            .assignments
+            .iter()
+            .map(|a| (a.footprint, a.block.clone())),
+    );
+    taken.release(&head.block);
+    assert_eq!(taken.conflict(&head.footprint), None);
+    assert_eq!(taken.conflict(&fixed), Some("wash"));
+    assert_eq!(taken.cells(1)[0].block, Some(pixels));
+
+    rig.fixtures[1].address = Address::Unset;
+    rig.fixtures.reverse();
+    let derived = rig.allocate();
+    assert_eq!(derived.get("wash", 0).unwrap().footprint.address(), 1);
+    assert_eq!(derived.get("wash", 1).unwrap().footprint.address(), 24);
 }

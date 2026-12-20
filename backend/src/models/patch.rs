@@ -1,41 +1,11 @@
 //! Addressing across the host boundary.
 //!
 //! [`luma_scene::patch`] owns the rule; these are its answers in the shapes
-//! `serde` can carry. A projection, not a second declaration —
-//! every field is read off a [`luma_scene::patch::Assignment`],
-//! [`luma_scene::patch::Cell`] or [`luma_scene::patch::Note`], and no number
-//! here is computed.
+//! `serde` can carry. The numbers come from [`Cell`] and [`Note`].
 
-use luma_scene::patch::{Assignment, Cell, Note};
+use luma_scene::patch::{Cell, Note};
 use serde::{Deserialize, Serialize};
 use sqlx::FromRow;
-
-#[derive(Serialize, Deserialize, Clone, Debug)]
-#[serde(rename_all = "camelCase")]
-pub struct PatchAssignment {
-    pub fixture_id: String,
-    pub universe: u16,
-    pub address: u16,
-    pub last_address: u16,
-    /// The run whose universe it took, or `None` for a fixture resting on the
-    /// floor.
-    pub run: Option<String>,
-    /// A hand-set address the allocator preserved rather than derived.
-    pub pinned: bool,
-}
-
-impl From<&Assignment> for PatchAssignment {
-    fn from(assignment: &Assignment) -> Self {
-        PatchAssignment {
-            fixture_id: assignment.fixture.clone(),
-            universe: assignment.footprint.universe(),
-            address: assignment.footprint.address(),
-            last_address: assignment.footprint.last(),
-            run: assignment.run.clone(),
-            pinned: assignment.pinned,
-        }
-    }
-}
 
 /// Something an allocation had to decide, as prose for the patch page.
 ///
@@ -67,8 +37,8 @@ impl From<&Note> for PatchNote {
                         .collect::<Vec<_>>()
                         .join(", ")
                 ),
-                Note::NoRoom { fixture } => {
-                    format!("no free address anywhere for {fixture}")
+                Note::NoRoom { block } => {
+                    format!("no free address anywhere for {}", block.fixture)
                 }
             },
         }
@@ -89,6 +59,7 @@ pub struct UniverseCell {
     /// `1..=512`.
     pub address: u16,
     pub fixture_id: Option<String>,
+    pub dmx_break: Option<u32>,
     pub label: Option<String>,
     /// Which channel of that fixture this is, zero-based.
     pub channel: u16,
@@ -105,12 +76,13 @@ impl UniverseCell {
         label: impl FnOnce(&str) -> (Option<String>, bool),
     ) -> UniverseCell {
         let (label, pinned) = cell
-            .fixture
-            .as_deref()
-            .map_or((None, false), |id| label(id));
+            .block
+            .as_ref()
+            .map_or((None, false), |id| label(&id.fixture));
         UniverseCell {
             address,
-            fixture_id: cell.fixture.clone(),
+            fixture_id: cell.block.as_ref().map(|id| id.fixture.clone()),
+            dmx_break: cell.block.as_ref().map(|id| id.dmx_break),
             label,
             channel: cell.channel,
             collision: cell.collision,

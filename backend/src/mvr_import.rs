@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use glam::{DAffine3, DMat3, DMat4, DVec3};
 use luma_mvr::{Matrix, Mvr, Object};
-use luma_scene::patch::{Footprint, Occupancy, MAX_UNIVERSE};
+use luma_scene::patch::{BlockId, Footprint, Occupancy, MAX_UNIVERSE};
 use luma_scene::venue::LocalTransform;
 use sha2::{Digest, Sha256};
 
@@ -394,7 +394,7 @@ fn patch(
         warnings.push(Warning::Overlap(first));
         return None;
     }
-    patched.claim(footprint, &object.uuid);
+    patched.claim(footprint, BlockId::new(&object.uuid, 0));
     Some(footprint)
 }
 

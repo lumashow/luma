@@ -248,13 +248,13 @@ async fn stored(pool: &SqlitePool) -> Vec<(String, i64, i64, bool)> {
 async fn the_plan_patches_every_row_on_its_run_in_hanging_order() {
     let (_dir, pool) = seeded().await;
     let mut access = read(&pool).await;
-    let allocation = plan(&mut access, &resources_root()).await.expect("plan");
+    let (_, allocation) = plan(&mut access, &resources_root()).await.expect("plan");
 
     assert!(allocation.notes.is_empty(), "{:?}", allocation.notes);
     assert_eq!(allocation.assignments.len(), rig().len());
     for hung in rig() {
         let assignment = allocation
-            .get(hung.id)
+            .get(hung.id, 0)
             .unwrap_or_else(|| panic!("{} has no address", hung.id));
         assert_eq!(assignment.run.as_deref(), Some(hung.run), "{}", hung.id);
         assert_eq!(i64::from(assignment.footprint.channels()), hung.channels);
@@ -265,8 +265,8 @@ async fn the_plan_patches_every_row_on_its_run_in_hanging_order() {
             assert!(
                 !a.footprint.overlaps(&b.footprint),
                 "{} overlaps {}",
-                a.fixture,
-                b.fixture
+                a.block.fixture,
+                b.block.fixture
             );
         }
     }
@@ -278,7 +278,7 @@ async fn the_plan_patches_every_row_on_its_run_in_hanging_order() {
             .collect();
         hung.sort_by(|a, b| a.along.partial_cmp(&b.along).expect("finite"));
         for pair in hung.windows(2) {
-            let at = |id: &str| allocation.get(id).expect("allocated").footprint;
+            let at = |id: &str| allocation.get(id, 0).expect("allocated").footprint;
             let (before, after) = (at(pair[0].id), at(pair[1].id));
             assert_eq!(
                 (after.universe(), after.address()),
@@ -434,9 +434,9 @@ async fn auto_patch_writes_physical_order_through_to_the_rows() {
 async fn a_pinned_address_survives_an_allocation_and_the_rest_flow_around_it() {
     let (_dir, pool) = seeded().await;
     let mut access = read(&pool).await;
-    let allocation = plan(&mut access, &resources_root()).await.expect("plan");
+    let (_, allocation) = plan(&mut access, &resources_root()).await.expect("plan");
 
-    let pinned = allocation.get("bar-2").expect("bar-2 allocated");
+    let pinned = allocation.get("bar-2", 0).expect("bar-2 allocated");
     assert!(pinned.pinned);
     assert_eq!(
         (pinned.footprint.universe(), pinned.footprint.address()),
@@ -444,7 +444,7 @@ async fn a_pinned_address_survives_an_allocation_and_the_rest_flow_around_it() {
         "the printed address moved"
     );
     for other in &allocation.assignments {
-        if other.fixture != "bar-2" {
+        if other.block.fixture != "bar-2" {
             assert!(!other.footprint.overlaps(&pinned.footprint));
         }
     }
@@ -454,11 +454,11 @@ async fn a_pinned_address_survives_an_allocation_and_the_rest_flow_around_it() {
 async fn each_run_is_one_block_and_the_rig_packs_into_one_universe() {
     let (_dir, pool) = seeded().await;
     let mut access = read(&pool).await;
-    let allocation = plan(&mut access, &resources_root()).await.expect("plan");
+    let (_, allocation) = plan(&mut access, &resources_root()).await.expect("plan");
 
     let universe_of = |fixture: &str| {
         allocation
-            .get(fixture)
+            .get(fixture, 0)
             .expect("allocated")
             .footprint
             .universe()
@@ -609,8 +609,8 @@ async fn setting_an_address_by_hand_pins_it() {
     assert_eq!((row.1, row.2, row.3), (9, 100, true));
 
     let mut access = read(&pool).await;
-    let allocation = plan(&mut access, &resources_root()).await.expect("plan");
-    let assignment = allocation.get("mover-0").expect("allocated");
+    let (_, allocation) = plan(&mut access, &resources_root()).await.expect("plan");
+    let assignment = allocation.get("mover-0", 0).expect("allocated");
     assert!(assignment.pinned);
     assert_eq!(
         (
@@ -728,7 +728,7 @@ async fn distributions_and_rebuilds_preserve_other_runs_stored_patch() {
                 .unwrap();
             for row in &before {
                 if row.address_pinned
-                    || membership.get(&row.id).unwrap().run.as_deref() != Some(run)
+                    || membership.get(&row.id, 0).unwrap().run.as_deref() != Some(run)
                 {
                     let preserved = after.iter().find(|other| other.id == row.id).unwrap();
                     assert_eq!(
@@ -766,7 +766,7 @@ async fn distributions_and_rebuilds_preserve_other_runs_stored_patch() {
                     .iter()
                     .filter(|f| {
                         f.fixture_path == request.fixture_path
-                            && membership.get(&f.id).unwrap().run.as_deref() == Some(run)
+                            && membership.get(&f.id, 0).unwrap().run.as_deref() == Some(run)
                     })
                     .map(|f| after.iter().find(|row| row.id == f.id).unwrap().address)
                     .min()
@@ -847,7 +847,7 @@ async fn every_offered_slot_is_one_admit_accepts_even_before_an_auto_patch() {
     let mut access = read(&pool).await;
     let occupancy = occupancy(&mut access).await.expect("occupancy");
     // The rule and the rows disagree, or this would prove nothing.
-    let derived = plan(&mut access, &resources_root()).await.expect("plan");
+    let (_, derived) = plan(&mut access, &resources_root()).await.expect("plan");
     let stored = fixtures_db::get_patched_fixtures(&mut access)
         .await
         .expect("patch");
@@ -855,7 +855,7 @@ async fn every_offered_slot_is_one_admit_accepts_even_before_an_auto_patch() {
         derived.assignments.iter().any(|a| {
             stored
                 .iter()
-                .any(|row| row.id == a.fixture && row.footprint() != Some(a.footprint))
+                .any(|row| row.id == a.block.fixture && row.footprint() != Some(a.footprint))
         }),
         "the rule orders the rig by where it hangs; the rows do not"
     );
@@ -1526,4 +1526,19 @@ async fn lights_on_the_floor_land_where_asked_and_only_collide_in_place() {
         .await
         .unwrap();
     assert!(again.refusal.is_some(), "{again:?}");
+}
+
+#[tokio::test]
+async fn an_incomplete_allocation_cannot_displace_a_light_it_could_not_fit() {
+    let (_dir, pool) = seeded().await;
+    let before = stored(&pool).await;
+    let mut access = write(&pool).await;
+    let (blocks, mut allocation) = plan(&mut access, &resources_root()).await.unwrap();
+    let last = allocation.assignments.pop().unwrap();
+    allocation
+        .notes
+        .push(luma_scene::patch::Note::NoRoom { block: last.block });
+    assert!(apply(&mut access, blocks, &allocation).await.is_err());
+    access.commit().await.unwrap();
+    assert_eq!(stored(&pool).await, before);
 }

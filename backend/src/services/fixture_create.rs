@@ -105,7 +105,7 @@ pub enum Naming<'a> {
 }
 
 /// The node carries the **same id** as the row — the contract
-/// [`luma_scene::patch::Fixture::id`] states — so a placement is found by
+/// [`luma_scene::patch::BlockId::fixture`] states — so a placement is found by
 /// looking up the fixture, with no join table between them.
 pub async fn create(
     access: &mut VenueAccess<'_, Write>,

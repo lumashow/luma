@@ -22,7 +22,7 @@
 use std::borrow::Cow;
 use std::path::Path;
 
-use luma_scene::patch::{allocate, Address, Allocation, Fixture, Footprint, Occupancy};
+use luma_scene::patch::{allocate, Address, Allocation, Block, BlockId, Footprint, Occupancy};
 use thiserror::Error;
 
 use crate::database::local::fixtures as fixtures_db;
@@ -94,12 +94,12 @@ impl From<String> for PatchError {
 /// it is what a new address has to avoid colliding with, and dropping it here
 /// is what made `next_addresses` and [`admit`] disagree about which channels
 /// are free.
-pub(crate) fn inputs(rows: &[PatchedFixture]) -> Vec<Fixture> {
+pub(crate) fn inputs(rows: &[PatchedFixture]) -> Vec<Block> {
     rows.iter()
         .filter_map(|row| {
             let footprint = row.footprint()?;
-            Some(Fixture {
-                id: row.id.clone(),
+            Some(Block {
+                id: BlockId::new(&row.id, 0),
                 channels: footprint.channels(),
                 address: if row.address_pinned {
                     Address::Pinned(footprint)
@@ -111,13 +111,14 @@ pub(crate) fn inputs(rows: &[PatchedFixture]) -> Vec<Fixture> {
         .collect()
 }
 
-pub async fn plan(
+async fn plan(
     access: &mut impl AuthorizedVenue,
     resources_root: &Path,
-) -> Result<Allocation, String> {
-    let rows = fixtures_db::get_patched_fixtures(access).await?;
+) -> Result<(Vec<Block>, Allocation), String> {
+    let blocks = inputs(&fixtures_db::get_patched_fixtures(access).await?);
     let venue = crate::venue_graph::resolved(access, resources_root).await?;
-    Ok(allocate(&venue, &inputs(&rows)))
+    let allocation = allocate(&venue, &blocks);
+    Ok((blocks, allocation))
 }
 
 /// **Keeps hand-set addresses.** A pinned fixture stays where a person put
@@ -129,32 +130,55 @@ pub async fn auto_patch(
     access: &mut VenueAccess<'_, Write>,
     resources_root: &Path,
 ) -> Result<AutoPatchReport, String> {
-    let allocation = plan(access, resources_root).await?;
-    let before: Vec<PatchedFixture> = fixtures_db::get_patched_fixtures(access).await?;
+    let (before, allocation) = plan(access, resources_root).await?;
+    let moved = apply(access, before, &allocation).await?;
+    Ok(AutoPatchReport {
+        moved,
+        notes: allocation.notes.iter().map(PatchNote::from).collect(),
+    })
+}
 
+/// Whole-venue and single-run allocations have the same write rules. A
+/// partial plan could reuse a slot whose owner has nowhere to move.
+pub(crate) async fn apply(
+    access: &mut VenueAccess<'_, Write>,
+    before: Vec<Block>,
+    allocation: &Allocation,
+) -> Result<usize, String> {
+    for note in &allocation.notes {
+        if matches!(note, luma_scene::patch::Note::NoRoom { .. }) {
+            return Err(PatchNote::from(note).message);
+        }
+    }
+    if allocation
+        .assignments
+        .iter()
+        .any(|a| a.block.dmx_break != 0)
+    {
+        return Err("Only the first DMX break can be stored".into());
+    }
+    let held: std::collections::HashMap<_, _> = before
+        .into_iter()
+        .filter_map(|b| Some((b.id, b.address.footprint()?)))
+        .collect();
     let mut moved = 0;
     for assignment in &allocation.assignments {
-        let unchanged = before.iter().any(|row| {
-            row.id == assignment.fixture && row.footprint() == Some(assignment.footprint)
-        });
-        if unchanged {
+        let id = &assignment.block;
+        let at = assignment.footprint;
+        if assignment.pinned || held.get(id) == Some(&at) {
             continue;
         }
         fixtures_db::update_fixture_address(
             access,
-            &assignment.fixture,
-            i64::from(assignment.footprint.universe()),
-            i64::from(assignment.footprint.address()),
+            &id.fixture,
+            i64::from(at.universe()),
+            i64::from(at.address()),
             false,
         )
         .await?;
         moved += 1;
     }
-
-    Ok(AutoPatchReport {
-        moved,
-        notes: allocation.notes.iter().map(PatchNote::from).collect(),
-    })
+    Ok(moved)
 }
 
 /// `run` of `None` asks for run-less addresses.
@@ -194,7 +218,7 @@ impl Patched {
         Self {
             occupancy: Occupancy::of(
                 rows.iter()
-                    .filter_map(|row| row.footprint().map(|f| (f, row.id.clone()))),
+                    .filter_map(|row| row.footprint().map(|f| (f, BlockId::new(&row.id, 0)))),
             ),
             names: rows
                 .iter()
@@ -208,7 +232,7 @@ impl Patched {
     /// that does not exist yet.
     pub fn admit(
         &self,
-        mover: Option<&str>,
+        mover: Option<&BlockId>,
         universe: u16,
         address: u16,
         channels: u16,
@@ -248,7 +272,7 @@ impl Patched {
             narrow(address),
             narrow(row.num_channels),
         )?;
-        self.occupancy.claim(footprint, &row.id);
+        self.occupancy.claim(footprint, BlockId::new(&row.id, 0));
         self.names.insert(row.id.clone(), display_name(row));
         Ok(())
     }
@@ -295,7 +319,8 @@ pub async fn set_address(
     }
     let channels = u16::try_from(row.num_channels).unwrap_or(u16::MAX);
 
-    let footprint = Patched::of(&rows).admit(Some(id), universe, address, channels)?;
+    let footprint =
+        Patched::of(&rows).admit(Some(&BlockId::new(id, 0)), universe, address, channels)?;
 
     fixtures_db::update_fixture_address(
         access,
@@ -365,7 +390,8 @@ pub async fn set_mode(
         let universe = u16::try_from(universe).unwrap_or(u16::MAX);
         let address = u16::try_from(address).unwrap_or(u16::MAX);
         Some(
-            match Patched::of(&rows).admit(Some(id), universe, address, channels) {
+            match Patched::of(&rows).admit(Some(&BlockId::new(id, 0)), universe, address, channels)
+            {
                 Ok(footprint) => footprint,
                 Err(refusal) if !allow_move => return Err(refusal),
                 // The allocator, not a local scan: `next_addresses` is the one
