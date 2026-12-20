@@ -114,7 +114,8 @@ pub struct Object {
     /// Index into [`Mvr::objects`]. Layers have none.
     pub parent: Option<usize>,
     pub matrix: Matrix,
-    /// The UUID of the fixture this is one more body of.
+    /// The UUID of the fixture whose console number this goes by. Its address
+    /// is its own.
     pub multipatch: Option<String>,
     /// The archive entry that defines it. Some writers leave off `.gdtf`.
     pub gdtf_spec: Option<String>,
@@ -455,7 +456,12 @@ impl Reader {
                 name: attribute(node, "name"),
                 parent,
                 matrix: matrix(node)?,
-                multipatch: node.attribute("multipatch").map(str::to_owned),
+                multipatch: node
+                    .attribute("multipatch")
+                    .map(str::trim)
+                    // Both are how a writer says there is none.
+                    .filter(|id| id.contains(|c: char| c != '0' && c != '-'))
+                    .map(str::to_owned),
                 gdtf_spec: owned("GDTFSpec"),
                 gdtf_mode: owned("GDTFMode"),
                 fixture_id,

@@ -50,9 +50,12 @@ pub struct Fixture {
     pub geometry: Option<String>,
     /// The name of a DMX mode in that file.
     pub mode: String,
+    /// Empty only for one that goes by the number of its `multipatch`.
     pub fixture_id: String,
     /// The UUID of a [`Content::FocusPoint`] of the scene.
     pub focus: Option<String>,
+    /// The UUID of the fixture whose number this goes by.
+    pub multipatch: Option<String>,
     /// One per DMX break. None for a fixture that is not patched.
     pub addresses: Vec<Address>,
     pub invert_pan: bool,
@@ -207,11 +210,18 @@ fn write_node(
     // Writing to a string cannot fail.
     let _ = write!(
         xml,
-        "<{tag} uuid=\"{}\" name=\"{}\"><Matrix>{}</Matrix>",
+        "<{tag} uuid=\"{}\" name=\"{}\"",
         guid(&node.uuid)?,
         escape(&node.name)?,
-        node.matrix,
     );
+    if let Content::Fixture(Fixture {
+        multipatch: Some(parent),
+        ..
+    }) = &node.content
+    {
+        let _ = write!(xml, " multipatch=\"{}\"", guid(parent)?);
+    }
+    let _ = write!(xml, "><Matrix>{}</Matrix>", node.matrix);
     match &node.content {
         Content::Group => {}
         Content::SceneObject(geometry)
@@ -235,8 +245,12 @@ fn write_node(
                     file(model, ".glb")?
                 );
             }
-            if fixture.mode.trim().is_empty() || fixture.fixture_id.trim().is_empty() {
-                return error(format!("{:?} needs a mode and a fixture ID", node.name));
+            let unnumbered = fixture.fixture_id.trim().is_empty();
+            if fixture.mode.trim().is_empty() || unnumbered != fixture.multipatch.is_some() {
+                return error(format!(
+                    "{:?} needs a mode and either a fixture ID or a multipatch",
+                    node.name
+                ));
             }
             let _ = write!(
                 xml,
@@ -270,13 +284,16 @@ fn write_node(
                 }
                 let _ = write!(xml, "<Address break=\"{dmx_break}\">{absolute}</Address>");
             }
-            let _ = write!(
-                xml,
-                "</Addresses><FixtureID>{}</FixtureID><FixtureIDNumeric>{}</FixtureIDNumeric>\
-                 <UnitNumber>0</UnitNumber>",
-                escape(&fixture.fixture_id)?,
-                Fixture::numeric_id(&fixture.fixture_id),
-            );
+            xml.push_str("</Addresses>");
+            if fixture.multipatch.is_none() {
+                let _ = write!(
+                    xml,
+                    "<FixtureID>{}</FixtureID><FixtureIDNumeric>{}</FixtureIDNumeric>",
+                    escape(&fixture.fixture_id)?,
+                    Fixture::numeric_id(&fixture.fixture_id),
+                );
+            }
+            xml.push_str("<UnitNumber>0</UnitNumber>");
         }
     }
     // A group is nothing but its list, so one with none in it still has one.

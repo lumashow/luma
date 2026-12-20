@@ -294,6 +294,13 @@ after it. A new migration adds its line here.
   `data_format()` is under 10, because published builds of format 7 to 9
   ignore them and would drive it the wrong way. Raise it to 10 only once
   both channels publish a client with `SYNC_FORMAT = 10`.
+- `20261220042000_multipatch.sql` — after `20261220040000_fixture_number.sql`
+  and before the client includes `multipatch_of` in fixture uploads: until it
+  runs, every fixture upload from that client is refused. Additive, with no
+  backfill, sync rule change or format bump. The server refuses a link while
+  `data_format()` is under 10. Before raising it, publish a build with
+  `SYNC_FORMAT = 10` to both stable and nightly. Enable MVR imports only
+  after that, not at 9: one multipatch fixture would have its venue refused.
 - `20261220043000_object_roles.sql` — before the client that uploads
   `venue_nodes` with `role` and `focus_id`, which is refused without them. The
   sync rules select whole rows and no row changes. A build of format 9 or

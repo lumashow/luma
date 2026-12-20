@@ -79,8 +79,10 @@ pub enum Warning {
     Overlap(u32),
     /// Only the address of the lowest DMX break is patched.
     ExtraAddresses,
-    /// One more body of another fixture, which Luma cannot drive with it.
+    /// This fixture uses another fixture's console number.
     Multipatch,
+    /// The link names no independently numbered fixture.
+    BrokenMultipatch,
     /// Mounted on this geometry of its parent's GDTF, and placed as if from
     /// the parent itself.
     ChildPosition(String),
@@ -127,6 +129,12 @@ pub fn plan(mvr: &Mvr) -> Result<Plan<'_>, String> {
     } = define(mvr, MAX_HELD)?;
     let mut nodes: Vec<Node> = Vec::new();
     let mut patched = Occupancy::of([]);
+    let numbered: BTreeSet<_> = mvr
+        .objects()
+        .iter()
+        .filter(|object| object.kind == "Fixture" && object.multipatch.is_none())
+        .map(|object| object.uuid.to_ascii_lowercase())
+        .collect();
     // Each node's placement in the file's world and on the stage.
     let mut placed: Vec<(DAffine3, DAffine3)> = Vec::new();
 
@@ -168,6 +176,13 @@ pub fn plan(mvr: &Mvr) -> Result<Plan<'_>, String> {
                 .map_err(|why| warnings.push(Warning::Unresolved(why)))
                 .ok();
             let found = definition.as_ref().map(|id| &definitions[id]);
+            if let Some(parent) = &object.multipatch {
+                warnings.push(if numbered.contains(&parent.to_ascii_lowercase()) {
+                    Warning::Multipatch
+                } else {
+                    Warning::BrokenMultipatch
+                });
+            }
             let patch = patch(object, channels, &mut patched, &mut warnings);
             if found.is_some() {
                 let base_plate = found
@@ -243,7 +258,8 @@ fn ignored(object: &Object, has_definition: bool) -> impl Iterator<Item = String
     let more = [
         (
             "FixtureID",
-            object.kind != "Fixture" && object.fixture_id.is_some(),
+            (object.kind != "Fixture" || object.multipatch.is_some())
+                && object.fixture_id.is_some(),
         ),
         (
             "DMXInvertPan",
@@ -252,6 +268,10 @@ fn ignored(object: &Object, has_definition: bool) -> impl Iterator<Item = String
         (
             "DMXInvertTilt",
             object.kind != "Fixture" && object.invert_tilt,
+        ),
+        (
+            "multipatch",
+            object.kind != "Fixture" && object.multipatch.is_some(),
         ),
         ("Position", object.position.is_some()),
         ("Focus", object.kind != "Fixture" && object.focus.is_some()),
@@ -406,10 +426,6 @@ fn patch(
     patched: &mut Occupancy,
     warnings: &mut Vec<Warning>,
 ) -> Option<Footprint> {
-    if object.multipatch.is_some() {
-        warnings.push(Warning::Multipatch);
-        return None;
-    }
     // Address 0 is how a file says there is none.
     let mut addresses = object.addresses.clone();
     addresses.sort_by_key(|a| a.dmx_break);

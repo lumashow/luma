@@ -165,6 +165,8 @@ fn slots_that_are_not_certain_are_refused_with_the_reason() {
     let looped = r#"<Geometry Name="Base"><GeometryReference Name="A" Geometry="Arm"/></Geometry>
 <Geometry Name="Arm"><GeometryReference Name="B" Geometry="Arm"/><GeometryReference Name="C" Geometry="Arm"/></Geometry>"#;
     let twins = r#"<Geometry Name="Base"><Beam Name="Beam"/><Beam Name="Beam"/></Geometry>"#;
+    let ambiguous = r#"<Geometry Name="Base"><Beam Name="Pixel"/><GeometryReference Name="A" Geometry="Arm"><Break DMXOffset="2"/></GeometryReference></Geometry>
+<Geometry Name="Arm"><Beam Name="Pixel"/></Geometry>"#;
     let overlap = pixels(&[
         reference("P1", "Pixel", &[(2, 1)]),
         reference("P2", "Pixel", &[(2, 2)]),
@@ -197,6 +199,7 @@ fn slots_that_are_not_certain_are_refused_with_the_reason() {
             mode(&one(&[(1, 1), (1, 5), (1, 9)]), &[pixel("1")]),
             "repeats Break 1",
         ),
+        (mode(ambiguous, &[pixel("1")]), "two geometries"),
         (mode(nested, &[pixel("1")]), "inside a referenced geometry"),
         (mode(looped, &[("1", "1", "Base")]), "too many geometries"),
     ];

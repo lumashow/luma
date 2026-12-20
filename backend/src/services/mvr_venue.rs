@@ -8,7 +8,7 @@
 //! neither a fixture row nor a model.
 //!
 //! Import writes free transforms and nullable addresses and must wait for
-//! server format 9. Inversion, object roles and focus links require format 10.
+//! server format 9. Inversion, multipatch, roles and focus links require 10.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::Cursor;
@@ -121,6 +121,8 @@ struct Object {
 
 struct Light {
     number: Option<String>,
+    /// The UUID in the file of the fixture whose number it goes by.
+    multipatch: Option<String>,
     gdtf: Option<FileHash>,
     mode: String,
     manufacturer: String,
@@ -204,6 +206,7 @@ impl Scene {
                 });
                 Light {
                     number: object.fixture_id.clone(),
+                    multipatch: object.multipatch.clone(),
                     gdtf,
                     mode,
                     manufacturer: definition
@@ -312,6 +315,7 @@ fn rows(objects: Vec<Object>, venue_id: &str, root: &str) -> (VenueGraphRows, Ve
                     id: id.clone(),
                     uid: None,
                     fixture_number: light.number,
+                    multipatch_of: light.multipatch.map(|of| across(venue_id, &of)),
                     venue_id: venue_id.to_owned(),
                     universe: light.footprint.map(|at| at.universe().into()),
                     address: light.footprint.map(|at| at.address().into()),

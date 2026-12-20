@@ -65,6 +65,8 @@ pub struct Omitted {
 pub enum Why {
     /// A library or built-in fixture: there is no GDTF to describe it.
     NoGdtf,
+    /// Its console number comes from a fixture missing from the export.
+    MissingMultipatch,
     /// It is an assembly of models, or a catalog ref this build does not know.
     NoModel,
     /// The solved venue gives it no place.
@@ -259,6 +261,32 @@ pub async fn export(
         within.insert(&pose.node, (parent, inside.or(parent)));
     }
 
+    // A multipatch can only name a numbered fixture actually in this file.
+    // Keep a fallback number for an orphan if the caller accepts omissions.
+    let numbered: HashSet<_> = written
+        .iter()
+        .filter_map(|item| match &item.content {
+            Content::Fixture(f) if f.multipatch.is_none() => Some(item.uuid.clone()),
+            _ => None,
+        })
+        .collect();
+    for item in &mut written {
+        if let Content::Fixture(light) = &mut item.content {
+            if let Some(parent) = &light.multipatch {
+                if numbered.contains(parent) {
+                    light.fixture_id.clear();
+                } else {
+                    omit(
+                        &across(venue_id, &item.uuid),
+                        item.name.clone(),
+                        Why::MissingMultipatch,
+                    );
+                    light.multipatch = None;
+                }
+            }
+        }
+    }
+
     // Rows the solve could not place have no pose to be found by above.
     let patched: HashSet<&str> = patch.iter().map(|row| row.id.as_str()).collect();
     for warned in solved.warnings() {
@@ -373,6 +401,10 @@ impl Assets<'_> {
                 fixture_id: number.to_string(),
                 // Set once it is known what is written.
                 focus: None,
+                multipatch: row
+                    .multipatch_of
+                    .as_ref()
+                    .map(|of| across(self.venue_id, of)),
                 addresses,
                 invert_pan: row.invert_pan,
                 invert_tilt: row.invert_tilt,
