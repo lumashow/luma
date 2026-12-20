@@ -87,13 +87,20 @@ fn sample(column: &str) -> Option<Option<&'static str>> {
     })
 }
 
-/// A node's placement columns. The fixture's node is a root (`kind` samples
-/// as `venue`), and the schema's CHECK says a root has no placement.
+/// The columns a root leaves empty. The fixture's node is one (`kind` samples
+/// as `venue`), and the schema's CHECKs say it has no placement, role or focus.
 fn root_placement(synced: &super::schema::SyncedTable, column: &str) -> bool {
     synced.name == "venue_nodes"
         && matches!(
             column,
-            "parent_id" | "my_socket" | "their_socket" | "roll" | "transform" | "sibling_order"
+            "parent_id"
+                | "my_socket"
+                | "their_socket"
+                | "roll"
+                | "transform"
+                | "sibling_order"
+                | "role"
+                | "focus_id"
         )
 }
 
@@ -298,6 +305,69 @@ async fn a_placement_uploads_whole_whichever_part_of_it_changed() {
         data.as_object_mut().unwrap().remove("updated_at");
         assert_eq!(data, uploaded, "{edit}");
     }
+}
+
+/// A download can take a focus point away before it brings the light that is
+/// no longer aimed at it, and can bring a light before its point.
+#[tokio::test]
+async fn a_focus_downloads_in_either_order_and_goes_with_its_point() {
+    let (_directory, pool) = database("focus.db").await;
+    let mut receiver = pool.acquire().await.unwrap();
+    let nodes = table("venue_nodes").unwrap();
+    let (put, delete) = statements(nodes);
+    let free = "[0.0,0.0,0.0,0.0,0.0,0.0,1.0]";
+    sqlx::raw_sql(
+        "INSERT INTO venues (id, uid, name) VALUES ('v', 'user-1', 'Hall');
+         PRAGMA foreign_keys = ON; BEGIN",
+    )
+    .execute(&mut *receiver)
+    .await
+    .unwrap();
+    for (id, kind, role, focus) in [
+        ("root", "venue", None, None),
+        ("light", "fixture", None, Some("point")),
+        ("point", "piece", Some("focus_point"), None),
+    ] {
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(put.clone()));
+        for column in nodes.columns {
+            query = query.bind(match *column {
+                "id" => Some(id),
+                "venue_id" => Some("v"),
+                "kind" => Some(kind),
+                "parent_id" => (kind != "venue").then_some("root"),
+                "transform" => (kind != "venue").then_some(free),
+                "role" => role,
+                "focus_id" => focus,
+                "created_at" | "updated_at" => Some("2026-12-20T00:00:00Z"),
+                _ => None,
+            });
+        }
+        query.execute(&mut *receiver).await.unwrap();
+    }
+    let focus = "SELECT focus_id FROM venue_nodes WHERE id = 'light'";
+    sqlx::raw_sql("COMMIT; BEGIN")
+        .execute(&mut *receiver)
+        .await
+        .unwrap();
+    let aimed: Option<String> = sqlx::query_scalar(focus)
+        .fetch_one(&mut *receiver)
+        .await
+        .unwrap();
+    assert_eq!(aimed.as_deref(), Some("point"));
+    sqlx::query(sqlx::AssertSqlSafe(delete))
+        .bind("point")
+        .execute(&mut *receiver)
+        .await
+        .unwrap();
+    sqlx::raw_sql("COMMIT")
+        .execute(&mut *receiver)
+        .await
+        .unwrap();
+    let aimed: Option<String> = sqlx::query_scalar(focus)
+        .fetch_one(&mut *receiver)
+        .await
+        .unwrap();
+    assert_eq!(aimed, None);
 }
 
 #[test]

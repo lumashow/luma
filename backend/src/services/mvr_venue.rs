@@ -8,7 +8,7 @@
 //! neither a fixture row nor a model.
 //!
 //! Import writes free transforms and nullable addresses and must wait for
-//! server format 9. Inversion and multipatch links require format 10.
+//! server format 9. Inversion, multipatch, roles and focus links require 10.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::Cursor;
@@ -26,7 +26,7 @@ use crate::error::CommandError;
 use crate::fixtures::gdtf::Note;
 use crate::fixtures::imported;
 use crate::models::fixtures::PatchedFixture;
-use crate::models::venue_graph::{VenueGraphRows, VenueNode};
+use crate::models::venue_graph::{NodeRole, VenueGraphRows, VenueNode};
 use crate::models::venues::Venue;
 use crate::mvr_import::models::{self, Models};
 use crate::mvr_import::{self, Warning};
@@ -115,6 +115,7 @@ struct Object {
     parent: Option<usize>,
     at: LocalTransform,
     model: Option<String>,
+    role: Option<NodeRole>,
     light: Option<Light>,
 }
 
@@ -131,6 +132,8 @@ struct Light {
     footprint: Option<Footprint>,
     invert_pan: bool,
     invert_tilt: bool,
+    /// The id in the file of the focus point it is aimed at.
+    focus: Option<String>,
 }
 
 struct File {
@@ -215,6 +218,7 @@ impl Scene {
                     footprint: fixture.patch,
                     invert_pan: object.invert_pan,
                     invert_tilt: object.invert_tilt,
+                    focus: fixture.focus.map(|i| plan.nodes[i].object.uuid.clone()),
                 }
             });
 
@@ -244,6 +248,7 @@ impl Scene {
                 parent: object.parent,
                 at: node.local,
                 model: model.map(|i| refs[i].clone()),
+                role: node.role,
                 light,
             });
         }
@@ -276,6 +281,8 @@ fn rows(objects: Vec<Object>, venue_id: &str, root: &str) -> (VenueGraphRows, Ve
         catalog_ref,
         label,
         placement,
+        role: None,
+        focus: None,
     };
     let mut nodes = vec![node(root.to_owned(), NodeKind::Venue, None, None, None)];
     let mut patch = Vec::new();
@@ -289,6 +296,9 @@ fn rows(objects: Vec<Object>, venue_id: &str, root: &str) -> (VenueGraphRows, Ve
         edge.sibling_order = Some(next[parent]);
         next[parent] += 1;
         let label = object.label;
+        let light = object.light.as_ref();
+        let focus = light.and_then(|light| light.focus.as_deref());
+        let focus = focus.map(|point| across(venue_id, point));
         let catalog_ref = match object.light {
             None => object.model,
             Some(light) => {
@@ -323,7 +333,11 @@ fn rows(objects: Vec<Object>, venue_id: &str, root: &str) -> (VenueGraphRows, Ve
                 looks
             }
         };
-        nodes.push(node(id, object.kind, catalog_ref, label, Some(edge)));
+        nodes.push(VenueNode {
+            role: object.role,
+            focus,
+            ..node(id, object.kind, catalog_ref, label, Some(edge))
+        });
     }
     let rows = VenueGraphRows {
         nodes,

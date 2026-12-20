@@ -253,6 +253,33 @@ pub async fn uploading(connection: &mut SqliteConnection) -> Result<(), String> 
         .map_err(|error| format!("failed to resume uploading: {error}"))
 }
 
+/// Have the next checkpoint write these rows as the server has them. For a
+/// change made here under [`local_only`] because the server makes it too: if
+/// it does not, the rows go back to what they were. Nothing to do in a library
+/// that does not sync, which has none of PowerSync's tables.
+pub async fn leave_to_server(
+    connection: &mut SqliteConnection,
+    table: &str,
+    rows: &[String],
+) -> Result<(), String> {
+    let failed = |error| format!("failed to leave {table} to the server: {error}");
+    let syncs: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name = 'ps_updated_rows')",
+    )
+    .fetch_one(&mut *connection)
+    .await
+    .map_err(failed)?;
+    for row in rows.iter().filter(|_| syncs) {
+        sqlx::query("INSERT OR IGNORE INTO ps_updated_rows (row_type, row_id) VALUES (?, ?)")
+            .bind(table)
+            .bind(row)
+            .execute(&mut *connection)
+            .await
+            .map_err(failed)?;
+    }
+    Ok(())
+}
+
 pub async fn unattribute(connection: &mut SqliteConnection) -> Result<(), String> {
     sqlx::query("DELETE FROM temp.luma_attribution")
         .execute(connection)

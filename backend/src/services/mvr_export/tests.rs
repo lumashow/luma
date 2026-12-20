@@ -419,6 +419,50 @@ async fn what_cannot_be_written_is_refused_until_the_caller_accepts_it() {
     assert_eq!(written[1], &across(&venue, &kept));
 }
 
+/// A point left out takes the links to it along, and stands in the list. What
+/// was put under a point that is written goes beside it.
+#[tokio::test]
+async fn no_light_names_a_focus_point_that_is_not_in_the_file() {
+    let directory = tempfile::tempdir().unwrap();
+    let services = signed_in(directory.path(), resources()).await;
+    let venue = create_venue(&services, "Room".into(), None)
+        .await
+        .unwrap()
+        .id;
+    let file = imported::test_file("Probe", &[("Standard", 5)]);
+    let hash = import(&services, &venue, imported::MEDIA_TYPE, &file).await;
+    let path = imported::fixture_path(&venue, &hash, "Standard");
+    let floor = |root| Edge::free(root, askew([1.0, 0.0, 1.0]));
+    let absent = FileHash::of(b"never imported");
+    let lost = stand(&services, &venue, "piece", &format!("glb:{absent}"), floor).await;
+    let kept = stand(&services, &venue, "piece", SPEAKER, floor).await;
+    let under = |_| Edge::free(&kept, askew([0.0, 2.0, 0.0]));
+    let one = patch(&services, &venue, &path, None, under).await;
+    let two = patch(&services, &venue, &path, None, floor).await;
+    let mut access = write(&services, &venue).await;
+    for (light, point) in [(&one, &lost), (&two, &kept)] {
+        graph_db::set_role(&mut access, point, Some(NodeRole::FocusPoint))
+            .await
+            .unwrap();
+        graph_db::set_focus(&mut access, light, Some(point))
+            .await
+            .unwrap();
+    }
+    access.commit().await.unwrap();
+
+    let export = export_of(&services, &venue, true).await.unwrap();
+    let omitted: Vec<_> = export.omitted.iter().map(|o| &o.node).collect();
+    assert_eq!(omitted, [&lost]);
+    let objects = export.mvr.objects();
+    let of = |id: &str| {
+        let uuid = across(&venue, id);
+        objects.iter().find(|o| o.uuid == uuid).unwrap()
+    };
+    assert_eq!(of(&one).focus, None);
+    assert_eq!(of(&two).focus, Some(across(&venue, &kept)));
+    assert_eq!(of(&one).parent, of(&kept).parent);
+}
+
 /// What the file says of where a fixture hangs is needed to place it, and here
 /// the file is on another device until the export asks for it.
 #[tokio::test]
