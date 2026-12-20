@@ -196,14 +196,9 @@ impl PickGeometry {
                     .or_insert(Aabb::EMPTY)
                     .union(&draw_bounds);
             }
-            let (scale, rotation, translation) = draw.model.to_scale_rotation_translation();
             let node = graph.insert(
                 None,
-                Transform {
-                    translation,
-                    rotation,
-                    scale,
-                },
+                draw.model,
                 NodeContent::Mesh {
                     mesh: MeshHandle(draw.mesh as u32),
                     material: MaterialHandle(0),
@@ -214,7 +209,8 @@ impl PickGeometry {
                 ordered.push(object.clone());
                 anchors.insert(
                     object.clone(),
-                    object_pose(scene, &object).map_or(translation, |pose| pose.anchor),
+                    object_pose(scene, &object)
+                        .map_or_else(|| draw.model.w_axis.truncate(), |pose| pose.anchor),
                 );
             }
             if objects.len() <= node.0 as usize {
@@ -370,11 +366,9 @@ mod tests {
         }
     }
 
-    #[test]
-    fn the_pick_geometry_is_reused_until_a_draw_moves() {
-        let camera = Camera::default();
-        let mut scene = scene_desc::Scene {
-            id: "reuse".into(),
+    fn deck(camera: Camera, geometry: scene_desc::Geometry) -> scene_desc::Scene {
+        scene_desc::Scene {
+            id: "pick".into(),
             times: vec![0.0],
             editing: true,
             aim_arrows: false,
@@ -389,13 +383,63 @@ mod tests {
             state: std::collections::BTreeMap::new(),
             pieces: vec![scene_desc::Piece {
                 id: "deck".into(),
-                geometry: scene_desc::Geometry::mesh("stage_lab/stage_praticavel_2x1x1.glb"),
+                geometry,
                 kind: "floor".into(),
                 pos: [1.0, 2.0, 3.0],
                 rot: [0.0, 0.0, 0.6],
                 scale: 1.0,
             }],
-        };
+        }
+    }
+
+    #[test]
+    fn a_part_its_model_shears_is_picked_where_it_is_drawn() {
+        let mut glb = luma_scene::mesh::Glb::solid(
+            luma_scene::mesh::box_mesh(Vec3::splat(2.0)),
+            Default::default(),
+        );
+        // Stretched after it was turned, which no scale and turn can say.
+        glb.nodes[0].local = Mat4::from_scale(Vec3::new(3.0, 1.0, 1.0))
+            * Mat4::from_rotation_z(std::f32::consts::FRAC_PI_4);
+        let camera = Camera::default();
+        let scene = deck(
+            camera,
+            scene_desc::Geometry::Model(scene_desc::Model {
+                source: ModelRef(luma_scene::asset::FileHash::of(b"sheared")),
+                glb: Some(Arc::new(glb)),
+            }),
+        );
+        let mut library = assets::Library::new("");
+        let frame = luma_render::build_frame_with(
+            &scene,
+            &Default::default(),
+            &|_, _| None,
+            0.0,
+            &mut library,
+        )
+        .unwrap();
+        let pick = PickSnapshot::from_frame(&frame, &scene, camera, &mut PickCache::default());
+        let object = EditorObject::StagePiece("deck".into());
+        let drawn = picked_draws(&frame)
+            .iter()
+            .find(|draw| draw.editor_object.as_ref() == Some(&object))
+            .unwrap();
+        let viewport = Vec2::new(1200.0, 800.0);
+        for corner in Aabb::new(Vec3::splat(-0.95), Vec3::splat(0.95)).corners() {
+            let inside = drawn.model.transform_point3(corner);
+            let ndc = camera.project(inside, viewport.x / viewport.y);
+            let at = (ndc.truncate() * Vec2::new(0.5, -0.5) + 0.5) * viewport;
+            assert_eq!(pick.pick(at, viewport).as_ref(), Some(&object), "{corner}");
+        }
+    }
+
+    #[test]
+    fn the_pick_geometry_is_reused_until_a_draw_moves() {
+        let camera = Camera::default();
+        let mut scene = deck(
+            camera,
+            scene_desc::Geometry::mesh("stage_lab/stage_praticavel_2x1x1.glb"),
+        );
         let mut library = assets::Library::new(
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../resources/meshes"),
         );

@@ -4,7 +4,7 @@
 //! mid-drag, which is the arrangement this replaces.
 
 use crate::bvh::{MeshSource, Ray, RayHit};
-use glam::{Mat4, Quat, Vec3};
+use glam::Mat4;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, PartialOrd, Ord)]
 pub struct NodeId(pub u32);
@@ -14,36 +14,6 @@ pub struct MeshHandle(pub u32);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub struct MaterialHandle(pub u32);
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Transform {
-    pub translation: Vec3,
-    pub rotation: Quat,
-    pub scale: Vec3,
-}
-
-impl Default for Transform {
-    fn default() -> Self {
-        Self {
-            translation: Vec3::ZERO,
-            rotation: Quat::IDENTITY,
-            scale: Vec3::ONE,
-        }
-    }
-}
-
-impl Transform {
-    pub fn from_translation(t: Vec3) -> Self {
-        Self {
-            translation: t,
-            ..Default::default()
-        }
-    }
-
-    pub fn matrix(&self) -> Mat4 {
-        Mat4::from_scale_rotation_translation(self.scale, self.rotation, self.translation)
-    }
-}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum NodeContent {
@@ -76,7 +46,8 @@ impl NodeFlags {
 #[derive(Clone, Debug)]
 pub struct Node {
     pub parent: Option<NodeId>,
-    pub local: Transform,
+    /// In the parent's frame. Any affine map: a model may shear its parts.
+    pub local: Mat4,
     /// Cached world matrix, valid after
     /// [`SceneGraph::update_world_transforms`].
     pub world: Mat4,
@@ -120,7 +91,7 @@ impl SceneGraph {
     pub fn insert(
         &mut self,
         parent: Option<NodeId>,
-        local: Transform,
+        local: Mat4,
         content: NodeContent,
         flags: NodeFlags,
     ) -> NodeId {
@@ -164,7 +135,7 @@ impl SceneGraph {
                 continue;
             }
             let parent_world = parent.map_or(Mat4::IDENTITY, |p| self.nodes[p.0 as usize].world);
-            self.nodes[i].world = parent_world * self.nodes[i].local.matrix();
+            self.nodes[i].world = parent_world * self.nodes[i].local;
             self.dirty[i] = false;
             recomputed[i] = true;
         }
@@ -222,11 +193,12 @@ impl SceneGraph {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use glam::Vec3;
 
     fn leaf(g: &mut SceneGraph, parent: Option<NodeId>, t: Vec3) -> NodeId {
         g.insert(
             parent,
-            Transform::from_translation(t),
+            Mat4::from_translation(t),
             NodeContent::Empty,
             NodeFlags::DEFAULT,
         )
