@@ -151,7 +151,8 @@ pub async fn get_fixture_definition(
     Ok((*definition).clone())
 }
 
-/// Put one fixture at a hand-chosen address, and pin it there.
+/// Put one fixture at a hand-chosen address, and pin it there. One with an
+/// address for each DMX break needs `dmx_break`, and only that one moves.
 ///
 /// Refuses a collision or a footprint past 512 with the conflict named; it
 /// does not truncate.
@@ -161,9 +162,11 @@ pub async fn set_fixture_address(
     id: String,
     universe: i64,
     address: i64,
+    dmx_break: Option<u32>,
 ) -> Result<(), CommandError> {
     let mut access = fixture_write(services, &venue_id, &id).await?;
-    patch_service::set_address(&mut access, &id, narrow(universe)?, narrow(address)?).await?;
+    let (universe, address) = (Some(narrow(universe)?), Some(narrow(address)?));
+    patch_service::edit_address(&mut access, &id, dmx_break, universe, address).await?;
     commit_and_publish(services, access).await
 }
 
@@ -516,6 +519,68 @@ mod tests {
         assert!(asked.is_err(), "{asked:?}");
         let args = json!({ "query": "", "offset": 0, "limit": 1, "venueId": room });
         assert!(dispatch(&services, "search_fixtures", &args).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn an_address_edit_moves_the_dmx_break_it_names() {
+        let directory = tempfile::tempdir().unwrap();
+        let resources = crate::resources::source_resources_root().unwrap();
+        let services = crate::test_support::signed_in(directory.path(), resources).await;
+        let room = venue(&services, "Room").await;
+        let source = directory.path().join("probe.gdtf");
+        std::fs::write(&source, imported::test_file("Probe", &[("Wide", 3)])).unwrap();
+        let args = json!({ "venueId": room, "path": source });
+        let imported = dispatch(&services, "import_gdtf", &args).await.unwrap();
+        let path = imported["added"][0]["path"].as_str().unwrap();
+        patch(&services, &room, path, "Wide").await.unwrap();
+        let rows = patched(&services, &room).await;
+        let [split, whole] = [0, 1].map(|i| rows[i]["id"].as_str().unwrap().to_owned());
+        sqlx::query(
+            "UPDATE fixtures SET universe = NULL, address = NULL,
+                 dmx_blocks = '[[0,5,1,1],[2,6,1,2]]' WHERE id = ?",
+        )
+        .bind(&split)
+        .execute(&services.db.0)
+        .await
+        .unwrap();
+
+        let edit = async |id: &str, dmx_break: Option<u32>, universe: i64, address: i64| {
+            let args = json!({
+                "venueId": room, "id": id, "universe": universe, "address": address,
+                "dmxBreak": dmx_break,
+            });
+            dispatch(&services, "set_fixture_address", &args).await
+        };
+        let row = async |id: &str| {
+            let rows = patched(&services, &room).await;
+            rows.into_iter().find(|row| row["id"] == *id).unwrap()
+        };
+
+        edit(&split, Some(2), 7, 40).await.unwrap();
+        let moved = row(&split).await;
+        assert_eq!(moved["dmxBlocks"], "[[0,5,1,1],[2,7,40,2]]");
+        assert_eq!(moved["addressPinned"], true);
+
+        // No break, one it has not got, and the channels of its other one.
+        for (dmx_break, address) in [(None, 100), (Some(1), 100), (Some(0), 41)] {
+            let refused = edit(&split, dmx_break, 7, address).await;
+            assert!(
+                matches!(refused, Err(CommandError::Invalid(_))),
+                "{refused:?}"
+            );
+        }
+        assert_eq!(row(&split).await, moved);
+
+        // The one address of an ordinary light is its break 0.
+        for (dmx_break, address) in [(None, 20), (Some(0), 30)] {
+            edit(&whole, dmx_break, 3, address).await.unwrap();
+            let row = row(&whole).await;
+            assert_eq!(
+                (&row["universe"], &row["address"]),
+                (&json!(3), &json!(address))
+            );
+            assert_eq!(row.get("dmxBlocks"), None);
+        }
     }
 
     #[tokio::test]

@@ -6,25 +6,24 @@
 //! decided for itself what overlapped would be the second occupancy rule in
 //! the codebase.
 //!
-//! The press remembers *which channel* of the fixture it landed on, so a run
+//! The press remembers *which channel* of the block it landed on, so a run
 //! picked up by its middle lands where the pointer is.
 //! The drop calls `set_fixture_address` like any other typed address and shows
 //! the same refusal, because it is the same door.
 
-use std::rc::Rc;
-
 use luma_core::Luma;
 use luma_lib::models::fixtures::PatchedFixture;
 use luma_lib::models::patch::UniverseCell;
-use luma_scene::patch::Footprint;
+use luma_scene::patch::{BlockId, Footprint};
 use luma_ui::float;
 use luma_ui::node::{AgentNode as _, Role};
 use luma_ui::{fonts, ladder, rpx};
 use rune::{
-    Color, Cursor, Cx, Drag, El, Phase, ScrollSpec, Shape, canvas_with, col, el, row, text,
+    Color, Cursor, Cx, Drag, El, Phase, Pick, ScrollSpec, Shape, canvas_with, col, el, row, text,
 };
 
-use crate::page::{self, Patch};
+use crate::page::{self, Patch, StripTarget};
+use crate::table::{block_name, name_of};
 
 /// Channels in a universe.
 const CELLS: i64 = 512;
@@ -59,31 +58,17 @@ pub(crate) fn universes(page: &Patch, cx: &mut Cx<Luma>) -> El {
                         .agent_node(Role::Text, "No universe is patched yet."),
                 );
             }
-            // Where each grid is laid out, scroll aside: a drag carried off
-            // one grid reads the channel under it on another by their offset.
-            let grids: Rc<Vec<(u16, [f32; 4])>> = Rc::new(
-                data.universes
-                    .iter()
-                    .filter_map(|u| cx.layout(&grid_key(*u)).map(|rect| (*u, rect)))
-                    .collect(),
-            );
             for universe in &data.universes {
                 let cells = data.occupancy.get(universe).map_or(&[][..], Vec::as_slice);
                 let size = cx.layout_size(&grid_key(*universe));
-                body = body.child(section(page, *universe, cells, size, &grids));
+                body = body.child(section(page, *universe, cells, size));
             }
         }
     }
     body.agent_node(Role::Card, "Patch")
 }
 
-fn section(
-    page: &Patch,
-    universe: u16,
-    cells: &[UniverseCell],
-    size: Option<[f32; 2]>,
-    grids: &Rc<Vec<(u16, [f32; 4])>>,
-) -> El {
+fn section(page: &Patch, universe: u16, cells: &[UniverseCell], size: Option<[f32; 2]>) -> El {
     let mut section = col()
         .gap(rpx(6.0))
         .child(
@@ -91,7 +76,7 @@ fn section(
                 .font(fonts::sans(rpx(12.5), fonts::REGULAR))
                 .color(ladder::foreground()),
         )
-        .child(grid(page, universe, cells, size, grids))
+        .child(grid(page, universe, cells, size))
         .children(collision_notes(universe, cells));
     if let Some((_, message)) = page
         .strip_refusal
@@ -139,20 +124,16 @@ fn fills(page: &Patch, universe: u16, cells: &[UniverseCell]) -> Vec<Color> {
             }
         }
     };
-    let lifted = page.drag.as_ref().map(|drag| drag.fixture.as_str());
-    for (index, (row, at)) in page
-        .patched()
-        .filter(|(_, at)| at.universe() == universe)
-        .enumerate()
-    {
-        let colour = if lifted == Some(row.id.as_str()) {
+    let lifted = page.drag.as_ref().map(|drag| &drag.block);
+    for (index, (row, block, at)) in page.blocks_in(universe).into_iter().enumerate() {
+        let colour = if lifted == Some(&block) {
             ladder::foreground_alpha(0.12)
         } else if page.selected.contains(&row.id) {
             ladder::foreground_90()
         } else if index % 2 == 0 {
             ladder::hover()
         } else {
-            // Two shades down the address order, so two fixtures that touch
+            // Two shades down the address order, so two blocks that touch
             // are told apart without a name on every cell.
             ladder::foreground_alpha(0.26)
         };
@@ -167,29 +148,27 @@ fn fills(page: &Patch, universe: u16, cells: &[UniverseCell]) -> Vec<Color> {
     }
     // Where the dragged run would land, so the ghost is under the pointer
     // before anything is written.
-    if let Some(drag) = page.drag.as_ref().filter(|drag| drag.universe == universe)
-        && let Some(row) = page.row(&drag.fixture)
+    if let Some(drag) = &page.drag
+        && let Some(held) = page.footprint(&drag.block)
     {
-        let start = i64::from(drag.over) - i64::from(drag.grabbed_channel);
-        // Let go, it is the fixture where it will be; in the hand, it is an
-        // offer.
-        let colour = if drag.dropped {
-            ladder::foreground_90()
-        } else {
-            ladder::accent()
+        let (strip, over, colour) = match drag.target {
+            StripTarget::Over(Some((strip, over))) => (strip, over, ladder::accent()),
+            StripTarget::Pending(strip, over) => (strip, over, ladder::foreground_90()),
+            StripTarget::Over(None) => return fills,
         };
-        paint(start, row.num_channels, colour);
+        if strip != universe {
+            return fills;
+        }
+        let start = i64::from(over) - i64::from(drag.grabbed_channel);
+        paint(start, held.channels().into(), colour);
     }
     fills
 }
 
-fn grid(
-    page: &Patch,
-    universe: u16,
-    cells: &[UniverseCell],
-    size: Option<[f32; 2]>,
-    grids: &Rc<Vec<(u16, [f32; 4])>>,
-) -> El {
+/// The interactive grid carries its own universe through Rune's hit test.
+struct Grid(u16);
+
+fn grid(page: &Patch, universe: u16, cells: &[UniverseCell], size: Option<[f32; 2]>) -> El {
     let fills = fills(page, universe, cells);
     let columns = page.grid_columns();
     let rows = CELLS / columns;
@@ -221,15 +200,15 @@ fn grid(
     .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0));
 
     let venue = page.venue_id.clone();
-    let grids = grids.clone();
-    let holders: Vec<(String, Footprint)> = page
-        .patched()
-        .filter(|(_, at)| at.universe() == universe)
-        .map(|(row, at)| (row.id.clone(), at))
+    let blocks = page.blocks_in(universe);
+    let holders: Vec<(BlockId, Footprint)> = blocks
+        .iter()
+        .map(|(_, block, at)| (block.clone(), *at))
         .collect();
     #[allow(clippy::cast_precision_loss)]
     let mut cells_area = el()
         .key(grid_key(universe))
+        .data(Grid(universe))
         .aspect_ratio(columns as f32 / rows as f32)
         .cursor(Cursor::Grab)
         .child(painted)
@@ -237,22 +216,39 @@ fn grid(
             Phase::Down => {
                 let address = channel_at([drag.w, drag.h], [drag.x, drag.y], columns);
                 let held = holders.iter().find(|(_, at)| at.covers(universe, address));
-                if let Some((fixture, _)) = held {
-                    page::grab_strip(s, &venue, fixture.clone(), universe, address, tx);
+                if let Some((block, _)) = held {
+                    page::grab_strip(s, &venue, block.clone(), universe, address, tx);
                 }
             }
-            Phase::Up => page::drop_strip(s, venue.clone()),
-            _ => {
-                let (strip, address) = over(&grids, universe, drag, columns);
-                if !page::drag_strip_to(s, &venue, strip, address) {
-                    tx.live_only();
-                }
+            Phase::Up if drag.cancelled() => page::drop_strip(s, venue.clone(), None),
+            phase => {
+                // Pick the visible cell again on release. A scrolled-out grid
+                // can lie behind the table, and a cancelled drag has no drop.
+                let [x, y] = drag.window_point();
+                let venue = venue.clone();
+                tx.element_at_with(
+                    x,
+                    y,
+                    Pick::new().interactive(true),
+                    move |s: &mut Luma, hit, tx| {
+                        let target = hit.and_then(|hit| {
+                            let Grid(strip) = *hit.data::<Grid>()?;
+                            let [_, _, w, h] = hit.rect();
+                            Some((strip, channel_at([w, h], hit.local(), columns)))
+                        });
+                        if phase == Phase::Up {
+                            page::drop_strip(s, venue, target);
+                        } else if !page::drag_strip_to(s, &venue, target) {
+                            tx.live_only();
+                        }
+                    },
+                );
             }
         })
         .agent_node(Role::Card, format!("Universe {universe} channels"));
     if let Some(size) = size {
-        for (row, at) in page.patched().filter(|(_, at)| at.universe() == universe) {
-            cells_area = cells_area.children(run(page, row, at, size));
+        for (row, block, at) in blocks {
+            cells_area = cells_area.children(run(page, row, block.dmx_break, at, size));
         }
     }
 
@@ -271,30 +267,15 @@ fn grid(
         .child(col().grow(1.0).min_w(0.0).child(cells_area))
 }
 
-/// The grids keep their offsets from each other however the page is scrolled.
-fn over(grids: &[(u16, [f32; 4])], universe: u16, drag: &Drag, columns: i64) -> (u16, u16) {
-    let home = grids.iter().find(|(u, _)| *u == universe).map(|(_, r)| *r);
-    if let Some(home) = home {
-        let at = [home[0] + drag.x, home[1] + drag.y];
-        for (other, rect) in grids {
-            if at[1] >= rect[1] && at[1] < rect[1] + rect[3] {
-                let local = [at[0] - rect[0], at[1] - rect[1]];
-                return (*other, channel_at([rect[2], rect[3]], local, columns));
-            }
-        }
-    }
-    (
-        universe,
-        channel_at([drag.w, drag.h], [drag.x, drag.y], columns),
-    )
-}
-
 /// The cells under it are what is drawn; this is what is read and found.
-fn run(page: &Patch, fixture: &PatchedFixture, at: Footprint, [w, h]: [f32; 2]) -> Vec<El> {
-    let name = fixture
-        .label
-        .clone()
-        .unwrap_or_else(|| fixture.model.clone());
+fn run(
+    page: &Patch,
+    fixture: &PatchedFixture,
+    dmx_break: u32,
+    at: Footprint,
+    [w, h]: [f32; 2],
+) -> Vec<El> {
+    let name = block_name(fixture, dmx_break);
     let selected = page.selected.contains(&fixture.id);
     let (universe, address, last) = (at.universe(), at.address(), at.last());
     let columns = page.grid_columns();
@@ -308,7 +289,7 @@ fn run(page: &Patch, fixture: &PatchedFixture, at: Footprint, [w, h]: [f32; 2]) 
         .map(|(index, (line, column, width))| {
             #[allow(clippy::cast_precision_loss)]
             let part = row()
-                .key(format!("rig/grid-run-{}-{line}", fixture.id))
+                .key(format!("rig/grid-run-{}-{dmx_break}-{line}", fixture.id))
                 .absolute(column as f32 * cell_w, line as f32 * cell_h)
                 .size(width as f32 * cell_w, cell_h)
                 .clip_rounded(0.0)
@@ -330,17 +311,22 @@ fn run(page: &Patch, fixture: &PatchedFixture, at: Footprint, [w, h]: [f32; 2]) 
                         .fill(ladder::accent()),
                 );
             }
-            part.child(
-                text(name.clone())
-                    .truncate()
+            let words = |words: String| {
+                text(words)
                     .font(fonts::sans(rpx(10.5), fonts::REGULAR))
                     .color(if selected {
                         ladder::background()
                     } else {
                         ladder::foreground()
-                    }),
-            )
-            .agent_node(
+                    })
+            };
+            let part = part.child(words(name_of(fixture)).shrink().min_w(0.0).truncate());
+            // A narrow block shortens the name, never its number.
+            let part = match fixture.footprint() {
+                Some(_) => part,
+                None => part.child(words(format!("· {dmx_break}"))),
+            };
+            part.agent_node(
                 Role::Button,
                 format!("{name} at {universe}:{address}–{last}"),
             )
@@ -384,4 +370,116 @@ fn collision_notes(universe: u16, cells: &[UniverseCell]) -> Vec<El> {
             luma_ui::notice::line(text)
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use luma_core::library::{Hue, Lasers, Patch as PatchData};
+    use luma_lib::models::fixtures::Patch as At;
+    use luma_scene::patch::Blocks;
+
+    fn light(id: &str, blocks: &[(u32, [u16; 3])]) -> PatchedFixture {
+        let blocks = blocks
+            .iter()
+            .map(|&(n, [universe, first, channels])| {
+                (n, Footprint::new(universe, first, channels).unwrap())
+            })
+            .collect();
+        PatchedFixture {
+            id: id.into(),
+            uid: None,
+            venue_id: "room".into(),
+            fixture_number: None,
+            multipatch_of: None,
+            patch: At::At(Blocks::new(blocks).unwrap()),
+            num_channels: 16,
+            manufacturer: "Synthetic".into(),
+            model: "Probe".into(),
+            mode_name: "Wide".into(),
+            fixture_path: String::new(),
+            label: None,
+            address_pinned: false,
+            invert_pan: false,
+            invert_tilt: false,
+        }
+    }
+
+    fn page(fixtures: Vec<PatchedFixture>) -> Patch {
+        let mut page = Patch::loading("room".into());
+        page.data = Some(PatchData {
+            fixtures,
+            definitions: Default::default(),
+            groups: Vec::new(),
+            usage: None,
+            universes: Vec::new(),
+            occupancy: Default::default(),
+            routes: Vec::new(),
+            lasers: Lasers {
+                rig: Default::default(),
+                routes: Vec::new(),
+                devices: Vec::new(),
+                output: None,
+            },
+            hue: Hue {
+                routes: Vec::new(),
+                bridges: Vec::new(),
+                output: None,
+            },
+        });
+        page
+    }
+
+    #[test]
+    fn blocks_that_touch_are_told_apart_whichever_light_they_are_of() {
+        let page = page(vec![
+            light("split", &[(0, [1, 1, 4]), (2, [1, 9, 4]), (3, [2, 1, 4])]),
+            light("whole", &[(0, [1, 5, 4])]),
+        ]);
+        let order: Vec<_> = page
+            .blocks_in(1)
+            .into_iter()
+            .map(|(_, block, _)| block)
+            .collect();
+        let expected = [("split", 0), ("whole", 0), ("split", 2)];
+        assert_eq!(order, expected.map(|(id, n)| BlockId::new(id, n)));
+        let fills = fills(&page, 1, &[]);
+        assert_ne!(fills[3], fills[4]);
+        assert_ne!(fills[7], fills[8]);
+    }
+
+    #[test]
+    fn a_drag_lifts_one_block_and_offers_its_own_channels() {
+        let mut page = page(vec![light("split", &[(0, [1, 1, 10]), (2, [1, 21, 6])])]);
+        page.selected.insert("split".into());
+        let before = fills(&page, 1, &[]);
+        page.drag = Some(page::StripDrag {
+            block: BlockId::new("split", 2),
+            grabbed_channel: 2,
+            target: StripTarget::Over(Some((1, 103))),
+        });
+        let during = fills(&page, 1, &[]);
+        let changed: Vec<usize> = (0..512)
+            .filter(|&cell| before[cell] != during[cell])
+            .map(|cell| cell + 1)
+            .collect();
+        let expected: Vec<usize> = (21..=26).chain(101..=106).collect();
+        assert_eq!(changed, expected);
+
+        // Leaving the visible grid removes the preview, then returning to
+        // the other universe shows only this block at its grabbed offset.
+        page.drag.as_mut().unwrap().target = StripTarget::Over(None);
+        assert_eq!(fills(&page, 1, &[])[100..106], before[100..106]);
+        let empty = fills(&page, 2, &[]);
+        page.drag.as_mut().unwrap().target = StripTarget::Over(Some((2, 103)));
+        let moved = fills(&page, 2, &[]);
+        let changed: Vec<_> = moved
+            .iter()
+            .zip(&empty)
+            .enumerate()
+            .filter(|(_, (a, b))| a != b)
+            .map(|(i, _)| i + 1)
+            .collect();
+        assert_eq!(changed, (101..=106).collect::<Vec<_>>());
+    }
 }

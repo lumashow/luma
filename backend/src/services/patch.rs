@@ -4,7 +4,7 @@
 //!
 //! - **derive** — [`plan`] solves the venue and asks the allocator where every
 //!   fixture goes; [`auto_patch`] writes that answer down;
-//! - **refuse** — [`set_address`] and [`Patched::admit`] are the only doors a typed
+//! - **refuse** — [`edit_address`] and [`Patched::admit`] are the only doors a typed
 //!   address comes through, and both go through [`Occupancy`], so "is this
 //!   address free" has exactly one implementation;
 //! - **report** — [`universe_occupancy`] is the single source for any footprint
@@ -107,7 +107,7 @@ impl From<String> for PatchError {
 
 /// The patch as the allocator takes it: the rows that are in it. A light with
 /// no address is not among them, so nothing that re-derives addresses gives it
-/// one. Only [`set_address`] does.
+/// one. Only [`edit_address`] does.
 ///
 /// The *stored* footprint of each DMX break is carried across whether or not it
 /// is pinned: it is what a new address has to avoid colliding with, and
@@ -355,9 +355,9 @@ fn at_one_address(layout: &[(u32, usize)]) -> bool {
     matches!(layout, [(0, _)])
 }
 
-/// Refuses rather than truncates, and the refusal happens before any write, so
-/// a rejected edit leaves the database exactly as it was.
-pub async fn set_address(
+/// Assign a whole single-address fixture in patch and interchange tests.
+#[cfg(test)]
+pub(crate) async fn set_address(
     access: &mut VenueAccess<'_, Write>,
     id: &str,
     universe: u16,

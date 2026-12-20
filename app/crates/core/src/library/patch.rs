@@ -11,6 +11,7 @@ use luma_lib::models::patch::{
     AutoPatchReport, DmxRoute, NetworkInterface, OutputDevice, OutputHealth, OutputPort,
     UniverseCell,
 };
+use luma_scene::patch::BlockId;
 
 use super::{Library, LibraryError, refused};
 
@@ -124,17 +125,26 @@ impl Library {
         })
     }
 
+    /// `block` is one the fixture has: an ordinary one's only address is at
+    /// DMX break 0.
     pub fn set_fixture_address(
         &self,
         venue_id: &str,
-        id: &str,
+        block: &BlockId,
         universe: i64,
         address: i64,
     ) -> impl Future<Output = Result<(), LibraryError>> + use<> {
-        let (venue_id, id) = (venue_id.to_owned(), id.to_owned());
+        let (venue_id, block) = (venue_id.to_owned(), block.clone());
         self.call("set_fixture_address", move |services| async move {
-            handlers::fixtures::set_fixture_address(&services, venue_id, id, universe, address)
-                .await
+            handlers::fixtures::set_fixture_address(
+                &services,
+                venue_id,
+                block.fixture,
+                universe,
+                address,
+                Some(block.dmx_break),
+            )
+            .await
         })
     }
 

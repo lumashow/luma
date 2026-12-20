@@ -14,7 +14,7 @@ use luma_core::shell::Confirm;
 use luma_core::{Event, LibraryError, Luma};
 use luma_lib::models::fixtures::PatchedFixture;
 use luma_lib::models::patch::{DmxRoute, OutputDevice, OutputPort};
-use luma_scene::patch::Footprint;
+use luma_scene::patch::{BlockId, Footprint};
 use luma_ui::Borders as _;
 use luma_ui::arg::number::DraftedNumber;
 use luma_ui::node::{AgentNode as _, Role};
@@ -61,8 +61,9 @@ impl RightPane {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Column {
     Label,
-    Universe,
-    Address,
+    /// Of the DMX break with this number.
+    Universe(u32),
+    Address(u32),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -98,16 +99,19 @@ pub(crate) struct Notice {
 }
 
 pub(crate) struct StripDrag {
-    pub(crate) fixture: String,
-    /// Zero-based channel of the fixture the press landed on, so the block
+    pub(crate) block: BlockId,
+    /// Zero-based channel of the block the press landed on, so the block
     /// lands where the pointer says rather than one edge of it.
     pub(crate) grabbed_channel: u16,
-    /// The universe whose strip the pointer is over, which need not be the
-    /// one the block was picked up from.
-    pub(crate) universe: u16,
-    pub(crate) over: u16,
-    /// Let go, and waiting for the write and the rows that show it.
-    pub(crate) dropped: bool,
+    pub(crate) target: StripTarget,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StripTarget {
+    /// Universe and channel under the pointer, or outside the visible grids.
+    Over(Option<(u16, u16)>),
+    /// Released on a cell and waiting for the rows that show the write.
+    Pending(u16, u16),
 }
 
 #[derive(Clone, Debug)]
@@ -175,7 +179,7 @@ pub(crate) struct Patch {
 }
 
 impl Patch {
-    fn loading(venue_id: String) -> Self {
+    pub(crate) fn loading(venue_id: String) -> Self {
         Self {
             venue_id,
             venue_name: String::new(),
@@ -217,11 +221,24 @@ impl Patch {
         vec![View::Fixtures, View::Stage]
     }
 
-    /// The lights in the patch, with the channels each is on.
-    pub(crate) fn patched(&self) -> impl Iterator<Item = (&PatchedFixture, Footprint)> {
-        self.rows()
+    /// What is addressed in `universe`, down its channels. A light with
+    /// several DMX breaks there is in it once for each.
+    pub(crate) fn blocks_in(&self, universe: u16) -> Vec<(&PatchedFixture, BlockId, Footprint)> {
+        let mut blocks: Vec<_> = self
+            .rows()
             .iter()
-            .filter_map(|row| Some((row, row.footprint()?)))
+            .flat_map(|row| row.patch.blocks().iter().map(move |block| (row, block)))
+            .filter(|(_, (_, at))| at.universe() == universe)
+            .map(|(row, (dmx_break, at))| (row, BlockId::new(&row.id, *dmx_break), *at))
+            .collect();
+        blocks.sort_by_key(|(_, _, at)| *at);
+        blocks
+    }
+
+    pub(crate) fn footprint(&self, block: &BlockId) -> Option<Footprint> {
+        let mut blocks = self.row(&block.fixture)?.patch.blocks().iter();
+        let (_, at) = blocks.find(|(dmx_break, _)| *dmx_break == block.dmx_break)?;
+        Some(*at)
     }
 
     /// The lights DMX could drive: those in the patch and those nobody has
@@ -442,7 +459,11 @@ impl Patch {
                         row.id.clone(),
                     )
                 });
-                if self.drag.as_ref().is_some_and(|drag| drag.dropped) {
+                if self
+                    .drag
+                    .as_ref()
+                    .is_some_and(|drag| matches!(drag.target, StripTarget::Pending(..)))
+                {
                     self.drag = None;
                 }
                 self.selected
@@ -575,15 +596,15 @@ pub(crate) fn edit_cell(s: &mut Luma, venue: &str, fixture: &str, column: Column
             });
             cell_key(fixture, column)
         }
-        Column::Universe | Column::Address => {
-            let Some(at) = row.footprint() else {
+        Column::Universe(dmx_break) | Column::Address(dmx_break) => {
+            let Some(at) = page.footprint(&BlockId::new(fixture, dmx_break)) else {
                 return;
             };
             let (value, max, suffix) = match column {
-                Column::Universe => (f64::from(at.universe()), 32767.0, "universe"),
+                Column::Universe(_) => (f64::from(at.universe()), 32767.0, "universe"),
                 _ => (f64::from(at.address()), 512.0, "address"),
             };
-            let id = format!("{name} {suffix}");
+            let id = format!("{} {suffix}", crate::table::block_name(&row, dmx_break));
             page.number = Some(DraftedNumber::new(
                 id.clone(),
                 value,
@@ -603,12 +624,11 @@ pub(crate) fn edit_cell(s: &mut Luma, venue: &str, fixture: &str, column: Column
 }
 
 pub(crate) fn cell_key(fixture: &str, column: Column) -> String {
-    let word = match column {
-        Column::Label => "label",
-        Column::Universe => "universe",
-        Column::Address => "address",
-    };
-    format!("rig/patch-{word}-{fixture}")
+    match column {
+        Column::Label => format!("rig/patch-label-{fixture}"),
+        Column::Universe(dmx_break) => format!("rig/patch-universe-{dmx_break}-{fixture}"),
+        Column::Address(dmx_break) => format!("rig/patch-address-{dmx_break}-{fixture}"),
+    }
 }
 
 /// Idempotent on purpose: blur and `enter` are both commit points and a
@@ -643,23 +663,24 @@ pub(crate) fn commit_number(
     column: Column,
     value: f64,
 ) {
-    let Some(page) = page_mut(s, venue_id) else {
+    let (Column::Universe(dmx_break) | Column::Address(dmx_break)) = column else {
         return;
     };
-    let Some(at) = page.row(fixture).and_then(PatchedFixture::footprint) else {
+    let block = BlockId::new(fixture, dmx_break);
+    let Some(at) = page_mut(s, venue_id).and_then(|page| page.footprint(&block)) else {
         return;
     };
     #[allow(clippy::cast_possible_truncation)]
     let typed = value.round() as i64;
     let (universe, address) = match column {
-        Column::Universe => (typed, i64::from(at.address())),
+        Column::Universe(_) => (typed, i64::from(at.address())),
         _ => (i64::from(at.universe()), typed),
     };
     let venue = venue_id.to_string();
     let id = fixture.to_string();
     let pending = s
         .library
-        .set_fixture_address(venue_id, fixture, universe, address);
+        .set_fixture_address(venue_id, &block, universe, address);
     s.spawn(pending, move |s, result, _| match result {
         Ok(()) => {
             if let Some(page) = page_mut(s, &venue) {
@@ -725,12 +746,16 @@ pub(crate) fn set_mode(
         .row(&fixture)
         .and_then(|row| row.label.clone())
         .unwrap_or_else(|| fixture.clone());
+    // A light addressed by DMX break is refused however far it may move.
+    let can_move = page
+        .row(&fixture)
+        .is_some_and(|row| row.footprint().is_some());
     let pending = s
         .library
         .set_fixture_mode(&venue_id, &fixture, &mode, allow_move);
     s.spawn(pending, move |s, result, _| match result {
         Ok(_) => reload(s, venue_id),
-        Err(error) if !allow_move && refusal(&error).is_some() => {
+        Err(error) if !allow_move && can_move && refusal(&error).is_some() => {
             // The refusal *is* the question: the width does not fit where it
             // stands, so ask before letting the allocator move it. Only an
             // addressing refusal asks it — offering to move a fixture because
@@ -1067,7 +1092,7 @@ pub(crate) fn zoom_grid(s: &mut Luma, venue_id: &str, closer: bool) {
 pub(crate) fn grab_strip(
     s: &mut Luma,
     venue_id: &str,
-    fixture: String,
+    block: BlockId,
     universe: u16,
     address: u16,
     tx: &mut Tx,
@@ -1076,60 +1101,55 @@ pub(crate) fn grab_strip(
         return;
     };
     page.strip_refusal = None;
-    let Some(held) = page.row(&fixture).and_then(PatchedFixture::footprint) else {
+    let Some(held) = page.footprint(&block) else {
         return;
     };
     let grabbed_channel = address
         .saturating_sub(held.address())
         .min(held.channels() - 1);
     page.selected.clear();
-    page.selected.insert(fixture.clone());
-    page.anchor = Some(fixture.clone());
+    page.selected.insert(block.fixture.clone());
+    page.anchor = Some(block.fixture.clone());
     page.drag = Some(StripDrag {
-        fixture,
+        block,
         grabbed_channel,
-        universe,
-        over: address,
-        dropped: false,
+        target: StripTarget::Over(Some((universe, address))),
     });
     highlight(s, venue_id, tx);
 }
 
-pub(crate) fn drag_strip_to(s: &mut Luma, venue_id: &str, universe: u16, address: u16) -> bool {
-    let Some(page) = page_mut(s, venue_id) else {
+pub(crate) fn drag_strip_to(s: &mut Luma, venue_id: &str, target: Option<(u16, u16)>) -> bool {
+    let Some(drag) = page_mut(s, venue_id).and_then(|page| page.drag.as_mut()) else {
         return false;
     };
-    let Some(drag) = page.drag.as_mut().filter(|drag| !drag.dropped) else {
+    let StripTarget::Over(over) = &mut drag.target else {
         return false;
     };
-    if drag.over == address && drag.universe == universe {
-        return false;
-    }
-    drag.over = address;
-    drag.universe = universe;
-    true
+    std::mem::replace(over, target) != target
 }
 
-/// The new start is where the *grabbed channel*
-/// lands, so a block picked up by its middle does not jump.
-pub(crate) fn drop_strip(s: &mut Luma, venue_id: String) {
+/// The grabbed channel lands under the pointer, even when it is in the middle.
+pub(crate) fn drop_strip(s: &mut Luma, venue_id: String, target: Option<(u16, u16)>) {
     let Some(page) = page_mut(s, &venue_id) else {
         return;
     };
-    let Some(drag) = page.drag.as_mut().filter(|drag| !drag.dropped) else {
+    let Some(drag) = page
+        .drag
+        .as_mut()
+        .filter(|d| matches!(d.target, StripTarget::Over(_)))
+    else {
         return;
     };
-    // The run stays drawn where it was let go until the write answers.
-    // Clearing the drag here would put it back where it started for the
-    // frames the write and the reload take.
-    drag.dropped = true;
-    let strip = drag.universe;
+    let Some((strip, over)) = target else {
+        page.drag = None;
+        return;
+    };
+    drag.target = StripTarget::Pending(strip, over);
     let universe = i64::from(strip);
-    let start = i64::from(drag.over) - i64::from(drag.grabbed_channel);
-    let fixture = drag.fixture.clone();
+    let start = i64::from(over) - i64::from(drag.grabbed_channel);
+    let block = drag.block.clone();
     if page
-        .row(&fixture)
-        .and_then(PatchedFixture::footprint)
+        .footprint(&block)
         .is_some_and(|at| at.universe() == strip && i64::from(at.address()) == start)
     {
         page.drag = None;
@@ -1137,7 +1157,7 @@ pub(crate) fn drop_strip(s: &mut Luma, venue_id: String) {
     }
     let pending = s
         .library
-        .set_fixture_address(&venue_id, &fixture, universe, start);
+        .set_fixture_address(&venue_id, &block, universe, start);
     s.spawn(pending, move |s, result, _| match result {
         Ok(()) => reload(s, venue_id),
         Err(error) => {

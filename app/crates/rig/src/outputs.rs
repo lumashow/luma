@@ -182,8 +182,12 @@ fn universe_row(page: &Patch, view: &OutputStatus, universe: i64) -> El {
     let menu_open = page.bind_menu == Some(universe);
 
     let fixtures = page
-        .patched()
-        .filter(|(_, at)| i64::from(at.universe()) == universe)
+        .rows()
+        .iter()
+        .filter(|row| {
+            let mut blocks = row.patch.blocks().iter();
+            blocks.any(|(_, at)| i64::from(at.universe()) == universe)
+        })
         .count();
     let used = u16::try_from(universe)
         .ok()
