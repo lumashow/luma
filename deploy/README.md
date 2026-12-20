@@ -309,7 +309,11 @@ after it. A new migration adds its line here.
   build may lack the column or leave the fixture dark. To turn it on, publish
   a build that drives one, with `SYNC_FORMAT = 10`, to both stable and
   nightly, then raise `data_format()` in a separate migration. Until then no
-  migration may fill the column in.
+  migration may fill the column in. Before activating, test replay of queued
+  fixture edits from older builds. A mode change without `dmx_blocks`
+  can join a new mode to a previous mode's addresses. The format check
+  sees the build replaying the edit. Refuse incompatible edits as a unit
+  and verify the output skips any blocks whose widths disagree with the mode.
 
 `row_model.sql` drops the old sync schema first and builds the row model, so
 the folder starts there and runs on a project that has been reset. On an

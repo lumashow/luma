@@ -419,8 +419,6 @@ async fn what_cannot_be_written_is_refused_until_the_caller_accepts_it() {
     assert_eq!(written[1], &across(&venue, &kept));
 }
 
-/// What the file says of where a fixture hangs is needed to place it, and here
-/// the file is on another device until the export asks for it.
 #[tokio::test]
 async fn a_fixture_in_universe_0_is_left_out_by_name() {
     let directory = tempfile::tempdir().unwrap();
@@ -445,6 +443,8 @@ async fn a_fixture_in_universe_0_is_left_out_by_name() {
     assert_eq!(export(true).await.unwrap().omitted.len(), 1);
 }
 
+/// What the file says of where a fixture hangs is needed to place it, and here
+/// the file is on another device until the export asks for it.
 #[tokio::test]
 async fn a_fixture_hangs_from_its_clamp_though_its_file_was_still_to_come() {
     let directory = tempfile::tempdir().unwrap();
