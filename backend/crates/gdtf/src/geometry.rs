@@ -26,6 +26,9 @@ const ALIGNED: f64 = 1.0 - 1e-5;
 /// Metres the tilt pivot may sit off the pan axis.
 const ON_AXIS: f64 = 1e-3;
 const LENS_SIDES: u32 = 32;
+/// Bytes, about, of a part built and of a beam's lens, against the budget.
+const PART: usize = 256;
+const LENS: usize = 2048;
 
 /// GDTF's `(x, y, z)` as housing space's `(x, z, -y)`.
 const HOUSING_FROM_GDTF: DMat3 = DMat3::from_cols(DVec3::X, DVec3::NEG_Z, DVec3::Y);
@@ -233,10 +236,35 @@ impl<'a, 'i> Tree<'a, 'i> {
         false
     }
 
+    /// The beams depth first, so that those under any part are a run of cells.
     fn beams(&self) -> Vec<usize> {
-        (0..self.parts.len())
+        // Every part comes after its parent.
+        let above = |i: usize| self.parts[i].parent.map(|parent| (i, parent));
+        let mut sizes = vec![1; self.parts.len()];
+        for (i, parent) in (0..self.parts.len()).rev().filter_map(above) {
+            sizes[parent] += sizes[i];
+        }
+        let mut order = vec![0; self.parts.len()];
+        let mut next = vec![1; self.parts.len()];
+        for (i, parent) in (0..self.parts.len()).filter_map(above) {
+            order[i] = next[parent];
+            next[parent] += sizes[i];
+            next[i] = order[i] + 1;
+        }
+        let mut beams: Vec<usize> = (0..self.parts.len())
             .filter(|&i| self.parts[i].node.has_tag_name("Beam"))
-            .collect()
+            .collect();
+        beams.sort_by_key(|&i| order[i]);
+        beams
+    }
+
+    /// About the bytes the tree takes built, which each mode does anew.
+    pub fn weight(&self) -> usize {
+        let part = |p: &Part| {
+            let lens = if p.node.has_tag_name("Beam") { LENS } else { 0 };
+            PART + 2 * p.name.len() + p.model.len() + lens
+        };
+        self.parts.iter().map(part).sum()
     }
 
     fn faces_down(&self, part: usize) -> bool {
@@ -270,9 +298,8 @@ fn unsupported(node: Node) -> Refused {
 pub struct Rig {
     axes: Option<[Axis; 2]>,
     lenses: Vec<usize>,
-    /// For every part, the first and last cell on it or under it and how many
-    /// there are.
-    cells: Vec<Option<[u32; 3]>>,
+    /// For every part, the first and last cell on it or under it.
+    cells: Vec<Option<[u32; 2]>>,
     /// The optics of each lens.
     pub beams: Vec<Beam>,
 }
@@ -295,11 +322,11 @@ impl Rig {
     /// root itself.
     pub fn fixed(tree: &Tree, single: bool) -> Result<Self, Refused> {
         let lenses = tree.beams();
-        if lenses
-            .iter()
-            .any(|&i| single && tree.parts[i].parent != Some(0) || !tree.faces_down(i))
-        {
-            return refuse("fixed beams must face down and be attached to the root");
+        if !lenses.iter().all(|&i| tree.faces_down(i)) {
+            return refuse("fixed beams must face down");
+        }
+        if single && lenses.iter().any(|&i| tree.parts[i].parent != Some(0)) {
+            return refuse("fixed beams must be attached to the root");
         }
         let rig = Self::new(tree, None, lenses)?;
         if single && rig.beams.iter().any(|beam| *beam != rig.beams[0]) {
@@ -317,12 +344,12 @@ impl Rig {
         }
         let optics = lenses.iter().map(|&lens| beam(tree.parts[lens].node));
         let beams = optics.collect::<Result<_, _>>()?;
-        let mut cells: Vec<Option<[u32; 3]>> = vec![None; tree.parts.len()];
+        let mut cells: Vec<Option<[u32; 2]>> = vec![None; tree.parts.len()];
         for (cell, &lens) in (0..).zip(&lenses) {
             let mut part = Some(lens);
             while let Some(i) = part {
-                let [first, _, count] = cells[i].unwrap_or([cell, cell, 0]);
-                cells[i] = Some([first, cell, count + 1]);
+                let [first, _] = cells[i].unwrap_or([cell; 2]);
+                cells[i] = Some([first, cell]);
                 part = tree.parts[i].parent;
             }
         }
@@ -338,16 +365,21 @@ impl Rig {
     /// it. `None` is all of them.
     pub fn cell(&self, part: usize) -> Result<Option<CellRef>, Refused> {
         match self.cells[part] {
-            Some([.., count]) if count as usize == self.lenses.len() => Ok(None),
-            Some([cell, _, 1]) => Ok(Some(CellRef::One(cell))),
-            Some([first, last, count]) if last - first + 1 == count => {
-                Ok(Some(CellRef::Span([first, last])))
-            }
-            Some(_) => refuse("a channel drives beams that are not next to each other"),
+            Some([0, last]) if last as usize + 1 == self.lenses.len() => Ok(None),
+            Some([first, last]) if first == last => Ok(Some(CellRef::One(first))),
+            Some(span) => Ok(Some(CellRef::Span(span))),
             // Whatever lights the one beam of a head is its own.
             None if self.axes.is_some() && self.lenses.len() == 1 => Ok(None),
             None => refuse("a channel must address a beam or what carries one"),
         }
+    }
+
+    /// How many cells a [`Self::cell`] is.
+    pub fn lit_by(&self, cell: Option<CellRef>) -> usize {
+        cell.map(CellRef::span)
+            .map_or(self.lenses.len(), |[first, last]| {
+                (last - first) as usize + 1
+            })
     }
 
     /// The head the parts `pan` and `tilt` turn. Luma aims every head

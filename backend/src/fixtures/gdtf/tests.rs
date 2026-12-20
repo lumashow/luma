@@ -15,6 +15,7 @@ use crate::fixtures::engine::generate_dmx;
 use crate::models::fixtures::PatchedFixture;
 use crate::models::universe::{PrimitiveState, UniverseState};
 
+mod breaks;
 mod models;
 
 const YOKE: DVec3 = DVec3::new(0.0, 0.0, -0.1);
@@ -530,7 +531,7 @@ fn the_definition_says_what_the_file_does() {
 
     let import = def.library.as_ref().unwrap().import.as_ref().unwrap();
     assert!(import.drawn.base_plate.abs_diff_eq(Vec3::Y * 0.4, 1e-6));
-    assert_eq!(import.beam.field_angle, 14.0);
+    assert_eq!(import.beams[0].field_angle, 14.0);
     assert!(import.notes.contains(&Note::Held {
         attribute: "Zoom".into(),
         geometry: "Beam".into(),
