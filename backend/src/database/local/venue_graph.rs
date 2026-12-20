@@ -75,6 +75,7 @@ struct NodeRow {
     their_socket: Option<String>,
     roll: Option<f64>,
     transform: Option<String>,
+    parent_geometry: Option<String>,
     sibling_order: Option<u32>,
     role: Option<NodeRole>,
     focus_id: Option<String>,
@@ -93,6 +94,7 @@ impl TryFrom<NodeRow> for VenueNode {
             my_socket: row.my_socket,
             their_socket: row.their_socket,
             roll: row.roll,
+            parent_geometry: row.parent_geometry,
             transform: row
                 .transform
                 .as_deref()
@@ -121,13 +123,14 @@ impl TryFrom<NodeRow> for VenueNode {
 }
 
 /// The placement columns a write binds, in the order every statement here
-/// names them: parent, the two sockets, roll, transform, order. All NULL for the
-/// root.
+/// names them: parent, the two sockets, roll, transform, the geometry it is
+/// from, order. All NULL for the root.
 type PlacementBinds = (
     Option<String>,
     Option<String>,
     Option<String>,
     Option<f64>,
+    Option<String>,
     Option<String>,
     Option<u32>,
 );
@@ -145,6 +148,7 @@ fn placement_binds(placement: Option<&Edge>) -> PlacementBinds {
         columns
             .transform
             .map(|transform| serde_json::json!(transform).to_string()),
+        columns.parent_geometry,
         columns.sibling_order,
     )
 }
@@ -161,7 +165,7 @@ pub async fn get_graph(access: &mut impl AuthorizedVenue) -> Result<VenueGraphRo
                      THEN COALESCE(fixture.fixture_path, node.catalog_ref)
                      ELSE node.catalog_ref END AS catalog_ref,
                 node.label, node.parent_id, node.my_socket, node.their_socket, node.roll,
-                node.transform, node.sibling_order, node.role, node.focus_id
+                node.transform, node.parent_geometry, node.sibling_order, node.role, node.focus_id
          FROM venue_nodes node
          LEFT JOIN fixtures fixture
                 ON fixture.id = node.id AND node.kind = 'fixture'
@@ -245,13 +249,13 @@ pub async fn insert_node_with_id(
 ) -> Result<(), String> {
     let venue_id = access.venue_id().to_string();
     let principal = access.principal().to_owned();
-    let (parent, my_socket, their_socket, roll, transform, sibling_order) =
+    let (parent, my_socket, their_socket, roll, transform, geometry, sibling_order) =
         placement_binds(placement);
     sqlx::query(
         "INSERT INTO venue_nodes
              (id, uid, venue_id, kind, catalog_ref, label,
-              parent_id, my_socket, their_socket, roll, transform, sibling_order)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+              parent_id, my_socket, their_socket, roll, transform, parent_geometry, sibling_order)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(id)
     .bind(principal)
@@ -264,6 +268,7 @@ pub async fn insert_node_with_id(
     .bind(their_socket)
     .bind(roll)
     .bind(transform)
+    .bind(geometry)
     .bind(sibling_order)
     .execute(&mut *access.connection())
     .await
@@ -279,12 +284,13 @@ pub async fn update_node(
     node: &VenueNode,
 ) -> Result<(), String> {
     let venue_id = access.venue_id().to_string();
-    let (parent, my_socket, their_socket, roll, transform, sibling_order) =
+    let (parent, my_socket, their_socket, roll, transform, geometry, sibling_order) =
         placement_binds(node.placement.as_ref());
     sqlx::query(
         "UPDATE venue_nodes
          SET kind = ?, catalog_ref = ?, label = ?,
-             parent_id = ?, my_socket = ?, their_socket = ?, roll = ?, transform = ?, sibling_order = ?
+             parent_id = ?, my_socket = ?, their_socket = ?, roll = ?, transform = ?,
+             parent_geometry = ?, sibling_order = ?
          WHERE id = ? AND venue_id = ?",
     )
     .bind(&node.kind)
@@ -295,6 +301,7 @@ pub async fn update_node(
     .bind(their_socket)
     .bind(roll)
     .bind(transform)
+    .bind(geometry)
     .bind(sibling_order)
     .bind(&node.id)
     .bind(venue_id)
@@ -347,6 +354,29 @@ pub async fn set_focus(
     Ok(())
 }
 
+/// Only a light and a truss can be on a geometry of their parent, which is all
+/// an MVR can say. Asked once a write is whole, because a role comes after the
+/// row that has it.
+pub async fn check_geometry_links(access: &mut VenueAccess<'_, Write>) -> Result<(), String> {
+    let venue_id = access.venue_id().to_owned();
+    let astray: Option<String> = sqlx::query_scalar(
+        "SELECT id FROM venue_nodes
+         WHERE venue_id = ? AND parent_geometry IS NOT NULL
+           AND kind <> 'fixture' AND role IS NOT 'truss'
+         LIMIT 1",
+    )
+    .bind(venue_id)
+    .fetch_optional(&mut *access.connection())
+    .await
+    .map_err(|e| format!("Failed to check what hangs from parts of lights: {e}"))?;
+    match astray {
+        Some(id) => Err(format!(
+            "`{id}` cannot hang from a part of a light: only a light or a truss can"
+        )),
+        None => Ok(()),
+    }
+}
+
 pub async fn delete_constraint(
     access: &mut VenueAccess<'_, Write>,
     node_id: &str,
@@ -372,11 +402,12 @@ pub async fn set_placement(
     placement: &Edge,
 ) -> Result<(), String> {
     let venue_id = access.venue_id().to_owned();
-    let (parent, my_socket, their_socket, roll, transform, sibling_order) =
+    let (parent, my_socket, their_socket, roll, transform, geometry, sibling_order) =
         placement_binds(Some(placement));
     sqlx::query(
         "UPDATE venue_nodes
-         SET parent_id = ?, my_socket = ?, their_socket = ?, roll = ?, transform = ?, sibling_order = ?
+         SET parent_id = ?, my_socket = ?, their_socket = ?, roll = ?, transform = ?,
+             parent_geometry = ?, sibling_order = ?
          WHERE id = ? AND venue_id = ?",
     )
     .bind(parent)
@@ -384,6 +415,7 @@ pub async fn set_placement(
     .bind(their_socket)
     .bind(roll)
     .bind(transform)
+    .bind(geometry)
     .bind(sibling_order)
     .bind(node_id)
     .bind(venue_id)

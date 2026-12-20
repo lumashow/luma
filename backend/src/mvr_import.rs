@@ -14,6 +14,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use glam::{DAffine3, DMat3, DMat4, DVec3};
 use luma_mvr::{Matrix, Mvr, Object};
+use luma_scene::definition::{Hold, LinkError};
 use luma_scene::patch::{BlockId, Footprint, Occupancy, MAX_UNIVERSE};
 use luma_scene::venue::LocalTransform;
 use sha2::{Digest, Sha256};
@@ -46,6 +47,8 @@ pub struct Node<'a> {
     pub object: &'a Object,
     /// From the parent's frame, or from the venue's for an object with none.
     pub local: LocalTransform,
+    /// The geometry of the parent that `local` is from instead.
+    pub geometry: Option<String>,
     /// The object's own space as the file has it (Z-up, millimetres) in this
     /// node's frame. Its models are made through this: it holds whatever
     /// scale, shear or mirror the scene gives the object and its parents,
@@ -83,9 +86,12 @@ pub enum Warning {
     Multipatch,
     /// The link names no independently numbered fixture.
     BrokenMultipatch,
-    /// Mounted on this geometry of its parent's GDTF, and placed as if from
-    /// the parent itself.
-    ChildPosition(String),
+    /// Mounted on this geometry of its parent's GDTF, which cannot be found:
+    /// it is placed as if from the parent itself.
+    ChildPosition(String, LinkError),
+    /// Mounted on this geometry of its parent's GDTF, which the parent's
+    /// motors turn. It is placed where that rests and does not follow.
+    Rides(String),
     /// The scene scales, shears or mirrors it; a light is drawn without.
     NotRigid,
     /// It is aimed at this, which is not a focus point of the scene.
@@ -147,9 +153,34 @@ pub fn plan(mvr: &Mvr) -> Result<Plan<'_>, String> {
 
     for object in mvr.objects() {
         let mut warnings = Vec::new();
-        let (parent_world, parent_pose) = object
+        let (mut parent_world, mut parent_pose) = object
             .parent
             .map_or((DAffine3::IDENTITY, DAffine3::IDENTITY), |p| placed[p]);
+        let mut geometry = None;
+        // Only a fixture and a truss may say so. Anything else stands where
+        // its matrix has it from the parent itself.
+        if let Some(link) = object.child_position.as_deref() {
+            let parent = object
+                .parent
+                .and_then(|p| nodes[p].fixture.as_ref())
+                .filter(|_| matches!(object.kind.as_str(), "Fixture" | "Truss"));
+            if let Some(parent) = parent {
+                let (hold, base_plate) = hold(parent, &definitions, link);
+                // The stage's housing axes from the file's, at the base plate.
+                let housing = DAffine3::from_mat3(HALF_TURN) * stage_from_mvr();
+                let frame = DAffine3::from_mat4(hold.frame);
+                let from_base = DAffine3::from_translation(-base_plate) * frame;
+                parent_world = parent_world * housing.inverse() * from_base * housing;
+                parent_pose *= frame;
+                geometry = Some(link.to_owned());
+                warnings.extend(match hold.missing {
+                    Some(why) => Some(Warning::ChildPosition(link.to_owned(), why)),
+                    None => hold.moves.then(|| Warning::Rides(link.to_owned())),
+                });
+            } else {
+                warnings.push(Warning::Ignored("ChildPosition".into()));
+            }
+        }
         let world = parent_world * affine(&object.matrix);
 
         let turn = rotation(world.matrix3);
@@ -210,9 +241,6 @@ pub fn plan(mvr: &Mvr) -> Result<Plan<'_>, String> {
         if has_definition && !rigid {
             warnings.push(Warning::NotRigid);
         }
-        if let Some(geometry) = &object.child_position {
-            warnings.push(Warning::ChildPosition(geometry.clone()));
-        }
         if role.is_none()
             && !matches!(
                 object.kind.as_str(),
@@ -229,6 +257,7 @@ pub fn plan(mvr: &Mvr) -> Result<Plan<'_>, String> {
         nodes.push(Node {
             object,
             local,
+            geometry,
             from_mvr: pose.inverse() * axes * world,
             fixture,
             role,
@@ -266,6 +295,25 @@ fn role(object: &Object) -> Option<NodeRole> {
         "FocusPoint" => Some(NodeRole::FocusPoint),
         _ => None,
     }
+}
+
+/// What a child linked to `link` hangs from on `parent`, and the parent's base
+/// plate, both from the parent's housing.
+fn hold(
+    parent: &Fixture,
+    definitions: &BTreeMap<String, FixtureDefinition>,
+    link: &str,
+) -> (Hold, DVec3) {
+    let library = parent
+        .definition
+        .as_ref()
+        .and_then(|id| definitions[id].library.as_ref());
+    library
+        .and_then(|library| Some((&library.built, &library.import.as_ref()?.drawn)))
+        .map_or((Hold::UNREAD, DVec3::ZERO), |(built, drawn)| {
+            let hold = drawn.hold(built, link, [0.0; 2]);
+            (hold, drawn.base_plate.as_dvec3())
+        })
 }
 
 /// What `object` says that a venue has no place for, by the file's names.

@@ -7,7 +7,12 @@ use fixture_kinematics::articulation_basis_d;
 use glam::{DMat3, DMat4, DVec3, EulerRot};
 use luma_fixture::Built;
 use luma_gdtf::read;
-use luma_scene::definition::{Imported, LinkError};
+use luma_scene::definition::{Hold, Imported, LinkError};
+use luma_scene::sockets::ResolvedSocket;
+use luma_scene::venue::{
+    resolve, Attachment, Edge, EdgeError, LocalTransform, Node, NodeKind, NodeSockets,
+    ResolvedVenue, VenueGraph, Warning,
+};
 use luma_scene::{coords, library};
 use zip::{write::SimpleFileOptions, ZipWriter};
 
@@ -223,4 +228,176 @@ fn a_link_must_name_exactly_one_geometry_of_the_mode() {
     ] {
         assert_eq!(named(link), Err(LinkError::Unknown), "{link:?}");
     }
+}
+
+/// Fixtures by their place in [`fixture`]'s modes.
+struct Rig(Vec<(Built, Imported)>);
+
+impl NodeSockets for Rig {
+    fn sockets(&self, _: &Node) -> Vec<ResolvedSocket> {
+        Vec::new()
+    }
+
+    fn geometry(&self, node: &Node, link: &str) -> Hold {
+        let mode = node.catalog_ref.as_deref().and_then(|at| at.parse().ok());
+        let aim = ["pan", "tilt"].map(|key| node.params.get(key, 0.0) as f32);
+        mode.map_or(Hold::UNREAD, |mode: usize| {
+            let (built, imported) = &self.0[mode];
+            imported.hold(built, link, aim)
+        })
+    }
+}
+
+fn node(id: &str, kind: NodeKind, mode: Option<&str>) -> Node {
+    Node {
+        id: id.into(),
+        kind,
+        catalog_ref: mode.map(str::to_owned),
+        label: None,
+        params: Default::default(),
+    }
+}
+
+fn on(parent: &str, link: &str, at: DMat4) -> Edge {
+    Edge {
+        parent: parent.into(),
+        sibling_order: None,
+        attachment: Attachment::Free {
+            at: LocalTransform::from_matrix(at).unwrap(),
+            geometry: Some(link.into()),
+        },
+    }
+}
+
+/// A light of `mode` hung at `mount` and aimed, with nothing on it.
+fn room(rig: &Rig, mode: usize, mount: DMat4, aim: [f64; 2]) -> VenueGraph {
+    let mut graph = VenueGraph::new(node("room", NodeKind::Venue, None));
+    let mut light = node("light", NodeKind::Fixture, Some(&mode.to_string()));
+    light.params.set("pan", aim[0]);
+    light.params.set("tilt", aim[1]);
+    graph.insert(light);
+    let at = LocalTransform::from_matrix(hung(mount, &rig.0[mode].1)).unwrap();
+    graph.attach("light", Edge::free("room", at), rig).unwrap();
+    graph
+}
+
+fn warnings(solved: &ResolvedVenue) -> Vec<(&str, Warning)> {
+    let all = solved.warnings().iter();
+    all.map(|w| (w.node.as_str(), w.warning.clone())).collect()
+}
+
+/// The solve stands a child where the file's own chain has the part it is on,
+/// and knows which children the motors would carry off from there.
+#[test]
+fn a_venue_holds_a_child_by_the_part_it_names() {
+    let rig = Rig(fixture("", ""));
+    let at = DMat4::from_translation(DVec3::new(0.1, -0.2, 0.3))
+        * DMat4::from_euler(EulerRot::ZYX, 0.3, 0.9, -0.5);
+    for mount in mounts() {
+        for (link, frame) in chain([0.0; 2]) {
+            let mut graph = room(&rig, 0, mount, [0.0; 2]);
+            for (id, edge) in [
+                ("held", on("light", link, at)),
+                ("further", Edge::free("held", LocalTransform::IDENTITY)),
+                ("beside", Edge::free("light", LocalTransform::IDENTITY)),
+            ] {
+                graph.insert(node(id, NodeKind::Piece, None));
+                graph.attach(id, edge, &rig).unwrap();
+            }
+            let solved = resolve(&graph, &rig);
+            let pose = |id: &str| solved.pose(id).unwrap();
+            // `at` is in housing axes, which the geometry's own are from GDTF.
+            let want = three_from_gdtf() * mount * frame * three_from_gdtf().inverse() * at;
+            same(pose("held").world, want, link);
+            let moves = link != "Base";
+            for id in ["held", "further"] {
+                assert_eq!(pose(id).rides, moves, "{id} on {link}");
+            }
+            assert!(!pose("light").rides && !pose("beside").rides);
+            let warned = moves.then(|| ("held", Warning::MovingGeometry(link.into())));
+            assert_eq!(warnings(&solved), Vec::from_iter(warned), "{link}");
+        }
+    }
+}
+
+/// With a rest aim, what is on the base stays and what is on the head goes
+/// where the head is drawn. A light with no motors turns whole.
+#[test]
+fn a_rest_aim_takes_along_what_is_on_the_part_it_turns() {
+    let rig = Rig(fixture("", ""));
+    let aim = [0.3, 0.5];
+    for mount in mounts() {
+        for (mode, link, stays) in [(0, "Base", true), (0, "Head", false), (1, "Can", false)] {
+            let stand = |aim| {
+                let mut graph = room(&rig, mode, mount, aim);
+                graph.insert(node("held", NodeKind::Piece, None));
+                let edge = on("light", link, DMat4::IDENTITY);
+                graph.attach("held", edge, &rig).unwrap();
+                let solved = resolve(&graph, &rig);
+                let pose = solved.pose("held").unwrap();
+                assert_eq!(pose.rides, link == "Head");
+                pose.world
+            };
+            let (rest, aimed) = (stand([0.0; 2]), stand(aim));
+            if stays {
+                same(aimed, rest, link);
+                continue;
+            }
+            // The light leaves along housing `-Y`, and it is aimed.
+            let hung = hung(mount, &rig.0[mode].1);
+            let want = hung * turn(aim.map(|a| a as f32));
+            assert!((aimed.y_axis - want.y_axis).length() < 2e-3, "{link}");
+        }
+    }
+}
+
+/// A part that is not there is never guessed at: it cannot be asked for, and a
+/// row that names it stands at the parent's base and says so.
+#[test]
+fn a_part_that_is_not_there_is_refused_and_its_rows_stand_at_the_base() {
+    let clip = r#"<Structure Name="Clip"/>"#;
+    let rig = Rig(fixture(clip, clip));
+    let (link, at) = ("Clip", DMat4::from_translation(DVec3::X));
+    for (link, why) in [
+        (link, LinkError::Ambiguous),
+        ("Can.Bar", LinkError::Unknown),
+    ] {
+        for mount in mounts() {
+            let mut graph = room(&rig, 0, mount, [0.3, 0.5]);
+            let held = node("held", NodeKind::Piece, None);
+            graph.insert(held.clone());
+            let edge = on("light", link, at);
+            let link = link.to_owned();
+            assert_eq!(
+                graph.attach("held", edge.clone(), &rig),
+                Err(EdgeError::Geometry {
+                    link: link.clone(),
+                    why
+                })
+            );
+            graph.insert_placed(held, edge);
+            let solved = resolve(&graph, &rig);
+            let pose = solved.pose("held").unwrap();
+            same(
+                pose.world,
+                three_from_gdtf() * mount * three_from_gdtf().inverse() * at,
+                &link,
+            );
+            assert!(pose.rides);
+            let want = Warning::MissingGeometry { link, why };
+            assert_eq!(warnings(&solved), [("held", want)]);
+        }
+    }
+    let mut graph = room(&rig, 0, DMat4::IDENTITY, [0.0; 2]);
+    graph.insert(node("deck", NodeKind::Piece, None));
+    let floor = Edge::free("room", LocalTransform::IDENTITY);
+    graph.attach("deck", floor, &rig).unwrap();
+    let want = EdgeError::Geometry {
+        link: "Base".into(),
+        why: LinkError::Unread,
+    };
+    assert_eq!(
+        graph.attach("light", on("deck", "Base", at), &rig),
+        Err(want)
+    );
 }

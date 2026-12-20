@@ -210,6 +210,7 @@ mod tests {
             parent: None,
             world: three_pose_from_data_d(pos, rot),
             array_index: None,
+            rides: false,
             params: Params::default(),
         }
     }

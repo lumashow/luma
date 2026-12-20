@@ -2,7 +2,8 @@
 
 use std::sync::Arc;
 
-use glam::{Mat4, Vec3};
+use glam::{DMat3, DMat4, DQuat, Mat3, Mat4, Vec3};
+use luma_fixture::spec::Drive as Motor;
 use luma_fixture::Built;
 use serde::{Deserialize, Serialize};
 
@@ -100,6 +101,63 @@ impl Imported {
             (None, _) => Err(LinkError::Unknown),
         }
     }
+
+    /// What a child linked to `link` hangs from while the motors are home and
+    /// the fixture's rest aim is `aim` (`[pan, tilt]` radians).
+    #[must_use]
+    pub fn hold(&self, built: &Built, link: &str, aim: [f32; 2]) -> Hold {
+        // Housing axes in a geometry's own: GDTF's `(x, y, z)` is `(x, z, -y)`.
+        const UPRIGHT: Mat3 = Mat3::from_cols(Vec3::X, Vec3::Z, Vec3::NEG_Y);
+        let found = self.geometry(built, link);
+        // The housing's root stands in for a geometry that is not there.
+        let node = found.unwrap_or(0);
+        let held = crate::library::held_by(built, node, &[], aim)
+            * match found {
+                Ok(_) => Mat4::from_mat3(UPRIGHT),
+                Err(_) => Mat4::from_translation(self.base_plate),
+            };
+        let held = held.as_dmat4();
+        let mut above = Some(node);
+        let moves = std::iter::from_fn(|| {
+            let node = &built.nodes[above?];
+            above = node.parent;
+            Some(node)
+        })
+        .any(|node| {
+            node.joint
+                .is_some_and(|joint| built.joints[joint].drive == Motor::Dmx)
+        });
+        Hold {
+            // Rigid to the last digit of an `f64`, which the build's are not.
+            frame: DMat4::from_rotation_translation(
+                DQuat::from_mat3(&DMat3::from_mat4(held)).normalize(),
+                held.w_axis.truncate(),
+            ),
+            moves,
+            missing: found.err(),
+        }
+    }
+}
+
+/// What a child hangs from on its parent.
+#[derive(Clone, Copy, Debug)]
+pub struct Hold {
+    /// The geometry under the fixture's pose, in housing axes: where it is
+    /// with the motors home. The base plate when it is `missing`.
+    pub frame: DMat4,
+    /// Whether the fixture's motors carry it.
+    pub moves: bool,
+    /// Why there is no such geometry.
+    pub missing: Option<LinkError>,
+}
+
+impl Hold {
+    /// A parent whose geometries cannot be asked for.
+    pub const UNREAD: Hold = Hold {
+        frame: DMat4::IDENTITY,
+        moves: false,
+        missing: Some(LinkError::Unread),
+    };
 }
 
 /// Whether `link` is every name from the top geometry down to `node`. Read
@@ -121,10 +179,23 @@ fn is_path(built: &Built, mut node: usize, mut link: &str) -> bool {
 /// Why a link to a geometry names no one place to hold a child.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LinkError {
+    /// The parent has no geometry to name: it is no imported fixture, or its
+    /// file is not here, or Luma cannot read the mode it is in.
+    Unread,
     /// The mode has no such geometry, though another mode of its file may.
     Unknown,
     /// More than one geometry goes by it.
     Ambiguous,
+}
+
+impl std::fmt::Display for LinkError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            LinkError::Unread => "its parent has no GDTF geometry Luma can read",
+            LinkError::Unknown => "its parent's mode has no such geometry",
+            LinkError::Ambiguous => "its parent has more than one geometry of that name",
+        })
+    }
 }
 
 /// A model on one node of a build.

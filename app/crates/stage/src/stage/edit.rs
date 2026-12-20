@@ -188,12 +188,12 @@ pub(super) fn edit_free(
     let Some(edge) = build.graph.edge(node) else {
         return;
     };
-    let Attachment::Free(old) = &edge.attachment else {
+    let Attachment::Free { at: old, .. } = &edge.attachment else {
         return;
     };
     let Some(next) = change(*old) else { return };
     if preview {
-        let Some(parent) = build.mount(&edge.parent) else {
+        let Some(parent) = build.held_by(edge) else {
             return;
         };
         let delta = parent * next.matrix() * (parent * old.matrix()).inverse();

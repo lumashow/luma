@@ -31,6 +31,7 @@ use serde::{Deserialize, Serialize};
 use crate::asset::AssetRef;
 use crate::catalog::{Geometry, Piece};
 use crate::coords;
+use crate::definition::{Hold, LinkError};
 use crate::sockets::{ResolvedSocket, RollFreedom, SocketKind, SocketMode, SocketType};
 
 /// The closed alphabet of node kinds. A new set object is a [`NodeKind::Piece`]
@@ -285,8 +286,15 @@ pub enum Attachment {
     ///
     /// Any node can be the parent but an array. A light carries what hangs on
     /// it by its mount ([`Node::mount`]), so neither its rest aim nor its show
-    /// moves it: a thing that rides on a moving part has no way to be said.
-    Free(LocalTransform),
+    /// moves it, unless it hangs from a part of the light.
+    Free {
+        at: LocalTransform,
+        /// The geometry of the parent's GDTF that `at` is measured from, as an
+        /// MVR's `ChildPosition` names it
+        /// ([`crate::definition::Imported::geometry`]). Kept as written: what
+        /// it names is found again at every solve.
+        geometry: Option<String>,
+    },
 }
 
 /// A socket joint: which of the parent's sockets, by which of the node's own.
@@ -323,7 +331,10 @@ impl Edge {
         Self {
             parent: parent.into(),
             sibling_order: None,
-            attachment: Attachment::Free(transform),
+            attachment: Attachment::Free {
+                at: transform,
+                geometry: None,
+            },
         }
     }
 
@@ -332,14 +343,14 @@ impl Edge {
     pub fn mate(&self) -> Option<&Mate> {
         match &self.attachment {
             Attachment::Socket(mate) => Some(mate),
-            Attachment::Free(_) => None,
+            Attachment::Free { .. } => None,
         }
     }
 
     pub fn mate_mut(&mut self) -> Option<&mut Mate> {
         match &mut self.attachment {
             Attachment::Socket(mate) => Some(mate),
-            Attachment::Free(_) => None,
+            Attachment::Free { .. } => None,
         }
     }
 
@@ -366,6 +377,8 @@ pub struct EdgeColumns {
     pub roll: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transform: Option<LocalTransform>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_geometry: Option<String>,
 }
 
 /// The columns name no parent, or are not exactly one kind of attachment.
@@ -374,7 +387,10 @@ pub struct MixedPlacement;
 
 impl std::fmt::Display for MixedPlacement {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("a placement is a parent with either a socket pair and a roll, or a transform")
+        f.write_str(
+            "a placement is a parent with either a socket pair and a roll, \
+             or a transform and perhaps a geometry of the parent",
+        )
     }
 }
 
@@ -391,6 +407,7 @@ impl TryFrom<EdgeColumns> for Edge {
                 their_socket: Some(their_socket),
                 roll: Some(roll),
                 transform: None,
+                parent_geometry: None,
                 ..
             } => Edge::mated(parent, my_socket, their_socket, roll),
             EdgeColumns {
@@ -398,9 +415,14 @@ impl TryFrom<EdgeColumns> for Edge {
                 my_socket: None,
                 their_socket: None,
                 roll: None,
-                transform: Some(transform),
-                ..
-            } => Edge::free(parent, transform),
+                transform: Some(at),
+                parent_geometry: geometry,
+                sibling_order,
+            } => Edge {
+                parent,
+                sibling_order,
+                attachment: Attachment::Free { at, geometry },
+            },
             _ => return Err(MixedPlacement),
         };
         edge.sibling_order = columns.sibling_order;
@@ -422,8 +444,9 @@ impl From<Edge> for EdgeColumns {
                 roll: Some(mate.roll),
                 ..columns
             },
-            Attachment::Free(transform) => EdgeColumns {
-                transform: Some(transform),
+            Attachment::Free { at, geometry } => EdgeColumns {
+                transform: Some(at),
+                parent_geometry: geometry,
                 ..columns
             },
         }
@@ -596,6 +619,12 @@ pub trait NodeSockets {
         true
     }
 
+    /// The part of `node` that goes by `link`, from its pose.
+    fn geometry(&self, node: &Node, link: &str) -> Hold {
+        let _ = (node, link);
+        Hold::UNREAD
+    }
+
     /// `node`'s box in its own local frame, or `None` where the supply cannot
     /// measure one.
     ///
@@ -611,6 +640,33 @@ pub trait NodeSockets {
     }
 }
 
+/// What a child of `parent` held by `attachment` is measured from, in the
+/// room, where `mount` is the parent's [`Node::mount`]. A geometry that moves
+/// is where the motors' home has it.
+pub fn hold<S: NodeSockets + ?Sized>(
+    sockets: &S,
+    parent: &Node,
+    mount: DMat4,
+    attachment: &Attachment,
+) -> Hold {
+    let Attachment::Free {
+        geometry: Some(link),
+        ..
+    } = attachment
+    else {
+        return Hold {
+            frame: mount,
+            moves: false,
+            missing: None,
+        };
+    };
+    let held = sockets.geometry(parent, link);
+    Hold {
+        frame: mount * head_turn(parent.kind, &parent.params) * held.frame,
+        ..held
+    }
+}
+
 /// These invariants are enforced where they live: at edge insert, not at
 /// solve. The solve has no failure mode left.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -622,6 +678,11 @@ pub enum EdgeError {
     /// The root is the venue frame and has no parent.
     RootHasNoParent,
     LayerOutsideVenue,
+    /// The edge names a geometry that is not one part of the parent.
+    Geometry {
+        link: String,
+        why: LinkError,
+    },
     /// The parent is the child, or one of its descendants.
     Cycle {
         child: String,
@@ -655,6 +716,9 @@ impl std::fmt::Display for EdgeError {
             EdgeError::UnknownParent(id) => write!(f, "no parent `{id}` in this venue"),
             EdgeError::LayerOutsideVenue => {
                 f.write_str("a layer must hang directly from the venue")
+            }
+            EdgeError::Geometry { link, why } => {
+                write!(f, "it cannot hang from `{link}`: {why}")
             }
             EdgeError::RootHasNoParent => f.write_str("the venue root cannot be attached"),
             EdgeError::ParentIsArray(id) => write!(
@@ -1015,7 +1079,19 @@ impl VenueGraph {
             Attachment::Socket(mate) => mate,
             // A transform is from the parent's own frame, which every node has
             // whatever its geometry: nothing more to ask of either end.
-            Attachment::Free(_) => return Ok(()),
+            Attachment::Free { geometry: None, .. } => return Ok(()),
+            Attachment::Free {
+                geometry: Some(link),
+                ..
+            } => {
+                return match sockets.geometry(parent_node, link).missing {
+                    Some(why) => Err(EdgeError::Geometry {
+                        link: link.clone(),
+                        why,
+                    }),
+                    None => Ok(()),
+                };
+            }
         };
 
         // Invariant 3: a resolvable, polarity-compatible socket pair.
@@ -1231,6 +1307,10 @@ pub struct NodePose {
     pub world: DMat4,
     /// Which member of an array this is, for a derived node.
     pub array_index: Option<u32>,
+    /// Whether it hangs, itself or through what it hangs on, from a part that
+    /// the parent's motors carry, or from one that cannot be found. `world` is
+    /// then only where it rests: nothing here follows the show.
+    pub rides: bool,
     /// The parameters the pose was built from, so a caller that needs the
     /// generator's span or a placement's trim does not go back to the graph.
     pub params: Params,
@@ -1355,6 +1435,12 @@ pub enum Warning {
     UnknownCatalogRef(String),
     /// The edge names a socket the geometry does not have. Same treatment.
     MissingSocket(String),
+    /// The edge names a geometry its parent does not have: it is held to the
+    /// parent itself.
+    MissingGeometry { link: String, why: LinkError },
+    /// It hangs from a geometry its parent's motors turn, and is only held
+    /// where that rests ([`NodePose::rides`]).
+    MovingGeometry(String),
     /// The requested roll is not a freedom this joint has, so it was quantized.
     RollClamped { requested: f64, applied: f64 },
     /// An array with a `count` outside `1..=`[`MAX_ARRAY_COUNT`].
@@ -1492,6 +1578,7 @@ pub fn resolve<S: NodeSockets + ?Sized>(graph: &VenueGraph, sockets: &S) -> Reso
             parent: None,
             world: DMat4::IDENTITY,
             array_index: None,
+            rides: false,
             params: root.params.clone(),
         },
     );
@@ -1511,15 +1598,27 @@ pub fn resolve<S: NodeSockets + ?Sized>(graph: &VenueGraph, sockets: &S) -> Reso
     // is placed and its frame is known" is a property of the queue rather than
     // three fallible lookups the body has to cope with.
     let mut queue = Vec::new();
-    push_children(&mut queue, &children, root, DMat4::IDENTITY);
+    push_children(&mut queue, &children, root, DMat4::IDENTITY, false);
 
     while let Some(step) = queue.pop() {
         let (node, edge, parent_node, parent_world) =
             (step.node, step.edge, step.parent, step.parent_world);
         let id = node.id.as_str();
 
+        let hold = hold(sockets, parent_node, parent_world, &edge.attachment);
+        let rides = step.rides || hold.moves || hold.missing.is_some();
         let seat = match &edge.attachment {
-            Attachment::Free(transform) => Ok(Seat::Free(parent_world * transform.matrix())),
+            Attachment::Free { at, geometry } => {
+                let warning = geometry.clone().and_then(|link| match hold.missing {
+                    Some(why) => Some(Warning::MissingGeometry { link, why }),
+                    None => hold.moves.then_some(Warning::MovingGeometry(link)),
+                });
+                out.warnings.extend(warning.map(|warning| NodeWarning {
+                    node: id.to_string(),
+                    warning,
+                }));
+                Ok(Seat::Free(hold.frame * at.matrix()))
+            }
             Attachment::Socket(mate) => match (
                 graph.socket_on(parent_node, &mate.their_socket, sockets),
                 find_socket(&sockets.sockets(node), &mate.my_socket),
@@ -1535,7 +1634,7 @@ pub fn resolve<S: NodeSockets + ?Sized>(graph: &VenueGraph, sockets: &S) -> Reso
             },
         };
         let (world, members) = match seat {
-            Ok(seat) => place(&mut out, node, &edge.parent, &seat),
+            Ok(seat) => place(&mut out, node, &edge.parent, &seat, rides),
             Err(missing) => {
                 // The relation names a socket the geometry does not have: the
                 // catalog dropped an entry, or a generator's parameters moved a
@@ -1562,6 +1661,7 @@ pub fn resolve<S: NodeSockets + ?Sized>(graph: &VenueGraph, sockets: &S) -> Reso
                         parent: Some(edge.parent.clone()),
                         world: parent_world,
                         array_index: None,
+                        rides,
                         params: node.params.clone(),
                     },
                 );
@@ -1578,7 +1678,7 @@ pub fn resolve<S: NodeSockets + ?Sized>(graph: &VenueGraph, sockets: &S) -> Reso
         }
 
         // Depth-first: this node's children go on next, in id order.
-        push_children(&mut queue, &children, node, world);
+        push_children(&mut queue, &children, node, world, rides);
     }
 
     out.constraints = graph
@@ -1611,6 +1711,7 @@ struct Walk<'a> {
     edge: &'a Edge,
     parent: &'a Node,
     parent_world: DMat4,
+    rides: bool,
 }
 
 /// Queue `parent`'s children, in reverse id order so the stack pops them
@@ -1621,6 +1722,7 @@ fn push_children<'a>(
     children: &BTreeMap<&'a str, Vec<(&'a Node, &'a Edge)>>,
     parent: &'a Node,
     parent_world: DMat4,
+    rides: bool,
 ) {
     let Some(kids) = children.get(parent.id.as_str()) else {
         return;
@@ -1630,6 +1732,7 @@ fn push_children<'a>(
         edge,
         parent,
         parent_world,
+        rides,
     }));
 }
 
@@ -1704,7 +1807,13 @@ fn surface_placement(
 
 /// Returns the node's own world frame — what its children hang from — and
 /// how many members it derived (0 for anything but an array).
-fn place(out: &mut ResolvedVenue, node: &Node, parent: &str, seat: &Seat) -> (DMat4, u32) {
+fn place(
+    out: &mut ResolvedVenue,
+    node: &Node,
+    parent: &str,
+    seat: &Seat,
+    rides: bool,
+) -> (DMat4, u32) {
     // Every node gets its seat, arrays included. For an array that point
     // is its **anchor**: the seat its `span` is centred on, which is where a
     // single member would sit. It is a pose in its own right because the
@@ -1724,6 +1833,7 @@ fn place(out: &mut ResolvedVenue, node: &Node, parent: &str, seat: &Seat) -> (DM
             // carries hangs off the mount frame, not off the aim.
             world: world * head_turn(node.kind, &node.params),
             array_index: None,
+            rides,
             params: node.params.clone(),
         },
     );
@@ -1752,6 +1862,7 @@ fn place(out: &mut ResolvedVenue, node: &Node, parent: &str, seat: &Seat) -> (DM
                 parent: Some(node.id.clone()),
                 world: seat.pose(node.kind, offset),
                 array_index: Some(i),
+                rides,
                 params: node.params.clone(),
             },
         );
