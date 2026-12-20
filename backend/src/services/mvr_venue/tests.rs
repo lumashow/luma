@@ -980,3 +980,81 @@ async fn a_light_that_is_not_patched_stays_one_through_undo_and_a_template() {
     let unpatched = copies.iter().filter(|row| row.address.is_none()).count();
     assert_eq!((copies.len(), unpatched), (7, 4));
 }
+
+fn multipatch() -> Vec<u8> {
+    let of = |parent: &str, light: String| {
+        let link = format!(r#"<Fixture multipatch="{}" "#, uuid(parent));
+        light.replace("<Fixture ", &link)
+    };
+    let lights = list(&[
+        of("parent", fixture("apart", 2000., 101, "")),
+        of("parent", fixture("dark", 3000., 0, "")),
+        fixture("parent", 0., 1, "<FixtureID>A007</FixtureID>"),
+    ]);
+    let layer = element("Layer", "Rig", "", &lights);
+    let xml = format!(
+        r#"<GeneralSceneDescription verMajor="1" verMinor="6"><Scene><Layers>{layer}</Layers></Scene></GeneralSceneDescription>"#
+    );
+    crate::mvr_import::tests::archive(&[
+        ("GeneralSceneDescription.xml", xml.as_bytes()),
+        (
+            "Probe.gdtf",
+            &imported::test_file("Probe", &[("Standard", 4)]),
+        ),
+    ])
+}
+
+#[tokio::test]
+async fn console_identity_follows_the_parent_but_addresses_are_independent() {
+    use crate::services::venue_template;
+    let directory = tempfile::tempdir().unwrap();
+    let services = library(directory.path()).await;
+    let venue = imported(&services, multipatch()).await.venue;
+    let (rows, patch) = held(&services, &venue.id).await;
+    let check = |patch: &[PatchedFixture]| {
+        let light = |name: &str| {
+            patch
+                .iter()
+                .find(|row| row.label.as_deref() == Some(name))
+                .unwrap()
+        };
+        let parent = light("parent");
+        assert_eq!(parent.address, Some(1));
+        assert_eq!(parent.fixture_number.as_deref(), Some("A007"));
+        for (name, address) in [("apart", Some(101)), ("dark", None)] {
+            assert_eq!(light(name).multipatch_of.as_ref(), Some(&parent.id));
+            assert_eq!(light(name).address, address);
+        }
+    };
+    check(&patch);
+    let resources = resources();
+    let stage = Stage::new(&services.db.0, &resources, &venue.id);
+    stage
+        .delete_subtrees(&[named(&rows, "parent").id.clone()])
+        .await
+        .unwrap();
+    let files = services.venue_files();
+    let strict = mvr_export::export(&services.db.0, files, &resources, &venue.id, false).await;
+    assert!(
+        matches!(strict, Err(mvr_export::ExportError::Omits(ref omissions)) if omissions.len() == 2 && omissions.iter().all(|o| o.why == mvr_export::Why::MissingMultipatch))
+    );
+    let partial = mvr_export::export(&services.db.0, files, &resources, &venue.id, true)
+        .await
+        .unwrap();
+    for light in partial.mvr.objects().iter().filter(|o| o.kind == "Fixture") {
+        assert!(light.multipatch.is_none() && light.fixture_id.is_some());
+    }
+    stage.restore(&rows, &patch).await.unwrap();
+    let file = exported(&services, &venue.id).await;
+    let again = imported(&services, file).await.venue;
+    check(&held(&services, &again.id).await.1);
+    let mut access = VenueAccess::<Read>::read(&services.db.0, VenueResource::Venue(&venue.id))
+        .await
+        .unwrap();
+    let template = venue_template::of(&mut access).await.unwrap();
+    drop(access);
+    let copy = venue_template::create(&services.db.0, template)
+        .await
+        .unwrap();
+    check(&held(&services, &copy.id).await.1);
+}

@@ -205,7 +205,8 @@ pub const SYNCED_TABLES: &[SyncedTable] = &[
             "address_pinned",
             "fixture_number",
             "invert_pan",
-            "invert_tilt"
+            "invert_tilt",
+            "multipatch_of"
         ]
     )
     // The mode sets the width and the pin belongs to this address.

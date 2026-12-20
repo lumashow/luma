@@ -460,6 +460,9 @@ pub struct PatchedFixture {
     pub venue_id: String,
     /// Console fixture number (e.g. "A012"), independent of its address and name.
     pub fixture_number: Option<String>,
+    /// Another fixture whose console number this one uses. It can be absent
+    /// from the venue after deletion. Each light keeps its own DMX address.
+    pub multipatch_of: Option<String>,
     /// With [`Self::address`], `None` for a light nobody has patched. Read the
     /// two through [`Self::footprint`]: the row of a light DMX does not drive
     /// has numbers here that mean nothing.

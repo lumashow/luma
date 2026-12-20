@@ -34,6 +34,7 @@ fn fixture(addresses: &[(u32, u32)]) -> Fixture {
         gdtf: "Maker@Spot & co.gdtf".into(),
         mode: "Wide <16\u{a0}bit>".into(),
         fixture_id: "A101".into(),
+        multipatch: None,
         addresses: addresses
             .iter()
             .map(|&(dmx_break, absolute)| Address {
@@ -233,4 +234,31 @@ fn refuses_what_would_lose_or_garble_something() {
         ..group(n)
     });
     assert!(refused(vec![deep], &files()).contains("deeply"));
+}
+
+/// A multipatch goes by the number of the fixture it names, so it may have
+/// none of its own, and its address is still its own.
+#[test]
+fn a_multipatch_names_its_fixture_and_needs_no_number() {
+    let child = |multipatch: Option<String>| Fixture {
+        fixture_id: String::new(),
+        multipatch,
+        ..fixture(&[(0, 41)])
+    };
+    let scene = |child| {
+        let parent = node(2, "Parent", Content::Fixture(fixture(&[(0, 1)])));
+        let child = node(3, "Child", Content::Fixture(child));
+        Mvr::new(&[layer(vec![parent, child])], &files())
+    };
+    assert!(scene(child(None)).is_err());
+    assert!(scene(child(Some("2".into()))).is_err());
+
+    let mvr = scene(child(Some(uuid(2)))).unwrap();
+    let [_, parent, child] = mvr.objects() else {
+        panic!("{:?}", mvr.objects());
+    };
+    assert_eq!(parent.multipatch, None);
+    assert_eq!(child.multipatch, Some(uuid(2)));
+    assert_eq!(child.fixture_id, None);
+    assert_eq!(child.addresses, fixture(&[(0, 41)]).addresses);
 }
