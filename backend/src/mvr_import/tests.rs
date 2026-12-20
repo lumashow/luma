@@ -649,3 +649,25 @@ fn a_scene_reads_only_so_many_files() {
     let unresolved = |n: &&Node| matches!(n.warnings[..], [Warning::Unresolved(_)]);
     assert_eq!(plan.nodes.iter().filter(unresolved).count(), 1);
 }
+
+#[test]
+fn a_multipatch_cannot_take_its_parents_channels_by_coming_first() {
+    let parent = fixture("parent", "", "Standard", 1);
+    let child = fixture("child", "", "Standard", 1)
+        .replace("<Fixture ", r#"<Fixture multipatch="parent" "#);
+    for first in [true, false] {
+        let file = scene(&if first {
+            format!("{child}{parent}")
+        } else {
+            format!("{parent}{child}")
+        });
+        let plan = plan(&file).unwrap();
+        let a = index(&plan, "parent");
+        let b = index(&plan, "child");
+        assert_eq!(b < a, first);
+        let patch = |i: usize| plan.nodes[i].fixture.as_ref().unwrap().patch;
+        assert_eq!(patch(a).unwrap().address(), 1);
+        assert!(patch(b).is_none());
+        assert!(plan.nodes[b].warnings.contains(&Warning::Overlap(1)));
+    }
+}

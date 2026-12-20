@@ -122,7 +122,6 @@ pub fn plan(mvr: &Mvr) -> Result<Plan<'_>, String> {
         files,
     } = define(mvr, MAX_HELD)?;
     let mut nodes: Vec<Node> = Vec::new();
-    let mut patched = Occupancy::of([]);
     let numbered: BTreeSet<_> = mvr
         .objects()
         .iter()
@@ -166,7 +165,6 @@ pub fn plan(mvr: &Mvr) -> Result<Plan<'_>, String> {
                     Warning::BrokenMultipatch
                 });
             }
-            let patch = patch(object, channels, &mut patched, &mut warnings);
             if found.is_some() {
                 let base_plate = found
                     .and_then(|d| d.library.as_ref()?.import.as_ref())
@@ -176,7 +174,7 @@ pub fn plan(mvr: &Mvr) -> Result<Plan<'_>, String> {
             Fixture {
                 definition,
                 channels,
-                patch,
+                patch: None,
             }
         });
 
@@ -208,6 +206,23 @@ pub fn plan(mvr: &Mvr) -> Result<Plan<'_>, String> {
             fixture,
             warnings,
         });
+    }
+    // Give a numbered fixture first claim on its channels, even when one of
+    // its multipatches comes first in the file. Keep scene order intact.
+    let mut patched = Occupancy::of([]);
+    for linked in [false, true] {
+        for node in &mut nodes {
+            if node.object.multipatch.is_some() == linked {
+                if let Some(light) = &mut node.fixture {
+                    light.patch = patch(
+                        node.object,
+                        light.channels,
+                        &mut patched,
+                        &mut node.warnings,
+                    );
+                }
+            }
+        }
     }
     Ok(Plan {
         nodes,
