@@ -22,8 +22,9 @@ const HEAD: DVec3 = DVec3::new(0.0, 0.0, -0.3);
 const RAIL: DVec3 = DVec3::new(0.11, -0.07, -0.2);
 
 /// A moving head and a par, each with a rail, as a mode each. `head` and
-/// `base` are what else those geometries hold.
-fn fixture(head: &str, base: &str) -> Vec<(Built, Imported)> {
+/// `base` are what else those geometries hold, and `channels` what else the
+/// moving head has.
+fn fixture(head: &str, base: &str, channels: &str) -> Vec<(Built, Imported)> {
     let at = |p: DVec3| {
         format!(
             "{{1,0,0,{}}}{{0,1,0,{}}}{{0,0,1,{}}}{{0,0,0,1}}",
@@ -45,7 +46,7 @@ fn fixture(head: &str, base: &str) -> Vec<(Built, Imported)> {
 <Geometry Name="Base"><Axis Name="Yoke" Position="{}"><Axis Name="Head" Position="{}"><Beam Name="Beam"/><Structure Name="Rail" {rail}/>{head}</Axis></Axis>{base}</Geometry>
 <Geometry Name="Can"><Beam Name="Lens"/><Structure Name="Bar" {rail}/></Geometry>
 </Geometries><DMXModes>
-<DMXMode Name="Mover" Geometry="Base"><DMXChannels>{}{}</DMXChannels></DMXMode>
+<DMXMode Name="Mover" Geometry="Base"><DMXChannels>{}{}{channels}</DMXChannels></DMXMode>
 <DMXMode Name="Par" Geometry="Can"><DMXChannels>{}</DMXChannels></DMXMode>
 </DMXModes></FixtureType></GDTF>"#,
         at(YOKE),
@@ -65,6 +66,7 @@ fn fixture(head: &str, base: &str) -> Vec<(Built, Imported)> {
             let head = mode.head.unwrap();
             let imported = Imported {
                 base_plate: head.base_plate,
+                turned: head.turned,
                 models: Vec::new(),
                 beams: head.beams,
             };
@@ -131,7 +133,7 @@ fn same(got: DMat4, want: DMat4, what: &str) {
 /// rest and wherever the motors are, however the fixture is hung.
 #[test]
 fn a_child_rides_the_geometry_that_holds_it() {
-    let (built, imported) = fixture("", "").remove(0);
+    let (built, imported) = fixture("", "", "").remove(0);
     let child = DMat4::from_translation(DVec3::new(0.05, 0.2, -0.1))
         * DMat4::from_euler(EulerRot::ZYX, 0.3, 0.9, -0.5);
     for motors in [[0.0, 0.0], [90.0, 0.0], [0.0, 45.0], [-130.0, 100.0]] {
@@ -154,7 +156,7 @@ fn a_child_rides_the_geometry_that_holds_it() {
 /// place on the head the beam leaves.
 #[test]
 fn a_rest_aim_moves_only_what_the_motors_carry() {
-    let (built, imported) = fixture("", "").remove(0);
+    let (built, imported) = fixture("", "", "").remove(0);
     let [base, head, rail_node] =
         ["Base", "Head", "Rail"].map(|link| imported.geometry(&built, link).unwrap());
     let (motors, aim) = ([40.0, 25.0], [0.3, 0.5]);
@@ -179,7 +181,7 @@ fn a_rest_aim_moves_only_what_the_motors_carry() {
 /// holds along.
 #[test]
 fn an_aimed_fixed_light_takes_its_children_along() {
-    let (built, imported) = fixture("", "").remove(1);
+    let (built, imported) = fixture("", "", "").remove(1);
     let bar = imported.geometry(&built, "Can.Bar").unwrap();
     let aim = [0.3, 0.5];
     let held = library::held_by(&built, bar, &[], aim).as_dmat4();
@@ -191,6 +193,7 @@ fn a_link_must_name_exactly_one_geometry_of_the_mode() {
     let modes = fixture(
         r#"<Structure Name="Clip"/><Structure Name="Twin"/><Structure Name="Twin"/><Structure Name="v1.2"/>"#,
         r#"<Structure Name="Clip"/><Structure Name=""/>"#,
+        "",
     );
     let (built, imported) = &modes[0];
     let named = |link| {
@@ -291,7 +294,7 @@ fn warnings(solved: &ResolvedVenue) -> Vec<(&str, Warning)> {
 /// and knows which children the motors would carry off from there.
 #[test]
 fn a_venue_holds_a_child_by_the_part_it_names() {
-    let rig = Rig(fixture("", ""));
+    let rig = Rig(fixture("", "", ""));
     let at = DMat4::from_translation(DVec3::new(0.1, -0.2, 0.3))
         * DMat4::from_euler(EulerRot::ZYX, 0.3, 0.9, -0.5);
     for mount in mounts() {
@@ -321,11 +324,56 @@ fn a_venue_holds_a_child_by_the_part_it_names() {
     }
 }
 
+/// An axis that a channel has and no joint of the build turns is at an angle
+/// nobody knows here, so what is on it does not stand still. One with no
+/// channel, or only a light's, does.
+#[test]
+fn a_part_on_an_axis_some_other_control_has_is_not_taken_to_stand_still() {
+    let channel = |geometry: &str, offset: &str, attribute: &str, function: &str| {
+        format!(
+            r#"<DMXChannel Offset="{offset}" Geometry="{geometry}"><LogicalChannel Attribute="{attribute}">{function}</LogicalChannel></DMXChannel>"#
+        )
+    };
+    let does = |attribute: &str| {
+        format!(r#"<ChannelFunction Attribute="{attribute}" Default="200/1" DMXFrom="0/1"/>"#)
+    };
+    let base = r#"<Axis Name="Arm"><Structure Name="Elbow"><Structure Name="Hand"/></Structure></Axis>
+<Axis Name="Bracket"><Structure Name="Shelf"/></Axis><Axis Name="Lamp"><Structure Name="Hood"/></Axis>"#;
+    let lamp = channel("Lamp", "6", "Dimmer", &does("Dimmer"));
+    for arm in [
+        channel("Arm", "5", "TiltRotate", &does("TiltRotate")),
+        channel("Arm", "5", "Rot_X", &does("Rot_X")),
+        // A virtual one, such as a bracket set by hand.
+        channel("Arm", "None", "Tilt", &does("Tilt")),
+        channel(
+            "Arm",
+            "5",
+            "Dimmer",
+            &(does("Dimmer") + &does("PanRotate").replace("0/1", "9/1")),
+        ),
+        // It says nothing of what it does.
+        channel("Arm", "5", "NoFeature", ""),
+    ] {
+        let (built, imported) = &fixture("", base, &(arm.clone() + &lamp))[0];
+        let moves = |link| {
+            let hold = imported.hold(built, link, [0.0; 2]);
+            assert_eq!(hold.missing, None, "{link}");
+            hold.moves
+        };
+        for link in ["Arm", "Elbow", "Base.Arm.Elbow.Hand", "Yoke", "Rail"] {
+            assert!(moves(link), "{link} with {arm}");
+        }
+        for link in ["Base", "Bracket", "Shelf", "Lamp", "Hood"] {
+            assert!(!moves(link), "{link} with {arm}");
+        }
+    }
+}
+
 /// With a rest aim, what is on the base stays and what is on the head goes
 /// where the head is drawn. A light with no motors turns whole.
 #[test]
 fn a_rest_aim_takes_along_what_is_on_the_part_it_turns() {
-    let rig = Rig(fixture("", ""));
+    let rig = Rig(fixture("", "", ""));
     let aim = [0.3, 0.5];
     for mount in mounts() {
         for (mode, link, stays) in [(0, "Base", true), (0, "Head", false), (1, "Can", false)] {
@@ -357,7 +405,7 @@ fn a_rest_aim_takes_along_what_is_on_the_part_it_turns() {
 #[test]
 fn a_part_that_is_not_there_is_refused_and_its_rows_stand_at_the_base() {
     let clip = r#"<Structure Name="Clip"/>"#;
-    let rig = Rig(fixture(clip, clip));
+    let rig = Rig(fixture(clip, clip, ""));
     let (link, at) = ("Clip", DMat4::from_translation(DVec3::X));
     for (link, why) in [
         (link, LinkError::Ambiguous),

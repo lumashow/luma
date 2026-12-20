@@ -3,7 +3,6 @@
 use std::sync::Arc;
 
 use glam::{DMat3, DMat4, DQuat, Mat3, Mat4, Vec3};
-use luma_fixture::spec::Drive as Motor;
 use luma_fixture::Built;
 use serde::{Deserialize, Serialize};
 
@@ -74,6 +73,8 @@ pub struct Definition {
 pub struct Imported {
     /// The middle of the base plate in housing space: where it is mounted.
     pub base_plate: Vec3,
+    /// The nodes of `built` a channel may turn, with a joint there or not.
+    pub turned: Vec<usize>,
     pub models: Vec<Model>,
     /// The optics of each of the build's heads, in their order.
     pub beams: Vec<Beam>,
@@ -147,14 +148,11 @@ impl Imported {
         let held = held.as_dmat4();
         let mut above = Some(node);
         let moves = std::iter::from_fn(|| {
-            let node = &built.nodes[above?];
-            above = node.parent;
+            let node = above?;
+            above = built.nodes[node].parent;
             Some(node)
         })
-        .any(|node| {
-            node.joint
-                .is_some_and(|joint| built.joints[joint].drive == Motor::Dmx)
-        });
+        .any(|node| self.turned.contains(&node));
         Hold {
             // Rigid to the last digit of an `f64`, which the build's are not.
             frame: DMat4::from_rotation_translation(
@@ -173,7 +171,8 @@ pub struct Hold {
     /// The geometry under the fixture's pose, in housing axes: where it is
     /// with the motors home. The base plate when it is `missing`.
     pub frame: DMat4,
-    /// Whether the fixture's motors carry it.
+    /// Whether the fixture's motors carry it, or a control whose angle is not
+    /// known may: `frame` is then not where it is.
     pub moves: bool,
     /// Why there is no such geometry.
     pub missing: Option<LinkError>,

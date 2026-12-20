@@ -2085,6 +2085,9 @@ impl<'a> Stage<'a> {
     /// all move together. The pan/tilt are solved per head from its own mount
     /// frame — `at=` on two flanking wings is two different turns from one
     /// stated intent.
+    ///
+    /// A light that rides on a part of a fixture is refused, and nothing is
+    /// aimed: the solve has not got its mount frame.
     pub async fn aim(&self, nodes: &[String], target: &AimTarget) -> Result<Vec<String>> {
         let mut access = self.write().await?;
         let solved = venue_graph::resolved(&mut access, self.resources_root).await?;
@@ -2095,6 +2098,12 @@ impl<'a> Stage<'a> {
             };
             if pose.kind != NodeKind::Fixture {
                 continue;
+            }
+            if pose.rides {
+                return Err(StageError::Refused(format!(
+                    "`{id}` cannot be aimed: it rides on a part of a light that can move \
+                     or cannot be found, so where it points from is not known"
+                )));
             }
             // The pose already carries the head's current turn, so the mount
             // frame is read back off the *host* rather than off the fixture.

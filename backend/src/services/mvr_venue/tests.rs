@@ -1710,6 +1710,19 @@ async fn only_a_light_that_stays_where_it_is_solved_is_aimed() {
         .unwrap();
     let aimed = all.map(|id| rig.head(&id).is_some());
     assert_eq!(aimed, [true, true, false, false]);
+    drop(access);
+
+    // Nor is its rest aim worked out, or that of anything named with it.
+    let resources = resources();
+    let stage = Stage::new(&services.db.0, &resources, &venue);
+    let id = |name: &str| named(&rows, name).id.clone();
+    let down = crate::services::stage_ops::AimTarget::At([0.0, 3.0, 0.0]);
+    for astray in ["eye", "adrift"] {
+        assert!(stage.aim(&[id("left"), id(astray)], &down).await.is_err());
+    }
+    assert_eq!(stage.rows().await.unwrap().params, rows.params);
+    stage.aim(&[id("left"), id("rider")], &down).await.unwrap();
+    assert!(stage.rows().await.unwrap().params.contains_key(&id("left")));
 }
 
 /// A projector on a moving part is not where the solve has it once the show

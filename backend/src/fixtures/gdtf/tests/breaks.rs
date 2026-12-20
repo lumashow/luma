@@ -146,6 +146,7 @@ mod optics {
         let drawn = def.imported.as_ref().unwrap();
         def.imported = Some(Arc::new(Imported {
             base_plate: drawn.base_plate,
+            turned: drawn.turned.clone(),
             models: Vec::new(),
             beams: drawn.beams.iter().copied().filter_map(change).collect(),
         }));

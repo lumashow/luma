@@ -1,7 +1,7 @@
 //! The geometry tree of a mode ("Geometry Collect"), and the pan, tilt and beam
 //! found in it, built in housing space.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use glam::{DMat3, DMat4, DVec3, Mat4, Vec3};
 use luma_fixture::control::CellRef;
@@ -224,6 +224,15 @@ impl<'a, 'i> Tree<'a, 'i> {
             [part] => Ok(*part),
             _ => refuse(format!("geometry {name:?} is used more than once")),
         }
+    }
+
+    /// The nodes [`Rig::build`] makes of each `Axis` a channel calls by one of
+    /// `links`.
+    pub fn axes(&self, links: &BTreeSet<&str>) -> Vec<usize> {
+        let found = self.parts.iter().enumerate().filter(|(_, part)| {
+            part.node.has_tag_name("Axis") && links.contains(text(part.node, "Name"))
+        });
+        found.map(|(i, _)| i + 1).collect()
     }
 
     fn carries(&self, above: usize, mut below: usize) -> bool {
