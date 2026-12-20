@@ -415,6 +415,42 @@ async fn a_downloaded_boolean_becomes_an_integer() {
     }
 }
 
+/// Two people changing different halves of an address must not patch a light
+/// to a third location neither of them chose.
+#[tokio::test]
+async fn a_patch_edit_sends_the_whole_footprint_but_a_rename_does_not() {
+    let (_directory, pool) = database("patch.db").await;
+    let mut connection = writer(&pool).await;
+    sqlx::raw_sql(
+        "INSERT INTO fixtures (id, uid, venue_id, universe, address, num_channels, manufacturer,
+                               model, mode_name, fixture_path)
+         VALUES ('f', 'u', 'v', 1, 10, 4, 'Luma', 'Par', 'RGBW', 'par.json');
+         UPDATE fixtures SET universe = 2 WHERE id = 'f';
+         UPDATE fixtures SET address = 42, address_pinned = 1 WHERE id = 'f';
+         UPDATE fixtures SET label = 'Back' WHERE id = 'f';",
+    )
+    .execute(&mut *connection)
+    .await
+    .unwrap();
+    let entries = queue(&mut connection, "fixtures").await;
+    let patch = |i: usize| {
+        serde_json::from_str::<serde_json::Value>(entries[i].3.as_deref().unwrap()).unwrap()
+    };
+    let first = patch(1);
+    let second = patch(2);
+    assert_eq!(first["universe"], 2);
+    assert_eq!(first["address"], 10);
+    assert_eq!(first["address_pinned"], false);
+    assert_eq!(second["universe"], 2);
+    assert_eq!(second["address"], 42);
+    assert_eq!(second["address_pinned"], true);
+    assert_eq!(second["mode_name"], "RGBW");
+    assert_eq!(second["num_channels"], 4);
+    let rename = patch(3);
+    assert_eq!(rename["label"], "Back");
+    assert!(rename.get("address").is_none());
+}
+
 /// An uploaded boolean leaves as JSON `true`/`false`: PostgREST will not
 /// coerce a `0` into a `boolean` column.
 #[tokio::test]

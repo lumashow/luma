@@ -205,7 +205,15 @@ pub const SYNCED_TABLES: &[SyncedTable] = &[
             "address_pinned",
             "fixture_number"
         ]
-    ),
+    )
+    // The mode sets the width and the pin belongs to this address.
+    .together(&[
+        "mode_name",
+        "num_channels",
+        "universe",
+        "address",
+        "address_pinned",
+    ]),
     table!(
         "fixture_groups",
         Source,
