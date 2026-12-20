@@ -116,6 +116,8 @@ fn menu_row(key: String, label: String) -> El {
 
 #[derive(Clone)]
 enum Act {
+    Import,
+    Export(String, String),
     Dialog(Option<Entry>),
     Settings,
     SignOut,
@@ -134,6 +136,8 @@ fn venue_menu(s: &Luma) -> El {
             menu_row(key.to_string(), label.clone()).on_press_tx(move |s: &mut Luma, tx| {
                 close(s);
                 match act.clone() {
+                    Act::Import => crate::mvr::pick(s, tx),
+                    Act::Export(id, name) => crate::mvr::save(s, id, name, tx),
                     Act::Dialog(entry) => picker::show_dialog(s, entry),
                     Act::Settings => s.shell.settings_open = true,
                     Act::SignOut => s.emit(Event::SignOut, tx),
@@ -150,6 +154,17 @@ fn venue_menu(s: &Luma) -> El {
         None,
         Act::Dialog(None),
     ));
+    if crate::mvr::ENABLED {
+        card = card.child(act("venue-import", "Import MVR…".into(), None, Act::Import));
+        if let Some(open) = open.filter(|open| !open.gone) {
+            card = card.child(act(
+                "venue-export",
+                "Export MVR…".into(),
+                None,
+                Act::Export(open.id.clone(), open.name.clone()),
+            ));
+        }
+    }
     if let Some(open) = open.filter(|open| open.manage && !open.gone) {
         card = card.child(act(
             "venue-menu-share",

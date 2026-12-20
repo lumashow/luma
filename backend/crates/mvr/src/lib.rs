@@ -18,7 +18,7 @@ pub use write::{Content, Fixture, Layer, SceneNode};
 
 /// The archive entry that is the scene itself.
 pub const SCENE: &str = "GeneralSceneDescription.xml";
-const MAX_ARCHIVE: usize = 512 << 20;
+pub const MAX_ARCHIVE: usize = 512 << 20;
 const MAX_ENTRIES: usize = 10_000;
 /// Uncompressed. A scene of thousands of fixtures is a few megabytes.
 const MAX_SCENE: u64 = 32 << 20;

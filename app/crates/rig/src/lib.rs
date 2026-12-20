@@ -96,6 +96,7 @@ fn on_event(s: &mut Luma, event: &Event, tx: &mut Tx) {
         Event::VenueWritten { venue } => page::reload(s, venue.clone()),
         Event::SignedOut => *rig(s) = Rig::default(),
         Event::SettingsRead(values) => output_status::settings_landed(s, values),
+        Event::ShowStage(venue) => page::show_view(s, venue.clone(), page::View::Stage),
         Event::OpenRigOutput => output_status::open_rig_output(s, tx),
         _ => {}
     }

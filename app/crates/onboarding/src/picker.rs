@@ -301,7 +301,14 @@ fn next_generation(s: &mut Luma) -> u64 {
     me.picker_generation
 }
 
-fn sync_overlay(s: &mut Luma) {
+pub fn sync_overlay(s: &mut Luma) {
+    if s.shell
+        .overlay
+        .as_ref()
+        .is_some_and(|overlay| matches!(overlay.context(), context::MVR | context::QUIT_SYNC))
+    {
+        return;
+    }
     let wanted = picker(s).is_some_and(|state| !(state.welcoming() && !state.asking()));
     let up = picker_overlay_up(s);
     if wanted && !up {
@@ -734,17 +741,7 @@ fn created(s: &mut Luma, generation: u64, result: Result<Venue, LibraryError>, t
         // A venue just made opens on its rig: an empty one to be set up, the
         // demo to be looked at.
         Ok(venue) => {
-            let target = Target::Venue {
-                venue: venue.id.clone(),
-            };
-            open_venue(s, venue, tx);
-            s.emit(
-                Event::Open {
-                    target,
-                    thread: None,
-                },
-                tx,
-            );
+            open_rig(s, venue, tx);
         }
         Err(error) => {
             log::warn!("could not create a venue: {error}");
@@ -854,4 +851,18 @@ fn leave_entry(s: &mut Luma, route: Route, _tx: &mut Tx) -> bool {
 
 pub(crate) fn display_code(venue: &Venue) -> Option<String> {
     venue.share_code.as_deref().map(display_share_code)
+}
+
+pub(super) fn open_rig(s: &mut Luma, venue: Venue, tx: &mut Tx) {
+    let target = Target::Venue {
+        venue: venue.id.clone(),
+    };
+    open_venue(s, venue, tx);
+    s.emit(
+        Event::Open {
+            target,
+            thread: None,
+        },
+        tx,
+    );
 }

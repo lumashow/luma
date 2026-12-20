@@ -613,3 +613,14 @@ async fn files_of_one_name_are_told_apart_and_keep_it_where_they_can() {
     names[..2].sort();
     assert_eq!(names, ["deck 2.glb", "deck.glb", "a_b_.glb", "plain.glb"]);
 }
+
+#[test]
+fn a_sample_venue_gets_a_stable_layer_even_with_a_readable_key() {
+    let file = |id| Mvr::new(&layers(vec![], id, "Sample".into()), &[], &BTreeMap::new()).unwrap();
+    let first = file("venue-main");
+    assert_eq!(first.bytes(), file("venue-main").bytes());
+    assert_ne!(
+        first.objects()[0].uuid,
+        file("venue-side").objects()[0].uuid
+    );
+}

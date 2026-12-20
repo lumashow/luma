@@ -7,6 +7,7 @@ mod about_you;
 mod age;
 mod door;
 mod menu;
+pub mod mvr;
 mod pick_agent;
 mod picker;
 mod saved_venues;
@@ -15,7 +16,7 @@ mod splash;
 mod terms;
 
 pub use menu::{venue_crumb, welcome_sign_out};
-pub use picker::welcome_page;
+pub use picker::{sync_overlay as restore_picker, welcome_page};
 
 pub const AREA: Area = Area::new("onboarding")
     .install(install)
@@ -25,6 +26,7 @@ pub const AREA: Area = Area::new("onboarding")
 
 #[derive(Default)]
 pub(crate) struct Onboarding {
+    transfer: mvr::Transfer,
     pub(crate) door: door::Door,
     pub(crate) picker: Option<picker::VenuePicker>,
     pub(crate) picker_generation: u64,
@@ -79,7 +81,10 @@ fn on_action(s: &mut Luma, action: Action, tx: &mut Tx) -> bool {
 fn on_event(s: &mut Luma, event: &Event, tx: &mut Tx) {
     match event {
         Event::SignOut => door::sign_out(s),
-        Event::SignedOut => door::show_sign_in(s, false, tx),
+        Event::SignedOut => {
+            mvr::reset(s);
+            door::show_sign_in(s, false, tx);
+        }
         Event::OpenVenue(venue) => picker::opened(s, venue, tx),
         Event::VenueFocused(Some(venue)) => saved_venues::restore_modes(s, venue, tx),
         Event::CatalogueLoaded {

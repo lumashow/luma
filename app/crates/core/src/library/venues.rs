@@ -1,6 +1,6 @@
 use std::future::Future;
 
-use luma_lib::dispatch::handlers;
+use luma_lib::dispatch::handlers::{self, mvr};
 use luma_lib::models::folders::Folder;
 use luma_lib::models::venues::{Venue, VenueMember};
 use luma_scene::environment::{VenueEnvironment, VenueHaze};
@@ -8,6 +8,24 @@ use luma_scene::environment::{VenueEnvironment, VenueHaze};
 use super::{Library, LibraryError};
 
 impl Library {
+    pub fn prepare_mvr(
+        &self,
+        request: mvr::Request,
+    ) -> impl Future<Output = Result<mvr::Prepared, LibraryError>> + use<> {
+        self.call("prepare_mvr", move |services| async move {
+            mvr::prepare(&services, request).await
+        })
+    }
+
+    pub fn finish_mvr(
+        &self,
+        reviewed: mvr::Prepared,
+    ) -> impl Future<Output = Result<mvr::Finished, LibraryError>> + use<> {
+        self.call("finish_mvr", move |services| async move {
+            mvr::finish(&services, reviewed).await
+        })
+    }
+
     /// Every venue in the library, newest activity first.
     pub fn venues(&self) -> impl Future<Output = Result<Vec<Venue>, LibraryError>> + use<> {
         self.call("list_venues", |services| async move {
