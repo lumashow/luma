@@ -1205,6 +1205,17 @@ class BuildTests(unittest.TestCase):
             {"fixture": "f1", "universe": 1, "address": 129},
         )
 
+    def test_patch_names_a_break_and_keeps_the_other_coordinate(self) -> None:
+        for number in (0, 3):
+            self.venue.patch("f1", address=129, dmx_break=number)
+            self.assertEqual(
+                self.host.last("venue.patch"),
+                {"fixture": "f1", "universe": None, "address": 129, "dmx_break": number},
+            )
+        for invalid in (-1, True, 1.5):
+            with self.assertRaises(ValueError):
+                self.venue.patch("f1", dmx_break=invalid)
+
     def test_attachment_accepts_the_same_catalog_name_as_place(self) -> None:
         self.venue.attach("truss", to="deck-1", socket="corner_fl")
         self.assertEqual(self.host.last("venue.attach")["catalogRef"], "truss/straight")

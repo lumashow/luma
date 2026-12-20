@@ -1094,6 +1094,27 @@ async fn missing_mix_cache_with_a_missing_source_file_says_so() {
 }
 
 #[tokio::test]
+async fn fixture_rows_show_the_break_numbers_of_a_split_patch() {
+    let f = Fixture::new().await;
+    sqlx::query("UPDATE fixtures SET universe=NULL, address=NULL, dmx_blocks='[[0,1,5,2],[3,2,40,5]]' WHERE id='fix-a'")
+        .execute(&f.pool).await.unwrap();
+    let (manifest, _) = f.assemble(&f.scope()).await;
+    let v = root(&manifest);
+    let patch = at(&v, "venue.fixtures").as_array().unwrap();
+    let split = patch.iter().find(|f| f["id"] == "fix-a").unwrap();
+    assert_eq!(
+        split["blocks"],
+        json!([
+            {"dmx_break":0,"universe":1,"address":5,"channels":2},
+            {"dmx_break":3,"universe":2,"address":40,"channels":5},
+        ])
+    );
+    assert!(split["universe"].is_null() && split["address"].is_null());
+    let ordinary = patch.iter().find(|f| f["id"] == "fix-b").unwrap();
+    assert_eq!(ordinary["address"], 9);
+}
+
+#[tokio::test]
 async fn position_rows_are_labeled_with_evaluator_primitive_ids() {
     let f = Fixture::new().await;
     // Nonzero depth and height catch swapped axes and an omitted depth mirror.

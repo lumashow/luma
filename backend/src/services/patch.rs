@@ -60,7 +60,7 @@ pub enum PatchError {
     #[error("{0} has no DMX channels, so it takes no address")]
     NoFootprint(String),
 
-    #[error("{0} has no DMX address to pin")]
+    #[error("{0} has no DMX address yet, so name both a universe and an address")]
     Unpatched(String),
 
     /// The edit is of the fixture's one address, and it has not got one.
@@ -328,38 +328,57 @@ pub async fn set_address(
     universe: u16,
     address: u16,
 ) -> Result<(), PatchError> {
+    edit_address(access, id, None, Some(universe), Some(address)).await?;
+    Ok(())
+}
+
+/// An omitted coordinate stays where it is. A split patch needs an explicit
+/// break number, even if only one break currently has an address. Moving one
+/// pins the entire fixture.
+pub async fn edit_address(
+    access: &mut VenueAccess<'_, Write>,
+    id: &str,
+    dmx_break: Option<u32>,
+    universe: Option<u16>,
+    address: Option<u16>,
+) -> Result<Footprint, PatchError> {
     let (patched, mut row) = held(access, id).await?;
     if row.num_channels == 0 {
         return Err(PatchError::NoFootprint(display_name(&row)));
     }
-    one_address(&row)?;
-    let channels = u16::try_from(row.num_channels).unwrap_or(u16::MAX);
-    let at = patched.admit(Some(&BlockId::new(id, 0)), universe, address, channels)?;
-    row.patch = at.into();
+    if dmx_break.is_none() {
+        one_address(&row)?;
+    }
+    let block = BlockId::new(id, dmx_break.unwrap_or(0));
+    let mut blocks = row.patch.blocks().to_vec();
+    let held = blocks.iter_mut().find(|(n, _)| *n == block.dmx_break);
+    let at = if let Some((_, old)) = held {
+        *old = patched.admit(
+            Some(&block),
+            universe.unwrap_or(old.universe()),
+            address.unwrap_or(old.address()),
+            old.channels(),
+        )?;
+        *old
+    } else {
+        if let Some(dmx_break) = dmx_break {
+            return Err(PatchError::NoBreak {
+                fixture: display_name(&row),
+                dmx_break,
+            });
+        }
+        let (Some(universe), Some(address)) = (universe, address) else {
+            return Err(PatchError::Unpatched(display_name(&row)));
+        };
+        let channels = u16::try_from(row.num_channels).unwrap_or(u16::MAX);
+        let at = patched.admit(None, universe, address, channels)?;
+        blocks.push((0, at));
+        at
+    };
+    row.patch = Patch::At(Blocks::new(blocks).ok_or_else(|| "the DMX breaks overlap".to_string())?);
     row.address_pinned = true;
-    Ok(fixtures_db::update_fixture_patch(access, &row).await?)
-}
-
-/// [`set_address`] for one DMX break that has an address. The pin is the
-/// fixture's, so its other breaks stay where they are too.
-pub async fn set_break_address(
-    access: &mut VenueAccess<'_, Write>,
-    block: &BlockId,
-    universe: u16,
-    address: u16,
-) -> Result<(), PatchError> {
-    let (patched, mut row) = held(access, &block.fixture).await?;
-    let mut at = row.patch.blocks().to_vec();
-    let moved = at.iter_mut().find(|(n, _)| *n == block.dmx_break);
-    let (_, moved) = moved.ok_or_else(|| PatchError::NoBreak {
-        fixture: display_name(&row),
-        dmx_break: block.dmx_break,
-    })?;
-    *moved = patched.admit(Some(block), universe, address, moved.channels())?;
-    let at = Blocks::new(at).ok_or_else(|| "the DMX breaks overlap".to_string())?;
-    row.patch = Patch::At(at);
-    row.address_pinned = true;
-    Ok(fixtures_db::update_fixture_patch(access, &row).await?)
+    fixtures_db::update_fixture_patch(access, &row).await?;
+    Ok(at)
 }
 
 pub async fn set_pinned(
