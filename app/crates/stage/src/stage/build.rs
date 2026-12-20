@@ -615,6 +615,14 @@ impl Build {
         Some(self.graph.node(node)?.mount(self.room.pose(node)?))
     }
 
+    /// What `edge` is measured from: the parent's mount, or the part of the
+    /// parent it names.
+    pub(super) fn held_by(&self, edge: &Edge) -> Option<glam::DMat4> {
+        let mount = self.mount(&edge.parent)?;
+        let parent = self.graph.node(&edge.parent)?;
+        Some(luma_scene::venue::hold(&self.sockets, parent, mount, &edge.attachment).frame)
+    }
+
     /// Where a transform-held node hangs from its parent once a drag has left
     /// it `drawn` there; `None` if it has not moved.
     ///
@@ -623,10 +631,10 @@ impl Build {
     /// the drawn pose.
     pub(super) fn moved_transform(&self, node: &str, drawn: glam::DMat4) -> Option<LocalTransform> {
         let edge = self.graph.edge(node)?;
-        let Attachment::Free(stored) = &edge.attachment else {
+        let Attachment::Free { at: stored, .. } = &edge.attachment else {
             return None;
         };
-        let parent = self.mount(&edge.parent)?;
+        let parent = self.held_by(edge)?;
         let was = parent * stored.matrix();
         let now = drawn * self.room.pose(node)?.inverse() * was;
         // The drawn pose went through `f32`: a click on a handle is not a move.
@@ -638,7 +646,7 @@ impl Build {
 
     pub(crate) fn gizmo_space(&self, node: &str) -> Option<luma_scene::gizmo::GizmoSpace> {
         let edge = self.graph.edge(node)?;
-        let parent = self.mount(&edge.parent)?;
+        let parent = self.held_by(edge)?;
         // The widget's axes: `normal` up, `tangent` across, both in the
         // parent's frame.
         let basis = |tangent: glam::DVec3, normal: glam::DVec3| {
@@ -1090,46 +1098,55 @@ pub(super) mod tests {
     }
 
     /// What a light carries is measured from its mount, so it is dragged by as
-    /// much as it would be if the light were not aimed.
+    /// much as it would be if the light were not aimed. What is on a part of
+    /// it is measured from that.
     #[test]
     fn what_an_aimed_light_carries_is_dragged_off_the_lights_mount() {
         use glam::{DMat4, DQuat, DVec3};
+        use luma_scene::venue::Attachment;
 
-        let mut graph = VenueGraph::new(Node {
-            id: "venue".into(),
-            kind: NodeKind::Venue,
-            catalog_ref: None,
-            label: None,
-            params: Params::default(),
-        });
-        let at = |x, turn| {
-            LocalTransform::new(DVec3::new(x, 2.0, 0.0), DQuat::from_rotation_y(turn)).unwrap()
-        };
-        let mut light = piece("light", 0.0);
-        light.kind = NodeKind::Fixture;
-        light.params = Params::from_iter([("pan".into(), 0.4), ("tilt".into(), 0.9)]);
-        graph.insert_placed(light, Edge::free("venue", at(1.0, 0.7)));
-        graph.insert_placed(piece("flag", 0.0), Edge::free("light", at(0.5, -0.3)));
-        let mut build = build_of(graph);
-        let solved = luma_scene::venue::resolve(&build.graph, &build.sockets);
-        let poses = solved.poses().map(|pose| (pose.node.clone(), pose.world));
-        build.room = Room::new(&build.graph, &build.sockets, poses.collect());
+        for geometry in [None, Some("Head".to_owned())] {
+            let on = |at| Edge {
+                attachment: Attachment::Free {
+                    at,
+                    geometry: geometry.clone(),
+                },
+                ..Edge::free("light", at)
+            };
+            let mut graph = VenueGraph::new(Node {
+                id: "venue".into(),
+                kind: NodeKind::Venue,
+                catalog_ref: None,
+                label: None,
+                params: Params::default(),
+            });
+            let at = |x, turn| {
+                LocalTransform::new(DVec3::new(x, 2.0, 0.0), DQuat::from_rotation_y(turn)).unwrap()
+            };
+            let mut light = piece("light", 0.0);
+            light.kind = NodeKind::Fixture;
+            light.params = Params::from_iter([("pan".into(), 0.4), ("tilt".into(), 0.9)]);
+            graph.insert_placed(light, Edge::free("venue", at(1.0, 0.7)));
+            graph.insert_placed(piece("flag", 0.0), on(at(0.5, -0.3)));
+            let mut build = build_of(graph);
+            let solved = luma_scene::venue::resolve(&build.graph, &build.sockets);
+            let poses = solved.poses().map(|pose| (pose.node.clone(), pose.world));
+            build.room = Room::new(&build.graph, &build.sockets, poses.collect());
 
-        let drawn = solved.pose("flag").unwrap().world;
-        assert_eq!(build.moved_transform("flag", drawn), None);
-        let drag = DMat4::from_translation(DVec3::new(1.0, -0.5, 2.0));
-        let moved = build.moved_transform("flag", drag * drawn).unwrap();
-        build
-            .graph
-            .insert_placed(piece("flag", 0.0), Edge::free("light", moved));
-        let after = luma_scene::venue::resolve(&build.graph, &build.sockets);
-        assert!(
-            after
-                .pose("flag")
-                .unwrap()
-                .world
-                .abs_diff_eq(drag * drawn, 1e-9)
-        );
+            let drawn = solved.pose("flag").unwrap().world;
+            assert_eq!(build.moved_transform("flag", drawn), None);
+            let drag = DMat4::from_translation(DVec3::new(1.0, -0.5, 2.0));
+            let moved = build.moved_transform("flag", drag * drawn).unwrap();
+            build.graph.insert_placed(piece("flag", 0.0), on(moved));
+            let after = luma_scene::venue::resolve(&build.graph, &build.sockets);
+            assert!(
+                after
+                    .pose("flag")
+                    .unwrap()
+                    .world
+                    .abs_diff_eq(drag * drawn, 1e-9)
+            );
+        }
     }
 
     pub(in crate::stage) fn edge(parent: &str, mine: &str, theirs: &str, roll: f64) -> Edge {

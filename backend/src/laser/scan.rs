@@ -147,6 +147,9 @@ pub(super) fn frame(
     state: &UniverseState,
     clock_s: f64,
 ) -> Option<LaserFrame> {
+    if projector.rides {
+        return None;
+    }
     let gate = strobe_gate(projector, state, clock_s);
     if gate <= 0. {
         return None;

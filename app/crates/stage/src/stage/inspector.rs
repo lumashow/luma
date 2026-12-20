@@ -127,7 +127,7 @@ pub(crate) fn selection_controls(s: &Luma, build: &Build) -> Option<(&'static st
         card = card.child(field("Layout", track));
     }
     let title = if let Some(edge) = build.graph.edge(&selected.node)
-        && let Attachment::Free(pose) = &edge.attachment
+        && let Attachment::Free { at: pose, .. } = &edge.attachment
     {
         card = card.child(placement_fields(s, &selected.node, *pose));
         "Transform"

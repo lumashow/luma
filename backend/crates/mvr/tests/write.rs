@@ -16,6 +16,7 @@ fn node(n: u32, name: &str, content: Content) -> SceneNode {
             [0., 0., 1.],
             [f64::from(n), 0.1 + 0.2, -1e-9],
         ]),
+        child_position: None,
         content,
         children: vec![],
     }
@@ -304,4 +305,47 @@ fn a_multipatch_names_its_fixture_and_needs_no_number() {
     assert_eq!(child.multipatch, Some(uuid(2)));
     assert_eq!(child.fixture_id, None);
     assert_eq!(child.addresses, fixture(&[(0, 41)]).addresses);
+}
+
+/// Only a fixture and a truss can be on a part of their parent.
+#[test]
+fn a_place_on_a_parents_geometry_is_written_where_the_format_has_one() {
+    let on = |node: SceneNode| SceneNode {
+        child_position: Some("Base.A & B".into()),
+        ..node
+    };
+    let lamp = node(3, "Lamp", Content::Fixture(fixture(&[])));
+    let rail = node(4, "Rail", Content::Truss(vec!["deck.glb".into()]));
+    let carrier = SceneNode {
+        children: vec![on(lamp), on(rail)],
+        ..node(2, "Head", Content::Fixture(fixture(&[])))
+    };
+    let mvr = Mvr::new(&[layer(vec![carrier])], &files()).unwrap();
+    let [_, head, lamp, rail] = mvr.objects() else {
+        panic!("{:?}", mvr.objects());
+    };
+    assert_eq!(head.child_position, None);
+    for (object, kind) in [(lamp, "Fixture"), (rail, "Truss")] {
+        assert_eq!(object.kind, kind);
+        assert_eq!(object.child_position.as_deref(), Some("Base.A & B"));
+        assert!(object.ignored.is_empty());
+    }
+    for other in [
+        Content::Group,
+        Content::SceneObject(vec!["deck.glb".into()]),
+        Content::VideoScreen(vec![]),
+        Content::FocusPoint(vec![]),
+    ] {
+        let other = node(3, "Other", other);
+        let scene = |child| {
+            let head = node(2, "Head", Content::Fixture(fixture(&[])));
+            let head = SceneNode {
+                children: vec![child],
+                ..head
+            };
+            Mvr::new(&[layer(vec![head])], &files())
+        };
+        assert!(scene(other.clone()).is_ok());
+        assert!(scene(on(other)).is_err());
+    }
 }

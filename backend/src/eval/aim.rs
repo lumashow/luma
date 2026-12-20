@@ -182,7 +182,8 @@ impl Rig {
     /// # Errors
     /// Fails when the venue cannot be solved or the patch cannot be read. A
     /// head the solve cannot reach or whose definition does not load is left
-    /// out.
+    /// out, and so stays home. So is one that rides on a part of a fixture: the
+    /// solve has its mount only at rest, and an aim from there would be wrong.
     pub async fn load<'a>(
         access: &mut impl crate::database::local::venue_access::AuthorizedVenue,
         resources_root: &std::path::Path,
@@ -198,7 +199,7 @@ impl Rig {
             let Some(fixture) = patch.iter().find(|f| f.id == fixture_id) else {
                 continue;
             };
-            let Some(pose) = venue.pose(fixture_id) else {
+            let Some(pose) = venue.pose(fixture_id).filter(|pose| !pose.rides) else {
                 continue;
             };
             let definition = definitions
@@ -680,6 +681,7 @@ mod tests {
             parent: None,
             world: luma_scene::coords::three_pose_from_data_d([1.0, 2.0, 5.0], rot),
             array_index: None,
+            rides: false,
             params: Params::default(),
         }
     }
