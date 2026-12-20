@@ -103,12 +103,15 @@ pub(crate) struct StripDrag {
     /// Zero-based channel of the block the press landed on, so the block
     /// lands where the pointer says rather than one edge of it.
     pub(crate) grabbed_channel: u16,
-    /// The universe whose strip the pointer is over, which need not be the
-    /// one the block was picked up from.
-    pub(crate) universe: u16,
-    pub(crate) over: u16,
-    /// Let go, and waiting for the write and the rows that show it.
-    pub(crate) dropped: bool,
+    pub(crate) target: StripTarget,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StripTarget {
+    /// Universe and channel under the pointer, or outside the visible grids.
+    Over(Option<(u16, u16)>),
+    /// Released on a cell and waiting for the rows that show the write.
+    Pending(u16, u16),
 }
 
 #[derive(Clone, Debug)]
@@ -456,7 +459,11 @@ impl Patch {
                         row.id.clone(),
                     )
                 });
-                if self.drag.as_ref().is_some_and(|drag| drag.dropped) {
+                if self
+                    .drag
+                    .as_ref()
+                    .is_some_and(|drag| matches!(drag.target, StripTarget::Pending(..)))
+                {
                     self.drag = None;
                 }
                 self.selected
@@ -1106,44 +1113,40 @@ pub(crate) fn grab_strip(
     page.drag = Some(StripDrag {
         block,
         grabbed_channel,
-        universe,
-        over: address,
-        dropped: false,
+        target: StripTarget::Over(Some((universe, address))),
     });
     highlight(s, venue_id, tx);
 }
 
-pub(crate) fn drag_strip_to(s: &mut Luma, venue_id: &str, universe: u16, address: u16) -> bool {
-    let Some(page) = page_mut(s, venue_id) else {
+pub(crate) fn drag_strip_to(s: &mut Luma, venue_id: &str, target: Option<(u16, u16)>) -> bool {
+    let Some(drag) = page_mut(s, venue_id).and_then(|page| page.drag.as_mut()) else {
         return false;
     };
-    let Some(drag) = page.drag.as_mut().filter(|drag| !drag.dropped) else {
+    let StripTarget::Over(over) = &mut drag.target else {
         return false;
     };
-    if drag.over == address && drag.universe == universe {
-        return false;
-    }
-    drag.over = address;
-    drag.universe = universe;
-    true
+    std::mem::replace(over, target) != target
 }
 
-/// The new start is where the *grabbed channel*
-/// lands, so a block picked up by its middle does not jump.
-pub(crate) fn drop_strip(s: &mut Luma, venue_id: String) {
+/// The grabbed channel lands under the pointer, even when it is in the middle.
+pub(crate) fn drop_strip(s: &mut Luma, venue_id: String, target: Option<(u16, u16)>) {
     let Some(page) = page_mut(s, &venue_id) else {
         return;
     };
-    let Some(drag) = page.drag.as_mut().filter(|drag| !drag.dropped) else {
+    let Some(drag) = page
+        .drag
+        .as_mut()
+        .filter(|d| matches!(d.target, StripTarget::Over(_)))
+    else {
         return;
     };
-    // The run stays drawn where it was let go until the write answers.
-    // Clearing the drag here would put it back where it started for the
-    // frames the write and the reload take.
-    drag.dropped = true;
-    let strip = drag.universe;
+    let Some((strip, over)) = target else {
+        page.drag = None;
+        return;
+    };
+    drag.target = StripTarget::Pending(strip, over);
     let universe = i64::from(strip);
-    let start = i64::from(drag.over) - i64::from(drag.grabbed_channel);
+    let start = i64::from(over) - i64::from(drag.grabbed_channel);
     let block = drag.block.clone();
     if page
         .footprint(&block)
