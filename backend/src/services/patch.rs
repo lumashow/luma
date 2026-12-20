@@ -4,7 +4,7 @@
 //!
 //! - **derive** — [`plan`] solves the venue and asks the allocator where every
 //!   fixture goes; [`auto_patch`] writes that answer down;
-//! - **refuse** — [`set_address`] and [`Patched::admit`] are the only doors a typed
+//! - **refuse** — [`edit_address`] and [`Patched::admit`] are the only doors a typed
 //!   address comes through, and both go through [`Occupancy`], so "is this
 //!   address free" has exactly one implementation;
 //! - **report** — [`universe_occupancy`] is the single source for any footprint

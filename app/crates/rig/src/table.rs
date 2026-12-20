@@ -8,6 +8,7 @@
 
 use luma_core::{Event, Luma};
 use luma_lib::models::fixtures::PatchedFixture;
+use luma_scene::patch::Footprint;
 use luma_ui::Borders as _;
 use luma_ui::arg::number::DraftedNumber;
 use luma_ui::float;
@@ -27,6 +28,7 @@ const W_MODE: f32 = 96.0;
 const W_NUMBER: f32 = 56.0;
 const W_RANGE: f32 = 72.0;
 const ROW_HEIGHT: f32 = 34.0;
+const BLOCK_HEIGHT: f32 = 26.0;
 
 /// Below this the patch table scrolls sideways rather than squeezing.
 const PATCH_MIN_WIDTH: f32 =
@@ -516,8 +518,44 @@ fn patch_rows(page: &Patch) -> El {
         .children(dmx.into_iter().map(|row| patch_row(page, row)))
 }
 
-fn name_of(row: &PatchedFixture) -> String {
+pub(crate) fn name_of(row: &PatchedFixture) -> String {
     row.label.clone().unwrap_or_else(|| row.model.clone())
+}
+
+/// A light whose whole mode is at one address goes by its own name. A break
+/// has its stored number, from zero, as refusals and the agent give it.
+pub(crate) fn block_name(row: &PatchedFixture, dmx_break: u32) -> String {
+    if row.footprint().is_some() {
+        name_of(row)
+    } else {
+        format!("{} break {dmx_break}", name_of(row))
+    }
+}
+
+fn patch_line(height: f32) -> El {
+    row()
+        .h(rpx(height))
+        .px(rpx(ROW_INSET))
+        .min_w(rpx(PATCH_MIN_WIDTH))
+        .items_center()
+        .gap(rpx(COLUMN_GAP))
+}
+
+/// A line's last three cells: where one block of the fixture is.
+fn address_cells(
+    page: &Patch,
+    fixture: &PatchedFixture,
+    (dmx_break, at): (u32, Footprint),
+    editing: Option<&page::Editing>,
+) -> [El; 3] {
+    let name = block_name(fixture, dmx_break);
+    let number = |column, value| number_cell(page, fixture, &name, column, value, editing);
+    let range = format!("{}–{}", at.address(), at.last());
+    [
+        number(Column::Universe(dmx_break), at.universe()),
+        number(Column::Address(dmx_break), at.address()),
+        reading(W_RANGE, range.clone()).agent_node(Role::Text, format!("{name} range = {range}")),
+    ]
 }
 
 fn patch_row(page: &Patch, fixture: &PatchedFixture) -> El {
@@ -533,13 +571,40 @@ fn patch_row(page: &Patch, fixture: &PatchedFixture) -> El {
     let id_pick = fixture.id.clone();
     let id_menu = fixture.id.clone();
 
-    let mut line = luma_ui::instant_paint(row())
+    let line = patch_line(ROW_HEIGHT)
+        .child(label_cell(page, fixture, &name, editing))
+        .child(mode_cell(page, fixture, &name));
+    let blocks = fixture.patch.blocks();
+    let content = if let Some(at) = fixture.footprint() {
+        line.children(address_cells(page, fixture, (0, at), editing))
+    } else if blocks.is_empty() {
+        line.child(reading(W_NUMBER, "–".into()))
+            .child(reading(W_NUMBER, "–".into()))
+            .child(
+                reading(W_RANGE, "–".into())
+                    .agent_node(Role::Text, format!("{name} has no DMX address")),
+            )
+    } else {
+        // One row to select and pin, with a line for each of its addresses.
+        col()
+            .pb(rpx(4.0))
+            .child(
+                line.child(
+                    cell(2.0 * W_NUMBER + W_RANGE + 2.0 * COLUMN_GAP)
+                        .child(quiet(plural(blocks.len(), "break"))),
+                ),
+            )
+            .children(blocks.iter().map(|block| {
+                let number = quiet(format!("Break {}", block.0));
+                patch_line(BLOCK_HEIGHT)
+                    .child(cell_flex().pl(rpx(ROW_INSET)).child(number))
+                    .child(cell(W_MODE))
+                    .children(address_cells(page, fixture, *block, editing))
+            }))
+    };
+    let mut line = luma_ui::instant_paint(content)
         .key(format!("rig/patch-light-{}", fixture.id))
-        .h(rpx(ROW_HEIGHT))
-        .px(rpx(ROW_INSET))
         .min_w(rpx(PATCH_MIN_WIDTH))
-        .items_center()
-        .gap(rpx(COLUMN_GAP))
         .border_edges(rule(), glass::hairline(HAIRLINE))
         .fill(if selected {
             glass::card_selected_bg()
@@ -556,39 +621,6 @@ fn patch_row(page: &Patch, fixture: &PatchedFixture) -> El {
     if !selected {
         line = line.hover_fill(glass::glass_hover());
     }
-    line = line
-        .child(label_cell(page, fixture, &name, editing))
-        .child(mode_cell(page, fixture, &name));
-    line = if let Some(at) = fixture.footprint() {
-        let range = format!("{}–{}", at.address(), at.last());
-        line.child(number_cell(
-            page,
-            fixture,
-            &name,
-            Column::Universe,
-            at.universe(),
-            editing,
-        ))
-        .child(number_cell(
-            page,
-            fixture,
-            &name,
-            Column::Address,
-            at.address(),
-            editing,
-        ))
-        .child(
-            reading(W_RANGE, range.clone())
-                .agent_node(Role::Text, format!("{name} range = {range}")),
-        )
-    } else {
-        line.child(reading(W_NUMBER, "–".into()))
-            .child(reading(W_NUMBER, "–".into()))
-            .child(
-                reading(W_RANGE, "–".into())
-                    .agent_node(Role::Text, format!("{name} has no DMX address")),
-            )
-    };
     let line = line
         .agent_node(Role::Row, name.clone())
         .agent_focused(selected);
@@ -611,6 +643,12 @@ fn reading(width: f32, words: String) -> El {
             .font(fonts::mono(rpx(12.0), fonts::REGULAR))
             .color(ladder::foreground_alpha(0.85)),
     )
+}
+
+fn quiet(words: String) -> El {
+    text(words)
+        .font(fonts::sans(rpx(11.5), fonts::REGULAR))
+        .color(ladder::foreground_alpha(0.52))
 }
 
 fn field(page: &Patch, fixture: &PatchedFixture, column: Column) -> El {
@@ -706,7 +744,7 @@ fn number_cell(
     editing: Option<&page::Editing>,
 ) -> El {
     let word = match column {
-        Column::Universe => "universe",
+        Column::Universe(_) => "universe",
         _ => "address",
     };
     if let Some(number) = page
@@ -727,9 +765,9 @@ fn number_cell(
     }
     let venue = page.venue_id.clone();
     let id = fixture.id.clone();
-    let pinned = fixture.address_pinned && column == Column::Address;
+    let pinned = fixture.address_pinned && matches!(column, Column::Address(_));
     cell(W_NUMBER)
-        .key(format!("rig/patch-{word}-cell-{}", fixture.id))
+        .key(page::cell_key(&fixture.id, column))
         .child(
             text(value.to_string())
                 .font(fonts::mono(rpx(12.0), fonts::REGULAR))
@@ -785,7 +823,10 @@ pub(crate) fn row_menu(page: &Patch, fixture: &str, at: (f32, f32)) -> El {
     let pin_ids: Vec<String> = page
         .selected_in_order()
         .into_iter()
-        .filter(|id| page.row(id).is_some_and(|row| row.footprint().is_some()))
+        .filter(|id| {
+            let row = page.row(id);
+            row.is_some_and(|row| !row.patch.blocks().is_empty())
+        })
         .collect();
     let (pin_venue, cut_venue, closed_venue) = (
         page.venue_id.clone(),

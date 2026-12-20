@@ -6,7 +6,7 @@
 //! decided for itself what overlapped would be the second occupancy rule in
 //! the codebase.
 //!
-//! The press remembers *which channel* of the fixture it landed on, so a run
+//! The press remembers *which channel* of the block it landed on, so a run
 //! picked up by its middle lands where the pointer is.
 //! The drop calls `set_fixture_address` like any other typed address and shows
 //! the same refusal, because it is the same door.
@@ -16,7 +16,7 @@ use std::rc::Rc;
 use luma_core::Luma;
 use luma_lib::models::fixtures::PatchedFixture;
 use luma_lib::models::patch::UniverseCell;
-use luma_scene::patch::Footprint;
+use luma_scene::patch::{BlockId, Footprint};
 use luma_ui::float;
 use luma_ui::node::{AgentNode as _, Role};
 use luma_ui::{fonts, ladder, rpx};
@@ -25,6 +25,7 @@ use rune::{
 };
 
 use crate::page::{self, Patch};
+use crate::table::{block_name, name_of};
 
 /// Channels in a universe.
 const CELLS: i64 = 512;
@@ -139,20 +140,16 @@ fn fills(page: &Patch, universe: u16, cells: &[UniverseCell]) -> Vec<Color> {
             }
         }
     };
-    let lifted = page.drag.as_ref().map(|drag| drag.fixture.as_str());
-    for (index, (row, at)) in page
-        .patched()
-        .filter(|(_, at)| at.universe() == universe)
-        .enumerate()
-    {
-        let colour = if lifted == Some(row.id.as_str()) {
+    let lifted = page.drag.as_ref().map(|drag| &drag.block);
+    for (index, (row, block, at)) in page.blocks_in(universe).into_iter().enumerate() {
+        let colour = if lifted == Some(&block) {
             ladder::foreground_alpha(0.12)
         } else if page.selected.contains(&row.id) {
             ladder::foreground_90()
         } else if index % 2 == 0 {
             ladder::hover()
         } else {
-            // Two shades down the address order, so two fixtures that touch
+            // Two shades down the address order, so two blocks that touch
             // are told apart without a name on every cell.
             ladder::foreground_alpha(0.26)
         };
@@ -168,17 +165,17 @@ fn fills(page: &Patch, universe: u16, cells: &[UniverseCell]) -> Vec<Color> {
     // Where the dragged run would land, so the ghost is under the pointer
     // before anything is written.
     if let Some(drag) = page.drag.as_ref().filter(|drag| drag.universe == universe)
-        && let Some(row) = page.row(&drag.fixture)
+        && let Some(held) = page.footprint(&drag.block)
     {
         let start = i64::from(drag.over) - i64::from(drag.grabbed_channel);
-        // Let go, it is the fixture where it will be; in the hand, it is an
+        // Let go, it is the block where it will be; in the hand, it is an
         // offer.
         let colour = if drag.dropped {
             ladder::foreground_90()
         } else {
             ladder::accent()
         };
-        paint(start, row.num_channels, colour);
+        paint(start, held.channels().into(), colour);
     }
     fills
 }
@@ -222,10 +219,10 @@ fn grid(
 
     let venue = page.venue_id.clone();
     let grids = grids.clone();
-    let holders: Vec<(String, Footprint)> = page
-        .patched()
-        .filter(|(_, at)| at.universe() == universe)
-        .map(|(row, at)| (row.id.clone(), at))
+    let blocks = page.blocks_in(universe);
+    let holders: Vec<(BlockId, Footprint)> = blocks
+        .iter()
+        .map(|(_, block, at)| (block.clone(), *at))
         .collect();
     #[allow(clippy::cast_precision_loss)]
     let mut cells_area = el()
@@ -237,8 +234,8 @@ fn grid(
             Phase::Down => {
                 let address = channel_at([drag.w, drag.h], [drag.x, drag.y], columns);
                 let held = holders.iter().find(|(_, at)| at.covers(universe, address));
-                if let Some((fixture, _)) = held {
-                    page::grab_strip(s, &venue, fixture.clone(), universe, address, tx);
+                if let Some((block, _)) = held {
+                    page::grab_strip(s, &venue, block.clone(), universe, address, tx);
                 }
             }
             Phase::Up => page::drop_strip(s, venue.clone()),
@@ -251,8 +248,8 @@ fn grid(
         })
         .agent_node(Role::Card, format!("Universe {universe} channels"));
     if let Some(size) = size {
-        for (row, at) in page.patched().filter(|(_, at)| at.universe() == universe) {
-            cells_area = cells_area.children(run(page, row, at, size));
+        for (row, block, at) in blocks {
+            cells_area = cells_area.children(run(page, row, block.dmx_break, at, size));
         }
     }
 
@@ -290,11 +287,14 @@ fn over(grids: &[(u16, [f32; 4])], universe: u16, drag: &Drag, columns: i64) -> 
 }
 
 /// The cells under it are what is drawn; this is what is read and found.
-fn run(page: &Patch, fixture: &PatchedFixture, at: Footprint, [w, h]: [f32; 2]) -> Vec<El> {
-    let name = fixture
-        .label
-        .clone()
-        .unwrap_or_else(|| fixture.model.clone());
+fn run(
+    page: &Patch,
+    fixture: &PatchedFixture,
+    dmx_break: u32,
+    at: Footprint,
+    [w, h]: [f32; 2],
+) -> Vec<El> {
+    let name = block_name(fixture, dmx_break);
     let selected = page.selected.contains(&fixture.id);
     let (universe, address, last) = (at.universe(), at.address(), at.last());
     let columns = page.grid_columns();
@@ -308,7 +308,7 @@ fn run(page: &Patch, fixture: &PatchedFixture, at: Footprint, [w, h]: [f32; 2]) 
         .map(|(index, (line, column, width))| {
             #[allow(clippy::cast_precision_loss)]
             let part = row()
-                .key(format!("rig/grid-run-{}-{line}", fixture.id))
+                .key(format!("rig/grid-run-{}-{dmx_break}-{line}", fixture.id))
                 .absolute(column as f32 * cell_w, line as f32 * cell_h)
                 .size(width as f32 * cell_w, cell_h)
                 .clip_rounded(0.0)
@@ -330,17 +330,22 @@ fn run(page: &Patch, fixture: &PatchedFixture, at: Footprint, [w, h]: [f32; 2]) 
                         .fill(ladder::accent()),
                 );
             }
-            part.child(
-                text(name.clone())
-                    .truncate()
+            let words = |words: String| {
+                text(words)
                     .font(fonts::sans(rpx(10.5), fonts::REGULAR))
                     .color(if selected {
                         ladder::background()
                     } else {
                         ladder::foreground()
-                    }),
-            )
-            .agent_node(
+                    })
+            };
+            let part = part.child(words(name_of(fixture)).shrink().min_w(0.0).truncate());
+            // A narrow block shortens the name, never its number.
+            let part = match fixture.footprint() {
+                Some(_) => part,
+                None => part.child(words(format!("· {dmx_break}"))),
+            };
+            part.agent_node(
                 Role::Button,
                 format!("{name} at {universe}:{address}–{last}"),
             )
@@ -384,4 +389,102 @@ fn collision_notes(universe: u16, cells: &[UniverseCell]) -> Vec<El> {
             luma_ui::notice::line(text)
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use luma_core::library::{Hue, Lasers, Patch as PatchData};
+    use luma_lib::models::fixtures::Patch as At;
+    use luma_scene::patch::Blocks;
+
+    fn light(id: &str, blocks: &[(u32, [u16; 3])]) -> PatchedFixture {
+        let blocks = blocks
+            .iter()
+            .map(|&(n, [universe, first, channels])| {
+                (n, Footprint::new(universe, first, channels).unwrap())
+            })
+            .collect();
+        PatchedFixture {
+            id: id.into(),
+            uid: None,
+            venue_id: "room".into(),
+            fixture_number: None,
+            multipatch_of: None,
+            patch: At::At(Blocks::new(blocks).unwrap()),
+            num_channels: 16,
+            manufacturer: "Synthetic".into(),
+            model: "Probe".into(),
+            mode_name: "Wide".into(),
+            fixture_path: String::new(),
+            label: None,
+            address_pinned: false,
+            invert_pan: false,
+            invert_tilt: false,
+        }
+    }
+
+    fn page(fixtures: Vec<PatchedFixture>) -> Patch {
+        let mut page = Patch::loading("room".into());
+        page.data = Some(PatchData {
+            fixtures,
+            definitions: Default::default(),
+            groups: Vec::new(),
+            usage: None,
+            universes: Vec::new(),
+            occupancy: Default::default(),
+            routes: Vec::new(),
+            lasers: Lasers {
+                rig: Default::default(),
+                routes: Vec::new(),
+                devices: Vec::new(),
+                output: None,
+            },
+            hue: Hue {
+                routes: Vec::new(),
+                bridges: Vec::new(),
+                output: None,
+            },
+        });
+        page
+    }
+
+    #[test]
+    fn blocks_that_touch_are_told_apart_whichever_light_they_are_of() {
+        let page = page(vec![
+            light("split", &[(0, [1, 1, 4]), (2, [1, 9, 4]), (3, [2, 1, 4])]),
+            light("whole", &[(0, [1, 5, 4])]),
+        ]);
+        let order: Vec<_> = page
+            .blocks_in(1)
+            .into_iter()
+            .map(|(_, block, _)| block)
+            .collect();
+        let expected = [("split", 0), ("whole", 0), ("split", 2)];
+        assert_eq!(order, expected.map(|(id, n)| BlockId::new(id, n)));
+        let fills = fills(&page, 1, &[]);
+        assert_ne!(fills[3], fills[4]);
+        assert_ne!(fills[7], fills[8]);
+    }
+
+    #[test]
+    fn a_drag_lifts_one_block_and_offers_its_own_channels() {
+        let mut page = page(vec![light("split", &[(0, [1, 1, 10]), (2, [1, 21, 6])])]);
+        page.selected.insert("split".into());
+        let before = fills(&page, 1, &[]);
+        page.drag = Some(page::StripDrag {
+            block: BlockId::new("split", 2),
+            grabbed_channel: 2,
+            universe: 1,
+            over: 103,
+            dropped: false,
+        });
+        let during = fills(&page, 1, &[]);
+        let changed: Vec<usize> = (0..512)
+            .filter(|&cell| before[cell] != during[cell])
+            .map(|cell| cell + 1)
+            .collect();
+        let expected: Vec<usize> = (21..=26).chain(101..=106).collect();
+        assert_eq!(changed, expected);
+    }
 }

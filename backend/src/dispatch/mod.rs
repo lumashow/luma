@@ -181,6 +181,7 @@ commands! {
         id: String,
         universe: i64,
         address: i64,
+        dmx_break: Option<u32>,
     ) -> ();
     fixtures::auto_patch(venue_id: String) -> AutoPatchReport;
     fixtures::universe_occupancy(venue_id: String, universe: i64) -> Vec<UniverseCell>;
