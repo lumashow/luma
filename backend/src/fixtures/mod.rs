@@ -73,6 +73,20 @@ pub fn definition(
     Ok(built)
 }
 
+/// The mode named by a fixture in a venue, even when it has no address.
+/// Only the single-address reader decides which fixtures the chooser offers.
+/// Output checks each address against the mode before sending anything.
+pub(crate) fn placed(
+    resources_root: &Path,
+    fixture_path: &str,
+) -> Result<Arc<FixtureDefinition>, String> {
+    if imported::is_path(fixture_path) {
+        imported::placed(fixture_path)
+    } else {
+        definition(resources_root, fixture_path)
+    }
+}
+
 /// `path`, if it stays inside the directory it is joined onto.
 fn confined(path: &str) -> Option<&Path> {
     let relative = Path::new(path);

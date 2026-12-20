@@ -7,7 +7,9 @@ use crate::models::fixtures::{
 };
 use crate::models::universe::{PrimitiveState, UniverseState};
 use luma_fixture::control::Attr;
+use luma_gdtf::Breaks;
 use luma_patterns::color_space::Gamut;
+use luma_scene::patch::Footprint;
 use std::collections::HashMap;
 
 /// Tolerance for "heads agree" — matches the master shutter channel's DMX resolution.
@@ -386,6 +388,56 @@ fn apply_intensity_gate(
     }
 }
 
+/// Where a fixture's channels go: what takes a channel's number, its index in
+/// the flat list of the mode, to a slot of a universe.
+struct Route<'a> {
+    blocks: &'a [(u32, Footprint)],
+    /// `None` for a mode at one address, where the number is the offset from it.
+    breaks: Option<&'a Breaks>,
+}
+
+impl<'a> Route<'a> {
+    /// `None` when the patch has no address, or is not one of this mode: an
+    /// edit of the mode by a version that knows one address leaves the
+    /// addresses of the old mode, where the new one would reach other lights.
+    fn of(fixture: &'a PatchedFixture, def: &'a FixtureDefinition) -> Option<Self> {
+        let blocks = fixture.patch.blocks();
+        let import = def.library.as_ref().and_then(|l| l.import.as_ref());
+        let breaks = import.map(|i| &i.breaks);
+        let breaks = if fixture.footprint().is_some() {
+            if breaks.is_some_and(|b| !b.at_one_address()) {
+                return None;
+            }
+            None
+        } else {
+            let breaks = breaks?;
+            let of_mode = |&(number, at): &(u32, Footprint)| {
+                (breaks.as_slice().iter())
+                    .any(|b| b.patch() == number && b.footprint == usize::from(at.channels()))
+            };
+            let channels: usize = breaks.as_slice().iter().map(|b| b.footprint).sum();
+            if i64::try_from(channels) != Ok(fixture.num_channels) || !blocks.iter().all(of_mode) {
+                return None;
+            }
+            Some(breaks)
+        };
+        (!blocks.is_empty()).then_some(Self { blocks, breaks })
+    }
+
+    /// Never let a definition that outgrew its patch write into a neighbour.
+    fn slot(&self, channel: u32) -> Option<(i64, usize)> {
+        let (number, offset) = match self.breaks {
+            Some(breaks) => breaks.locate(channel as usize)?,
+            None => (1, channel as usize),
+        };
+        let (_, at) = self.blocks.iter().find(|(n, _)| *n == number - 1)?;
+        if offset >= usize::from(at.channels()) {
+            return None;
+        }
+        Some((at.universe().into(), usize::from(at.address()) - 1 + offset))
+    }
+}
+
 pub fn generate_dmx(
     state: &UniverseState,
     fixtures: &[PatchedFixture],
@@ -398,6 +450,13 @@ pub fn generate_dmx(
     let max_dimmer = max_dimmer.clamp(0.0, 1.0);
 
     for fixture in fixtures {
+        // A device holds the last look of a universe it is not sent. One that
+        // has a break is sent, dark, also while nothing can drive the light.
+        if fixture.at_breaks() {
+            for (_, at) in fixture.patch.blocks() {
+                buffers.entry(at.universe().into()).or_insert([0; 512]);
+            }
+        }
         let def = match definitions.get(&fixture.fixture_path) {
             Some(d) => d,
             None => continue,
@@ -407,15 +466,29 @@ pub fn generate_dmx(
         if def.drive() != Drive::Dmx {
             continue;
         }
-        let Some(footprint) = fixture.footprint() else {
-            continue;
-        };
-        let universe = i64::from(footprint.universe());
-        let first = usize::from(footprint.address()) - 1;
-
         let mode = match def.modes.iter().find(|m| m.name == fixture.mode_name) {
             Some(m) => m,
             None => continue,
+        };
+        let Some(route) = Route::of(fixture, def) else {
+            continue;
+        };
+        if let Some(at) = fixture.footprint() {
+            buffers.entry(at.universe().into()).or_insert([0; 512]);
+        }
+        let mut send = |channel: u32, action: MapAction| {
+            let Some((universe, slot)) = route.slot(channel) else {
+                return;
+            };
+            let byte = match action {
+                MapAction::Set(byte) => Some(byte),
+                MapAction::Hold => previous_universe_buffers
+                    .and_then(|frame| frame.get(&universe))
+                    .map(|before| before[slot]),
+            };
+            if let (Some(byte), Some(buffer)) = (byte, buffers.get_mut(&universe)) {
+                buffer[slot] = byte;
+            }
         };
 
         if let Some(light) = def
@@ -423,8 +496,6 @@ pub fn generate_dmx(
             .as_ref()
             .and_then(|source| source.light.get(&mode.name))
         {
-            let buffer = buffers.entry(universe).or_insert([0; 512]);
-            let prev = previous_universe_buffers.and_then(|m| m.get(&universe));
             write_library(
                 state,
                 fixture,
@@ -433,9 +504,7 @@ pub fn generate_dmx(
                 light,
                 max_dimmer,
                 frame_time_secs,
-                first,
-                buffer,
-                prev,
+                &mut send,
             );
             continue;
         }
@@ -456,9 +525,6 @@ pub fn generate_dmx(
 
         let [pan_max, tilt_max] = def.travel().map(|[lo, hi]| hi - lo);
 
-        let buffer = buffers.entry(universe).or_insert([0; 512]);
-        let prev = previous_universe_buffers.and_then(|m| m.get(&universe));
-
         // Map channel index to head index
         let mut channel_to_head: HashMap<u32, usize> = HashMap::new();
         for (head_idx, head) in mode.heads.iter().enumerate() {
@@ -470,29 +536,6 @@ pub fn generate_dmx(
         let strobe_ctx = build_strobe_ctx(state, fixture, def, mode, frame_time_secs);
 
         for mode_channel in &mode.channels {
-            let channel_number = mode_channel.number as usize;
-            let dmx_address = first + channel_number;
-            // Unreachable for an address reason: a patch row's footprint is
-            // checked into existence by `luma_scene::patch::Footprint` on the
-            // way in and again by the `fixtures_address_fits_universe_*`
-            // triggers, so `address + num_channels - 1 <= 512` holds for every
-            // row in the table. What can still exceed it is a *mode* whose
-            // channel numbers run past the `num_channels` the row was patched
-            // with — a definition/patch mismatch, not an address — and the
-            // assertion is where that would surface instead of going dark
-            // silently.
-            debug_assert!(
-                dmx_address < 512,
-                "{} channel {channel_number} lands at {dmx_address}: mode {} declares more \
-                 channels than the patch row's {}",
-                fixture.id,
-                fixture.mode_name,
-                fixture.num_channels
-            );
-            if dmx_address >= 512 {
-                continue;
-            }
-
             // Find the channel definition
             let channel = match def.channels.iter().find(|c| c.name == mode_channel.name) {
                 Some(c) => c,
@@ -560,14 +603,7 @@ pub fn generate_dmx(
                 }
             };
 
-            match mapped {
-                MapAction::Set(v) => buffer[dmx_address] = v,
-                MapAction::Hold => {
-                    if let Some(prev_buf) = prev {
-                        buffer[dmx_address] = prev_buf[dmx_address];
-                    }
-                }
-            }
+            send(mode_channel.number, mapped);
         }
     }
 
@@ -586,9 +622,7 @@ fn write_library(
     light: &ModeLight,
     max_dimmer: f32,
     frame_time_secs: f64,
-    first: usize,
-    buffer: &mut [u8; 512],
-    prev: Option<&[u8; 512]>,
+    send: &mut impl FnMut(u32, MapAction),
 ) {
     let requests = requests(state, &fixture.id, light.cells());
     if requests.is_empty() {
@@ -600,19 +634,6 @@ fn write_library(
     };
     let realized = light.realize(&requests, max_dimmer, slice);
     for mode_channel in &mode.channels {
-        let dmx_address = first + mode_channel.number as usize;
-        debug_assert!(
-            dmx_address < 512,
-            "{} channel {} lands at {dmx_address}: mode {} declares more channels than the \
-             patch row's {}",
-            fixture.id,
-            mode_channel.number,
-            fixture.mode_name,
-            fixture.num_channels
-        );
-        if dmx_address >= 512 {
-            continue;
-        }
         let Some(lowered) = def
             .channels
             .iter()
@@ -645,14 +666,10 @@ fn write_library(
             }
             Some(Value::Other) | None => Some(lowered.home()),
         };
-        match byte {
-            Some(v) => buffer[dmx_address] = v,
-            None => {
-                if let Some(prev) = prev {
-                    buffer[dmx_address] = prev[dmx_address];
-                }
-            }
-        }
+        send(
+            mode_channel.number,
+            byte.map_or(MapAction::Hold, MapAction::Set),
+        );
     }
 }
 

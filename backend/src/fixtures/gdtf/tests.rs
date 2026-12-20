@@ -15,7 +15,7 @@ use crate::fixtures::engine::generate_dmx;
 use crate::models::fixtures::PatchedFixture;
 use crate::models::universe::{PrimitiveState, UniverseState};
 
-mod breaks;
+pub(crate) mod breaks;
 mod models;
 
 const YOKE: DVec3 = DVec3::new(0.0, 0.0, -0.1);
@@ -64,6 +64,10 @@ fn mode(name: &str, channels: &str) -> String {
 }
 
 fn file(modes: &str) -> File {
+    File::read(&packed(modes)).unwrap()
+}
+
+fn packed(modes: &str) -> Vec<u8> {
     let at = |p: DVec3| {
         format!(
             "{{1,0,0,{}}}{{0,1,0,{}}}{{0,0,1,{}}}{{0,0,0,1}}",
@@ -84,7 +88,7 @@ fn file(modes: &str) -> File {
     zip.start_file("description.xml", SimpleFileOptions::default())
         .unwrap();
     zip.write_all(xml.as_bytes()).unwrap();
-    File::read(&zip.finish().unwrap().into_inner()).unwrap()
+    zip.finish().unwrap().into_inner()
 }
 
 fn read(channels: &str) -> FixtureDefinition {

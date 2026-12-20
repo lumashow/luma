@@ -518,6 +518,13 @@ impl PatchedFixture {
         }
     }
 
+    /// Whether its addresses are of single DMX breaks, and not one of the whole
+    /// mode.
+    #[must_use]
+    pub fn at_breaks(&self) -> bool {
+        !self.patch.blocks().is_empty() && self.footprint().is_none()
+    }
+
     /// The channels of a light whose whole mode is at one address. `None` for
     /// any other, so a caller that knows one address leaves a light with
     /// several alone. [`Patch::blocks`] has every address.

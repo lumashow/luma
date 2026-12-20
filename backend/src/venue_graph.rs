@@ -61,13 +61,12 @@ pub fn sockets(resources_root: &Path) -> Result<&'static VenueSockets, String> {
 /// Keyed by `fixture_path` — which is what a fixture node's `catalog_ref`
 /// carries, the same way a piece node's carries its mesh — so the supply needs
 /// no patch, no venue and no database to place a light off its housing. The
-/// parse is [`crate::fixtures::definition`]'s, read once per file and memoized
-/// by the supply.
+/// supply caches the definition returned by [`crate::fixtures::placed`].
 pub struct BundledFixtures(pub std::path::PathBuf);
 
 impl FixtureDefinitions for BundledFixtures {
     fn definition(&self, fixture_path: &str) -> Option<luma_scene::definition::Definition> {
-        crate::fixtures::definition(&self.0, fixture_path)
+        crate::fixtures::placed(&self.0, fixture_path)
             .ok()
             .map(|def| luma_scene::definition::Definition::from(&*def))
     }

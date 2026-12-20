@@ -20,6 +20,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use once_cell::sync::Lazy;
 
 use crate::database::local::venue_access::AuthorizedVenue;
+use crate::fixtures::gdtf::File;
 use crate::models::fixtures::{FixtureDefinition, FixtureEntry};
 use crate::sync::venue_files::{is_path_segment, FileHash, MAX_FILE_BYTES, ORPHAN};
 
@@ -124,15 +125,18 @@ pub(crate) fn read_file(path: &Path) -> io::Result<Vec<u8>> {
 /// # Errors
 /// The bytes are not a GDTF file.
 pub fn lower(bytes: &[u8], hash: &FileHash) -> Result<Modes, String> {
-    let mut file = super::gdtf::File::read(bytes)?;
+    Ok(modes_of(File::read(bytes)?, hash))
+}
+
+fn modes_of(mut file: File, hash: &FileHash) -> Modes {
     let names: Vec<_> = file.mode_names().map(str::to_owned).collect();
-    Ok(names
+    names
         .into_iter()
         .map(|name| {
             let definition = super::gdtf::definition(&mut file, hash.as_str(), &name);
             (name, definition.map(Arc::new))
         })
-        .collect())
+        .collect()
 }
 
 /// More files than a venue has kinds of fixture: listing a venue reads each,
@@ -146,8 +150,9 @@ const KEPT_BYTES: usize = 512 << 20;
 #[derive(Default)]
 struct Kept(VecDeque<(FileKey, Arc<Modes>, usize)>);
 
-/// A file's venue and hash.
-type FileKey = (String, FileHash);
+/// A file's venue and hash, and whether it was read for a patch with an address
+/// for each break.
+type FileKey = (String, FileHash, bool);
 
 impl Kept {
     fn get(&mut self, key: &FileKey) -> Option<Arc<Modes>> {
@@ -177,17 +182,22 @@ impl Kept {
 ///
 /// # Errors
 /// The file is not on this device, or is not a GDTF file.
-fn modes(venue_id: &str, hash: &FileHash) -> Result<Arc<Modes>, String> {
+fn modes(venue_id: &str, hash: &FileHash, by_break: bool) -> Result<Arc<Modes>, String> {
     static KEPT: Lazy<Mutex<Kept>> = Lazy::new(Default::default);
     let kept = || KEPT.lock().unwrap_or_else(PoisonError::into_inner);
-    let key = (venue_id.to_owned(), hash.clone());
+    let key = (venue_id.to_owned(), hash.clone(), by_break);
     if let Some(known) = kept().get(&key) {
         return Ok(known);
     }
     let path = file_on_device(venue_id, hash)
         .ok_or("this fixture's file has not been downloaded to this device")?;
     let bytes = read_file(&path).map_err(|error| error.to_string())?;
-    let modes = Arc::new(lower(&bytes, hash)?);
+    let read = if by_break {
+        File::read_breaks
+    } else {
+        File::read
+    };
+    let modes = Arc::new(modes_of(read(&bytes)?, hash));
     let mut counted = BTreeSet::new();
     let bytes = modes
         .values()
@@ -216,20 +226,30 @@ pub fn awaiting_file(fixture_path: &str) -> bool {
     parse(fixture_path).is_some_and(|named| file_on_device(named.venue_id, &named.hash).is_none())
 }
 
+pub(crate) fn is_path(fixture_path: &str) -> bool {
+    fixture_path.starts_with(PREFIX)
+}
+
 /// The definition `fixture_path` names, or `None` for a path that is not an
 /// imported fixture's.
 pub(super) fn definition(fixture_path: &str) -> Option<Result<Arc<FixtureDefinition>, String>> {
-    if !fixture_path.starts_with(PREFIX) {
-        return None;
-    }
+    is_path(fixture_path).then(|| find(fixture_path, false))
+}
+
+/// A mode already in the venue may have more than one address.
+pub(super) fn placed(fixture_path: &str) -> Result<Arc<FixtureDefinition>, String> {
+    find(fixture_path, true)
+}
+
+fn find(fixture_path: &str, by_break: bool) -> Result<Arc<FixtureDefinition>, String> {
     let found = || {
         let named = parse(fixture_path).ok_or("not a path of an imported fixture")?;
-        modes(named.venue_id, &named.hash)?
+        modes(named.venue_id, &named.hash, by_break)?
             .get(named.mode)
             .cloned()
             .unwrap_or_else(|| Err("the file has no such mode".into()))
     };
-    Some(found().map_err(|error: String| format!("{fixture_path}: {error}")))
+    found().map_err(|error: String| format!("{fixture_path}: {error}"))
 }
 
 /// What search lists for one file: a fixture for each mode Luma can drive,
@@ -268,7 +288,7 @@ pub async fn entries(access: &mut impl AuthorizedVenue) -> Result<Vec<FixtureEnt
         hashes
             .iter()
             .filter_map(|hash| hash.parse::<FileHash>().ok())
-            .filter_map(|hash| match modes(&venue_id, &hash) {
+            .filter_map(|hash| match modes(&venue_id, &hash, false) {
                 Ok(modes) => Some(entries_of(&venue_id, &hash, &modes)),
                 Err(error) => {
                     log::warn!("[fixtures] imported file {hash}: {error}");
@@ -325,7 +345,7 @@ mod tests {
 
     #[test]
     fn kept_files_are_the_last_asked_for_within_both_bounds() {
-        let key = |n: usize| ("room".to_owned(), FileHash::of(&n.to_le_bytes()));
+        let key = |n: usize| ("room".to_owned(), FileHash::of(&n.to_le_bytes()), false);
         let insert = |kept: &mut Kept, n, bytes| kept.insert(key(n), Arc::default(), bytes);
 
         let mut kept = Kept::default();

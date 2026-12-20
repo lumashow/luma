@@ -205,7 +205,7 @@ impl Rig {
             let definition = definitions
                 .entry(fixture.fixture_path.as_str())
                 .or_insert_with(|| {
-                    crate::fixtures::definition(resources_root, &fixture.fixture_path)
+                    crate::fixtures::placed(resources_root, &fixture.fixture_path)
                         .map_err(|error| {
                             log::warn!("[aim] {}: {error}", fixture.fixture_path);
                         })

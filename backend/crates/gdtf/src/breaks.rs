@@ -48,6 +48,13 @@ impl Breaks {
         &self.0
     }
 
+    /// Whether the first break is the only one, so that one address has all of
+    /// the mode.
+    #[must_use]
+    pub fn at_one_address(&self) -> bool {
+        matches!(self.0[..], [Break { number: 1, .. }])
+    }
+
     /// The flat index of `slot`, an offset from the address of break `number`.
     #[must_use]
     pub fn flat(&self, number: u32, slot: usize) -> Option<usize> {

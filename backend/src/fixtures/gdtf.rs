@@ -99,10 +99,11 @@ impl File {
     }
 
     /// For a caller that gives every one of [`Import::breaks`] an address, and
-    /// sends each channel from that of the break it is in.
+    /// sends each channel from that of the break it is in. Modes at one
+    /// address are read exactly as in [`Self::read`].
     pub fn read_breaks(bytes: &[u8]) -> Result<Self, String> {
         Ok(Self::of(
-            luma_gdtf::read_breaks(bytes).map_err(|e| e.to_string())?,
+            luma_gdtf::read_placed(bytes).map_err(|e| e.to_string())?,
         ))
     }
 
@@ -271,4 +272,4 @@ fn decode(file: &luma_gdtf::Model, key: &str, budget: &mut Budget) -> Result<Dec
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
