@@ -20,7 +20,7 @@ use roxmltree::Node;
 use crate::breaks::{places, Breaks};
 use crate::geometry::{Axis, Rig, Tree};
 use crate::value::{dmx, float};
-use crate::{child, children, name, refuse, text, Note, Refused};
+use crate::{child, children, name, refuse, text, Budget, Note, Refused};
 
 pub const UNIVERSE: usize = 512;
 /// `Control` drives a value of at most three bytes.
@@ -29,8 +29,9 @@ const DRIVEN_BYTES: usize = 3;
 const WHEEL: &str = "colour";
 /// A byte selects no more.
 const MAX_SLOTS: usize = 256;
-/// The [`weight`] of what references repeat.
-const MAX_REPEATED: usize = 1 << 24;
+/// What the light engine works out for a cell a channel drives, against the
+/// [`Budget`].
+const CELL: usize = 256;
 
 /// A `DMXChannel` at one of its places.
 pub struct Channel<'a, 'i> {
@@ -126,21 +127,21 @@ pub struct Patch {
 /// The channels of `mode`, each as often as `place` puts it.
 pub fn channels<'a, 'i>(
     mode: Node<'a, 'i>,
+    budget: &Budget,
     place: impl Fn(Node) -> Result<Vec<Place>, Refused>,
 ) -> Result<Vec<Channel<'a, 'i>>, Refused> {
     let Some(all) = child(mode, "DMXChannels") else {
         return refuse("no DMXChannels");
     };
-    let (mut channels, mut repeated) = (Vec::new(), 0);
+    let mut channels = Vec::new();
     for node in children(all, "DMXChannel") {
         let geometry = name(node, "Geometry")?;
         let places = place(node)?;
-        let functions = functions(node, geometry, places.first().map_or(0, |p| p.slots.len()))?;
+        let width = places.first().map_or(0, |p| p.slots.len());
+        let functions = functions(node, geometry, width, budget)?;
         if places.len() > 1 {
-            repeated += weight(node).saturating_mul(places.len() - 1);
-            if repeated > MAX_REPEATED {
-                return refuse("references repeat too many functions");
-            }
+            let links: usize = functions.iter().map(|f| f.link.len()).sum();
+            budget.spend((weight(node) + links).saturating_mul(places.len() - 1))?;
         }
         channels.extend(places.into_iter().map(|place| Channel {
             node,
@@ -167,6 +168,7 @@ fn functions<'a, 'i>(
     node: Node<'a, 'i>,
     geometry: &str,
     slots: usize,
+    budget: &Budget,
 ) -> Result<Rc<[Function<'a, 'i>]>, Refused> {
     // A virtual channel has no width of its own. Its values are never sent.
     let width = if slots == 0 { 4 } else { slots };
@@ -181,6 +183,8 @@ fn functions<'a, 'i>(
                 Some(name) => name.to_string(),
                 None => format!("{attribute} {}", i + 1),
             };
+            // The link spells out names the file states once.
+            budget.spend(channel.len() + feature.len() + own.len())?;
             functions.push(Function {
                 node: f,
                 link: format!("{channel}.{feature}.{own}"),
@@ -657,8 +661,10 @@ pub fn control(
     mode: Node,
     channels: &[Channel],
     rig: &Rig,
+    budget: &Budget,
     notes: &mut Vec<Note>,
 ) -> Result<Patch, Refused> {
+    let mode_name = name(mode, "Name")?;
     let footprint = footprint(channels).unwrap_or_default();
     let mut slots: Vec<Option<Slot>> = vec![None; footprint];
     let mut travel = [[0.0; 2]; 2];
@@ -714,6 +720,7 @@ pub fn control(
             })
         }));
         let cell = rig.cell(part)?;
+        budget.spend(CELL * rig.lit_by(cell))?;
         let count = seen.entry((cell.map(CellRef::span), attr)).or_default();
         *count += 1;
         for (rank, &slot) in (0..).zip(bytes) {
@@ -728,13 +735,12 @@ pub fn control(
         }
         driven.push((c, attr));
     }
-    let name = text(mode, "Name");
     let control = Control {
         native_cct_k: None,
         wheels,
         tables: BTreeMap::new(),
         modes: vec![Mode {
-            name: name.into(),
+            name: mode_name.into(),
             options: BTreeMap::new(),
             footprint,
             channels: slots
@@ -751,7 +757,7 @@ pub fn control(
     };
     // `Control` pairs a value's bytes by their order in the mode. Ask it, so
     // that a layout it would pair differently is refused and not sent.
-    let resolved = control.resolve(name).map_err(|e| Refused(e.0))?;
+    let resolved = control.resolve(mode_name).map_err(|e| Refused(e.0))?;
     for (c, attr) in &driven {
         if !resolved
             .params

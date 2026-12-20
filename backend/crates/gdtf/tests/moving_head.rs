@@ -6,7 +6,7 @@ use std::io::{Cursor, Write};
 use fixture_kinematics::{beam_ray, Articulation, FixtureGeometry, Mount};
 use glam::{DMat3, DMat4, DVec3, Mat4, Vec3};
 use luma_fixture::control::{Attr, Param, Resolved, State};
-use luma_gdtf::{drives, read, Error, FixtureType, MovingHead, Note};
+use luma_gdtf::{read, read_breaks, Error, FixtureType, MovingHead, Note};
 use luma_scene::{coords, library};
 use zip::{write::SimpleFileOptions, ZipWriter};
 
@@ -131,9 +131,8 @@ impl Head {
     fn read(&self) -> MovingHead {
         let head = self.fixture().modes.remove(0).head.unwrap();
         // Whatever has one address is the same with one for each break.
-        let drive = drives(&self.gdtf()).unwrap().remove(0).unwrap();
-        assert_eq!(drive.flat, head);
-        assert_eq!(drive.beams, [head.beam]);
+        let patched = read_breaks(&self.gdtf()).unwrap().modes.remove(0);
+        assert_eq!(patched.head.as_ref(), Ok(&head));
         head
     }
 
@@ -390,9 +389,9 @@ fn the_lens_and_its_light_are_the_files() {
         ("Synthetic", "Probe")
     );
     let read = file.modes[0].head.as_ref().unwrap();
-    assert_eq!(read.beam.beam_angle, 12.0);
-    assert_eq!(read.beam.field_angle, 14.0);
-    assert_eq!(read.beam.lumens, 9000.0);
+    assert_eq!(read.beams[0].beam_angle, 12.0);
+    assert_eq!(read.beams[0].field_angle, 14.0);
+    assert_eq!(read.beams[0].lumens, 9000.0);
     assert_eq!(read.control.native_cct_k, Some(7200.0));
     let built = &read.built;
     assert_eq!((built.heads.len(), built.cells.len()), (1, 1));
@@ -421,7 +420,7 @@ fn what_a_file_leaves_out_takes_the_specifications_default() {
         .xml(&Head::default().mode("Standard"))
         .replace(r#" BeamRadius="0.06" BeamAngle="12" FieldAngle="14" LuminousFlux="9000" ColorTemperature="7200" BeamType="Spot""#, "");
     let file = read(&archive(&[("description.xml", xml.as_bytes())])).unwrap();
-    let beam = file.modes[0].head.as_ref().unwrap().beam;
+    let beam = file.modes[0].head.as_ref().unwrap().beams[0];
     assert_eq!((beam.beam_angle, beam.lumens), (25.0, 10_000.0));
     assert_eq!((beam.radius, beam.kelvin), (0.05, 6000.0));
 }
@@ -857,7 +856,7 @@ fn a_damaged_file_never_panics() {
     let file = Head::default().gdtf();
     for cut in 0..file.len() {
         assert!(read(&file[..cut]).is_err());
-        assert!(drives(&file[..cut]).is_err());
+        assert!(read_breaks(&file[..cut]).is_err());
     }
     let xml = Head::default().xml(&Head::default().mode("Standard"));
     for at in 0..xml.len() {
@@ -866,7 +865,7 @@ fn a_damaged_file_never_panics() {
             damaged[at] = put;
             let damaged = archive(&[("description.xml", &damaged)]);
             let _ = read(&damaged);
-            let _ = drives(&damaged);
+            let _ = read_breaks(&damaged);
         }
     }
 }
