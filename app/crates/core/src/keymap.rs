@@ -18,6 +18,7 @@ pub mod context {
     pub const PATCH: &str = "Patch";
     pub const STAGE: &str = "Stage";
     pub const PERFORM: &str = "Perform";
+    pub const MVR: &str = "MVR";
     pub const VENUES: &str = "Venues";
     /// Not an overlay but the page's content; it owns the keyboard the way a
     /// dialog does, so it is listed with them.
@@ -37,7 +38,8 @@ pub mod context {
 
     /// The shell's bindings are off inside any of them
     /// and Escape is on inside every one; one list keeps the two agreeing.
-    pub const DIALOGS: [&str; 13] = [
+    pub const DIALOGS: [&str; 14] = [
+        MVR,
         VENUES,
         SETTINGS,
         ADD_TRACKS,

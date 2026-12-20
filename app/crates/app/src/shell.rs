@@ -263,6 +263,9 @@ pub fn view(s: &Luma, cx: &mut Cx<Luma>) -> El {
         .h_full()
         .instant_changes()
         .on_any_press(usage::pressed);
+    if !gated && luma_onboarding::mvr::ENABLED {
+        root = root.on_drop_files(luma_onboarding::mvr::drop_files);
+    }
     // Under a fullscreen stage that has grown over the window the regions
     // are not drawn: their controls are not
     // there to be pressed or found.
@@ -480,6 +483,7 @@ fn overlay_plane(s: &Luma, overlay: &Overlay, cx: &mut Cx<Luma>) -> El {
 /// agent on the inspect socket finds it by.
 fn dialog_label(at: &str) -> &'static str {
     match at {
+        context::MVR => "MVR dialog",
         context::VENUES => "Venue dialog",
         context::ADD_TRACKS => "Add tracks dialog",
         context::CHAT_HISTORY => "Chat history dialog",

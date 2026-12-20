@@ -82,6 +82,7 @@ pub enum Event {
     RememberVenue {
         venue: String,
     },
+    ShowStage(String),
     OpenStageChooser,
     /// Chat's two settings also go as `ChatSettings`.
     SettingsRead(std::sync::Arc<luma_lib::settings::AppSettings>),

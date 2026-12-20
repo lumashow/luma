@@ -643,7 +643,11 @@ fn layers(written: Vec<Written>, venue_id: &str, venue: String) -> Vec<Layer> {
     if layers.is_empty() || !loose.is_empty() {
         loose.reverse();
         layers.push(Layer {
-            uuid: venue_id.to_owned(),
+            // A sample library can use a readable key such as "venue-main".
+            uuid: uuid::Uuid::try_parse(venue_id)
+                .ok()
+                .filter(|id| !id.is_nil())
+                .map_or_else(|| across(venue_id, ""), |id| id.to_string()),
             name: venue,
             matrix: Matrix::default(),
             children: loose,

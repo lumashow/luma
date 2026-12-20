@@ -607,6 +607,10 @@ fn create_body(state: &VenuePicker) -> El {
             .create_failed
             .then(|| "The venue was not created".to_owned()),
     )
+    .children(
+        (crate::mvr::ENABLED && !state.creating)
+            .then(|| float::btn("Import MVR…", "venue-import").on_press_tx(crate::mvr::pick)),
+    )
 }
 
 fn join_body(state: &VenuePicker) -> El {

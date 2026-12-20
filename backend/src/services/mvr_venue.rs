@@ -53,9 +53,8 @@ pub struct LeftOut {
     pub ignored: Vec<String>,
 }
 
-/// Create the venue for the account that started the import. Its rig and the
-/// files its lights and pieces name commit together.
-pub async fn import(
+#[cfg(test)]
+pub(crate) async fn import(
     pool: &SqlitePool,
     files: &VenueFiles,
     owner: &str,
@@ -66,6 +65,18 @@ pub async fn import(
         .await
         .map_err(|error| CommandError::Internal(error.to_string()))?
         .map_err(CommandError::Invalid)?;
+    commit(pool, files, owner, name, scene).await
+}
+
+/// The scene reviewed by the caller, including its files, commits as a unit.
+/// The source path may no longer contain the same show.
+pub(crate) async fn commit(
+    pool: &SqlitePool,
+    files: &VenueFiles,
+    owner: &str,
+    name: &str,
+    scene: Scene,
+) -> Result<Imported, CommandError> {
     let mut staged = Vec::with_capacity(scene.files.len());
     for file in scene.files {
         staged.push((
@@ -100,11 +111,11 @@ pub async fn import(
 }
 
 /// An MVR as what a venue holds, before there is a venue.
-struct Scene {
+pub(crate) struct Scene {
     /// A parent comes before its children.
     objects: Vec<Object>,
     files: Vec<File>,
-    left_out: LeftOut,
+    pub(crate) left_out: LeftOut,
 }
 
 struct Object {
@@ -143,7 +154,7 @@ struct File {
 }
 
 impl Scene {
-    fn read(bytes: Vec<u8>) -> Result<Self, String> {
+    pub(crate) fn read(bytes: Vec<u8>) -> Result<Self, String> {
         let mvr = Mvr::read(bytes).map_err(|error| error.to_string())?;
         let plan = mvr_import::plan(&mvr)?;
         let Models {
