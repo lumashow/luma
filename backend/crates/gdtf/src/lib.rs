@@ -141,6 +141,10 @@ pub struct MovingHead {
     /// mounted, and what an MVR matrix places. The build's bounds do not reach
     /// it: the base is not in its meshes.
     pub base_plate: Vec3,
+    /// The nodes of `built` that are an `Axis` a channel may turn: pan and
+    /// tilt, and any other that `built` has no joint for and stands at 0,
+    /// wherever the channel really has it.
+    pub turned: Vec<usize>,
     pub notes: Vec<Note>,
 }
 
@@ -447,6 +451,7 @@ fn moving_head(
         },
         beams: rig.beams,
         base_plate,
+        turned: tree.axes(&dmx::turning(channels)),
         notes,
     })
 }

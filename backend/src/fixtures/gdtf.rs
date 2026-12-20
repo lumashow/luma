@@ -160,6 +160,7 @@ pub fn definition(source: &mut File, key: &str, mode: &str) -> Result<FixtureDef
         base_plate: head.base_plate,
         models: models(source, key, &mut notes),
         beams: head.beams,
+        turned: head.turned,
     });
     let profile = Profile {
         id: format!("{key}/{mode}"),

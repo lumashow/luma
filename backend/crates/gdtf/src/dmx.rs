@@ -246,6 +246,23 @@ pub fn driver(channels: &[Channel], attribute: &str) -> Result<usize, Refused> {
     }
 }
 
+/// The geometries with a channel that may turn them if they can turn: any but
+/// one that only sets the light, sent or virtual, since what else an attribute
+/// does is not known here.
+pub fn turning<'a>(channels: &[Channel<'a, '_>]) -> BTreeSet<&'a str> {
+    let light = |f: &Function| {
+        level(f.attribute).is_some()
+            || ["Shutter", "Color"]
+                .iter()
+                .any(|a| f.attribute.starts_with(a))
+    };
+    channels
+        .iter()
+        .filter(|c| c.functions.is_empty() || !c.functions.iter().all(light))
+        .map(|c| c.geometry)
+        .collect()
+}
+
 impl Channel<'_, '_> {
     pub fn drives(&self, attribute: &str) -> bool {
         !self.place.slots.is_empty() && self.functions.iter().any(|f| f.attribute == attribute)
