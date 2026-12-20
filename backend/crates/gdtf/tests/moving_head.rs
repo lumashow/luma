@@ -6,7 +6,7 @@ use std::io::{Cursor, Write};
 use fixture_kinematics::{beam_ray, Articulation, FixtureGeometry, Mount};
 use glam::{DMat3, DMat4, DVec3, Mat4, Vec3};
 use luma_fixture::control::{Attr, Param, Resolved, State};
-use luma_gdtf::{read, Error, FixtureType, MovingHead, Note};
+use luma_gdtf::{drives, read, Error, FixtureType, MovingHead, Note};
 use luma_scene::{coords, library};
 use zip::{write::SimpleFileOptions, ZipWriter};
 
@@ -129,7 +129,12 @@ impl Head {
     }
 
     fn read(&self) -> MovingHead {
-        self.fixture().modes.remove(0).head.unwrap()
+        let head = self.fixture().modes.remove(0).head.unwrap();
+        // Whatever has one address is the same with one for each break.
+        let drive = drives(&self.gdtf()).unwrap().remove(0).unwrap();
+        assert_eq!(drive.flat, head);
+        assert_eq!(drive.beams, [head.beam]);
+        head
     }
 
     fn refusal(&self) -> String {
@@ -852,13 +857,16 @@ fn a_damaged_file_never_panics() {
     let file = Head::default().gdtf();
     for cut in 0..file.len() {
         assert!(read(&file[..cut]).is_err());
+        assert!(drives(&file[..cut]).is_err());
     }
     let xml = Head::default().xml(&Head::default().mode("Standard"));
     for at in 0..xml.len() {
         for put in *b"\"9/ " {
             let mut damaged = xml.clone().into_bytes();
             damaged[at] = put;
-            let _ = read(&archive(&[("description.xml", &damaged)]));
+            let damaged = archive(&[("description.xml", &damaged)]);
+            let _ = read(&damaged);
+            let _ = drives(&damaged);
         }
     }
 }

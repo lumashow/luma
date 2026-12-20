@@ -1,21 +1,19 @@
 //! Where a mode's channels are patched: an address for each DMX break
 //! ("DMX Channel", "Break").
 //!
-//! This reads addresses only, and through the geometry references the rest of
-//! the crate refuses, so a mode has its breaks whether or not Luma can drive it.
+//! This reads addresses only, so a mode has its breaks whether or not Luma can
+//! drive it.
 
 use std::collections::BTreeMap;
 
 use roxmltree::Node;
 
 use crate::dmx::{slots, UNIVERSE};
-use crate::geometry::{MAX_GEOMETRIES, PARTS};
-use crate::{child, children, name, refuse, text, Refused};
+use crate::geometry::Tree;
+use crate::{child, children, name, refuse, Refused};
 
 /// Published modes have at most three.
-const MAX_BREAKS: usize = 64;
-/// XML nodes and attributes inspected for one mode. A reference repeats those of its target.
-const MAX_VISITS: usize = 16 * MAX_GEOMETRIES;
+const MAX_BREAKS: usize = 16;
 
 /// One DMX break: a run of slots with an address of its own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,23 +56,8 @@ impl Breaks {
     }
 }
 
-pub type TopLevel<'a, 'i> = BTreeMap<&'a str, Node<'a, 'i>>;
-
-/// The geometries a mode or a reference can name.
-pub fn top_level<'a, 'i>(fixture: Node<'a, 'i>) -> TopLevel<'a, 'i> {
-    let mut named = BTreeMap::new();
-    for node in child(fixture, "Geometries")
-        .into_iter()
-        .flat_map(|all| all.children())
-        .filter(Node::is_element)
-    {
-        named.entry(text(node, "Name")).or_insert(node);
-    }
-    named
-}
-
 /// How the channels of a top level geometry are moved where it is used.
-enum Use {
+pub enum Use {
     /// The mode's own geometry.
     Own,
     /// Through a reference, with its `Break`s: number and slots to add.
@@ -85,6 +68,14 @@ enum Use {
 }
 
 impl Use {
+    /// The use that `reference`, found in this one, makes of its target.
+    pub fn through(&self, reference: Node) -> Result<Self, Refused> {
+        Ok(match self {
+            Self::Own => Self::Reference(offsets(reference)?),
+            _ => Self::Nested,
+        })
+    }
+
     /// The break a channel lands in and the slots its offsets move by.
     fn place(&self, dmx_break: &str) -> Result<(u32, usize), Refused> {
         let offsets = match self {
@@ -129,6 +120,9 @@ fn offsets(reference: Node) -> Result<Vec<(u32, usize)>, Refused> {
         }
         // Past the break's 512 is only an error for a channel that lands there.
         let offset = node.attribute("DMXOffset").unwrap_or("1");
+        if offset.len() > crate::MAX_NAME {
+            return refuse("DMXOffset is too long");
+        }
         let Some(add) = offset
             .trim()
             .parse()
@@ -145,71 +139,50 @@ fn offsets(reference: Node) -> Result<Vec<(u32, usize)>, Refused> {
     Ok(given)
 }
 
-/// Every use of a top level geometry in a mode, and the uses each geometry's
-/// name is found in.
-type Uses<'a> = (Vec<Use>, BTreeMap<&'a str, Vec<usize>>);
+/// One of the places a channel is patched at.
+pub struct Place {
+    /// The geometry it controls there, in the mode's [`Tree`].
+    pub part: usize,
+    pub number: u32,
+    /// Offsets from the address of break `number`, most significant first.
+    pub slots: Vec<usize>,
+}
 
-fn uses<'a>(geometries: &TopLevel<'a, '_>, top: &str) -> Result<Uses<'a>, Refused> {
-    let find = |name: &str| {
-        let found = geometries.get(name).copied();
-        found.ok_or_else(|| Refused(format!("no top level geometry {name:?}")))
-    };
-    let mut uses = vec![Use::Own];
-    let mut tops = vec![find(top)?];
-    let mut found: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
-    let mut visits = 0;
-    let mut at = 0;
-    while at < tops.len() {
-        for node in tops[at].descendants() {
-            visits += 1 + node.attributes().len();
-            // A geometry that references itself ends here too.
-            if visits > MAX_VISITS {
-                return refuse("too many geometries");
-            }
-            let tag = node.tag_name().name();
-            if tag == "GeometryReference" {
-                tops.push(find(name(node, "Geometry")?)?);
-                uses.push(match uses[at] {
-                    Use::Own => Use::Reference(offsets(node)?),
-                    _ => Use::Nested,
-                });
-            } else if tag == "Laser" || PARTS.contains(&tag) {
-                found.entry(name(node, "Name")?).or_default().push(at);
-            }
-        }
-        at += 1;
+/// Every place of a `DMXChannel`: one for each use of its geometry, and none
+/// for a virtual channel.
+pub fn places(tree: &Tree, channel: Node) -> Result<Vec<Place>, Refused> {
+    let offsets = slots(name(channel, "Offset")?)?;
+    if offsets.is_empty() {
+        return Ok(Vec::new());
     }
-    Ok((uses, found))
+    let geometry = name(channel, "Geometry")?;
+    let parts = tree.named(geometry)?;
+    let dmx_break = channel.attribute("DMXBreak").unwrap_or("1");
+    let place = |&part: &usize| {
+        let (number, add) = tree.used(part).place(dmx_break)?;
+        Ok(Place {
+            part,
+            number,
+            slots: offsets.iter().map(|slot| slot + add).collect(),
+        })
+    };
+    parts.iter().map(place).collect()
 }
 
 /// The breaks of `mode`. Refused when a channel's slots are not certain, are
 /// past the 512 of its break, or are another's.
-pub fn read(geometries: &TopLevel, mode: Node) -> Result<Breaks, Refused> {
+pub fn read(tree: &Tree, mode: Node) -> Result<Breaks, Refused> {
     let Some(channels) = child(mode, "DMXChannels") else {
         return refuse("no DMXChannels");
     };
-    let (uses, found) = uses(geometries, name(mode, "Geometry")?)?;
     let mut claimed: BTreeMap<u32, [bool; UNIVERSE]> = BTreeMap::new();
     for channel in children(channels, "DMXChannel") {
-        let offsets = slots(name(channel, "Offset")?)?;
-        if offsets.is_empty() {
-            continue;
-        }
-        let geometry = name(channel, "Geometry")?;
-        let Some(places) = found.get(geometry) else {
-            return refuse(format!("no geometry {geometry:?} in this mode"));
-        };
-        if places.windows(2).any(|pair| pair[0] == pair[1]) {
-            return refuse(format!("two geometries are named {geometry:?}"));
-        }
-        let dmx_break = channel.attribute("DMXBreak").unwrap_or("1");
-        for &place in places {
-            let (number, add) = uses[place].place(dmx_break)?;
+        for Place { number, slots, .. } in places(tree, channel)? {
             if claimed.len() == MAX_BREAKS && !claimed.contains_key(&number) {
                 return refuse("too many DMX breaks");
             }
             let claimed = claimed.entry(number).or_insert([false; UNIVERSE]);
-            for slot in offsets.iter().map(|slot| slot + add) {
+            for slot in slots {
                 let at = slot + 1;
                 match claimed.get_mut(slot) {
                     Some(free @ false) => *free = true,
