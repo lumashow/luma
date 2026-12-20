@@ -8,10 +8,10 @@ use crate::overlay::Overlay;
 use crate::panel::Panel;
 use crate::scene_desc::{Geometry, Model, PrimitiveState, Scene};
 use luma_scene::coords::{three_pose_from_data, three_to_world_basis, world_from_three};
-use luma_scene::definition::{Definition, Drive};
+use luma_scene::definition::{Beam, Definition, Drive};
 use luma_scene::luminaire::{
-    beam_direction, cone_from_opening, is_procedural, lens_for, luminaire_for, model_kind,
-    output_lumens, pixel_lens, Lens, Luminaire, ModelKind, PIXEL_FIELD_DEG,
+    beam_direction, cone_from_opening, cone_of_beam, is_procedural, lens_for, luminaire_for,
+    model_kind, output_lumens, pixel_lens, Lens, Luminaire, ModelKind, PIXEL_FIELD_DEG,
 };
 use luma_scene::mesh::{box_mesh, Glb, Image, Material, MeshData, Vertex};
 use luma_scene::Aabb;
@@ -1155,9 +1155,12 @@ pub fn build_at(
             }
             // Every cone shares the fixture's own output and beam angle, the
             // library's measurement of the whole fixture: a cell of a strobe
-            // is a sixteenth of a strobe, not one pixel of a bar.
-            let luminaire = cone_from_opening(luminaire_for(def, model_kind(def)));
-            let mut beams: Vec<(Vec3, Vec3, Lens, usize)> = Vec::new();
+            // is a sixteenth of a strobe, not one pixel of a bar. Only an
+            // imported fixture of unlike beams has optics for each.
+            let whole = luminaire_for(def, model_kind(def));
+            let luminaire = cone_from_opening(whole);
+            let mixed = def.imported.as_ref().map_or(&[][..], |i| i.mixed_beams());
+            let mut beams: Vec<(Vec3, Vec3, Lens, usize, Option<&Beam>)> = Vec::new();
             if built.cells.len() <= built.heads.len() {
                 for (i, head) in built.heads.iter().enumerate() {
                     let Some((at, dir)) = luma_scene::library::beam(built, &worlds, i) else {
@@ -1171,7 +1174,7 @@ pub fn build_at(
                     let lens = Lens {
                         radius: head.size[0].max(head.size[1]) / 2.0,
                     };
-                    beams.push((at, dir, lens, cell));
+                    beams.push((at, dir, lens, cell, mixed.get(i)));
                 }
             }
             fixture_shadow_capacity_hint = fixture_shadow_capacity_hint
@@ -1181,7 +1184,7 @@ pub fn build_at(
             // Each cell carries its share of the fixture's lumens, lit or
             // not: the cells together are the fixture, no more.
             let count = beams.len().max(1) as f32;
-            for (at, dir, lens, cell) in beams {
+            for (at, dir, lens, cell, own) in beams {
                 if fixture_cones.len() >= MAX_FIXTURE_CONES {
                     break;
                 }
@@ -1190,14 +1193,17 @@ pub fn build_at(
                 if intensity <= min_light {
                     continue;
                 }
+                let (cone, count) = own.map_or((luminaire, count), |beam| {
+                    (cone_of_beam(beam, whole.lumens / count), 1.0)
+                });
                 fixture_cones.push(FixtureCone {
                     position: base.transform_point3(at),
-                    range: luminaire.range,
+                    range: cone.range,
                     direction: base.transform_vector3(dir).normalize_or_zero(),
-                    cos_beam: luminaire.cos_beam,
+                    cos_beam: cone.cos_beam,
                     color: Vec3::from(state.color),
-                    intensity: intensity * luminaire.gain / count,
-                    cos_field: luminaire.cos_field,
+                    intensity: intensity * cone.gain / count,
+                    cos_field: cone.cos_field,
                     gobo: state.gobo.min(2),
                     gobo_rotation: state.gobo_rotation,
                     haze_gain: 1.0,

@@ -10,7 +10,7 @@ description = "Reads a GDTF file into the build and control Luma draws and drive
 [dependencies]
 glam = "0.30"
 luma-fixture = { path = "../luma-fixture" }
-# For the way from CIE XYZ to sRGB.
+# For the way from CIE XYZ to sRGB, and what the stage knows of a beam.
 luma-scene = { path = "../../../app/crates/scene" }
 # From 0.21.3 an element's attributes are capped: checking them for duplicates
 # takes the square of their number.

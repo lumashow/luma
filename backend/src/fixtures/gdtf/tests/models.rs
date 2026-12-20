@@ -3,8 +3,9 @@
 
 use std::io::Cursor;
 
-use luma_render::frame::Draw;
+use luma_render::frame::{Draw, Frame};
 use luma_render::scene_desc::{CameraPose, Fixture, PrimitiveState, RenderSettings, Scene};
+use luma_scene::definition::Definition;
 use luma_scene::environment::{VenueEnvironment, VenueHaze};
 use serde_json::{json, Value};
 
@@ -104,9 +105,10 @@ fn moving_file(models: &str, glbs: &[(&str, Vec<u8>)]) -> File {
 
 const AT: [f32; 3] = [1.0, 2.0, 3.0];
 
-/// What the stage draws of `def` hung at [`AT`], turned to `position`.
-fn drawn(def: &FixtureDefinition, position: [f32; 2]) -> (Vec<Draw>, Vec<[f32; 3]>) {
-    let id = def.library.as_ref().unwrap().id.clone();
+/// The frame of `def` hung at [`AT`], turned to `position`, with the first
+/// `lit` of its beams full on.
+pub(super) fn frame(def: Definition, position: [f32; 2], lit: usize) -> Frame {
+    let id = "fixture".to_owned();
     let mut render = RenderSettings::room(
         VenueEnvironment::outdoor(20.0),
         VenueHaze::default(),
@@ -135,26 +137,32 @@ fn drawn(def: &FixtureDefinition, position: [f32; 2]) -> (Vec<Draw>, Vec<[f32; 3
             aim: [0.0; 2],
         }],
         pieces: vec![],
-        state: [(
-            "f:0".into(),
-            PrimitiveState {
-                dimmer: 1.0,
-                color: [1.0; 3],
-                strobe: 0.0,
-                position,
-                gobo: 0,
-                gobo_rotation: 0.0,
-            },
-        )]
-        .into(),
+        state: (0..lit)
+            .map(|beam| {
+                let state = PrimitiveState {
+                    dimmer: 1.0,
+                    color: [1.0; 3],
+                    strobe: 0.0,
+                    position,
+                    gobo: 0,
+                    gobo_rotation: 0.0,
+                };
+                (format!("f:{beam}"), state)
+            })
+            .collect(),
     };
-    let frame = luma_render::build_frame(
+    luma_render::build_frame(
         &scene,
-        &[(id, def.into())].into(),
+        &[(id, def)].into(),
         0.0,
         &mut luma_render::assets::Library::new(luma_scene::meshes_root()),
     )
-    .unwrap();
+    .unwrap()
+}
+
+/// What the stage draws of `def` in that [`frame`], and its corners.
+fn drawn(def: &FixtureDefinition, position: [f32; 2]) -> (Vec<Draw>, Vec<[f32; 3]>) {
+    let frame = frame(def.into(), position, 1);
     let draws: Vec<Draw> = frame
         .draws
         .into_iter()
@@ -237,7 +245,7 @@ fn models_are_drawn_on_their_geometries_and_ride_the_joints() {
 #[test]
 fn an_imported_fixture_is_mounted_by_its_base_plate() {
     let def = moving(SIZED, &[("models/gltf/base.glb", glb(&grey(0.1), 1))]);
-    let scene = luma_scene::definition::Definition::from(&def);
+    let scene = Definition::from(&def);
     let standoff = luma_scene::catalog::clamp_standoff(&scene, |_| None);
     assert!((standoff - 0.4).abs() < 1e-6, "{standoff}");
     // The base model reaches 0.9 above the plate, and is inside the box.

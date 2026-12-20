@@ -75,9 +75,37 @@ pub struct Imported {
     /// The middle of the base plate in housing space: where it is mounted.
     pub base_plate: Vec3,
     pub models: Vec<Model>,
+    /// The optics of each of the build's heads, in their order.
+    pub beams: Vec<Beam>,
+}
+
+/// The optics of a GDTF `Beam` geometry, with the specification's defaults for
+/// what its file leaves out.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Beam {
+    /// Degrees across.
+    pub beam_angle: f64,
+    /// Degrees across.
+    pub field_angle: f64,
+    /// Zero if nobody measured it.
+    pub lumens: f64,
+    pub kelvin: f64,
+    /// Metres, at the lens.
+    pub radius: f64,
 }
 
 impl Imported {
+    /// The beams, if they do not all light alike. Those that do are what
+    /// [`Physical`] says of the whole fixture, and none are returned.
+    #[must_use]
+    pub fn mixed_beams(&self) -> &[Beam] {
+        let light = |beam: &Beam| [beam.beam_angle, beam.field_angle, beam.lumens];
+        if self.beams.windows(2).all(|b| light(&b[0]) == light(&b[1])) {
+            return &[];
+        }
+        &self.beams
+    }
+
     /// The node of `built`, the build this housing is drawn over, that
     /// `link` names: what an MVR `ChildPosition` says a child is held by. A
     /// link is the names down from the mode's top geometry, joined by dots.
@@ -214,6 +242,7 @@ impl std::fmt::Debug for Imported {
         f.debug_struct("Imported")
             .field("base_plate", &self.base_plate)
             .field("models", &self.models.len())
+            .field("beams", &self.beams)
             .finish()
     }
 }
