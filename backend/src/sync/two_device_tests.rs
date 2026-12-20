@@ -2418,7 +2418,7 @@ async fn a_build_behind_the_servers_format_neither_writes_nor_reads() {
             containers.postgrest.clone(),
             containers.powersync.clone(),
         )
-        .reading(server - 1, service.server()),
+        .reading(server - 1, service.outdated()),
     ))
     .await;
     let deadline = Instant::now() + CONVERGE;

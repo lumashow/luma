@@ -183,6 +183,10 @@ pub async fn move_free(
     Ok(stage(services, &venue_id).move_free(&moves).await?)
 }
 
+/// Keep the first format 10 readers read-only. Remove this gate in the
+/// release after the server cutover, alongside the model import gate.
+pub const RESIZE_MODELS: bool = false;
+
 /// Make the model a piece draws `metres` long in one `dimension`, in
 /// proportion. `was` is the `catalog_ref` its size was read from.
 pub async fn resize_model(
@@ -193,9 +197,11 @@ pub async fn resize_model(
     dimension: Dimension,
     metres: f64,
 ) -> Result<PlacementReport, CommandError> {
-    let (files, format) = (services.venue_files(), services.active_format());
+    if !RESIZE_MODELS {
+        return Err(CommandError::Invalid("models cannot be resized yet".into()));
+    }
     Ok(stage(services, &venue_id)
-        .resize_model(files, format, &node_id, &was, dimension, metres)
+        .resize_model(services.venue_files(), &node_id, &was, dimension, metres)
         .await?)
 }
 

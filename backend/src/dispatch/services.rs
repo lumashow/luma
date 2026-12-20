@@ -534,13 +534,6 @@ impl AppServices {
         &self.venue_files
     }
 
-    /// [`crate::sync::service::Service::active_format`], and `None` for a
-    /// host that does not sync.
-    #[must_use]
-    pub fn active_format(&self) -> Option<i64> {
-        self.sync.as_ref()?.active_format()
-    }
-
     pub fn storage(&self) -> &StorageRoot {
         &self.storage
     }

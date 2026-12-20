@@ -288,7 +288,7 @@ impl VenueGeometry {
             .filter_map(|pose| piece_of(&ResolvedNode::from(pose)))
             .map(|mut piece| {
                 if let scene_desc::Geometry::Model(model) = &mut piece.geometry {
-                    model.glb = self.models.get(&model.file).cloned().flatten();
+                    model.load(self.models.get(&model.file).cloned().flatten());
                 }
                 piece
             })

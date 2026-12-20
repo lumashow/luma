@@ -1938,11 +1938,10 @@ mod tests {
                 mesh.vertices.iter().map(|v| v.position.into()).collect()
             })
         };
-        let model = Geometry::Model(Model {
-            file: luma_scene::asset::FileHash::of(b"speaker"),
-            placement: luma_scene::asset::Placement::IDENTITY,
-            glb: Some(Arc::new(glb)),
-        });
+        let model = Geometry::Model(Model::new(
+            luma_scene::asset::FileHash::of(b"speaker").into(),
+            Some(Arc::new(glb)),
+        ));
         let shipped = cables(Geometry::mesh(SPEAKER), true);
         let imported = cables(model.clone(), true);
         assert!(!shipped.is_empty());

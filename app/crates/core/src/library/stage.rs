@@ -407,13 +407,6 @@ impl Library {
         })
     }
 
-    /// Whether [`Self::resize_model`] is open yet: the server's data has to be
-    /// at a format that holds a resized model.
-    #[must_use]
-    pub fn resizes_models(&self) -> bool {
-        luma_lib::services::stage_ops::resizes_models(self.services.active_format())
-    }
-
     /// Make the model a piece draws `metres` long in one `dimension`. `was` is
     /// the `catalog_ref` its size was read from.
     pub fn resize_model(

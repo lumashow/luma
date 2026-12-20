@@ -779,7 +779,7 @@ async fn one_model_is_resized_in_proportion_on_its_foot_and_undone() {
         let (held_now, _) = held(&services, &venue).await;
         let current = named(&held_now, "twin").catalog_ref.clone().unwrap();
         stage
-            .resize_model(files, Some(10), &twin.id, &current, dimension, 3.0)
+            .resize_model(files, &twin.id, &current, dimension, 3.0)
             .await
             .unwrap();
         let now = boxed(&services, &venue, "twin").await;
@@ -813,20 +813,16 @@ async fn a_resize_is_refused_early_stale_or_for_anything_but_a_piece() {
     let files = services.venue_files();
     let drawn = |name: &str| named(&before, name).catalog_ref.clone().unwrap();
     let id = |name: &str| named(&before, name).id.clone();
-    let resize = |format, name: &str, was: String, metres| {
+    let resize = |name: &str, was: String, metres| {
         let (stage, id) = (&stage, id(name));
         async move {
             let wide = Dimension::Width;
-            let made = stage.resize_model(files, format, &id, &was, wide, metres);
+            let made = stage.resize_model(files, &id, &was, wide, metres);
             made.await.map(|_| ())
         }
     };
 
-    // No server has said it holds one, or it said it does not.
-    for format in [None, Some(7), Some(9)] {
-        let early = resize(format, "riser", drawn("riser"), 3.0).await;
-        assert!(matches!(early, Err(StageError::Refused(_))), "{format:?}");
-    }
+    // The current release refuses even an otherwise valid edit through dispatch.
     let command = json!({
         "venueId": venue, "nodeId": id("riser"), "was": drawn("riser"),
         "dimension": "width", "metres": 3.0,
@@ -835,7 +831,7 @@ async fn a_resize_is_refused_early_stale_or_for_anything_but_a_piece() {
     assert!(matches!(command, Err(CommandError::Invalid(_))));
 
     // The twin's size was read, not the riser's.
-    let stale = resize(Some(10), "riser", drawn("twin"), 3.0).await;
+    let stale = resize("riser", drawn("twin"), 3.0).await;
     assert!(matches!(stale, Err(StageError::Refused(_))), "{stale:?}");
     // A light that draws a model, a group, and a catalog piece's ref.
     for (name, was) in [
@@ -843,19 +839,17 @@ async fn a_resize_is_refused_early_stale_or_for_anything_but_a_piece() {
         ("set", drawn("riser")),
         ("riser", "truss/straight".to_owned()),
     ] {
-        let other = resize(Some(10), name, was, 3.0).await;
+        let other = resize(name, was, 3.0).await;
         assert!(matches!(other, Err(StageError::Refused(_))), "{name}");
     }
     for metres in [0.0, -1.0, 501.0, f64::NAN, f64::INFINITY] {
-        let size = resize(Some(10), "riser", drawn("riser"), metres).await;
+        let size = resize("riser", drawn("riser"), metres).await;
         assert!(matches!(size, Err(StageError::Refused(_))), "{metres}");
     }
     assert_eq!(json!(held(&services, &venue).await.0), json!(before));
 
     // The same call goes through once nothing is in its way.
-    resize(Some(10), "riser", drawn("riser"), 3.0)
-        .await
-        .unwrap();
+    resize("riser", drawn("riser"), 3.0).await.unwrap();
 }
 
 #[tokio::test]

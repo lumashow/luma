@@ -60,17 +60,6 @@ pub(crate) const MODEL_MEDIA_TYPE: &str = "model/gltf-binary";
 /// whole authoring surface is on, named once in [`luma_scene::build`].
 pub const LENGTH_STEP_M: f64 = luma_scene::build::MODULE_M;
 
-/// The first sync format whose readers draw a model placed by a matrix, which
-/// is how a resized one is stored. The server refuses one before it.
-const PLACED_MODEL_FORMAT: i64 = 10;
-
-/// Whether models may be resized while the server's data is at `format`
-/// ([`crate::dispatch::AppServices::active_format`]).
-#[must_use]
-pub fn resizes_models(format: Option<i64>) -> bool {
-    format.is_some_and(|format| format >= PLACED_MODEL_FORMAT)
-}
-
 pub const STUB_LENGTH_M: f64 = 0.5;
 
 /// How far off the ray's line a socket may sit and still count as on the way:
@@ -422,40 +411,37 @@ impl<'a> Stage<'a> {
     }
 
     /// Make the model a piece draws `metres` long in one `dimension`, in
-    /// proportion and standing where it stood ([`Model::resized`]). Only this
+    /// proportion and standing where it stood ([`Model::resize`]). Only this
     /// piece changes: not what hangs from it, nor others that draw the file.
     ///
     /// `was` is the `catalog_ref` whose size the person saw. Once the piece
     /// draws anything else the edit is refused, so it never undoes another.
-    pub async fn resize_model(
+    pub(crate) async fn resize_model(
         &self,
         files: &VenueFiles,
-        format: Option<i64>,
         node_id: &str,
         was: &str,
         dimension: Dimension,
         metres: f64,
     ) -> Result<PlacementReport> {
         let refused = |why: &str| StageError::Refused(why.into());
-        if !resizes_models(format) {
-            return Err(refused("models cannot be resized yet"));
-        }
-        let Some(AssetRef::Model(ModelRef { file, placement })) = AssetRef::parse(was) else {
+        let Some(AssetRef::Model(reference)) = AssetRef::parse(was) else {
             return Err(refused("only a model of the venue's own can be resized"));
         };
         // Measured before the write, which holds the library.
-        let (mut models, _) =
-            load_models(files, self.venue_id, BTreeSet::from([file.clone()])).await;
-        let model = Model {
-            glb: models.remove(&file).flatten(),
-            file,
-            placement,
-        };
-        if model.glb.is_none() {
-            return Err(refused("the model cannot be read"));
-        }
+        let (mut models, _) = load_models(
+            files,
+            self.venue_id,
+            BTreeSet::from([reference.file.clone()]),
+        )
+        .await;
+        let glb = models
+            .remove(&reference.file)
+            .flatten()
+            .ok_or_else(|| refused("the model cannot be read"))?;
+        let mut model = Model::new(reference, Some(glb));
         let placement = model
-            .resized(dimension, metres)
+            .resize(dimension, metres)
             .ok_or_else(|| refused("the model cannot be made that size"))?;
 
         let mut access = self.write().await?;

@@ -3,6 +3,7 @@
 //! write/history triggers still own authorization, data format and attribution.
 //! A refused transaction is archived locally before its queue entry is completed.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -16,7 +17,6 @@ use sqlx::SqlitePool;
 use crate::database::local::auth;
 use crate::database::local::database::SYNC_FORMAT;
 
-use super::service::Server;
 use super::supabase::FORMAT_HEADER;
 
 /// A connector-side failure, as an `Error` so it can be handed to
@@ -51,7 +51,9 @@ pub struct Connector {
     powersync_url: String,
     anon_key: String,
     format: i64,
-    server: Arc<Server>,
+    /// Raised when the server's data is past `format`. Shared with the
+    /// service, which reports it and stops connecting.
+    outdated: Arc<AtomicBool>,
     /// Keep the same change group when a request is retried after a lost
     /// response. Entries with their own group retain that attribution.
     group: Mutex<Option<(Option<i64>, String)>>,
@@ -66,11 +68,11 @@ enum Credentials {
 }
 
 impl Connector {
-    pub(super) fn new(
+    pub fn new(
         db: PowerSyncDatabase,
         pool: SqlitePool,
         state_pool: SqlitePool,
-        server: Arc<Server>,
+        outdated: Arc<AtomicBool>,
     ) -> Result<Self, String> {
         Ok(Self {
             db,
@@ -85,7 +87,7 @@ impl Connector {
             powersync_url: crate::config::powersync_url(),
             anon_key: crate::config::SUPABASE_ANON_KEY.to_owned(),
             format: SYNC_FORMAT,
-            server,
+            outdated,
             group: Mutex::default(),
         })
     }
@@ -107,22 +109,24 @@ impl Connector {
             postgrest_url,
             powersync_url,
             format: SYNC_FORMAT,
-            server: Arc::default(),
+            outdated: Arc::default(),
             group: Mutex::default(),
         }
     }
 
     #[cfg(test)]
-    pub(super) fn reading(mut self, format: i64, server: Arc<Server>) -> Self {
+    pub(super) fn reading(mut self, format: i64, outdated: Arc<AtomicBool>) -> Self {
         self.format = format;
-        self.server = server;
+        self.outdated = outdated;
         self
     }
 
     async fn behind(&self, token: &str) -> Option<i64> {
-        let server = server_format(&self.http, &self.postgrest_url, &self.anon_key, token).await;
-        self.server.observe(server, self.format);
-        server.filter(|&n| n > self.format)
+        let server = server_format(&self.http, &self.postgrest_url, &self.anon_key, token).await?;
+        (server > self.format).then(|| {
+            self.outdated.store(true, Ordering::Release);
+            server
+        })
     }
 
     async fn token(&self) -> Result<String, PowerSyncError> {
@@ -213,7 +217,7 @@ impl Connector {
             entries.len()
         );
         if status == UPDATE_REQUIRED {
-            self.server.require_update();
+            self.outdated.store(true, Ordering::Release);
         }
         let mut tx = self
             .pool

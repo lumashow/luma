@@ -361,9 +361,8 @@ fn size_fields(s: &Luma, build: &Build, node: &str) -> Option<El> {
     if build.graph.node(node)?.kind != NodeKind::Piece {
         return None;
     }
-    let model = crate::area(s).visualizer.as_ref()?.piece_model(node)?;
-    let bounds = model.bounds()?;
-    let open = s.library.resizes_models();
+    let bounds = crate::area(s).visualizer.as_ref()?.model_bounds(node)?;
+    let open = luma_lib::dispatch::handlers::stage::RESIZE_MODELS;
     let mut size = axes("Size (m)");
     for (name, dimension) in ["W", "H", "D"].into_iter().zip(Dimension::ALL) {
         let metres = dimension.of(&bounds);

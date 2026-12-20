@@ -421,12 +421,12 @@ impl Visualizer {
         stage.idle = None;
     }
 
-    /// The model a piece draws, as it is on screen.
-    pub(crate) fn piece_model(&self, id: &str) -> Option<scene_desc::Model> {
+    /// The dimensions currently shown, including a live size preview.
+    pub(crate) fn model_bounds(&self, id: &str) -> Option<luma_scene::Aabb> {
         let stage = self.stage.borrow();
         let piece = stage.scene.as_ref()?.pieces.iter().find(|p| p.id == id)?;
         match &piece.geometry {
-            scene_desc::Geometry::Model(model) => Some(model.clone()),
+            scene_desc::Geometry::Model(model) => model.bounds(),
             _ => None,
         }
     }
@@ -436,10 +436,8 @@ impl Visualizer {
         let mut stage = self.stage.borrow_mut();
         let pieces = stage.scene.iter_mut().flat_map(|scene| &mut scene.pieces);
         for piece in pieces.filter(|piece| piece.id == id) {
-            if let scene_desc::Geometry::Model(model) = &mut piece.geometry
-                && let Some(placement) = model.resized(dimension, metres)
-            {
-                model.placement = placement;
+            if let scene_desc::Geometry::Model(model) = &mut piece.geometry {
+                model.resize(dimension, metres);
             }
         }
         stage.idle = None;
