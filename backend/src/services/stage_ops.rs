@@ -729,6 +729,22 @@ impl<'a> Stage<'a> {
         }
         let root_copy =
             root_copy.ok_or_else(|| StageError::NotFound("nothing to duplicate".into()))?;
+        // A copy is for what its source is for, and is aimed at the copy of
+        // the point where that was copied too.
+        let rows = venue_graph_db::get_graph(&mut access).await?;
+        let copies = rows
+            .nodes
+            .iter()
+            .filter_map(|source| Some((source, minted.get(&source.id)?)));
+        for (source, copy) in copies.clone().filter(|(source, _)| source.role.is_some()) {
+            venue_graph_db::set_role(&mut access, copy, source.role).await?;
+        }
+        for (source, copy) in copies {
+            if let Some(point) = &source.focus {
+                let point = minted.get(point).unwrap_or(point);
+                venue_graph_db::set_focus(&mut access, copy, Some(point)).await?;
+            }
+        }
         // The copies' runs are addressed again now that every light exists,
         // as a distribution's is.
         let solved = venue_graph::resolved(&mut access, self.resources_root).await?;
@@ -1420,6 +1436,26 @@ pub(crate) async fn restore_rows(
 
     // Read again: the deletes took their params and constraints with them.
     let current = venue_graph_db::get_graph(access).await?;
+    let held: HashMap<&str, &VenueNode> = current
+        .nodes
+        .iter()
+        .map(|node| (node.id.as_str(), node))
+        .collect();
+    // Every role before any focus. A focus that stays is set too: its point
+    // may not be one any more.
+    for node in &rows.nodes {
+        if held.get(node.id.as_str()).and_then(|old| old.role) != node.role {
+            venue_graph_db::set_role(access, &node.id, node.role).await?;
+        }
+    }
+    for node in &rows.nodes {
+        let held = held
+            .get(node.id.as_str())
+            .and_then(|old| old.focus.as_ref());
+        if held.is_some() || node.focus.is_some() {
+            venue_graph_db::set_focus(access, &node.id, node.focus.as_deref()).await?;
+        }
+    }
     for node in &rows.nodes {
         let desired = rows.params.get(&node.id);
         let existing = current.params.get(&node.id);

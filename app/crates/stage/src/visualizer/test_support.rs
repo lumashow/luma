@@ -91,6 +91,8 @@ pub(super) fn empty_rig() -> Rig {
                 catalog_ref: None,
                 label: None,
                 placement: None,
+                role: None,
+                focus: None,
             }],
             ..Default::default()
         },

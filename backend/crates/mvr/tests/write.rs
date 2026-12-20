@@ -34,6 +34,7 @@ fn fixture(addresses: &[(u32, u32)]) -> Fixture {
         gdtf: "Maker@Spot & co.gdtf".into(),
         mode: "Wide <16\u{a0}bit>".into(),
         fixture_id: "A101".into(),
+        focus: None,
         multipatch: None,
         addresses: addresses
             .iter()
@@ -176,6 +177,40 @@ fn an_inverted_axis_reads_back_as_that_axis() {
 }
 
 #[test]
+fn a_role_reads_back_drawn_or_not_and_a_fixture_names_its_focus_point() {
+    let aimed = Fixture {
+        focus: Some(uuid(9)),
+        ..fixture(&[])
+    };
+    let drawn = || vec!["deck.glb".to_owned()];
+    let children = vec![
+        SceneNode {
+            children: vec![node(3, "Spot", Content::Fixture(aimed))],
+            ..node(2, "Bare", Content::Truss(vec![]))
+        },
+        node(4, "Box", Content::Truss(drawn())),
+        node(5, "Wall", Content::VideoScreen(drawn())),
+        node(9, "Centre", Content::FocusPoint(vec![])),
+    ];
+    let mvr = Mvr::new(&[layer(children)], &files()).unwrap();
+    let read: Vec<_> = mvr.objects()[1..]
+        .iter()
+        .map(|o| (o.kind.as_str(), o.geometry.len(), o.focus.clone()))
+        .collect();
+    assert_eq!(
+        read,
+        [
+            ("Truss", 0, None),
+            ("Fixture", 0, Some(uuid(9))),
+            ("Truss", 1, None),
+            ("VideoScreen", 1, None),
+            ("FocusPoint", 0, None),
+        ]
+    );
+    assert!(mvr.objects().iter().all(|o| o.ignored.is_empty()));
+}
+
+#[test]
 fn refuses_what_would_lose_or_garble_something() {
     let refused = |children, files: &BTreeMap<String, Vec<u8>>| {
         Mvr::new(&[layer(children)], files).unwrap_err().to_string()
@@ -191,6 +226,14 @@ fn refuses_what_would_lose_or_garble_something() {
     assert!(patched(|f| f.gdtf = "deck.glb".into()).contains("not a .gdtf file given"));
     let missing = Content::SceneObject(vec!["gone.glb".into()]);
     assert!(one(missing).contains("not a .glb file given"));
+    // Nothing has the first UUID, and the second is the layer's.
+    assert!(patched(|f| f.focus = Some(uuid(3))).contains("focus point"));
+    assert!(patched(|f| f.focus = Some(uuid(1))).contains("focus point"));
+    let over = SceneNode {
+        children: vec![group(3, "g", vec![])],
+        ..node(2, "Centre", Content::FocusPoint(vec![]))
+    };
+    assert!(refused(vec![over], &files()).contains("under it"));
     assert!(patched(|f| f.mode = " ".into()).contains("mode"));
     assert!(patched(|f| f.fixture_id.clear()).contains("fixture ID"));
     assert!(patched(|f| f.addresses[0].absolute = 0).contains("address"));

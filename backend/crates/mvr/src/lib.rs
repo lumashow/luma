@@ -121,6 +121,8 @@ pub struct Object {
     pub gdtf_spec: Option<String>,
     pub gdtf_mode: Option<String>,
     pub fixture_id: Option<String>,
+    /// The UUID of the `FocusPoint` it is aimed at, as written.
+    pub focus: Option<String>,
     pub addresses: Vec<Address>,
     /// The name of the hanging position it belongs to.
     pub position: Option<Arc<str>>,
@@ -370,12 +372,13 @@ fn parse(scene: &str) -> Result<Scene, Error> {
 
 /// The elements of an object that [`Object`] has a field for, and the one that
 /// repeats another.
-const READ: [&str; 12] = [
+const READ: [&str; 13] = [
     "Matrix",
     "GDTFSpec",
     "GDTFMode",
     "FixtureID",
     "FixtureIDNumeric",
+    "Focus",
     "Addresses",
     "Position",
     "ChildPosition",
@@ -462,6 +465,7 @@ impl Reader {
                 gdtf_spec: owned("GDTFSpec"),
                 gdtf_mode: owned("GDTFMode"),
                 fixture_id,
+                focus: owned("Focus"),
                 addresses,
                 position: text(node, "Position")
                     .and_then(|id| self.positions.get(&id.to_ascii_lowercase()))

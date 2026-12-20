@@ -63,6 +63,17 @@ the activation migration and enable writes. A build or draft in progress
 does not count. Use a literal `select` for the format so the release check
 can verify it before pushing.
 
+For the venue changes, leave the minimum at 7 through the additive
+migrations. Never backfill new fields while older readers can discard
+them. Ship the complete format 10 reader to both channels. Have people
+finish syncing and update before the cutover. An older build that gets
+HTTP 426 archives that edit as unsaved and does not retry it after upgrade.
+
+Raise the minimum directly from 7 to 10 in its own migration. Leave imports
+off for at least one server-format poll (60 seconds) and verify older
+clients disconnect before enabling writes in a later build. Once new rows
+exist, keep the minimum at 10 even if writes have to be disabled again.
+
 Raise `SYNC_FORMAT` in the reader release. On first open it advances
 SQLite's downgrade guard. Leave `MIN_REUSABLE_PROJECTION` alone when old
 rows and uploads remain valid. Raising that floor archives pending edits
@@ -301,6 +312,18 @@ after it. A new migration adds its line here.
   `data_format()` is under 10. Before raising it, publish a build with
   `SYNC_FORMAT = 10` to both stable and nightly. Enable MVR imports only
   after that, not at 9: one multipatch fixture would have its venue refused.
+- `20261220043000_object_roles.sql` — before the client that uploads
+  `venue_nodes` with `role` and `focus_id`, which is refused without them. The
+  sync rules select whole rows and no row changes. A build of format 9 or
+  older does not hold either column, so the server refuses a value in them
+  while `data_format()` is under 10. To turn them on, publish a build with
+  `SYNC_FORMAT = 10`, then raise `data_format()` in a separate migration. Until
+  then an MVR with a truss, video screen or focus point imports on the device
+  and does not upload.
+- `20261220043100_focus_release_in_cascade.sql` — after
+  `20261220043000_object_roles.sql` and before `data_format()` reaches 10.
+  Without it, deleting what carries both a focus point and a light aimed at it
+  is refused. Server only; there is no local migration.
 - `20261220050100_dmx_blocks.sql` — after
   `20261220042000_multipatch.sql` and before deploying the client that uploads
   `dmx_blocks` with every patch, which is refused without it. The sync rules

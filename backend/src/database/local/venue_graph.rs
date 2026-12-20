@@ -32,7 +32,10 @@ use uuid::Uuid;
 use crate::database::local::deletes;
 use crate::database::local::venue_access::{AuthorizedVenue, VenueAccess, Write};
 use crate::fixtures::imported::belongs_to;
-use crate::models::venue_graph::{VenueConstraint, VenueGraphRows, VenueMembership, VenueNode};
+use crate::models::venue_graph::{
+    NodeRole, VenueConstraint, VenueGraphRows, VenueMembership, VenueNode,
+};
+use crate::sync::triggers;
 
 static RIG_GENERATION: AtomicU64 = AtomicU64::new(0);
 
@@ -73,6 +76,8 @@ struct NodeRow {
     roll: Option<f64>,
     transform: Option<String>,
     sibling_order: Option<u32>,
+    role: Option<NodeRole>,
+    focus_id: Option<String>,
 }
 
 impl TryFrom<NodeRow> for VenueNode {
@@ -109,6 +114,8 @@ impl TryFrom<NodeRow> for VenueNode {
             venue_id: row.venue_id,
             label: row.label,
             placement,
+            role: row.role,
+            focus: row.focus_id,
         })
     }
 }
@@ -154,7 +161,7 @@ pub async fn get_graph(access: &mut impl AuthorizedVenue) -> Result<VenueGraphRo
                      THEN COALESCE(fixture.fixture_path, node.catalog_ref)
                      ELSE node.catalog_ref END AS catalog_ref,
                 node.label, node.parent_id, node.my_socket, node.their_socket, node.roll,
-                node.transform, node.sibling_order
+                node.transform, node.sibling_order, node.role, node.focus_id
          FROM venue_nodes node
          LEFT JOIN fixtures fixture
                 ON fixture.id = node.id AND node.kind = 'fixture'
@@ -295,6 +302,48 @@ pub async fn update_node(
     .await
     .map_err(|e| format!("Failed to restore venue node: {e}"))?;
     rig_changed();
+    Ok(())
+}
+
+/// Say what a node is for.
+pub async fn set_role(
+    access: &mut VenueAccess<'_, Write>,
+    node_id: &str,
+    role: Option<NodeRole>,
+) -> Result<(), String> {
+    sqlx::query("UPDATE venue_nodes SET role = ? WHERE id = ?")
+        .bind(role)
+        .bind(node_id)
+        .execute(&mut *access.connection())
+        .await
+        .map_err(|e| format!("Failed to set a venue node's role: {e}"))?;
+    Ok(())
+}
+
+/// Aim a light at a focus point, which has its role by now: the server takes
+/// the rows in the order they are written and refuses a link to anything else.
+pub async fn set_focus(
+    access: &mut VenueAccess<'_, Write>,
+    node_id: &str,
+    focus: Option<&str>,
+) -> Result<(), String> {
+    let set = sqlx::query(
+        "UPDATE venue_nodes AS light SET focus_id = ?1
+         WHERE id = ?2 AND (?1 IS NULL OR EXISTS (
+             SELECT 1 FROM venue_nodes point
+             WHERE point.id = ?1 AND point.venue_id = light.venue_id
+               AND point.role = 'focus_point'))",
+    )
+    .bind(focus)
+    .bind(node_id)
+    .execute(&mut *access.connection())
+    .await
+    .map_err(|e| format!("Failed to focus a light: {e}"))?;
+    if set.rows_affected() == 0 {
+        return Err(format!(
+            "`{node_id}` cannot be aimed at {focus:?}: it is not a focus point of this venue"
+        ));
+    }
     Ok(())
 }
 
@@ -474,6 +523,7 @@ pub async fn delete_nodes(
     access: &mut VenueAccess<'_, Write>,
     ids: &[String],
 ) -> Result<(), String> {
+    release_focus(access, ids).await?;
     for id in ids.iter().rev() {
         deletes::delete_where(access.connection(), "venue_nodes", "id = ?", &[id.as_str()])
             .await
@@ -481,6 +531,30 @@ pub async fn delete_nodes(
     }
     rig_changed();
     Ok(())
+}
+
+/// The lights aimed at these points stay, aimed at nothing.
+///
+/// The server does the same when the points' deletes arrive, so this is not
+/// uploaded. An upload would be an edit of each light as this device last saw
+/// it: refused with everything sent beside it where another device has deleted
+/// the light, and undoing that device's work where it has aimed it elsewhere.
+async fn release_focus(
+    access: &mut VenueAccess<'_, Write>,
+    points: &[String],
+) -> Result<(), String> {
+    let connection = access.connection();
+    triggers::local_only(connection).await?;
+    let released: Vec<String> = sqlx::query_scalar(
+        "UPDATE venue_nodes SET focus_id = NULL
+         WHERE focus_id IN (SELECT value FROM json_each(?)) RETURNING id",
+    )
+    .bind(serde_json::json!(points).to_string())
+    .fetch_all(&mut *connection)
+    .await
+    .map_err(|e| format!("Failed to release a focus point: {e}"))?;
+    triggers::uploading(connection).await?;
+    triggers::leave_to_server(connection, "venue_nodes", &released).await
 }
 
 /// Which of `ids` belong to this venue. The guard on every id a caller hands
@@ -504,4 +578,97 @@ pub async fn nodes_in_venue(
         }
     }
     Ok(found)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::database::local::venue_access::VenueResource;
+    use crate::test_support::TEST_OWNER;
+
+    /// Only the delete of a focus point is sent, since the server releases its
+    /// lights, and they are read again in case it does not. Aiming one by hand
+    /// after it is an edit like any other.
+    #[tokio::test]
+    async fn deleting_a_focus_point_uploads_nothing_of_its_lights() {
+        let directory = tempfile::tempdir().unwrap();
+        let (_db, connections) = crate::database::local::database::open_app_db_at(directory.path())
+            .await
+            .unwrap();
+        let pool = connections.sql();
+        crate::database::local::auth::arm_write_admission(pool, Some(TEST_OWNER))
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO venues (id, uid, name) VALUES ('v', ?, 'Hall')")
+            .bind(TEST_OWNER)
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::raw_sql(
+            "INSERT INTO venue_nodes (id, venue_id, kind) VALUES ('root', 'v', 'venue');
+             INSERT INTO venue_nodes (id, venue_id, kind, parent_id, transform, role)
+             VALUES ('point', 'v', 'piece', 'root', '[0,0,0,0,0,0,1]', 'focus_point'),
+                    ('other', 'v', 'piece', 'root', '[0,0,0,0,0,0,1]', 'focus_point');
+             INSERT INTO venue_nodes (id, venue_id, kind, parent_id, transform, focus_id)
+             VALUES ('key', 'v', 'fixture', 'root', '[0,0,0,0,0,0,1]', 'point'),
+                    ('fill', 'v', 'fixture', 'root', '[0,0,0,0,0,0,1]', 'other');
+             DELETE FROM ps_crud;
+             DELETE FROM ps_updated_rows;",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+
+        let mut access = VenueAccess::<Write>::write(pool, VenueResource::Venue("v"))
+            .await
+            .unwrap();
+        delete_nodes(&mut access, &["point".to_owned()])
+            .await
+            .unwrap();
+        set_focus(&mut access, "key", Some("other")).await.unwrap();
+        set_focus(&mut access, "key", None).await.unwrap();
+        access.commit().await.unwrap();
+
+        let sent: Vec<(String, String, Option<String>)> = sqlx::query_as(
+            "SELECT data ->> 'op', data ->> 'id', data -> 'data' -> 'focus_id'
+             FROM ps_crud ORDER BY id",
+        )
+        .fetch_all(pool)
+        .await
+        .unwrap();
+        let edit = |focus: &str| ("PATCH".to_owned(), "key".to_owned(), Some(focus.to_owned()));
+        assert_eq!(
+            sent,
+            [
+                ("DELETE".into(), "point".into(), None),
+                edit("\"other\""),
+                edit("null"),
+            ]
+        );
+
+        // Alone, the delete leaves the light to the next checkpoint.
+        sqlx::raw_sql("DELETE FROM ps_crud; DELETE FROM ps_updated_rows;")
+            .execute(pool)
+            .await
+            .unwrap();
+        let mut access = VenueAccess::<Write>::write(pool, VenueResource::Venue("v"))
+            .await
+            .unwrap();
+        delete_nodes(&mut access, &["other".to_owned()])
+            .await
+            .unwrap();
+        access.commit().await.unwrap();
+        let read_again: Vec<String> =
+            sqlx::query_scalar("SELECT row_id FROM ps_updated_rows ORDER BY row_id")
+                .fetch_all(pool)
+                .await
+                .unwrap();
+        assert_eq!(read_again, ["fill", "other"]);
+        let aimed: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM venue_nodes WHERE focus_id IS NOT NULL")
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        assert_eq!(aimed, 0);
+    }
 }

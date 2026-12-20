@@ -20,6 +20,7 @@ use sha2::{Digest, Sha256};
 
 use crate::fixtures::gdtf;
 use crate::models::fixtures::FixtureDefinition;
+use crate::models::venue_graph::NodeRole;
 
 pub mod models;
 
@@ -52,6 +53,7 @@ pub struct Node<'a> {
     pub from_mvr: DAffine3,
     /// `None` for anything but a `Fixture`.
     pub fixture: Option<Fixture>,
+    pub role: Option<NodeRole>,
     pub warnings: Vec<Warning>,
 }
 
@@ -61,6 +63,8 @@ pub struct Fixture {
     /// Slots reserved even for a fixture Luma cannot drive.
     pub channels: Option<usize>,
     pub patch: Option<Footprint>,
+    /// The focus point it is aimed at, as an index into [`Plan::nodes`].
+    pub focus: Option<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -84,6 +88,8 @@ pub enum Warning {
     ChildPosition(String),
     /// The scene scales, shears or mirrors it; a light is drawn without.
     NotRigid,
+    /// It is aimed at this, which is not a focus point of the scene.
+    NoFocus(String),
     /// An object of this kind, which is scenery like any other here.
     Scenery(String),
     /// Its id in the file is not a UUID, so it goes by another from here on.
@@ -122,7 +128,6 @@ pub fn plan(mvr: &Mvr) -> Result<Plan<'_>, String> {
         files,
     } = define(mvr, MAX_HELD)?;
     let mut nodes: Vec<Node> = Vec::new();
-    let mut patched = Occupancy::of([]);
     let numbered: BTreeSet<_> = mvr
         .objects()
         .iter()
@@ -131,6 +136,14 @@ pub fn plan(mvr: &Mvr) -> Result<Plan<'_>, String> {
         .collect();
     // Each node's placement in the file's world and on the stage.
     let mut placed: Vec<(DAffine3, DAffine3)> = Vec::new();
+
+    let points: HashMap<String, usize> = mvr
+        .objects()
+        .iter()
+        .enumerate()
+        .filter(|(_, object)| role(object) == Some(NodeRole::FocusPoint))
+        .map(|(index, object)| (object.uuid.to_ascii_lowercase(), index))
+        .collect();
 
     for object in mvr.objects() {
         let mut warnings = Vec::new();
@@ -147,7 +160,10 @@ pub fn plan(mvr: &Mvr) -> Result<Plan<'_>, String> {
             axes.transform_point3(world.translation),
         );
         let is_fixture = object.kind == "Fixture";
-        if is_fixture || !object.geometry.is_empty() {
+        let role = role(object);
+        // A role turns an object with nothing drawn too, so that it goes out
+        // as it came in whether or not its models could be read.
+        if is_fixture || role.is_some() || !object.geometry.is_empty() {
             pose *= DAffine3::from_mat3(HALF_TURN);
         }
 
@@ -166,17 +182,24 @@ pub fn plan(mvr: &Mvr) -> Result<Plan<'_>, String> {
                     Warning::BrokenMultipatch
                 });
             }
-            let patch = patch(object, channels, &mut patched, &mut warnings);
             if found.is_some() {
                 let base_plate = found
                     .and_then(|d| d.library.as_ref()?.import.as_ref())
                     .map_or(DVec3::ZERO, |import| import.drawn.base_plate.as_dvec3());
                 pose *= DAffine3::from_translation(-base_plate);
             }
+            let focus = object.focus.as_ref().and_then(|uuid| {
+                let point = points.get(&uuid.to_ascii_lowercase()).copied();
+                if point.is_none() {
+                    warnings.push(Warning::NoFocus(uuid.clone()));
+                }
+                point
+            });
             Fixture {
                 definition,
                 channels,
-                patch,
+                patch: None,
+                focus,
             }
         });
 
@@ -190,10 +213,12 @@ pub fn plan(mvr: &Mvr) -> Result<Plan<'_>, String> {
         if let Some(geometry) = &object.child_position {
             warnings.push(Warning::ChildPosition(geometry.clone()));
         }
-        if !matches!(
-            object.kind.as_str(),
-            "Layer" | "GroupObject" | "SceneObject" | "Fixture"
-        ) {
+        if role.is_none()
+            && !matches!(
+                object.kind.as_str(),
+                "Layer" | "GroupObject" | "SceneObject" | "Fixture"
+            )
+        {
             warnings.push(Warning::Scenery(object.kind.clone()));
         }
         warnings.extend(ignored(object, has_definition).map(Warning::Ignored));
@@ -206,14 +231,41 @@ pub fn plan(mvr: &Mvr) -> Result<Plan<'_>, String> {
             local,
             from_mvr: pose.inverse() * axes * world,
             fixture,
+            role,
             warnings,
         });
+    }
+    // Give a numbered fixture first claim on its channels, even when one of
+    // its multipatches comes first in the file. Keep scene order intact.
+    let mut patched = Occupancy::of([]);
+    for linked in [false, true] {
+        for node in &mut nodes {
+            if node.object.multipatch.is_some() == linked {
+                if let Some(light) = &mut node.fixture {
+                    light.patch = patch(
+                        node.object,
+                        light.channels,
+                        &mut patched,
+                        &mut node.warnings,
+                    );
+                }
+            }
+        }
     }
     Ok(Plan {
         nodes,
         definitions,
         files,
     })
+}
+
+fn role(object: &Object) -> Option<NodeRole> {
+    match object.kind.as_str() {
+        "Truss" => Some(NodeRole::Truss),
+        "VideoScreen" => Some(NodeRole::VideoScreen),
+        "FocusPoint" => Some(NodeRole::FocusPoint),
+        _ => None,
+    }
 }
 
 /// What `object` says that a venue has no place for, by the file's names.
@@ -237,6 +289,7 @@ fn ignored(object: &Object, has_definition: bool) -> impl Iterator<Item = String
             object.kind != "Fixture" && object.multipatch.is_some(),
         ),
         ("Position", object.position.is_some()),
+        ("Focus", object.kind != "Fixture" && object.focus.is_some()),
         // A light is drawn from its GDTF.
         ("Geometries", has_definition && !object.geometry.is_empty()),
         (

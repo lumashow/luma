@@ -34,6 +34,11 @@ pub enum Content {
     Group,
     /// A `SceneObject` of these `.glb` files, each at the object's origin.
     SceneObject(Vec<String>),
+    /// As a `SceneObject`, and drawn or not.
+    Truss(Vec<String>),
+    VideoScreen(Vec<String>),
+    /// What a fixture is aimed at. It has nothing under it.
+    FocusPoint(Vec<String>),
     Fixture(Fixture),
 }
 
@@ -47,6 +52,8 @@ pub struct Fixture {
     pub mode: String,
     /// Empty only for one that goes by the number of its `multipatch`.
     pub fixture_id: String,
+    /// The UUID of a [`Content::FocusPoint`] of the scene.
+    pub focus: Option<String>,
     /// The UUID of the fixture whose number this goes by.
     pub multipatch: Option<String>,
     /// One per DMX break. None for a fixture that is not patched.
@@ -105,7 +112,23 @@ impl Mvr {
         }
         // Reading it back holds it to every limit a reader has, and refuses
         // two objects with one UUID and a matrix that is not finite.
-        Self::read(zip.finish()?.into_inner())
+        let mvr = Self::read(zip.finish()?.into_inner())?;
+        let points: HashSet<&str> = mvr
+            .objects()
+            .iter()
+            .filter(|object| object.kind == "FocusPoint")
+            .map(|object| object.uuid.as_str())
+            .collect();
+        for object in mvr.objects() {
+            let focus = object.focus.as_deref();
+            if focus.is_some_and(|uuid| !points.contains(uuid)) {
+                return error(format!(
+                    "{:?} needs a focus point of the scene",
+                    object.name
+                ));
+            }
+        }
+        Ok(mvr)
     }
 }
 
@@ -173,6 +196,15 @@ fn write_node(
     let tag = match node.content {
         Content::Group => "GroupObject",
         Content::SceneObject(_) => "SceneObject",
+        Content::Truss(_) => "Truss",
+        Content::VideoScreen(_) => "VideoScreen",
+        Content::FocusPoint(_) if !node.children.is_empty() => {
+            return error(format!(
+                "{:?} is a focus point with something under it",
+                node.name
+            ))
+        }
+        Content::FocusPoint(_) => "FocusPoint",
         Content::Fixture(_) => "Fixture",
     };
     // Writing to a string cannot fail.
@@ -192,12 +224,18 @@ fn write_node(
     let _ = write!(xml, "><Matrix>{}</Matrix>", node.matrix);
     match &node.content {
         Content::Group => {}
-        Content::SceneObject(geometry) => {
+        Content::SceneObject(geometry)
+        | Content::Truss(geometry)
+        | Content::VideoScreen(geometry)
+        | Content::FocusPoint(geometry) => {
             xml.push_str("<Geometries>");
             for name in geometry {
                 let _ = write!(xml, "<Geometry3D fileName=\"{}\"/>", file(name, ".glb")?);
             }
-            xml.push_str("</Geometries><FixtureID/><FixtureIDNumeric>0</FixtureIDNumeric>");
+            xml.push_str("</Geometries>");
+            if !matches!(node.content, Content::FocusPoint(_)) {
+                xml.push_str("<FixtureID/><FixtureIDNumeric>0</FixtureIDNumeric>");
+            }
         }
         Content::Fixture(fixture) => {
             if let Some(model) = &fixture.geometry {
@@ -227,6 +265,9 @@ fn write_node(
                 if inverted {
                     let _ = write!(xml, "<{tag}>true</{tag}>");
                 }
+            }
+            if let Some(focus) = &fixture.focus {
+                let _ = write!(xml, "<Focus>{}</Focus>", guid(focus)?);
             }
             xml.push_str("<Addresses>");
             let mut breaks = HashSet::new();

@@ -110,6 +110,9 @@ fn renamed(
         if let Some(placement) = &mut node.placement {
             id(&mut placement.parent);
         }
+        if let Some(focus) = &mut node.focus {
+            id(focus);
+        }
     }
     template.rows.params = std::mem::take(&mut template.rows.params)
         .into_iter()
