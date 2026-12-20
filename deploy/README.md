@@ -320,6 +320,10 @@ after it. A new migration adds its line here.
   `SYNC_FORMAT = 10`, then raise `data_format()` in a separate migration. Until
   then an MVR with a truss, video screen or focus point imports on the device
   and does not upload.
+- `20261220043100_focus_release_in_cascade.sql` — after
+  `20261220043000_object_roles.sql` and before `data_format()` reaches 10.
+  Without it, deleting what carries both a focus point and a light aimed at it
+  is refused. Server only; there is no local migration.
 
 `row_model.sql` drops the old sync schema first and builds the row model, so
 the folder starts there and runs on a project that has been reset. On an

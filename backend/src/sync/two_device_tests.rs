@@ -3440,6 +3440,157 @@ async fn an_mvr_round_trips_through_another_members_device() {
     b.close().await;
 }
 
+/// Insert nodes in one write, each its id, parent, kind, role and focus.
+async fn nodes(
+    pool: &SqlitePool,
+    venue: &str,
+    rows: &[(&str, &str, &str, Option<&str>, Option<&str>)],
+) {
+    let mut transaction = pool.begin().await.unwrap();
+    for (id, parent, kind, role, focus) in rows {
+        sqlx::query(
+            "INSERT INTO venue_nodes
+                 (id, uid, venue_id, kind, parent_id, transform, role, focus_id)
+             VALUES (?, ?, ?, ?, ?, '[0,0,0,0,0,0,1]', ?, ?)",
+        )
+        .bind(id)
+        .bind(USER)
+        .bind(venue)
+        .bind(kind)
+        .bind(parent)
+        .bind(role)
+        .bind(focus)
+        .execute(&mut *transaction)
+        .await
+        .unwrap();
+    }
+    transaction.commit().await.unwrap();
+}
+
+/// A device that was away deletes a focus point. Of the lights it knew to be
+/// aimed at it, one is deleted by now and one is aimed elsewhere, and neither
+/// is its to write. Then it takes down a truss on which somebody has hung a
+/// point and the light aimed at it. Last, a delete that is refused gives the
+/// light its point back.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the PowerSync test containers; see deploy/test-stack/run.py"]
+async fn a_focus_point_deleted_offline_takes_nothing_from_the_other_device() {
+    use crate::database::local::venue_access::{VenueAccess, VenueResource, Write};
+    use crate::database::local::venue_graph::{delete_nodes, set_focus, set_label};
+
+    async fn writing<'a>(pool: &'a SqlitePool, venue: &'a str) -> VenueAccess<'a, Write> {
+        VenueAccess::<Write>::write(pool, VenueResource::Venue(venue))
+            .await
+            .unwrap()
+    }
+
+    let containers = Containers::from_env().expect("test stack environment");
+    let admin = admin(&containers).await;
+    let format: i32 = sqlx::query_scalar("select public.data_format()")
+        .fetch_one(&admin)
+        .await
+        .unwrap();
+    if format < 10 {
+        eprintln!("skipping: focus points wait for server format 10");
+        return;
+    }
+    let directory = tempfile::tempdir().unwrap();
+    let a = device(&directory.path().join("a"), &containers, USER).await;
+    let b = device(&directory.path().join("b"), &containers, USER).await;
+    let venue = unique("venue");
+    seed(&a.sql, USER, &venue, &unique("score"), &[]).await;
+    let [root, point, other, gone, moved, kept] = std::array::from_fn(|_| id());
+    let [truss, wing, hung, bar, light] = std::array::from_fn(|_| id());
+    sqlx::query("INSERT INTO venue_nodes (id, uid, venue_id, kind) VALUES (?, ?, ?, 'venue')")
+        .bind(&root)
+        .bind(USER)
+        .bind(&venue)
+        .execute(&a.sql)
+        .await
+        .unwrap();
+    let aimed = Some("focus_point");
+    let rows = [
+        (point.as_str(), root.as_str(), "piece", aimed, None),
+        (&other, &root, "piece", aimed, None),
+        (&truss, &root, "piece", None, None),
+        (&gone, &root, "fixture", None, Some(point.as_str())),
+        (&moved, &root, "fixture", None, Some(&point)),
+        (&kept, &root, "fixture", None, Some(&point)),
+    ];
+    nodes(&a.sql, &venue, &rows).await;
+    wait_for_upload(&a.sql).await;
+    let in_venue = count("venue_nodes", "venue_id", &venue);
+    settles(&b.sql, &in_venue, "7", "the rig on the other device").await;
+    let focus =
+        |id: &str| format!("SELECT coalesce(focus_id, '-') FROM venue_nodes WHERE id = '{id}'");
+
+    a.sync.disconnect().await;
+    let mut access = writing(&b.sql, &venue).await;
+    delete_nodes(&mut access, std::slice::from_ref(&gone))
+        .await
+        .unwrap();
+    set_focus(&mut access, &moved, Some(&other)).await.unwrap();
+    access.commit().await.unwrap();
+    let rows = [
+        (wing.as_str(), truss.as_str(), "piece", None, None),
+        (&hung, &wing, "piece", aimed, None),
+        (&bar, &wing, "piece", None, None),
+        (&light, &bar, "fixture", None, Some(hung.as_str())),
+    ];
+    nodes(&b.sql, &venue, &rows).await;
+    wait_for_upload(&b.sql).await;
+    for id in [&point, &truss] {
+        let mut access = writing(&a.sql, &venue).await;
+        delete_nodes(&mut access, std::slice::from_ref(id))
+            .await
+            .unwrap();
+        access.commit().await.unwrap();
+    }
+    connect(&a, &containers, USER).await;
+    drained(&a.sql).await;
+    assert_eq!(not_saved(&a.sql).await, Vec::<String>::new());
+    for id in [&point, &gone, &truss, &wing, &hung, &bar, &light] {
+        assert!(flag(&admin, "venue_nodes", id).await.0, "{id} stands");
+    }
+    for pool in [&a.sql, &b.sql] {
+        settles(pool, &in_venue, "4", "what is left").await;
+        settles(pool, &focus(&moved), &other, "the light aimed elsewhere").await;
+        settles(pool, &focus(&kept), "-", "the light left as it was").await;
+    }
+
+    // The label is an edit of a light the other device has deleted.
+    let mut access = writing(&b.sql, &venue).await;
+    set_focus(&mut access, &kept, Some(&other)).await.unwrap();
+    access.commit().await.unwrap();
+    settles(&a.sql, &focus(&kept), &other, "the light aimed again").await;
+    a.sync.disconnect().await;
+    let mut access = writing(&b.sql, &venue).await;
+    delete_nodes(&mut access, std::slice::from_ref(&moved))
+        .await
+        .unwrap();
+    access.commit().await.unwrap();
+    wait_for_upload(&b.sql).await;
+    let mut access = writing(&a.sql, &venue).await;
+    set_label(&mut access, &moved, Some("late")).await.unwrap();
+    delete_nodes(&mut access, std::slice::from_ref(&other))
+        .await
+        .unwrap();
+    access.commit().await.unwrap();
+    settles(&a.sql, &focus(&kept), "-", "the light released here").await;
+    connect(&a, &containers, USER).await;
+    drained(&a.sql).await;
+    assert_eq!(not_saved(&a.sql).await.len(), 2);
+    settles(
+        &a.sql,
+        &focus(&kept),
+        &other,
+        "the light and its point again",
+    )
+    .await;
+    a.close().await;
+    b.close().await;
+}
+
 /// The sync rules ship before the client that has the table, so a device on
 /// the older build is sent its rows first and updates later.
 #[tokio::test(flavor = "multi_thread")]
