@@ -150,7 +150,9 @@ impl From<crate::services::patch::PatchError> for StageError {
             PatchError::OutOfRange { .. }
             | PatchError::Collision { .. }
             | PatchError::NoFootprint(_)
-            | PatchError::Unpatched(_) => StageError::Refused(message),
+            | PatchError::Unpatched(_)
+            | PatchError::Breaks(_)
+            | PatchError::NoBreak { .. } => StageError::Refused(message),
             PatchError::Database(_) => StageError::Internal(message),
         }
     }
@@ -1255,7 +1257,7 @@ impl<'a> Stage<'a> {
         let run = distribute_service::run_of(&solved, &edge.parent);
         let channels = u16::try_from(source.num_channels)
             .map_err(|_| StageError::Internal(format!("`{}` has no channel count", source.id)))?;
-        let footprint = if source.footprint().is_none() {
+        let footprint = if patch_service::one_address(source)?.is_none() {
             None
         } else {
             Some(distribute_service::offer(&solved, &rows, run.as_deref(), channels, 1)?[0])

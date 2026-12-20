@@ -213,7 +213,8 @@ async fn venue_stamp(pool: &sqlx::SqlitePool, venue_id: &str) -> Result<String, 
              FROM (SELECT * FROM venue_constraints WHERE venue_id = ?1 ORDER BY node_id, my_socket)), '')
          || char(10) || coalesce((SELECT group_concat(
              id || '|' || coalesce(universe, '') || '|' || coalesce(address, '') || '|' || mode_name
-             || '|' || coalesce(label, '') || '|' || address_pinned, ',')
+             || '|' || coalesce(label, '') || '|' || address_pinned
+             || '|' || coalesce(dmx_blocks, ''), ',')
              FROM (SELECT * FROM fixtures WHERE venue_id = ?1 ORDER BY id)), '')
          || char(10) || coalesce((SELECT group_concat(
              id || '|' || name || '|' || coalesce(axis_lr, '') || '|' || coalesce(axis_fb, '')

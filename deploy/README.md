@@ -301,6 +301,15 @@ after it. A new migration adds its line here.
   `data_format()` is under 10. Before raising it, publish a build with
   `SYNC_FORMAT = 10` to both stable and nightly. Enable MVR imports only
   after that, not at 9: one multipatch fixture would have its venue refused.
+- `20261220050100_dmx_blocks.sql` — after
+  `20261220042000_multipatch.sql` and before deploying the client that uploads
+  `dmx_blocks` with every patch, which is refused without it. The sync rules
+  select whole rows. No row changes and no format bump. The server refuses a
+  fixture patched by DMX break while `data_format()` is under 10: a format 9
+  build may lack the column or leave the fixture dark. To turn it on, publish
+  a build that drives one, with `SYNC_FORMAT = 10`, to both stable and
+  nightly, then raise `data_format()` in a separate migration. Until then no
+  migration may fill the column in.
 
 `row_model.sql` drops the old sync schema first and builds the row model, so
 the folder starts there and runs on a project that has been reset. On an

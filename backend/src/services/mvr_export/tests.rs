@@ -422,6 +422,30 @@ async fn what_cannot_be_written_is_refused_until_the_caller_accepts_it() {
 /// What the file says of where a fixture hangs is needed to place it, and here
 /// the file is on another device until the export asks for it.
 #[tokio::test]
+async fn a_fixture_in_universe_0_is_left_out_by_name() {
+    let directory = tempfile::tempdir().unwrap();
+    let services = signed_in(directory.path(), resources()).await;
+    let venue = create_venue(&services, "Room".into(), None)
+        .await
+        .unwrap()
+        .id;
+    let hash = import(&services, &venue, imported::MEDIA_TYPE, &head()).await;
+    let path = imported::fixture_path(&venue, &hash, "Standard");
+    let light = patch(&services, &venue, &path, Footprint::new(0, 1, 5), |root| {
+        Edge::mated(root, "clamp", RIG_SOCKET, 0.0)
+    })
+    .await;
+    let root = resources();
+    let export = |omit| export(&services.db.0, services.venue_files(), &root, &venue, omit);
+    let Err(ExportError::Omits(omitted)) = export(false).await else {
+        panic!("a fixture was written at an address MVR does not have");
+    };
+    assert_eq!(omitted[0].node, light);
+    assert!(matches!(&omitted[0].why, Why::Unreadable(why) if why.contains("universe 0")));
+    assert_eq!(export(true).await.unwrap().omitted.len(), 1);
+}
+
+#[tokio::test]
 async fn a_fixture_hangs_from_its_clamp_though_its_file_was_still_to_come() {
     let directory = tempfile::tempdir().unwrap();
     let services = signed_in(directory.path(), resources()).await;

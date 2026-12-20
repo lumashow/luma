@@ -206,16 +206,18 @@ pub const SYNCED_TABLES: &[SyncedTable] = &[
             "fixture_number",
             "invert_pan",
             "invert_tilt",
-            "multipatch_of"
+            "multipatch_of",
+            "dmx_blocks"
         ]
     )
-    // The mode sets the width and the pin belongs to this address.
+    // The mode sets the widths and the pin belongs to these addresses.
     .together(&[
         "mode_name",
         "num_channels",
         "universe",
         "address",
         "address_pinned",
+        "dmx_blocks",
     ]),
     table!(
         "fixture_groups",

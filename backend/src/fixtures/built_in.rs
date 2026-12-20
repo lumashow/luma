@@ -19,8 +19,9 @@ use std::sync::Arc;
 use once_cell::sync::Lazy;
 
 use crate::models::fixtures::{
-    Bulb, Dimensions, FixtureDefinition, Lens, Mode, PatchedFixture, Physical, HAZER, HAZER_MODE,
-    HAZER_PATH, HUE_LIGHT, HUE_LIGHT_MODE, HUE_LIGHT_PATH, LASER_PROJECTOR, LASER_PROJECTOR_PATH,
+    Bulb, Dimensions, FixtureDefinition, Lens, Mode, Patch, PatchedFixture, Physical, HAZER,
+    HAZER_MODE, HAZER_PATH, HUE_LIGHT, HUE_LIGHT_MODE, HUE_LIGHT_PATH, LASER_PROJECTOR,
+    LASER_PROJECTOR_PATH,
 };
 
 struct BuiltIn {
@@ -89,6 +90,9 @@ pub(crate) fn settle(fixture: &mut PatchedFixture) {
     if let Some(built_in) = ALL.iter().find(|b| b.path == fixture.fixture_path) {
         fixture.mode_name = built_in.mode.into();
         fixture.num_channels = 0;
+        if fixture.patch != Patch::Unpatched {
+            fixture.patch = Patch::NotDmx;
+        }
     }
 }
 

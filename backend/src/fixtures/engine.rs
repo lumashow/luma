@@ -1057,8 +1057,7 @@ mod tests {
             id: "fx".into(),
             uid: None,
             venue_id: "test-venue".into(),
-            universe: Some(1),
-            address: Some(1),
+            patch: luma_scene::patch::Footprint::new(1, 1, 3).unwrap().into(),
             num_channels: 3,
             manufacturer: "Test".into(),
             model: "Test".into(),
@@ -1127,8 +1126,7 @@ mod tests {
             id: "fx".into(),
             uid: None,
             venue_id: "test-venue".into(),
-            universe: Some(1),
-            address: Some(49),
+            patch: luma_scene::patch::Footprint::new(1, 49, 10).unwrap().into(),
             num_channels: 10,
             manufacturer: "Test".into(),
             model: "Test".into(),
@@ -1263,8 +1261,7 @@ mod tests {
             id: "fx".into(),
             uid: None,
             venue_id: "test-venue".into(),
-            universe: Some(1),
-            address: Some(1),
+            patch: luma_scene::patch::Footprint::new(1, 1, 1).unwrap().into(),
             num_channels: 1,
             manufacturer: "Test".into(),
             model: "Test".into(),
@@ -1371,8 +1368,7 @@ mod tests {
             id: "fx".into(),
             uid: None,
             venue_id: "test-venue".into(),
-            universe: Some(1),
-            address: Some(1),
+            patch: luma_scene::patch::Footprint::new(1, 1, 2).unwrap().into(),
             num_channels: 2,
             manufacturer: "Test".into(),
             model: "Test".into(),
@@ -1496,13 +1492,14 @@ mod tests {
             }],
         }
     }
-    fn fixture_at(id: &str, address: i64) -> PatchedFixture {
+    fn fixture_at(id: &str, address: u16) -> PatchedFixture {
         PatchedFixture {
             id: id.into(),
             uid: None,
             venue_id: "v".into(),
-            universe: Some(1),
-            address: Some(address),
+            patch: luma_scene::patch::Footprint::new(1, address, 16)
+                .unwrap()
+                .into(),
             num_channels: 16,
             manufacturer: "T".into(),
             model: "T".into(),
@@ -1545,8 +1542,7 @@ mod tests {
         };
         let patched = fixture_at("on", 7);
         let unpatched = PatchedFixture {
-            universe: None,
-            address: None,
+            patch: crate::models::fixtures::Patch::Unpatched,
             ..fixture_at("off", 1)
         };
         let sent = |fixtures: &[PatchedFixture]| {
@@ -1602,8 +1598,9 @@ mod tests {
             let fixture = PatchedFixture {
                 invert_pan,
                 invert_tilt,
+                patch: luma_scene::patch::Footprint::new(1, 508, 5).unwrap().into(),
                 num_channels: 5,
-                ..fixture_at("fx", 508)
+                ..fixture_at("fx", 1)
             };
             let asked = PrimitiveState {
                 position,

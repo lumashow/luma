@@ -20,11 +20,13 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use luma_scene::patch::Footprint;
 use luma_scene::venue::Edge;
+use uuid::Uuid;
 
 use crate::database::local::fixtures as fixtures_db;
 use crate::database::local::venue_access::{VenueAccess, Write};
 use crate::database::local::venue_graph as venue_graph_db;
-use crate::models::fixtures::PatchedFixture;
+use crate::fixtures::imported;
+use crate::models::fixtures::{Patch, PatchedFixture};
 use crate::models::venue_graph::VenueNode;
 use crate::services::patch::{PatchError, Patched};
 use crate::venue_graph;
@@ -116,32 +118,35 @@ pub async fn create(
         Naming::Given(label) => label,
         Naming::Minted(term) => numbering.next(term.unwrap_or(spec.model)),
     };
-    // A zero-channel mode has no footprint. Keep its legacy 1/1 sentinel
-    // until all readers can store a missing address, including for GDTFs.
-    let (universe, address) = match spec.footprint {
-        Some(footprint) => (Some(footprint.universe()), Some(footprint.address())),
-        None if spec.channels == 0 => (Some(1), Some(1)),
-        None => (None, None),
+    imported::admit(access, spec.fixture_path).await?;
+    let fixture = PatchedFixture {
+        id: Uuid::new_v4().to_string(),
+        uid: Some(access.principal().to_owned()),
+        venue_id: access.venue_id().to_owned(),
+        patch: match spec.footprint {
+            Some(footprint) => footprint.into(),
+            None if spec.channels == 0 => Patch::NotDmx,
+            None => Patch::Unpatched,
+        },
+        num_channels: spec.channels.into(),
+        manufacturer: spec.manufacturer.to_owned(),
+        model: spec.model.to_owned(),
+        mode_name: spec.mode_name.to_owned(),
+        fixture_path: spec.fixture_path.to_owned(),
+        label: Some(label),
+        address_pinned: spec.pinned && spec.footprint.is_some(),
+        fixture_number: None,
+        multipatch_of: None,
+        invert_pan: false,
+        invert_tilt: false,
     };
-    let fixture = fixtures_db::insert_fixture(
-        access,
-        universe.map(i64::from),
-        address.map(i64::from),
-        i64::from(spec.channels),
-        spec.manufacturer,
-        spec.model,
-        spec.mode_name,
-        spec.fixture_path,
-        Some(&label),
-        spec.pinned && spec.footprint.is_some(),
-    )
-    .await?;
+    fixtures_db::insert_fixture(access, &fixture).await?;
     venue_graph_db::insert_node_with_id(
         access,
         &fixture.id,
         luma_scene::venue::NodeKind::Fixture.as_str(),
         spec.catalog_ref,
-        Some(&label),
+        fixture.label.as_deref(),
         Some(&spec.placement),
     )
     .await?;
@@ -157,7 +162,7 @@ pub async fn restore(
     node: &VenueNode,
 ) -> Result<(), PatchError> {
     patched.readmit(row)?;
-    fixtures_db::insert_fixture_row(access, row).await?;
+    fixtures_db::insert_fixture(access, row).await?;
     venue_graph_db::insert_node_with_id(
         access,
         &node.id,

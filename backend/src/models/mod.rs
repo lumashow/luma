@@ -5,6 +5,7 @@ pub mod background;
 pub mod beat_grid;
 pub mod composable_patterns;
 pub mod distribute;
+pub(crate) mod fixture_row;
 pub mod fixtures;
 pub mod folders;
 pub mod groups;

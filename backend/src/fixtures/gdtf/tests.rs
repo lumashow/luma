@@ -91,14 +91,15 @@ fn read(channels: &str) -> FixtureDefinition {
 }
 
 /// `def` patched at `address` of universe 1, under its own id.
-fn patched(def: &FixtureDefinition, address: i64) -> PatchedFixture {
+fn patched(def: &FixtureDefinition, address: u16) -> PatchedFixture {
     let id = def.library.as_ref().unwrap().id.clone();
     PatchedFixture {
         id: id.clone(),
         uid: None,
         venue_id: "v".into(),
-        universe: Some(1),
-        address: Some(address),
+        patch: luma_scene::patch::Footprint::new(1, address, def.modes[0].channels.len() as u16)
+            .unwrap()
+            .into(),
         num_channels: def.modes[0].channels.len() as i64,
         manufacturer: def.manufacturer.clone(),
         model: def.model.clone(),
@@ -126,7 +127,7 @@ fn white(dimmer: f32, position: [f32; 2]) -> PrimitiveState {
 
 /// The universe the engine sends for each of `heads` asked for its primitive.
 fn send_all(
-    heads: &[(&FixtureDefinition, i64, PrimitiveState)],
+    heads: &[(&FixtureDefinition, u16, PrimitiveState)],
     grand_master: f32,
     previous: Option<[u8; 512]>,
 ) -> [u8; 512] {
@@ -158,7 +159,7 @@ fn send_all(
 const ADDRESS: usize = 101;
 
 fn send(def: &FixtureDefinition, primitive: PrimitiveState) -> [u8; 512] {
-    send_all(&[(def, ADDRESS as i64, primitive)], 1.0, None)
+    send_all(&[(def, ADDRESS as u16, primitive)], 1.0, None)
 }
 
 /// The 16-bit value at two of the fixture's one-based offsets.
@@ -241,7 +242,7 @@ fn the_dimmer_follows_intensity_and_the_grand_master_to_its_fine_byte() {
     let def = read(CHANNELS);
     let level = |dimmer: f32, grand_master: f32| {
         let frame = send_all(
-            &[(&def, ADDRESS as i64, white(dimmer, [0.0; 2]))],
+            &[(&def, ADDRESS as u16, white(dimmer, [0.0; 2]))],
             grand_master,
             None,
         );
@@ -321,7 +322,7 @@ fn a_channel_that_is_shutter_and_dimmer_keeps_its_default() {
 </LogicalChannel></DMXChannel>"#;
     let def = read(&(CHANNELS.to_string() + both));
     for (dimmer, master) in [(0.0, 1.0), (1.0, 0.0), (1.0, 1.0)] {
-        let head = (&def, ADDRESS as i64, white(dimmer, [0.0; 2]));
+        let head = (&def, ADDRESS as u16, white(dimmer, [0.0; 2]));
         assert_eq!(send_all(&[head], master, None)[ADDRESS - 1 + 4], 3);
     }
 }
@@ -336,7 +337,7 @@ fn a_shutter_with_no_strobe_to_ask_for_leaves_it_to_the_dimmer() {
 </LogicalChannel></DMXChannel>"#;
     let def = read(&(CHANNELS.to_string() + shutter));
     let universe = |t: f64| {
-        let fixture = patched(&def, ADDRESS as i64);
+        let fixture = patched(&def, ADDRESS as u16);
         let asked = PrimitiveState {
             strobe: 0.5,
             ..white(1.0, [0.0; 2])
@@ -376,7 +377,7 @@ fn an_angle_nobody_asks_for_is_left_where_it_was() {
     let def = read(CHANNELS);
     let before = send(&def, white(1.0, [33.0, 44.0]));
     let after = send_all(
-        &[(&def, ADDRESS as i64, white(0.5, [f32::NAN, f32::NAN]))],
+        &[(&def, ADDRESS as u16, white(0.5, [f32::NAN, f32::NAN]))],
         1.0,
         Some(before),
     );
@@ -398,7 +399,7 @@ fn send_inverted(
     let fixture = PatchedFixture {
         invert_pan: invert[0],
         invert_tilt: invert[1],
-        ..patched(def, address as i64)
+        ..patched(def, address as u16)
     };
     let state = UniverseState {
         primitives: HashMap::from([(fixture.id.clone(), white(1.0, asked))]),
@@ -619,7 +620,7 @@ fn two_fixed_rgb_beams_follow_their_own_cells_and_the_shared_master() {
             .output_lumens,
         Some(800.0)
     );
-    let fixture = patched(&def, ADDRESS as i64);
+    let fixture = patched(&def, ADDRESS as u16);
     let state = UniverseState {
         primitives: [[1., 0., 0.], [0., 0., 1.]]
             .into_iter()
@@ -700,11 +701,11 @@ fn a_dark_colour_wheel_stays_where_it_is() {
     assert_eq!(first[WHEEL_AT], 0);
     assert_eq!(word(&first, 6, 7), 0);
     let red = send(&def, asked([1.0, 0.0, 0.0], 1.0));
-    let after = send_all(&[(&def, ADDRESS as i64, black)], 1.0, Some(red));
+    let after = send_all(&[(&def, ADDRESS as u16, black)], 1.0, Some(red));
     assert_eq!(after[WHEEL_AT], red[WHEEL_AT]);
     assert_eq!(word(&after, 6, 7), 0);
     // The grand master darkens the lamp and leaves the colour.
-    let head = (&def, ADDRESS as i64, asked([1.0, 0.0, 0.0], 1.0));
+    let head = (&def, ADDRESS as u16, asked([1.0, 0.0, 0.0], 1.0));
     let blackout = send_all(&[head], 0.0, Some(red));
     assert_eq!(blackout[WHEEL_AT], red[WHEEL_AT]);
     assert_eq!(word(&blackout, 6, 7), 0);

@@ -1046,8 +1046,7 @@ mod tests {
             id: id.into(),
             uid: None,
             venue_id: "venue".into(),
-            universe: Some(1),
-            address: Some(1),
+            patch: luma_scene::patch::Footprint::new(1, 1, 8).unwrap().into(),
             num_channels: 8,
             manufacturer: "test".into(),
             model: "test".into(),
@@ -1329,6 +1328,7 @@ mod tests {
         let fixture = PatchedFixture {
             mode_name: "64ch".into(),
             fixture_path: path.clone(),
+            patch: luma_scene::patch::Footprint::new(1, 1, 64).unwrap().into(),
             num_channels: 64,
             ..patched("hyt")
         };
