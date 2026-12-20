@@ -65,6 +65,8 @@ pub struct Lowered {
     /// Which of the mode's params it is: its place in [`ModeLight`]'s values.
     pub index: usize,
     pub rank: u8,
+    /// Contiguous angle spans for inversion, excluding other functions like spin.
+    angles: Box<[[u32; 2]]>,
 }
 
 impl Lowered {
@@ -184,29 +186,43 @@ impl Lowered {
                     .map(|(r, end)| p.through(r, end))
             })
             .unwrap_or(p.home);
-        let value = if inverted {
-            mirrored(value, self.positions_around(value))
-        } else {
-            value
-        };
+        if inverted {
+            if let Some(&span) = self
+                .angles
+                .iter()
+                .find(|[lo, hi]| (*lo..=*hi).contains(&value))
+            {
+                return p.byte(mirrored(value, span), self.rank);
+            }
+        }
         p.byte(value, self.rank)
     }
 
-    /// The unbroken run of values around `value` that mean an angle. Another
-    /// function of the channel, such as endless rotation, ends it, so an
-    /// inverted angle is still an angle.
-    fn positions_around(&self, value: u32) -> [u32; 2] {
-        let angles = self.param.ranges.iter();
-        let mut angles: Vec<[u32; 2]> = angles
-            .filter(|r| r.unit.as_deref() == Some("deg"))
-            .map(|r| self.param.widen(r.dmx))
-            .collect();
-        angles.sort_unstable();
-        angles
-            .chunk_by(|[_, end], [start, _]| *start <= end.saturating_add(1))
-            .map(|run| [run[0][0], run[run.len() - 1][1]])
-            .find(|[lo, hi]| (*lo..=*hi).contains(&value))
-            .unwrap_or([value, value])
+    fn new(param: Arc<Param>, index: usize, rank: u8) -> Self {
+        let mut angles = Vec::new();
+        if matches!(param.attr, Attr::Pan | Attr::Tilt) {
+            angles.extend(
+                param
+                    .ranges
+                    .iter()
+                    .filter(|r| r.unit.as_deref() == Some("deg"))
+                    .map(|r| param.widen(r.dmx)),
+            );
+            angles.sort_unstable();
+            angles.dedup_by(|[start, end], [_, prev]| {
+                if *start > prev.saturating_add(1) {
+                    return false;
+                }
+                *prev = (*prev).max(*end);
+                true
+            });
+        }
+        Self {
+            param,
+            index,
+            rank,
+            angles: angles.into_boxed_slice(),
+        }
     }
 
     #[must_use]
@@ -542,7 +558,7 @@ fn lower_mode(
             preset: None,
             group: None,
             capabilities,
-            lowered: Some(Box::new(Lowered { param, index, rank })),
+            lowered: Some(Box::new(Lowered::new(param, index, rank))),
         });
         mode_channels.push(ModeChannel {
             number: offset as u32,

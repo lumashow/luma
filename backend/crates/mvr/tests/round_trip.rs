@@ -208,3 +208,16 @@ fn a_numeric_console_id_fills_a_blank_and_never_replaces_a_name() {
         assert_eq!(spot.ignored.contains("FixtureIDNumeric"), lost);
     }
 }
+
+#[test]
+fn axis_flags_accept_boolean_and_numeric_spellings() {
+    for (pan, tilt) in [("1", "0"), ("True", "False")] {
+        let xml = XML.replace(
+            ">true</DMXInvertPan>",
+            &format!(">{pan}</DMXInvertPan><DMXInvertTilt>{tilt}</DMXInvertTilt>"),
+        );
+        let mvr = Mvr::read(sample(&xml)).unwrap();
+        let spot = &mvr.objects()[2];
+        assert!(spot.invert_pan && !spot.invert_tilt);
+    }
+}
