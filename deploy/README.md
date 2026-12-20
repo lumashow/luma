@@ -63,6 +63,17 @@ the activation migration and enable writes. A build or draft in progress
 does not count. Use a literal `select` for the format so the release check
 can verify it before pushing.
 
+For the venue changes, leave the minimum at 7 through the additive
+migrations. Never backfill new fields while older readers can discard
+them. Ship the complete format 10 reader to both channels. Have people
+finish syncing and update before the cutover. An older build that gets
+HTTP 426 archives that edit as unsaved and does not retry it after upgrade.
+
+Raise the minimum directly from 7 to 10 in its own migration. Leave imports
+off for at least one server-format poll (60 seconds) and verify older
+clients disconnect before enabling writes in a later build. Once new rows
+exist, keep the minimum at 10 even if writes have to be disabled again.
+
 Raise `SYNC_FORMAT` in the reader release. On first open it advances
 SQLite's downgrade guard. Leave `MIN_REUSABLE_PROJECTION` alone when old
 rows and uploads remain valid. Raising that floor archives pending edits
