@@ -6,6 +6,7 @@ use glam::{DAffine3, DMat4, DQuat, DVec3, Vec3};
 use luma_scene::definition::LinkError;
 use luma_scene::mesh::export::glb;
 use luma_scene::mesh::{box_mesh, import as mesh_import, Material};
+use luma_scene::patch::Footprint;
 use luma_scene::venue::LocalTransform;
 use zip::write::SimpleFileOptions;
 use zip::ZipWriter;
@@ -1781,5 +1782,132 @@ async fn a_laser_on_a_part_that_moves_stays_dark() {
     for (id, link, dark) in lasers {
         let frames = rig.solve_testing_at(&Default::default(), Some(&id), 0.0);
         assert_eq!(frames.is_empty(), dark, "{link:?}");
+    }
+}
+
+#[tokio::test]
+async fn each_break_keeps_its_address_and_reserves_its_own_channels() {
+    use crate::mvr_import::tests::archive;
+
+    // No drivable head. The two breaks are 400 and 301 channels, leaving a
+    // gap in the numbering. An address list may be in either order.
+    let gdtf = archive(&[(
+        "description.xml",
+        br#"<GDTF DataVersion="1.2">
+    <FixtureType Name="Panel"><Geometries><Geometry Name="Body"/></Geometries>
+    <DMXModes><DMXMode Name="Standard" Geometry="Body"><DMXChannels>
+    <DMXChannel DMXBreak="1" Offset="400" Geometry="Body"/>
+    <DMXChannel DMXBreak="3" Offset="301" Geometry="Body"/>
+    </DMXChannels></DMXMode></DMXModes></FixtureType></GDTF>"#,
+    )]);
+    let panel = |name, addresses: &[(u32, u32)]| {
+        let entries: String = addresses
+            .iter()
+            .map(|(n, a)| format!(r#"<Address break="{n}">{a}</Address>"#))
+            .collect();
+        fixture(name, 0., 1, "").replace(r#"<Address break="0">1</Address>"#, &entries)
+    };
+    let lights = list(&[
+        panel("wide", &[(2, 513), (0, 1)]),
+        // The second block collides with wide's last slot. Neither is claimed.
+        panel("collision", &[(0, 1025), (2, 724)]),
+        panel("one based", &[(1, 1025), (3, 1537)]),
+        panel("bad", &[(0, 2049), (2, 3000)]),
+        panel("duplicate", &[(0, 2049), (0, 2561)]),
+        panel("partial", &[(2, 2049)]),
+    ]);
+    let layer = element("Layer", "Rig", "", &lights);
+    let xml = format!(
+        r#"<GeneralSceneDescription verMajor="1" verMinor="6"><Scene><Layers>{layer}</Layers></Scene></GeneralSceneDescription>"#
+    );
+    let file = archive(&[
+        ("GeneralSceneDescription.xml", xml.as_bytes()),
+        ("Probe.gdtf", &gdtf),
+    ]);
+    let dir = tempfile::tempdir().unwrap();
+    let services = library(dir.path()).await;
+    let made = imported(&services, file).await;
+    for (name, warning) in [
+        ("collision", Warning::Overlap(724)),
+        ("one based", Warning::RenumberedBreaks),
+        ("bad", Warning::BadAddress(3000)),
+        ("duplicate", Warning::ConflictingBreaks),
+        ("partial", Warning::PartialPatch),
+    ] {
+        assert!(
+            made.left_out.objects.contains(&(name.into(), warning)),
+            "{:?}",
+            made.left_out.objects
+        );
+    }
+    let check = |rows: &[PatchedFixture]| {
+        assert_eq!(rows.len(), 6);
+        for row in rows {
+            assert_eq!(row.num_channels, 701);
+            let blocks: Vec<_> = row
+                .patch
+                .blocks()
+                .iter()
+                .map(|(n, at)| (*n, at.universe(), at.address(), at.channels()))
+                .collect();
+            let expected = match row.label.as_deref().unwrap() {
+                "wide" => vec![(0, 1, 1, 400), (2, 2, 1, 301)],
+                "one based" => vec![(0, 3, 1, 400), (2, 4, 1, 301)],
+                "partial" => vec![(2, 5, 1, 301)],
+                _ => vec![],
+            };
+            assert_eq!(blocks, expected);
+            assert_eq!(row.address_pinned, !blocks.is_empty());
+        }
+    };
+    check(&held(&services, &made.venue.id).await.1);
+    let output = exported(&services, &made.venue.id).await;
+    let again = imported(&services, output).await;
+    check(&held(&services, &again.venue.id).await.1);
+}
+
+#[tokio::test]
+async fn a_split_fixture_keeps_its_housing_even_without_an_address() {
+    use crate::fixtures::gdtf::tests::breaks::wide_file;
+    use crate::mvr_import::tests::archive;
+    let gdtf = wide_file();
+    let lights = list(&[
+        fixture("panel", 0.0, 1, "")
+            .replace("Standard", "Wide")
+            .replace(
+                "</Addresses>",
+                r#"<Address break="1">513</Address></Addresses>"#,
+            ),
+        fixture("loose", 1000.0, 1, "")
+            .replace("Standard", "Wide")
+            .replace(r#"<Address break="0">1</Address>"#, ""),
+    ]);
+    let layer = element("Layer", "Rig", "", &lights);
+    let xml = format!(
+        r#"<GeneralSceneDescription verMajor="1" verMinor="6"><Scene><Layers>{layer}</Layers></Scene></GeneralSceneDescription>"#
+    );
+    let source = archive(&[
+        ("GeneralSceneDescription.xml", xml.as_bytes()),
+        ("Probe.gdtf", &gdtf),
+    ]);
+    let dir = tempfile::tempdir().unwrap();
+    let services = library(dir.path()).await;
+    let made = imported(&services, source.clone()).await;
+    let (rows, patch) = held(&services, &made.venue.id).await;
+    assert_eq!(patch.len(), 2);
+    for light in &patch {
+        let name = light.label.as_deref().unwrap();
+        assert_eq!(
+            named(&rows, name).catalog_ref.as_ref(),
+            Some(&light.fixture_path)
+        );
+        assert_eq!(
+            light.patch.blocks().len(),
+            if name == "panel" { 2 } else { 0 }
+        );
+    }
+    let output = said(&exported(&services, &made.venue.id).await);
+    for (name, object) in said(&source) {
+        object.same(&output[&name]);
     }
 }

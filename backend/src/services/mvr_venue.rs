@@ -7,15 +7,15 @@
 //! node then draws a model from the scene or a placeholder. Groups have
 //! neither a fixture row nor a model.
 //!
-//! Import writes free transforms and nullable addresses and must wait for
-//! server format 10 for roles, geometry links, shared models and fixture settings.
+//! Import needs server format 10 for split addresses, fixture settings,
+//! roles, geometry links and shared model placements.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::Cursor;
 
 use luma_mvr::Mvr;
 use luma_scene::asset::ModelRef;
-use luma_scene::patch::Footprint;
+use luma_scene::patch::Blocks;
 use luma_scene::venue::{Attachment, Edge, NodeKind};
 use sha2::{Digest, Sha256};
 use sqlx::SqlitePool;
@@ -129,7 +129,7 @@ struct Light {
     model: String,
     channels: i64,
     has_definition: bool,
-    footprint: Option<Footprint>,
+    blocks: Option<Blocks>,
     invert_pan: bool,
     invert_tilt: bool,
     /// The id in the file of the focus point it is aimed at.
@@ -213,9 +213,9 @@ impl Scene {
                         .map(|d| d.manufacturer.clone())
                         .unwrap_or_default(),
                     model: definition.map_or_else(|| spec.to_owned(), |d| d.model.clone()),
-                    channels: fixture.channels.unwrap_or_default() as i64,
+                    channels: fixture.channels as i64,
                     has_definition: node.has_definition(),
-                    footprint: fixture.patch,
+                    blocks: fixture.patch.clone(),
                     invert_pan: object.invert_pan,
                     invert_tilt: object.invert_tilt,
                     focus: fixture.focus.map(|i| plan.nodes[i].object.uuid.clone()),
@@ -327,15 +327,14 @@ fn rows(objects: Vec<Object>, venue_id: &str, root: &str) -> (VenueGraphRows, Ve
                     fixture_number: light.number,
                     multipatch_of: light.multipatch.map(|of| across(venue_id, &of)),
                     venue_id: venue_id.to_owned(),
-                    patch: light.footprint.map_or(Patch::Unpatched, Patch::from),
+                    address_pinned: light.blocks.is_some(),
+                    patch: light.blocks.map_or(Patch::Unpatched, Patch::At),
                     num_channels: light.channels,
                     manufacturer: light.manufacturer,
                     model: light.model,
                     mode_name: light.mode,
                     fixture_path: path.unwrap_or_default(),
                     label: label.clone(),
-                    // The file's addresses are somebody's choice.
-                    address_pinned: light.footprint.is_some(),
                     invert_pan: light.invert_pan,
                     invert_tilt: light.invert_tilt,
                 });

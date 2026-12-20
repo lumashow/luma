@@ -136,6 +136,14 @@ fn index(plan: &Plan, uuid: &str) -> usize {
         .unwrap()
 }
 
+fn single(node: &Node<'_>) -> Option<Footprint> {
+    let blocks = node.fixture.as_ref().unwrap().patch.as_ref()?;
+    let &[(0, at)] = blocks.as_slice() else {
+        panic!("expected a single break")
+    };
+    Some(at)
+}
+
 /// Where the node stands on the stage, up its chain of parents.
 fn pose(plan: &Plan, uuid: &str) -> DAffine3 {
     let mut node = &plan.nodes[index(plan, uuid)];
@@ -196,7 +204,7 @@ fn fixtures_stand_and_point_where_the_scene_has_them() {
     assert_eq!(plan.definitions.len(), 1);
     let patched = |uuid| {
         let node = &plan.nodes[index(&plan, uuid)];
-        let patch = node.fixture.as_ref().unwrap().patch;
+        let patch = single(node);
         (
             patch.map(|p| (p.universe(), p.address())),
             node.warnings.as_slice(),
@@ -631,7 +639,24 @@ fn symbols_cannot_place_without_end() {
 }
 
 #[test]
-fn only_the_lowest_break_is_patched_and_only_where_luma_can_send() {
+fn an_address_on_a_mode_without_channels_is_reported() {
+    let file = archive(&[(
+        "description.xml",
+        br#"<GDTF DataVersion="1.2"><FixtureType Name="Fixed">
+        <Geometries><Geometry Name="Base"><Beam Name="Lamp" BeamAngle="20"/></Geometry></Geometries>
+        <DMXModes><DMXMode Name="Static" Geometry="Base"><DMXChannels/></DMXMode></DMXModes>
+        </FixtureType></GDTF>"#,
+    )]);
+    let mvr = scene_with(&fixture("a", "", "Static", 21), &[("Probe.gdtf", &file)]);
+    let plan = plan(&mvr).unwrap();
+    let node = &plan.nodes[index(&plan, "a")];
+    assert!(node.has_definition());
+    assert_eq!(single(node), None);
+    assert_eq!(node.warnings, [Warning::ExtraAddresses]);
+}
+
+#[test]
+fn a_single_break_keeps_its_own_address_only_where_it_fits() {
     let last = u32::from(MAX_UNIVERSE) * 512;
     for (addresses, patched, warned) in [
         (
@@ -662,7 +687,7 @@ fn only_the_lowest_break_is_patched_and_only_where_luma_can_send() {
         );
         let plan = plan(&mvr).unwrap();
         let node = &plan.nodes[index(&plan, "a")];
-        let patch = node.fixture.as_ref().unwrap().patch;
+        let patch = single(node);
         assert_eq!(
             patch.map(|p| (p.universe(), p.address())),
             patched,
@@ -742,7 +767,7 @@ fn a_multipatch_cannot_take_its_parents_channels_by_coming_first() {
         let a = index(&plan, "parent");
         let b = index(&plan, "child");
         assert_eq!(b < a, first);
-        let patch = |i: usize| plan.nodes[i].fixture.as_ref().unwrap().patch;
+        let patch = |i: usize| single(&plan.nodes[i]);
         assert_eq!(patch(a).unwrap().address(), 1);
         assert!(patch(b).is_none());
         assert!(plan.nodes[b].warnings.contains(&Warning::Overlap(1)));
