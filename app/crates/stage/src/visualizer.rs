@@ -37,7 +37,7 @@ use view_panel::*;
 use viewport::*;
 
 use luma_lib::stage_render::VenueModels;
-use luma_scene::asset::ModelRef;
+use luma_scene::asset::FileHash;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::rc::Rc;
@@ -56,9 +56,8 @@ use luma_render::{
 use luma_scene::{
     Aabb, Camera, ClickOrbit, ClickOrbitRelease, ClickOrbitUpdate, FlyKeys, Framing, GizmoHandle,
     GizmoMode, Insets, Marquee, MaterialHandle, MeshHandle, NodeContent, NodeFlags, PivotMode,
-    SceneGraph, Selection, Surface, SurfaceHit, TransformTarget, TriMesh, View,
-    Viewfinder, ZoomLimits, apply_rotation, apply_translation, bvh::MeshSource, coords,
-    gizmo_scale, navigate,
+    SceneGraph, Selection, Surface, SurfaceHit, TransformTarget, TriMesh, View, Viewfinder,
+    ZoomLimits, apply_rotation, apply_translation, bvh::MeshSource, coords, gizmo_scale, navigate,
 };
 use luma_scene::{environment::VenueEnvironment, strobe::FixtureClock};
 use luma_ui::ladder;
@@ -106,7 +105,7 @@ pub struct Visualizer {
     /// A load can be superseded by another for the same keys after undo.
     model_batch: Arc<()>,
     /// The last batch of `models` the person was told had lost geometry.
-    told_lost: Vec<ModelRef>,
+    told_lost: Vec<FileHash>,
     /// Compared alongside [`Self::venue_id`] so moving between scores — of one
     /// track or of two — re-composites instead of tearing the stage down.
     subject: Option<Lit>,

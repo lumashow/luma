@@ -3,7 +3,8 @@
 //! The column is a string and syncs as one, and it has two spellings:
 //!
 //! - a [`catalog`](crate::catalog) id, such as `truss/straight`;
-//! - `glb:<sha256>`, a GLB the venue owns.
+//! - `glb:<sha256>`, a GLB the venue owns, and after an `@` how it stands in
+//!   its node if not as it is ([`Placement`]).
 //!
 //! [`AssetRef::parse`] is the only reader of those spellings and [`ModelRef`]'s
 //! `Display` the only writer of the model reference. A light without a definition can
@@ -12,6 +13,7 @@
 use std::fmt;
 use std::str::FromStr;
 
+use glam::{Mat4, Vec3, Vec4};
 use sha2::{Digest, Sha256};
 
 use crate::catalog::{self, Piece};
@@ -33,8 +35,13 @@ impl AssetRef {
     /// reads the venue's files can tell.
     #[must_use]
     pub fn parse(catalog_ref: &str) -> Option<Self> {
-        if let Some(hash) = catalog_ref.strip_prefix(FILE) {
-            return Some(Self::Model(ModelRef(hash.parse().ok()?)));
+        if let Some(model) = catalog_ref.strip_prefix(FILE) {
+            let (file, placement) = match model.split_once('@') {
+                Some((file, placement)) => (file, Placement::parse(placement)?),
+                None => (model, Placement::IDENTITY),
+            };
+            let file = file.parse().ok()?;
+            return Some(Self::Model(ModelRef { file, placement }));
         }
         catalog::piece(catalog_ref).map(Self::Catalog)
     }
@@ -60,14 +67,109 @@ impl AssetRef {
 
 /// A model of the venue's own. It has no catalog entry, sockets or measured
 /// box, because its bytes are the venue's and not the app's.
-#[derive(
-    Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Deserialize, serde::Serialize,
-)]
-pub struct ModelRef(pub FileHash);
+#[derive(Clone, Debug, PartialEq)]
+pub struct ModelRef {
+    /// What is loaded, once however many nodes draw it.
+    pub file: FileHash,
+    pub placement: Placement,
+}
+
+/// The file as it is.
+impl From<FileHash> for ModelRef {
+    fn from(file: FileHash) -> Self {
+        let placement = Placement::IDENTITY;
+        Self { file, placement }
+    }
+}
 
 impl fmt::Display for ModelRef {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{FILE}{}", self.0)
+        write!(f, "{FILE}{}", self.file)?;
+        if self.placement.is_identity() {
+            return Ok(());
+        }
+        for (i, value) in self.placement.numbers().into_iter().enumerate() {
+            // `{}` writes the shortest text that reads back as the same number.
+            write!(f, "{}{value}", if i == 0 { '@' } else { ',' })?;
+        }
+        Ok(())
+    }
+}
+
+/// How a model stands in the frame of the node that draws it, which may
+/// stretch, shear and mirror it. The node itself only stands and turns, so
+/// none of this reaches what hangs from it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(try_from = "[f32; 12]", into = "[f32; 12]")]
+pub struct Placement(Mat4);
+
+impl Placement {
+    pub const IDENTITY: Self = Self(Mat4::IDENTITY);
+
+    /// The largest number in one. A vertex is bounded too
+    /// ([`crate::mesh::import`]), so a placed one is always finite.
+    const MAX: f32 = 1e6;
+
+    /// `None` for a matrix that projects, flattens, or puts a model out of
+    /// reach.
+    #[must_use]
+    pub fn new(matrix: Mat4) -> Option<Self> {
+        let within = matrix.to_cols_array().iter().all(|v| v.abs() <= Self::MAX);
+        (within && matrix.row(3) == Vec4::W && matrix.inverse().is_finite()).then_some(Self(matrix))
+    }
+
+    #[must_use]
+    pub fn is_identity(&self) -> bool {
+        *self == Self::IDENTITY
+    }
+
+    #[must_use]
+    pub fn matrix(self) -> Mat4 {
+        self.0
+    }
+
+    /// The model `factor` times its size, with `about` (in the node's frame)
+    /// where it was. One factor, so its proportions stay.
+    #[must_use]
+    pub fn resized(self, factor: f32, about: Vec3) -> Option<Self> {
+        let grow = Mat4::from_translation(about)
+            * Mat4::from_scale(Vec3::splat(factor))
+            * Mat4::from_translation(-about);
+        Self::new(grow * self.0).filter(|_| factor > 0.0)
+    }
+
+    /// The images of X, Y and Z, then the origin.
+    fn numbers(self) -> [f32; 12] {
+        let [x, y, z, origin] = [0, 1, 2, 3].map(|i| self.0.col(i).truncate().to_array());
+        let mut numbers = [0.0; 12];
+        numbers.copy_from_slice([x, y, z, origin].as_flattened());
+        numbers
+    }
+
+    fn parse(text: &str) -> Option<Self> {
+        let numbers: Result<Vec<f32>, _> = text.split(',').map(str::parse).collect();
+        <[f32; 12]>::try_from(numbers.ok()?).ok()?.try_into().ok()
+    }
+}
+
+impl From<Placement> for [f32; 12] {
+    fn from(placement: Placement) -> Self {
+        placement.numbers()
+    }
+}
+
+impl TryFrom<[f32; 12]> for Placement {
+    type Error = &'static str;
+
+    fn try_from(numbers: [f32; 12]) -> Result<Self, Self::Error> {
+        let [x, y, z, origin] = [0, 3, 6, 9].map(|at| Vec3::from_slice(&numbers[at..]));
+        let matrix = Mat4::from_cols(
+            x.extend(0.0),
+            y.extend(0.0),
+            z.extend(0.0),
+            origin.extend(1.0),
+        );
+        Self::new(matrix).ok_or("a model cannot be flat or out of reach")
     }
 }
 
@@ -150,10 +252,38 @@ mod tests {
     #[test]
     fn a_model_is_read_back_from_the_ref_it_is_written_as() {
         let hash = FileHash::of(b"bytes");
-        let model = ModelRef(hash.clone());
+        let model = ModelRef::from(hash.clone());
         let stored = model.to_string();
         assert_eq!(stored, format!("glb:{hash}"));
         assert!(matches!(AssetRef::parse(&stored), Some(AssetRef::Model(read)) if read == model));
+    }
+
+    #[test]
+    fn a_placed_model_is_read_back_to_the_last_bit() {
+        let placed = Mat4::from_translation(Vec3::new(0.1, -30.7, 1e-5))
+            * Mat4::from_scale(Vec3::new(-1.8, 1.0, 1.0 / 3.0))
+            * Mat4::from_rotation_z(0.8);
+        let model = ModelRef {
+            file: FileHash::of(b"bytes"),
+            placement: Placement::new(placed).unwrap(),
+        };
+        let read = AssetRef::parse(&model.to_string());
+        assert!(matches!(read, Some(AssetRef::Model(read)) if read == model));
+    }
+
+    #[test]
+    fn a_model_is_resized_about_a_point_and_keeps_its_proportions() {
+        let sheared = Mat4::from_scale(Vec3::new(-2.0, 1.0, 1.0)) * Mat4::from_rotation_y(0.5);
+        let was = Placement::new(sheared).unwrap();
+        let foot = Vec3::new(40.0, 0.5, -3.0);
+        let now = was.resized(2.5, foot).unwrap();
+        for corner in [Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::Z] {
+            let [was, now] = [was, now].map(|p| p.matrix().transform_point3(corner) - foot);
+            assert!((was * 2.5).distance(now) < 1e-4, "{was} {now}");
+        }
+        for factor in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+            assert_eq!(was.resized(factor, foot), None);
+        }
     }
 
     #[test]
@@ -169,6 +299,14 @@ mod tests {
             format!("glb:{upper}"),
             format!("glb:{hash} "),
             format!("glb:{hash}/object"),
+            format!("glb:{hash}@"),
+            format!("glb:{hash}@1,0,0,0,1,0,0,0,1,0,0"),
+            format!("glb:{hash}@1,0,0,0,1,0,0,0,1,0,0,0,0"),
+            format!("glb:{hash}@1,0,0,0,1,0,0,0,1,0,0,x"),
+            format!("glb:{hash}@1,0,0,0,1,0,0,0,1,0,0,NaN"),
+            format!("glb:{hash}@1,0,0,0,1,0,0,0,1,0,0,1e30"),
+            // Flat.
+            format!("glb:{hash}@1,0,0,0,1,0,0,0,0,0,0,0"),
             format!("GLB:{hash}"),
             hash.to_string(),
             // A known name after a prefix is still not the piece.
@@ -187,7 +325,7 @@ mod tests {
         let model = format!("glb:{}", "a".repeat(64));
         assert!(matches!(
             AssetRef::of(NodeKind::Fixture, Some(&model)),
-            Some(AssetRef::Model(ModelRef(_)))
+            Some(AssetRef::Model(_))
         ));
     }
 }

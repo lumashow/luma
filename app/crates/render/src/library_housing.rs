@@ -99,6 +99,7 @@ pub(crate) fn model_draws<'a>(
                     &model.asset,
                     &model.glb,
                     p,
+                    false,
                     world,
                     editor_object.cloned(),
                 )

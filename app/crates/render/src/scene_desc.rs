@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 
-use luma_scene::asset::{AssetRef, ModelRef};
+use luma_scene::asset::{AssetRef, FileHash, Placement};
 use luma_scene::definition::Definition;
 use luma_scene::environment::{HazeAppearance, SkyParams, VenueEnvironment, VenueHaze};
 use luma_scene::mesh::Glb;
@@ -1082,24 +1082,37 @@ pub static MISSING_FIXTURE: std::sync::LazyLock<Arc<Glb>> = std::sync::LazyLock:
 #[derive(Clone, Deserialize, Serialize)]
 pub struct Model {
     #[serde(rename = "hash")]
-    pub source: ModelRef,
+    pub file: FileHash,
+    #[serde(default, skip_serializing_if = "Placement::is_identity")]
+    pub placement: Placement,
     /// `None` until it is loaded, and when it cannot be: the piece then draws
     /// nothing.
     #[serde(skip)]
     pub glb: Option<Arc<Glb>>,
 }
 
-/// Equal when they draw the same: the source says which bytes, and a loaded
+impl Model {
+    /// The box it takes up along its piece's axes, once it is loaded: its
+    /// width, height and depth in metres.
+    #[must_use]
+    pub fn bounds(&self) -> Option<luma_scene::Aabb> {
+        let (min, max) = self.glb.as_ref()?.bounds();
+        Some(luma_scene::Aabb::new(min, max).transformed(self.placement.matrix()))
+    }
+}
+
+/// Equal when they draw the same: the file says which bytes, and a loaded
 /// model differs from one that draws nothing.
 impl PartialEq for Model {
     fn eq(&self, other: &Self) -> bool {
-        self.source == other.source && self.glb.is_some() == other.glb.is_some()
+        (&self.file, self.placement, self.glb.is_some())
+            == (&other.file, other.placement, other.glb.is_some())
     }
 }
 
 impl std::fmt::Debug for Model {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "Model({})", self.source)
+        write!(f, "Model({})", self.file)
     }
 }
 
@@ -1121,7 +1134,13 @@ impl Geometry {
     pub fn of(asset: AssetRef, params: &luma_scene::venue::Params) -> Self {
         use luma_scene::catalog::{node_params, Geometry as Catalogued};
         let piece = match asset {
-            AssetRef::Model(source) => return Self::Model(Model { source, glb: None }),
+            AssetRef::Model(model) => {
+                return Self::Model(Model {
+                    file: model.file,
+                    placement: model.placement,
+                    glb: None,
+                });
+            }
             AssetRef::Catalog(piece) => piece,
         };
         match piece.geometry {
@@ -1309,19 +1328,24 @@ impl Scene {
 /// Mesh-only scenes keep a standing-box estimate until their assets load.
 /// Shared by camera framing and house-lighting bounds.
 fn piece_box(piece: &Piece) -> luma_scene::Aabb {
+    let mut placement = glam::Mat4::IDENTITY;
     let local = match &piece.geometry {
         Geometry::Procedural(params) => {
             let bounds = luma_scene::catalog::procedural_bounds(*params);
             Some((bounds.min.as_vec3(), bounds.max.as_vec3()))
         }
         Geometry::MissingFixture {} => Some(MISSING_FIXTURE.bounds()),
-        Geometry::Model(model) => model.glb.as_ref().map(|glb| glb.bounds()),
+        Geometry::Model(model) => {
+            placement = model.placement.matrix();
+            model.glb.as_ref().map(|glb| glb.bounds())
+        }
         Geometry::MeshPath(_) | Geometry::Assembly(_) => None,
     };
     if let Some((min, max)) = local {
         let transform = glam::Mat4::from_mat3(luma_scene::coords::three_to_world_basis())
             * luma_scene::coords::three_pose_from_data(piece.pos, piece.rot)
-            * glam::Mat4::from_scale(glam::Vec3::splat(piece.scale));
+            * glam::Mat4::from_scale(glam::Vec3::splat(piece.scale))
+            * placement;
         return luma_scene::Aabb::from_points(
             luma_scene::Aabb::new(min, max)
                 .corners()
@@ -1614,6 +1638,11 @@ mod tests {
         assert_eq!(written, serde_json::json!({ "model": { "hash": hash } }));
         let read: Geometry = serde_json::from_value(written).unwrap();
         assert_eq!(read, model);
+        let placed = format!("{stored}@-1,0,0,0,2,0,0,0,1,0.5,0,3");
+        let placed = Geometry::of(AssetRef::parse(&placed).unwrap(), &Default::default());
+        let written = serde_json::to_value(&placed).unwrap();
+        assert_eq!(serde_json::from_value::<Geometry>(written).unwrap(), placed);
+        assert_ne!(placed, model);
         let prefixed = format!("glb:{hash}");
         for malformed in ["", "truss/straight", &prefixed] {
             let written = serde_json::json!({ "model": { "hash": malformed } });

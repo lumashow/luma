@@ -405,7 +405,8 @@ mod tests {
         let scene = deck(
             camera,
             scene_desc::Geometry::Model(scene_desc::Model {
-                source: ModelRef(luma_scene::asset::FileHash::of(b"sheared")),
+                file: FileHash::of(b"sheared"),
+                placement: Default::default(),
                 glb: Some(Arc::new(glb)),
             }),
         );

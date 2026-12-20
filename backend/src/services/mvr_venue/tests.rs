@@ -234,7 +234,7 @@ impl Said {
     }
 
     #[track_caller]
-    fn draws(&self, other: &Self) {
+    pub(crate) fn draws(&self, other: &Self) {
         assert_eq!(self.corners.len(), other.corners.len());
         for (a, b) in self.corners.iter().zip(&other.corners) {
             assert!(a.distance(*b) < 1e-4, "{a} is not {b}");
@@ -261,7 +261,11 @@ pub(crate) fn said(mvr: &[u8]) -> BTreeMap<String, Said> {
         for geometry in &object.geometry {
             let sources = match &geometry.source {
                 luma_mvr::Source::File(_) => vec![geometry],
-                luma_mvr::Source::Symbol(_) => mvr.symdefs()[0].geometry.iter().collect(),
+                luma_mvr::Source::Symbol(uuid) => {
+                    let mut symdefs = mvr.symdefs().iter();
+                    let symdef = symdefs.find(|symdef| symdef.uuid == *uuid).unwrap();
+                    symdef.geometry.iter().collect()
+                }
             };
             for source in sources {
                 let luma_mvr::Source::File(name) = &source.source else {
@@ -391,7 +395,9 @@ async fn an_import_makes_native_nodes_and_keeps_no_archive() {
     let own = format!("glb:{}", FileHash::of(&riser()));
     let drawn = |name: &str| named(&rows, name).catalog_ref.clone().unwrap();
     assert_eq!(drawn("riser"), own);
-    assert_ne!(drawn("twin"), own);
+    let twin = drawn("twin");
+    let bent = twin.strip_prefix(&own).unwrap();
+    assert!(bent.starts_with('@'), "the same file, stretched: {bent}");
     assert_eq!(
         drawn("shared"),
         drawn("spare"),
@@ -408,7 +414,6 @@ async fn an_import_makes_native_nodes_and_keeps_no_archive() {
         [
             ("Other.gdtf", imported::MEDIA_TYPE),
             ("Probe.gdtf", imported::MEDIA_TYPE),
-            ("riser.glb", MODEL_MEDIA_TYPE),
             ("riser.glb", MODEL_MEDIA_TYPE),
         ]
     );
@@ -651,9 +656,23 @@ async fn an_imported_venue_reopens_and_goes_out_as_what_came_in() {
     for name in ["Rig", "Notes", "left", "right", "set", "riser", "empty"] {
         came[name].same(&went[name]);
     }
-    // Its stretch is in its model now, and it is drawn where it was.
+    // Its stretch is its geometry's now, and it is drawn where it was.
     assert_eq!(came["twin"].uuid, went["twin"].uuid);
     came["twin"].draws(&went["twin"]);
+    // The file that three of them draw goes out once, as a symbol.
+    let written = Mvr::read(first.clone()).unwrap();
+    let [symdef] = written.symdefs() else {
+        panic!("{:?}", written.symdefs());
+    };
+    assert_eq!(symdef.name, "riser");
+    assert!(written.file("riser.glb").unwrap() == riser());
+    let objects = written.objects().iter();
+    let places = |o: &&luma_mvr::Object| {
+        let symbol = luma_mvr::Source::Symbol(symdef.uuid.clone());
+        o.geometry.iter().any(|g| g.source == symbol)
+    };
+    let placing: Vec<_> = objects.filter(places).map(|o| o.name.as_str()).collect();
+    assert_eq!(placing, ["undriven", "riser", "twin"]);
     for name in ["shared", "spare", "undriven", "outside"] {
         assert_eq!(went[name].kind, "Fixture");
         assert!(came[name].fixture == went[name].fixture, "{name}");

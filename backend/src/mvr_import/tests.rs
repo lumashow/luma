@@ -2,6 +2,7 @@ use std::collections::HashSet;
 use std::io::{Cursor, Write};
 
 use glam::DVec3;
+use luma_scene::asset::Placement;
 use zip::{write::SimpleFileOptions, ZipWriter};
 
 use super::*;
@@ -315,13 +316,13 @@ fn object(uuid: &str, matrix: &str, geometry: &str) -> String {
 
 /// The corners of every triangle the node draws, on the stage.
 fn corners(plan: &Plan, models: &models::Models, uuid: &str) -> Vec<DVec3> {
-    let Some(file) = models.of[index(plan, uuid)] else {
+    let Some((file, placement)) = models.of[index(plan, uuid)] else {
         return Vec::new();
     };
     let glb = luma_scene::mesh::import::from_slice(&models.files[file].data)
         .unwrap()
         .glb;
-    let worlds = glb.world_matrices(glam::Mat4::IDENTITY, &HashMap::new());
+    let worlds = glb.world_matrices(placement.matrix(), &HashMap::new());
     let stands = pose(plan, uuid);
     let mut corners = Vec::new();
     for (node, world) in glb.nodes.iter().zip(worlds) {
@@ -462,19 +463,95 @@ fn objects_that_only_stand_and_turn_share_their_models_own_bytes() {
             )
         })
         .collect();
-    let scaled = object(
-        "big",
-        &matrix("{2,0,0}{0,2,0}{0,0,2}", [0.0; 3]),
-        &model("a.glb", ""),
-    );
-    let mvr = drawn("", &[objects, scaled].concat(), &[("a.glb", &alone)]);
+    let bent = [
+        ("big", "{2,0,0}{0,2,0}{0,0,2}"),
+        ("mirrored", "{-1,0,0}{0,1,0}{0,0,1}"),
+        ("sheared", "{1,0.5,0}{0,1,0}{0,0,3}"),
+    ]
+    .map(|(uuid, axes)| object(uuid, &matrix(axes, [0.0; 3]), &model("a.glb", "")))
+    .concat();
+    let mvr = drawn("", &[objects, bent].concat(), &[("a.glb", &alone)]);
     let plan = plan(&mvr).unwrap();
     let models = models::models(&mvr, &plan).unwrap();
-    assert_eq!(models.files.len(), 2);
-    let shared = models.of[index(&plan, "0")].unwrap();
-    assert!(models.files[shared].data == alone);
-    assert!((0..40).all(|n| models.of[index(&plan, &n.to_string())] == Some(shared)));
-    assert_ne!(models.of[index(&plan, "big")], Some(shared));
+    let [file] = &models.files[..] else {
+        panic!("{} files", models.files.len());
+    };
+    assert!(file.data == alone);
+    let as_it_is = Some((0, Placement::IDENTITY));
+    assert!((0..40).all(|n| models.of[index(&plan, &n.to_string())] == as_it_is));
+    for uuid in ["big", "mirrored", "sheared"] {
+        let (file, placement) = models.of[index(&plan, uuid)].unwrap();
+        assert_eq!(file, 0);
+        assert!(!placement.is_identity(), "{uuid}");
+    }
+}
+
+/// Symbols inside symbols are one file, wherever and however they are placed.
+#[test]
+fn objects_that_place_one_symbol_share_what_it_is_put_together_as() {
+    let symdefs = [
+        symdef(
+            "stack",
+            &[
+                model("a.glb", ""),
+                symbol("pair", &matrix(STRAIGHT, [0.0, 0.0, 900.0])),
+            ]
+            .concat(),
+        ),
+        symdef(
+            "pair",
+            &[
+                model("a.glb", &matrix("{-1,0,0}{0,1,0}{0,0,1}", [0.0; 3])),
+                model("a.glb", &matrix(QUARTER_ABOUT_Z, [400.0, 0.0, 0.0])),
+            ]
+            .concat(),
+        ),
+        symdef("again", &symbol("stack", &matrix(STRAIGHT, [5.0; 3]))),
+    ]
+    .concat();
+    let bent = "{0,-2,0}{1,0.5,0}{0,0,1}";
+    let objects = [
+        object("plain", "", &symbol("stack", "")),
+        object(
+            "moved",
+            &matrix(QUARTER_ABOUT_X, [9e3; 3]),
+            &symbol("stack", ""),
+        ),
+        object(
+            "bent",
+            &matrix(bent, [70.0, 0.0, 0.0]),
+            &symbol("stack", ""),
+        ),
+        object("inside", "", &symbol("again", &matrix(bent, [0.0; 3]))),
+    ]
+    .concat();
+    let mvr = drawn(
+        &symdefs,
+        &objects,
+        &[("a.glb", &triangle()), ("paint.png", &paint())],
+    );
+    let plan = plan(&mvr).unwrap();
+    let models = models::models(&mvr, &plan).unwrap();
+    assert_eq!(models.files.len(), 1);
+
+    let stack = |place: &dyn Fn(DVec3) -> DVec3| {
+        let up = DVec3::Z * 900.0;
+        [
+            placed(place),
+            placed(|v| place(DVec3::new(-v.x, v.y, v.z) + up)),
+            placed(|v| place(DVec3::new(400.0 - v.y, v.x, v.z) + up)),
+        ]
+        .concat()
+    };
+    let bend = |v: DVec3| DVec3::new(v.y, 0.5 * v.y - 2.0 * v.x, v.z);
+    for (uuid, want) in [
+        ("plain", stack(&|v| v)),
+        ("moved", stack(&|v| DVec3::new(v.x, -v.z, v.y) + 9e3)),
+        ("bent", stack(&|v| bend(v) + DVec3::X * 70.0)),
+        ("inside", stack(&|v| bend(v + 5.0))),
+    ] {
+        all_near(&corners(&plan, &models, uuid), &want);
+    }
 }
 
 #[test]
