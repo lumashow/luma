@@ -97,7 +97,7 @@ pub struct Mode {
     pub name: String,
     /// The single address span, if known. Reserving it doesn't require
     /// understanding the housing, aiming axes or beam. `None` for a mode with
-    /// more than one break: it has no single span.
+    /// geometry references or more than one break.
     pub footprint: Option<usize>,
     /// Its DMX breaks, each patched by itself. Only [`Mode::footprint`] may be
     /// patched at one address.

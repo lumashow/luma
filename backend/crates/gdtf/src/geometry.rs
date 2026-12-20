@@ -10,7 +10,7 @@ use luma_fixture::{
 use roxmltree::Node;
 
 use crate::value::{float, position};
-use crate::{child, name, refuse, text, Beam, Note, Refused};
+use crate::{child, name, refuse, Beam, Note, Refused};
 
 pub const MAX_GEOMETRIES: usize = 4096;
 /// How near 1 the cosine between a head's axis and the one Luma turns about
@@ -83,7 +83,7 @@ impl<'a, 'i> Tree<'a, 'i> {
     fn add(&mut self, node: Node<'a, 'i>, parent: Option<usize>) -> Result<(), Refused> {
         let tag = node.tag_name().name();
         if matches!(tag, "GeometryReference" | "Laser") {
-            return refuse(format!("{tag} {:?} is not supported", text(node, "Name")));
+            return refuse(format!("{tag} {:?} is not supported", name(node, "Name")?));
         }
         if !PARTS.contains(&tag) {
             return Ok(());

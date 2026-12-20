@@ -14,7 +14,7 @@ use crate::{child, children, name, refuse, text, Refused};
 
 /// Published modes have at most three.
 const MAX_BREAKS: usize = 64;
-/// XML nodes looked at for one mode. A reference repeats those of its target.
+/// XML nodes and attributes inspected for one mode. A reference repeats those of its target.
 const MAX_VISITS: usize = 16 * MAX_GEOMETRIES;
 
 /// One DMX break: a run of slots with an address of its own.
@@ -112,6 +112,9 @@ impl Use {
 }
 
 fn number(text: &str) -> Result<u32, Refused> {
+    if text.len() > crate::MAX_NAME {
+        return refuse("DMXBreak is too long");
+    }
     match text.trim().parse() {
         Ok(n) if n > 0 => Ok(n),
         _ => refuse(format!("{text:?} is not a DMX break here")),
@@ -132,7 +135,7 @@ fn offsets(reference: Node) -> Result<Vec<(u32, usize)>, Refused> {
             .ok()
             .and_then(|o: u16| o.checked_sub(1))
         else {
-            return refuse(format!("DMXOffset {offset:?} is not a DMX slot"));
+            return refuse("DMXOffset is not a DMX slot");
         };
         given.push((
             number(node.attribute("DMXBreak").unwrap_or("1"))?,
@@ -158,20 +161,20 @@ fn uses<'a>(geometries: &TopLevel<'a, '_>, top: &str) -> Result<Uses<'a>, Refuse
     let mut at = 0;
     while at < tops.len() {
         for node in tops[at].descendants() {
-            visits += 1;
+            visits += 1 + node.attributes().len();
             // A geometry that references itself ends here too.
             if visits > MAX_VISITS {
                 return refuse("too many geometries");
             }
             let tag = node.tag_name().name();
             if tag == "GeometryReference" {
-                tops.push(find(text(node, "Geometry"))?);
+                tops.push(find(name(node, "Geometry")?)?);
                 uses.push(match uses[at] {
                     Use::Own => Use::Reference(offsets(node)?),
                     _ => Use::Nested,
                 });
             } else if tag == "Laser" || PARTS.contains(&tag) {
-                found.entry(text(node, "Name")).or_default().push(at);
+                found.entry(name(node, "Name")?).or_default().push(at);
             }
         }
         at += 1;
@@ -185,10 +188,10 @@ pub fn read(geometries: &TopLevel, mode: Node) -> Result<Breaks, Refused> {
     let Some(channels) = child(mode, "DMXChannels") else {
         return refuse("no DMXChannels");
     };
-    let (uses, found) = uses(geometries, text(mode, "Geometry"))?;
+    let (uses, found) = uses(geometries, name(mode, "Geometry")?)?;
     let mut claimed: BTreeMap<u32, [bool; UNIVERSE]> = BTreeMap::new();
     for channel in children(channels, "DMXChannel") {
-        let offsets = slots(text(channel, "Offset"))?;
+        let offsets = slots(name(channel, "Offset")?)?;
         if offsets.is_empty() {
             continue;
         }
@@ -199,8 +202,9 @@ pub fn read(geometries: &TopLevel, mode: Node) -> Result<Breaks, Refused> {
         if places.windows(2).any(|pair| pair[0] == pair[1]) {
             return refuse(format!("two geometries are named {geometry:?}"));
         }
+        let dmx_break = channel.attribute("DMXBreak").unwrap_or("1");
         for &place in places {
-            let (number, add) = uses[place].place(channel.attribute("DMXBreak").unwrap_or("1"))?;
+            let (number, add) = uses[place].place(dmx_break)?;
             if claimed.len() == MAX_BREAKS && !claimed.contains_key(&number) {
                 return refuse("too many DMX breaks");
             }

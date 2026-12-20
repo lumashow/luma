@@ -205,3 +205,22 @@ fn slots_that_are_not_certain_are_refused_with_the_reason() {
         assert!(got.contains(why), "{got:?} for {why:?}");
     }
 }
+
+#[test]
+fn repeated_geometry_is_bounded_in_names_and_attributes() {
+    let read = |beam: &str| {
+        let refs = reference("P", "Pixel", &[]).repeat(128);
+        mode(
+            &format!(
+                r#"<Geometry Name="Base">{refs}</Geometry><Geometry Name="Pixel">{beam}</Geometry>"#
+            ),
+            &[],
+        )
+        .breaks
+    };
+    assert!(read(r#"<Beam Name="Lens"/>"#).is_ok());
+    let long = "x".repeat(4096);
+    assert!(read(&format!(r#"<Beam Name="{long}"/>"#)).is_err());
+    let attrs: String = (0..1024).map(|i| format!(r#" a{i}="0""#)).collect();
+    assert!(read(&format!(r#"<Beam{attrs} Name="Lens"/>"#)).is_err());
+}
