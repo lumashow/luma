@@ -1606,7 +1606,7 @@ pub fn build_at(
                 // Measured off the draws rather than the catalog: an
                 // assembly's real extent is its parts at their layout
                 // transforms, which is exactly what was just built.
-                _ => bodies.add(&draws[placed..], bank.meshes()),
+                _ => bodies.add(&draws[placed..], bank.meshes(), lib),
             }
         }
     }

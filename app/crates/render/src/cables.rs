@@ -22,12 +22,12 @@
 //! nothing for a second call site to set differently. `uv.y` is the ±1 side of
 //! the screen-facing quad the shader expands to.
 
-use std::collections::HashMap;
 use std::hash::{Hash as _, Hasher as _};
 use std::sync::Arc;
 
 use glam::Vec3;
 
+use crate::assets::Library;
 use crate::frame::Draw;
 use luma_scene::mesh::{MeshData, Vertex};
 use luma_scene::Aabb;
@@ -93,9 +93,6 @@ const BAND_STEPS: usize = 16;
 #[derive(Default)]
 pub(crate) struct Bodies {
     boxes: Vec<Body>,
-    /// Local bounds by mesh index, so a mesh shared by many pieces is measured
-    /// once per frame rather than once per piece.
-    local: HashMap<usize, (Vec3, Vec3)>,
 }
 
 struct Body {
@@ -104,10 +101,11 @@ struct Body {
 }
 
 impl Bodies {
-    pub(crate) fn add(&mut self, draws: &[Draw], meshes: &[MeshData]) {
+    pub(crate) fn add(&mut self, draws: &[Draw], meshes: &[MeshData], lib: &mut Library) {
         let mut bounds = Aabb::EMPTY;
         for draw in draws {
-            let Some((lo, hi)) = self.bounds_of(draw.mesh, meshes) else {
+            let Some((lo, hi)) = meshes.get(draw.mesh).and_then(|mesh| lib.mesh_bounds(mesh))
+            else {
                 continue;
             };
             bounds.union(&Aabb::new(lo, hi).transformed(draw.model));
@@ -168,23 +166,6 @@ impl Bodies {
             other != index
                 && (under.max.z - body.min.z).abs() <= CONTACT_M
                 && under.overlaps_in_plan(body)
-        })
-    }
-
-    fn bounds_of(&mut self, mesh: usize, meshes: &[MeshData]) -> Option<(Vec3, Vec3)> {
-        if let Some(bounds) = self.local.get(&mesh) {
-            return Some(*bounds);
-        }
-        let mut lo = Vec3::splat(f32::INFINITY);
-        let mut hi = Vec3::splat(f32::NEG_INFINITY);
-        for vertex in meshes.get(mesh)?.vertices.iter() {
-            let p = Vec3::from(vertex.position);
-            lo = lo.min(p);
-            hi = hi.max(p);
-        }
-        lo.x.is_finite().then(|| {
-            self.local.insert(mesh, (lo, hi));
-            (lo, hi)
         })
     }
 }
@@ -298,10 +279,7 @@ mod tests {
     }
 
     fn bodies(list: Vec<Body>) -> Bodies {
-        Bodies {
-            boxes: list,
-            local: HashMap::new(),
-        }
+        Bodies { boxes: list }
     }
 
     #[test]
