@@ -24,15 +24,14 @@ pub(crate) fn draws(
     editor_object: Option<&EditorObject>,
     light: impl Fn(u32, &mut Material),
 ) -> Vec<Draw> {
-    let mut out = Vec::new();
+    let meshes = lib.housing(key, built);
+    let mut meshes = meshes.iter();
+    let mut out = Vec::with_capacity(meshes.len());
     let dies = dies(built);
-    for (n, (node, world)) in built.nodes.iter().zip(worlds).enumerate() {
+    for (node, world) in built.nodes.iter().zip(worlds) {
         let cover = cover(&node.meshes);
-        for (m, mesh) in node.meshes.iter().enumerate() {
-            let mesh_key = format!("{key}#{n}.{m}");
-            let index = bank.insert(mesh_key.clone(), || {
-                lib.procedural(&mesh_key, || mesh_data(mesh))
-            });
+        for (mesh, data) in node.meshes.iter().zip(&mut meshes) {
+            let index = bank.share(data);
             let mut material = material(built, mesh.material);
             if mesh.cell.is_some() {
                 // Off, an emitter is the clear lens over its die: grey,
@@ -260,7 +259,7 @@ fn linear(c: f32) -> f32 {
 /// The build has no texture
 /// coordinates but an LED panel's place on its pattern, so the tangent is
 /// any unit vector across the normal.
-fn mesh_data(mesh: &luma_fixture::Mesh) -> MeshData {
+pub(crate) fn mesh_data(mesh: &luma_fixture::Mesh) -> MeshData {
     let vertices: Vec<Vertex> = mesh
         .positions
         .iter()

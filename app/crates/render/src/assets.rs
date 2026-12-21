@@ -25,6 +25,7 @@ pub struct Library {
     fixtures: HashMap<String, Option<std::sync::Arc<luma_fixture::Built>>>,
     /// Model-space bounds by mesh key, `None` for a mesh with no vertices.
     mesh_bounds: HashMap<String, Option<(Vec3, Vec3)>>,
+    housings: HashMap<String, Arc<[MeshData]>>,
 }
 
 impl Library {
@@ -39,7 +40,37 @@ impl Library {
             footprints: HashMap::new(),
             fixtures: HashMap::new(),
             mesh_bounds: HashMap::new(),
+            housings: HashMap::new(),
         }
+    }
+
+    /// The meshes of the library fixture `key`, in node order, each keyed
+    /// `<key>#<node>.<mesh>`. Every frame draws every fixture, and naming its
+    /// meshes again cost a string or two a mesh.
+    pub(crate) fn housing(&mut self, key: &str, built: &luma_fixture::Built) -> Arc<[MeshData]> {
+        let count = built
+            .nodes
+            .iter()
+            .map(|node| node.meshes.len())
+            .sum::<usize>();
+        if let Some(meshes) = self
+            .housings
+            .get(key)
+            .filter(|meshes| meshes.len() == count)
+        {
+            return Arc::clone(meshes);
+        }
+        let mut meshes = Vec::with_capacity(count);
+        for (n, node) in built.nodes.iter().enumerate() {
+            for (m, mesh) in node.meshes.iter().enumerate() {
+                let key = format!("{key}#{n}.{m}");
+                let data = self.procedural(&key, || crate::library_housing::mesh_data(mesh));
+                meshes.push(MeshData { key, ..data });
+            }
+        }
+        let meshes: Arc<[MeshData]> = meshes.into();
+        self.housings.insert(key.to_string(), Arc::clone(&meshes));
+        meshes
     }
 
     /// The bounds of `mesh`'s vertices, measured once per key: a key names

@@ -425,6 +425,16 @@ impl Bank {
         })
     }
 
+    /// [`Self::insert`] for a mesh that carries its key.
+    pub(crate) fn share(&mut self, mesh: &MeshData) -> usize {
+        if let Some(&i) = self.mesh_keys.get(mesh.key.as_str()) {
+            return i;
+        }
+        self.mesh_keys.insert(mesh.key.clone(), self.meshes.len());
+        self.meshes.push(mesh.clone());
+        self.meshes.len() - 1
+    }
+
     fn insert_image(&mut self, key: String, build: impl FnOnce() -> Image) -> usize {
         let identity = key.clone();
         intern(&mut self.images, &mut self.image_keys, key, || Texture {
