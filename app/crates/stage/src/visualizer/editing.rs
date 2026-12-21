@@ -525,7 +525,13 @@ impl Visualizer {
                 .raycast(ray, Default::default(), pick)
                 .into_iter()
                 .find_map(|hit| {
-                    match pick.geometry.objects.get(hit.node.0 as usize)?.as_ref()? {
+                    match pick
+                        .geometry
+                        .topology
+                        .objects
+                        .get(hit.node.0 as usize)?
+                        .as_ref()?
+                    {
                         EditorObject::StagePiece(id) => Some(crate::stage::hand::SurfaceHit {
                             piece: id.clone(),
                             point: coords::three_from_world(hit.point).as_dvec3(),

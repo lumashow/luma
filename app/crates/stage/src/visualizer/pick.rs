@@ -5,55 +5,137 @@ use super::*;
 /// static rig: the same meshes at the same transforms, frame after frame.
 /// Rebuilding this per frame cost more than the whole rest of the UI thread's
 /// share of a frame, so it is built once and shared by every snapshot whose
-/// draw list still matches [`Self::draws`].
+/// draw list still matches its [`PickTopology`] and [`Self::models`].
+#[derive(Default)]
 pub(super) struct PickGeometry {
+    pub(super) topology: Arc<PickTopology>,
     pub(super) graph: SceneGraph,
-    pub(super) meshes: Vec<Arc<TriMesh>>,
-    /// Identity is the *authored id*, never the node index: an index names
-    /// whatever inherited the slot after a re-solve, so a selection held by
-    /// index could point at some other object.
-    pub(super) objects: Vec<Option<EditorObject>>,
-    pub(super) ordered: Vec<EditorObject>,
     pub(super) anchors: HashMap<EditorObject, Vec3>,
     /// Geometry bounds in camera world space, including every draw of an object.
     pub(super) bounds: HashMap<EditorObject, Aabb>,
-    /// The mesh set this was built against, by key: a mesh index means nothing
-    /// on its own, and a re-banked frame can keep an index while changing what
-    /// it points at.
-    pub(super) mesh_keys: Vec<String>,
-    /// The picked draws this was built from, in order — mesh, transform and
-    /// the object the draw names. Every input the build reads is in here, so
-    /// an equal list is the same geometry.
-    pub(super) draws: Vec<(usize, Mat4, EditorObject)>,
+    /// Each picked draw's transform, in order. With the topology, every input
+    /// the build reads from the frame, so an equal list is the same geometry.
+    models: Vec<Mat4>,
 }
 
-impl PickGeometry {
-    /// Compared in place against the stored draw list rather than by building
-    /// a fresh key: the whole point is to touch no allocator on the frames
-    /// that match, which is nearly all of them.
+/// What the picked draws draw, apart from where: their meshes and the
+/// objects they belong to. Moving heads turn on every frame of a playing
+/// score and change none of this, so the hit test posed again for them
+/// keeps it.
+#[derive(Default)]
+pub(super) struct PickTopology {
+    /// The frame's meshes by index, where a picked draw draws one.
+    pub(super) meshes: Vec<Option<Arc<TriMesh>>>,
+    /// The object of each picked draw, which is the scene graph's node of the
+    /// same index. Identity is the *authored id*, never the node index: an
+    /// index names whatever inherited the slot after a re-solve, so a
+    /// selection held by index could point at some other object.
+    pub(super) objects: Vec<Option<EditorObject>>,
+    /// Every object, in the order of its first draw.
+    pub(super) ordered: Vec<EditorObject>,
+    /// The meshes picked draws draw, by index and key: a mesh index means
+    /// nothing on its own, and a re-banked frame can keep an index while
+    /// changing what it points at. No other mesh is read, so cables rerouted
+    /// around a moved piece keep this.
+    mesh_keys: Vec<(usize, String)>,
+    /// Each picked draw's mesh.
+    draw_meshes: Vec<usize>,
+}
+
+/// The draws a hit test sees, with the object each names.
+fn picked(
+    frame: &luma_render::Frame,
+) -> impl Iterator<Item = (&luma_render::frame::Draw, &EditorObject)> {
+    picked_draws(frame)
+        .iter()
+        .filter_map(|draw| Some((draw, draw.editor_object.as_ref()?)))
+}
+
+impl PickTopology {
+    /// Whether `frame`'s picked draws draw these meshes for these objects, in
+    /// this order. Compared in place rather than by building a fresh key:
+    /// the whole point is to touch no allocator on the frames that match,
+    /// which is nearly all of them.
     fn matches(&self, frame: &luma_render::Frame) -> bool {
-        if self.mesh_keys.len() != frame.meshes.len()
-            || !self
-                .mesh_keys
-                .iter()
-                .zip(&frame.meshes)
-                .all(|(key, mesh)| key == &mesh.key)
-        {
+        if !self.mesh_keys.iter().all(|(index, key)| {
+            frame
+                .meshes
+                .get(*index)
+                .is_some_and(|mesh| &mesh.key == key)
+        }) {
             return false;
         }
-        let mut resident = self.draws.iter();
-        for draw in picked_draws(frame) {
-            let Some(object) = draw.editor_object.as_ref() else {
-                continue;
-            };
-            let Some((mesh, model, was)) = resident.next() else {
+        let mut resident = self.draw_meshes.iter().zip(&self.objects);
+        for (draw, object) in picked(frame) {
+            let Some((mesh, was)) = resident.next() else {
                 return false;
             };
-            if *mesh != draw.mesh || *model != draw.model || was != object {
+            if *mesh != draw.mesh || was.as_ref() != Some(object) {
                 return false;
             }
         }
         resident.next().is_none()
+    }
+
+    fn of(frame: &luma_render::Frame, cache: &mut HashMap<String, Arc<TriMesh>>) -> Self {
+        let mut meshes = vec![None; frame.meshes.len()];
+        let mut mesh_keys = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut ordered = Vec::new();
+        let mut objects = Vec::new();
+        let mut draw_meshes = Vec::new();
+        for (draw, object) in picked(frame) {
+            if seen.insert(object) {
+                ordered.push(object.clone());
+            }
+            objects.push(Some(object.clone()));
+            draw_meshes.push(draw.mesh);
+            if meshes[draw.mesh].is_none() {
+                let mesh = &frame.meshes[draw.mesh];
+                let picked = cache
+                    .entry(mesh.key.clone())
+                    .or_insert_with(|| Arc::new(hit_mesh(mesh)));
+                meshes[draw.mesh] = Some(Arc::clone(picked));
+                mesh_keys.push((draw.mesh, mesh.key.clone()));
+            }
+        }
+        Self {
+            meshes,
+            objects,
+            ordered,
+            mesh_keys,
+            draw_meshes,
+        }
+    }
+}
+
+/// What a ray tests for `mesh`.
+fn hit_mesh(mesh: &luma_scene::mesh::MeshData) -> TriMesh {
+    let drawn = TriMesh::new(
+        mesh.vertices
+            .iter()
+            .map(|vertex| Vec3::from(vertex.position))
+            .collect(),
+        mesh.indices
+            .chunks_exact(3)
+            .map(|tri| [tri[0], tri[1], tri[2]])
+            .collect(),
+    );
+    // A pointer aimed between a truss's tubes is still aimed at the truss.
+    if luma_scene::truss::Truss::is_lattice(&mesh.key) {
+        TriMesh::solid(drawn.bounds())
+    } else {
+        drawn
+    }
+}
+
+impl PickGeometry {
+    /// Whether `frame`'s picked draws stand where this geometry's did; its
+    /// topology already matches.
+    fn posed_as(&self, frame: &luma_render::Frame) -> bool {
+        picked(frame)
+            .map(|(draw, _)| draw.model)
+            .eq(self.models.iter().copied())
     }
 }
 
@@ -84,9 +166,10 @@ pub(super) struct PickCache {
 impl MeshSource for PickSnapshot {
     fn mesh(&self, handle: MeshHandle) -> Option<&TriMesh> {
         self.geometry
+            .topology
             .meshes
-            .get(handle.0 as usize)
-            .map(AsRef::as_ref)
+            .get(handle.0 as usize)?
+            .as_deref()
     }
 }
 
@@ -98,13 +181,19 @@ impl PickSnapshot {
         camera: Camera,
         cache: &mut PickCache,
     ) -> Self {
-        let geometry = match cache
-            .geometry
-            .take()
-            .filter(|resident| resident.matches(frame))
-        {
-            Some(resident) => resident,
-            None => Arc::new(PickGeometry::build(frame, scene, &mut cache.meshes)),
+        let geometry = match cache.geometry.take() {
+            Some(resident) if resident.topology.matches(frame) => {
+                if resident.posed_as(frame) {
+                    resident
+                } else {
+                    let topology = Arc::clone(&resident.topology);
+                    Arc::new(PickGeometry::pose(topology, frame, scene))
+                }
+            }
+            _ => {
+                let topology = Arc::new(PickTopology::of(frame, &mut cache.meshes));
+                Arc::new(PickGeometry::pose(topology, frame, scene))
+            }
         };
         cache.geometry = Some(Arc::clone(&geometry));
         Self {
@@ -124,11 +213,18 @@ impl PickSnapshot {
             .graph
             .raycast(self.ray(at, viewport), Default::default(), self)
             .into_iter()
-            .find_map(|hit| self.geometry.objects.get(hit.node.0 as usize)?.clone())
+            .find_map(|hit| {
+                self.geometry
+                    .topology
+                    .objects
+                    .get(hit.node.0 as usize)?
+                    .clone()
+            })
     }
 
     pub(super) fn marquee(&self, marquee: Marquee, viewport: Vec2) -> Vec<EditorObject> {
         self.geometry
+            .topology
             .ordered
             .iter()
             .filter(|object| {
@@ -143,60 +239,38 @@ impl PickSnapshot {
 }
 
 impl PickGeometry {
-    fn build(
+    /// `topology`'s draws, standing where `frame` puts them.
+    fn pose(
+        topology: Arc<PickTopology>,
         frame: &luma_render::Frame,
         scene: &scene_desc::Scene,
-        cache: &mut HashMap<String, Arc<TriMesh>>,
     ) -> Self {
-        let meshes: Vec<Arc<TriMesh>> = frame
-            .meshes
-            .iter()
-            .map(|mesh| {
-                Arc::clone(cache.entry(mesh.key.clone()).or_insert_with(|| {
-                    let drawn = TriMesh::new(
-                        mesh.vertices
-                            .iter()
-                            .map(|vertex| Vec3::from(vertex.position))
-                            .collect(),
-                        mesh.indices
-                            .chunks_exact(3)
-                            .map(|tri| [tri[0], tri[1], tri[2]])
-                            .collect(),
-                    );
-                    // A pointer aimed between a truss's tubes is still aimed
-                    // at the truss.
-                    Arc::new(if luma_scene::truss::Truss::is_lattice(&mesh.key) {
-                        TriMesh::solid(drawn.bounds())
-                    } else {
-                        drawn
-                    })
-                }))
-            })
-            .collect();
         let mut graph = SceneGraph::new();
-        let mut objects: Vec<Option<EditorObject>> = Vec::new();
-        let mut anchors = HashMap::new();
-        let mut bounds: HashMap<EditorObject, Aabb> = HashMap::new();
-        let mut ordered = Vec::new();
-        let mut picked = Vec::new();
-        for draw in picked_draws(frame) {
-            let Some(object) = draw.editor_object.clone() else {
-                continue;
-            };
-            picked.push((draw.mesh, draw.model, object.clone()));
-            let mesh_bounds = meshes[draw.mesh].bounds();
+        let mut anchors = HashMap::with_capacity(topology.ordered.len());
+        let mut bounds: HashMap<EditorObject, Aabb> =
+            HashMap::with_capacity(topology.ordered.len());
+        let mut models = Vec::with_capacity(topology.draw_meshes.len());
+        for (draw, object) in picked(frame) {
+            models.push(draw.model);
+            let mesh_bounds = topology.meshes[draw.mesh]
+                .as_ref()
+                .map_or(Aabb::EMPTY, |mesh| mesh.bounds());
             if !mesh_bounds.is_empty() {
                 let draw_bounds = Aabb::from_points(
                     mesh_bounds
                         .corners()
                         .map(|corner| draw.model.transform_point3(corner)),
                 );
-                bounds
-                    .entry(object.clone())
-                    .or_insert(Aabb::EMPTY)
-                    .union(&draw_bounds);
+                match bounds.get_mut(object) {
+                    Some(bounds) => bounds.union(&draw_bounds),
+                    None => {
+                        let mut object_bounds = Aabb::EMPTY;
+                        object_bounds.union(&draw_bounds);
+                        bounds.insert(object.clone(), object_bounds);
+                    }
+                }
             }
-            let node = graph.insert(
+            graph.insert(
                 None,
                 draw.model,
                 NodeContent::Mesh {
@@ -205,29 +279,21 @@ impl PickGeometry {
                 },
                 NodeFlags::DEFAULT,
             );
-            if !anchors.contains_key(&object) {
-                ordered.push(object.clone());
+            if !anchors.contains_key(object) {
                 anchors.insert(
                     object.clone(),
-                    object_pose(scene, &object)
+                    object_pose(scene, object)
                         .map_or_else(|| draw.model.w_axis.truncate(), |pose| pose.anchor),
                 );
             }
-            if objects.len() <= node.0 as usize {
-                objects.resize(node.0 as usize + 1, None);
-            }
-            objects[node.0 as usize] = Some(object);
         }
         graph.update_world_transforms();
         Self {
+            topology,
             graph,
-            meshes,
-            objects,
-            ordered,
             anchors,
             bounds,
-            mesh_keys: frame.meshes.iter().map(|mesh| mesh.key.clone()).collect(),
-            draws: picked,
+            models,
         }
     }
 }
@@ -466,6 +532,10 @@ mod tests {
         assert!(
             !Arc::ptr_eq(&again.geometry, &moved.geometry),
             "a moved piece must rebuild it"
+        );
+        assert!(
+            Arc::ptr_eq(&again.geometry.topology, &moved.geometry.topology),
+            "a moved piece draws the same meshes for the same object, so it keeps them"
         );
         let object = EditorObject::StagePiece("deck".into());
         assert_ne!(

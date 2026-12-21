@@ -4,16 +4,7 @@ use super::*;
 pub(super) fn empty_pick(camera: Camera) -> PickSnapshot {
     PickSnapshot {
         camera,
-        geometry: Arc::new(PickGeometry {
-            graph: SceneGraph::new(),
-            meshes: Vec::new(),
-            objects: Vec::new(),
-            ordered: Vec::new(),
-            anchors: HashMap::new(),
-            bounds: HashMap::new(),
-            mesh_keys: Vec::new(),
-            draws: Vec::new(),
-        }),
+        geometry: Arc::default(),
         gizmo_pivot: None,
         gizmo_space: Default::default(),
     }
