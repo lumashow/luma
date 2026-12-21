@@ -1,12 +1,18 @@
-//! What each frame of the window cost, from Rune's frame reports.
+//! What each frame of the window cost, from Rune's frame reports, and which
+//! frames of the stage it showed.
 //!
-//! It reports each frame: whether it drew, when, and
-//! the milliseconds of its update (handlers, view, layout) and its encode.
+//! The window and the stage draw at rates of their own. The window's frame is
+//! a redraw of the app: whether it drew, when, and the milliseconds of its
+//! update (handlers, view, layout) and its encode. The stage's frame is one
+//! picture of the show, which the window shows for one or more of its own
+//! frames; the renderer may also draw one the window never shows.
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+use luma_render::StageMoment;
 use rune::{FrameEncoded, FrameOutcome, FramePresented};
 use serde_json::{Value, json};
 
@@ -50,7 +56,7 @@ impl Stats {
     }
 }
 
-/// Collects the window's frames while recording is on. Fed on the UI thread.
+/// Collects the window's and the stage's frames while recording is on.
 #[derive(Clone, Default)]
 pub struct Recorder {
     shared: Arc<Shared>,
@@ -69,6 +75,15 @@ struct State {
     unchanged: usize,
     skipped: usize,
     presented: Vec<Instant>,
+    /// Window frames submitted and not yet known to be on the display.
+    waiting: VecDeque<Waiting>,
+    /// Window frame started to window frame on the display, milliseconds.
+    window_age: Vec<f32>,
+    /// The stage frame the window shows now.
+    stage: Option<StageFrame>,
+    stage_drawn: usize,
+    /// Every stage frame that reached the display: when, and which.
+    stage_shown: Vec<(Instant, StageFrame)>,
 }
 
 struct Drawn {
@@ -77,18 +92,55 @@ struct Drawn {
     encode_ms: Option<f64>,
 }
 
+struct Waiting {
+    seq: u64,
+    started: Option<Instant>,
+    stage: Option<StageFrame>,
+}
+
+#[derive(Clone, Copy)]
+struct StageFrame {
+    serial: u64,
+    asked: Instant,
+}
+
 impl Recorder {
+    /// Listen for the stage's frames. Once per process.
+    pub fn watch_stage(&self) {
+        let recorder = self.clone();
+        luma_render::watch_frames(move |moment| {
+            if !recorder.recording() {
+                return;
+            }
+            let mut state = recorder.state();
+            match moment {
+                StageMoment::Drawn => state.stage_drawn += 1,
+                StageMoment::Taken { serial, asked } => {
+                    state.stage = Some(StageFrame { serial, asked });
+                }
+            }
+        });
+    }
+
     pub fn encoded(&self, frame: &FrameEncoded) {
         if !self.shared.recording.load(Ordering::Relaxed) {
             return;
         }
         let mut state = self.state();
         match frame.outcome() {
-            FrameOutcome::Drawn => state.drawn.push(Drawn {
-                at: frame.at(),
-                update_ms: frame.update_ms(),
-                encode_ms: frame.encode_ms(),
-            }),
+            FrameOutcome::Drawn => {
+                state.drawn.push(Drawn {
+                    at: frame.at(),
+                    update_ms: frame.update_ms(),
+                    encode_ms: frame.encode_ms(),
+                });
+                let stage = state.stage;
+                state.waiting.push_back(Waiting {
+                    seq: frame.seq(),
+                    started: frame.started(),
+                    stage,
+                });
+            }
             FrameOutcome::Unchanged => state.unchanged += 1,
             _ => state.skipped += 1,
         }
@@ -98,8 +150,29 @@ impl Recorder {
         if !self.shared.recording.load(Ordering::Relaxed) {
             return;
         }
-        if let Some(at) = frame.presented_at() {
-            self.state().presented.push(at);
+        let mut state = self.state();
+        // Frames are reported in order, so one before this never will be.
+        while state.waiting.front().is_some_and(|w| w.seq < frame.seq()) {
+            state.waiting.pop_front();
+        }
+        let waiting = state
+            .waiting
+            .pop_front_if(|waiting| waiting.seq == frame.seq());
+        let Some(at) = frame.presented_at() else {
+            return;
+        };
+        state.presented.push(at);
+        let Some(waiting) = waiting else { return };
+        if let Some(started) = waiting.started {
+            state.window_age.push(ms_between(started, at));
+        }
+        if let Some(stage) = waiting.stage
+            && state
+                .stage_shown
+                .last()
+                .is_none_or(|(_, last)| last.serial != stage.serial)
+        {
+            state.stage_shown.push((at, stage));
         }
     }
 
@@ -138,12 +211,33 @@ pub struct Report {
     /// Present to present, when the platform says when a frame reached the
     /// display (X11 does not).
     presented: Option<(usize, Stats)>,
+    /// Window frame started to the same frame on the display: how old what a
+    /// person typed or scrolled is when they see it.
+    window_age: Option<Stats>,
+    /// Stage frames the renderer finished drawing.
+    stage_drawn: usize,
+    /// Stage frames that reached the display.
+    stage_shown: usize,
+    /// Stage frames asked for between two that were shown, and not shown.
+    stage_dropped: usize,
+    /// One stage frame on the display to the next.
+    stage_interval: Option<Stats>,
+    /// A stage frame's inputs read to the frame on the display.
+    stage_age: Option<Stats>,
+}
+
+fn ms_between(from: Instant, to: Instant) -> f32 {
+    to.saturating_duration_since(from).as_secs_f32() * 1000.0
+}
+
+fn some(samples: &[f32]) -> Option<Stats> {
+    (!samples.is_empty()).then(|| Stats::of(samples))
 }
 
 fn intervals(at: impl Iterator<Item = Instant>) -> Vec<f32> {
     let at: Vec<Instant> = at.collect();
     at.windows(2)
-        .map(|pair| (pair[1] - pair[0]).as_secs_f32() * 1000.0)
+        .map(|pair| ms_between(pair[0], pair[1]))
         .collect()
 }
 
@@ -156,8 +250,13 @@ impl Report {
                 .filter_map(of)
                 .map(|ms| ms as f32)
                 .collect();
-            (!samples.is_empty()).then(|| Stats::of(&samples))
+            some(&samples)
         };
+        let shown = &state.stage_shown;
+        let stage_age: Vec<f32> = shown
+            .iter()
+            .map(|(at, frame)| ms_between(frame.asked, *at))
+            .collect();
         let presented = intervals(state.presented.iter().copied());
         Self {
             seconds: state.started.map_or(0.0, |at| at.elapsed().as_secs_f64()),
@@ -169,32 +268,49 @@ impl Report {
             encode: cut(|frame| frame.encode_ms),
             presented: (!presented.is_empty())
                 .then(|| (state.presented.len(), Stats::of(&presented))),
+            window_age: some(&state.window_age),
+            stage_drawn: state.stage_drawn,
+            stage_shown: shown.len(),
+            stage_dropped: shown
+                .windows(2)
+                .map(|pair| (pair[1].1.serial - pair[0].1.serial) as usize - 1)
+                .sum(),
+            stage_interval: some(&intervals(shown.iter().map(|(at, _)| *at))),
+            stage_age: some(&stage_age),
         }
     }
 
     pub fn table(&self) -> String {
         let fps = |frames: usize| frames as f64 / self.seconds.max(f64::EPSILON);
         let mut out = format!(
-            "{} frames drawn in {:.1} s: {:.1} fps  ({} unchanged, {} skipped)\n",
+            "stage: {:.1} fps shown, {:.1} fps drawn  ({} never shown)\n\
+             window: {:.1} fps redrawn, whether or not the stage had a new frame  \
+             ({} frames in {:.1} s, {} unchanged, {} skipped)\n",
+            fps(self.stage_shown),
+            fps(self.stage_drawn),
+            self.stage_dropped,
+            fps(self.drawn),
             self.drawn,
             self.seconds,
-            fps(self.drawn),
             self.unchanged,
             self.skipped
         );
         out += &format!(
-            "\n{:<58} {:>7} {:>7} {:>7} {:>7}\n",
-            "UI thread  (ms per drawn frame)", "mean", "p50", "p95", "max"
+            "\n{:<58} {:>7} {:>7} {:>7} {:>7} {:>7}\n",
+            "Stage frames on the display  (ms)", "mean", "p50", "p95", "p99", "max"
         );
         let row = |name: &str, ms: Option<Stats>| {
             let text = ms.map_or("  (not reported)".to_owned(), |ms| {
                 format!(
-                    "{:>7.2} {:>7.2} {:>7.2} {:>7.2}",
-                    ms.mean, ms.p50, ms.p95, ms.max
+                    "{:>7.2} {:>7.2} {:>7.2} {:>7.2} {:>7.2}",
+                    ms.mean, ms.p50, ms.p95, ms.p99, ms.max
                 )
             });
             format!("  {name:<56} {text}\n")
         };
+        out += &row("shown to shown", self.stage_interval);
+        out += &row("inputs read to shown", self.stage_age);
+        out += "\nWindow frames  (ms per frame the UI thread drew)\n";
         out += &row("drawn to drawn", Some(self.interval));
         out += &row("  update: handlers, view, layout", self.update);
         out += &row("  encode", self.encode);
@@ -202,6 +318,7 @@ impl Report {
             Some((frames, ms)) => {
                 out += &format!("  presented {frames} ({:.1} fps)\n", fps(frames));
                 out += &row("present to present", Some(ms));
+                out += &row("started to on the display", self.window_age);
             }
             None => out += "  the platform reported no present times\n",
         }
@@ -217,6 +334,14 @@ impl Report {
             "interval": self.interval.json(),
             "update": self.update.map(Stats::json),
             "encode": self.encode.map(Stats::json),
+            "started_to_display": self.window_age.map(Stats::json),
+            "stage": {
+                "shown": self.stage_shown,
+                "drawn": self.stage_drawn,
+                "never_shown": self.stage_dropped,
+                "interval": self.stage_interval.map(Stats::json),
+                "age": self.stage_age.map(Stats::json),
+            },
             "presented": self.presented.map(|(frames, ms)| json!({ "frames": frames, "interval": ms.json() })),
         })
     }

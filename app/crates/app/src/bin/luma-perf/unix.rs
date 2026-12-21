@@ -9,8 +9,9 @@
 //! It opens the window `Luma` opens, walks to the venue and the track's
 //! newest score by pressing what a person presses, moves the playhead to
 //! `--from`, plays, and records every frame for `--seconds`. The report is
-//! the frame rate the window drew, what the UI thread spent on each frame,
-//! and what the GPU spent on the stage.
+//! the stage's frame rate, shown and drawn, the rate the window redrew at,
+//! what the UI thread spent on each of its frames, and what the GPU spent on
+//! the stage.
 //!
 //! `--attach 'perf record -g -p {pid} -o perf.data'` runs a profiler over
 //! exactly the recorded seconds: the command starts when recording does, with
@@ -131,6 +132,7 @@ pub fn main() {
     });
 
     let frames = frames::Recorder::default();
+    frames.watch_stage();
     let gpu = gpu::Watch::install();
     let nodes = Arc::new(Mutex::new(Vec::new()));
     let socket = std::env::temp_dir().join(format!("luma-perf-{}.sock", std::process::id()));
@@ -193,6 +195,10 @@ fn run(
     open_score(driver, &args.venue, &args.track)?;
     // The clip previews and the waveform load after the timeline shows.
     driver.wait(Duration::from_secs(3));
+    // The first run of a build compiles them, and draws no stage until then.
+    driver.until("the shaders to compile", |nodes| {
+        (!nodes.iter().any(|node| node.label == "Compiling shaders…")).then_some(())
+    })?;
     for (role, label) in &args.presses {
         driver.press(role, label)?;
         driver.wait(Duration::from_millis(300));

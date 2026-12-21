@@ -169,6 +169,8 @@ pub struct Presentation<'a> {
 /// the renderer.
 pub struct AsyncPresentation {
     pub serial: u64,
+    /// When the frame was submitted.
+    pub asked: Instant,
     /// Physical pixels across.
     pub width: u32,
     /// Physical pixels down.
@@ -558,6 +560,30 @@ pub fn watch_timings(watch: impl Fn(&FrameTimings) + Send + Sync + 'static) {
     let _ = TIMINGS_WATCH.set(Box::new(watch));
 }
 
+/// What became of a live stage frame, for a tool that counts them.
+#[derive(Debug, Clone, Copy)]
+pub enum StageMoment {
+    /// The renderer finished drawing it, shown or not.
+    Drawn,
+    /// The window took it to show, from its next frame on. `asked` is when
+    /// the frame was submitted, right after its inputs were read.
+    Taken { serial: u64, asked: Instant },
+}
+
+static FRAMES_WATCH: std::sync::OnceLock<Box<dyn Fn(StageMoment) + Send + Sync>> =
+    std::sync::OnceLock::new();
+
+/// The first call's `watch` stays.
+pub fn watch_frames(watch: impl Fn(StageMoment) + Send + Sync + 'static) {
+    let _ = FRAMES_WATCH.set(Box::new(watch));
+}
+
+fn tell(moment: StageMoment) {
+    if let Some(watch) = FRAMES_WATCH.get() {
+        watch(moment);
+    }
+}
+
 enum GpuSlot<R> {
     Idle,
     Rendering { serial: u64 },
@@ -942,6 +968,10 @@ impl AsyncViewport {
             .take_latest();
         match taken {
             Some(Ok(mut presentation)) => {
+                tell(StageMoment::Taken {
+                    serial: presentation.serial,
+                    asked: presentation.asked,
+                });
                 presentation.since_previous = self
                     .pacing
                     .lock()
@@ -1254,7 +1284,7 @@ fn render_worker(shared: &Shared<FrameRequest, anyhow::Result<AsyncPresentation>
             renderer
         })
         .map_err(|error| error.to_string());
-    let mut pending: [Option<(u64, PendingFrame)>; PRESENTATION_SLOTS] =
+    let mut pending: [Option<(u64, Instant, PendingFrame)>; PRESENTATION_SLOTS] =
         std::array::from_fn(|_| None);
     // Timestamp queries use a single ordered measurement stream. Ordinary
     // frames continue to occupy the remaining presentation slots around it.
@@ -1300,7 +1330,7 @@ fn render_worker(shared: &Shared<FrameRequest, anyhow::Result<AsyncPresentation>
                     if measure {
                         profile_slot = Some(slot);
                     }
-                    pending[slot] = Some((serial, readback));
+                    pending[slot] = Some((serial, request.submitted, readback));
                 }
                 Err(error) => retire(shared, slot, serial, Err(anyhow::anyhow!(error.clone()))),
             }
@@ -1316,7 +1346,7 @@ fn render_worker(shared: &Shared<FrameRequest, anyhow::Result<AsyncPresentation>
             if let Err(error) = renderer.poll_live() {
                 let message = error.to_string();
                 for (slot, in_flight) in pending.iter_mut().enumerate() {
-                    if let Some((serial, _)) = in_flight.take() {
+                    if let Some((serial, ..)) = in_flight.take() {
                         retire(shared, slot, serial, Err(anyhow::anyhow!(message.clone())));
                     }
                 }
@@ -1326,13 +1356,14 @@ fn render_worker(shared: &Shared<FrameRequest, anyhow::Result<AsyncPresentation>
 
         for (slot, in_flight) in pending.iter_mut().enumerate() {
             let completed = match in_flight.as_mut() {
-                Some((_, readback)) => readback.try_complete(),
+                Some((.., readback)) => readback.try_complete(),
                 None => continue,
             };
             match completed {
                 Ok(None) => {}
                 Ok(Some(frame)) => {
-                    let (serial, _) = in_flight.take().expect("completed readback was in flight");
+                    let (serial, asked, _) =
+                        in_flight.take().expect("completed readback was in flight");
                     if profile_slot == Some(slot) {
                         profile_slot = None;
                     }
@@ -1351,6 +1382,7 @@ fn render_worker(shared: &Shared<FrameRequest, anyhow::Result<AsyncPresentation>
                         gpu_free = Some(finished);
                         finished.saturating_duration_since(had_it)
                     };
+                    tell(StageMoment::Drawn);
                     // Counted here, before `retire` decides whether anyone gets
                     // to see this frame: a frame dropped for being stale is
                     // still a frame the GPU finished, and it is the only
@@ -1371,6 +1403,7 @@ fn render_worker(shared: &Shared<FrameRequest, anyhow::Result<AsyncPresentation>
                         serial,
                         Ok(AsyncPresentation {
                             serial,
+                            asked,
                             width: frame.width,
                             height: frame.height,
                             image: frame.image,
@@ -1394,7 +1427,7 @@ fn render_worker(shared: &Shared<FrameRequest, anyhow::Result<AsyncPresentation>
                     );
                 }
                 Err(error) => {
-                    let (serial, _) = in_flight.take().expect("failed readback was in flight");
+                    let (serial, ..) = in_flight.take().expect("failed readback was in flight");
                     if profile_slot == Some(slot) {
                         profile_slot = None;
                     }
@@ -1449,6 +1482,7 @@ mod supervision {
     fn picture(serial: u64) -> AsyncPresentation {
         AsyncPresentation {
             serial,
+            asked: Instant::now(),
             width: 1,
             height: 1,
             image: Presented::Pixels(Vec::new()),
