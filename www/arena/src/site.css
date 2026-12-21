@@ -272,6 +272,15 @@ body { overflow-x: clip; }
   font-family: var(--font-sans);
   font-variant-numeric: tabular-nums;
 }
+.lb-eval {
+  --cols: 2.25rem minmax(0, 19rem) minmax(0, 1fr) 4.5rem 6.5rem;
+}
+.lb-eval .lb-name, .lb-eval .lb-meta {
+  white-space: normal;
+  overflow: visible;
+  text-overflow: clip;
+  line-height: 1.35;
+}
 .lb-head, .lb-row summary {
   display: grid;
   grid-template-columns: var(--cols);
