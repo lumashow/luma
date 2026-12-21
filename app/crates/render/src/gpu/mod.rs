@@ -288,6 +288,7 @@ pub struct Renderer {
     targets: Option<Targets>,
     target_memory: target_memory::TargetMemory,
     medium_cache: crate::medium::Cache,
+    panel_volume: crate::panel_volume::Atlas,
     shadow_hierarchy: crate::shadow_hierarchy::Targets,
     /// The previous live frame's eye, target and field of view, to tell a
     /// moving camera from a still one.
@@ -350,6 +351,9 @@ pub struct Gpu {
     haze_layout: wgpu::BindGroupLayout,
     medium_cache_layout: wgpu::BindGroupLayout,
     medium_cache_pipeline: wgpu::ComputePipeline,
+    /// The bake of each face's light in the haze (`panel_volume.rs`).
+    panel_volume_layout: wgpu::BindGroupLayout,
+    panel_volume_pipeline: wgpu::ComputePipeline,
     shadow_hierarchy_pipelines: crate::shadow_hierarchy::Pipelines,
     /// The baked volumetric density field. Belongs here rather than on the
     /// renderer because no frame mutates it — it is a function of the device

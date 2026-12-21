@@ -183,7 +183,7 @@ impl Renderer {
             .filter(|(_, cone)| cone.intensity * cone.color.max_element() > budget.dark_cone)
             .take(crate::frame::MAX_FIXTURE_CONES)
             .unzip();
-        let (panel_words, panel_of) = crate::panel::pack(&frame.panels, &kept);
+        let (mut panel_words, panel_of) = crate::panel::pack(&frame.panels, &kept);
         let camera_bits = [
             frame.camera.eye.x,
             frame.camera.eye.y,
@@ -442,6 +442,16 @@ impl Renderer {
         // The far-field grid chain runs under the compute kernels whenever
         // there is haze to march.
         let grid_fog = budget.marched && !per_ray && haze_density >= 0.001;
+        // Each face of cells the compute kernels can see gets a brick of
+        // its light in the haze, baked below from this frame alone.
+        let panel_bricks = if grid_fog {
+            crate::panel_volume::bricks(&cores, &rests, view_proj, frame.camera.eye)
+        } else {
+            Vec::new()
+        };
+        crate::panel_volume::mark(&mut panel_words, &panel_bricks);
+        self.panel_volume
+            .ensure(&self.gpu.device, panel_bricks.len());
         // The far-field grid's radial extent: the haze uniform's `shadow.w`,
         // and the surface pass's `surface_fog.x` when it reads that grid.
         let fog_far = fixture_cones
@@ -968,6 +978,46 @@ impl Renderer {
             wgpu::BufferUsages::STORAGE,
             "panels",
         );
+        if !panel_bricks.is_empty() {
+            let uniform = self.storage(
+                &mut encoder,
+                &[crate::panel_volume::Uniform {
+                    camera: frame.camera.eye.extend(Transport::WHITE_LEAK).to_array(),
+                }],
+                wgpu::BufferUsages::UNIFORM,
+                "panel-volume",
+            );
+            let bricks = self.storage(
+                &mut encoder,
+                &panel_bricks,
+                wgpu::BufferUsages::STORAGE,
+                "panel-bricks",
+            );
+            let group = self
+                .gpu
+                .device
+                .create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("panel-volume"),
+                    layout: &self.gpu.panel_volume_layout,
+                    entries: &[
+                        binding(0, uniform.as_entire_binding()),
+                        binding(1, bricks.as_entire_binding()),
+                        binding(2, panel_buf.as_entire_binding()),
+                        binding(
+                            3,
+                            wgpu::BindingResource::TextureView(&self.panel_volume.view),
+                        ),
+                    ],
+                });
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("panel-volume"),
+                timestamp_writes: pass_queries.compute("panel-volume", None),
+            });
+            pass.set_pipeline(&self.gpu.panel_volume_pipeline);
+            pass.set_bind_group(0, &group, &[]);
+            let [x, y, z] = crate::panel_volume::dispatch(panel_bricks.len());
+            pass.dispatch_workgroups(x, y, z);
+        }
         let cluster_group = |label: &str, core: &wgpu::Buffer, rest: &wgpu::Buffer| {
             self.gpu
                 .device
@@ -2001,6 +2051,10 @@ impl Renderer {
                                 binding(6, fixture_shadow_matrix_buf.as_entire_binding()),
                                 binding(13, panel_buf.as_entire_binding()),
                                 binding(
+                                    14,
+                                    wgpu::BindingResource::TextureView(&self.panel_volume.view),
+                                ),
+                                binding(
                                     7,
                                     wgpu::BindingResource::TextureView(&self.fixture_shadow_map),
                                 ),
@@ -2094,6 +2148,10 @@ impl Renderer {
                                 ),
                                 binding(6, fixture_shadow_matrix_buf.as_entire_binding()),
                                 binding(13, panel_buf.as_entire_binding()),
+                                binding(
+                                    14,
+                                    wgpu::BindingResource::TextureView(&self.panel_volume.view),
+                                ),
                                 binding(
                                     7,
                                     wgpu::BindingResource::TextureView(&self.fixture_shadow_map),

@@ -641,3 +641,102 @@ fn fog_block_stats_follow_frames_and_resizes() -> anyhow::Result<()> {
     assert!(renderer.fog_block_stats()?.is_none());
     Ok(())
 }
+
+/// Two bars of eight cells side by side over the floor, each a face of cells
+/// with its own brick of light in the haze (`panel_volume.rs`), seen from
+/// the side through even haze.
+fn bars_frame(quality: crate::scene_desc::Quality) -> crate::frame::Frame {
+    use crate::panel::{Cell, Footprint, Panel};
+    use glam::Vec2;
+    let mut frame = fixture_surface_frame(2);
+    frame.fixture_surface_lighting = false;
+    frame.geometry_shadows = true;
+    frame.haze_density = 0.7;
+    (frame.haze_steps, frame.haze_resolution) = quality.limit_haze(8, crate::LIVE_HAZE_RESOLUTION);
+    frame.quality = quality;
+    let cells: Vec<_> = (0..8)
+        .map(|i| Cell {
+            at: Vec2::new((i as f32 - 3.5) * 0.12, 0.0),
+            size: Vec2::new(0.1, 0.08),
+            intensity: 0.4,
+            colour: if i % 2 == 0 {
+                Vec3::new(1.0, 0.3, 0.1)
+            } else {
+                Vec3::new(0.1, 0.4, 1.0)
+            },
+        })
+        .collect();
+    let half = Vec2::new(0.48, 0.04);
+    for (i, cone) in frame.fixture_cones.iter_mut().enumerate() {
+        cone.position = Vec3::new(if i == 0 { -1.3 } else { 1.3 }, 0.0, 3.0);
+        // Short enough that the shared grid never takes its light
+        // (`fog_grid::handover`): the march carries all of it.
+        cone.range = crate::fog_grid::SOURCE_INNER;
+        cone.intensity = 3.2;
+        cone.cos_beam = 12.0_f32.to_radians().cos();
+        cone.cos_field = 25.0_f32.to_radians().cos();
+        cone.lens.radius = 0.48;
+        frame.panels.push(Panel::new(
+            i,
+            Vec3::X,
+            (-half, half),
+            0.08,
+            (&cells, 8),
+            Footprint::of(cone.cos_beam, cone.cos_field),
+        ));
+    }
+    frame
+}
+
+/// A face's light read back from its brick keeps the per-ray reference's
+/// energy, which takes `panel_scatter` at every sample.
+#[test]
+fn panel_haze_from_its_brick_keeps_the_reference_energy() -> anyhow::Result<()> {
+    let mut renderer = Renderer::new()?;
+    for quality in [
+        crate::scene_desc::Quality::High,
+        crate::scene_desc::Quality::Medium,
+    ] {
+        assert_reference_energy(&mut renderer, &bars_frame(quality))?;
+    }
+    Ok(())
+}
+
+/// The bricks are baked from each frame alone. A bar that goes dark leaves
+/// no light in the haze on the very next frame, though the other bar, lit
+/// in its place, takes the brick its light was in.
+#[test]
+fn a_panel_gone_dark_leaves_no_light_in_the_haze() -> anyhow::Result<()> {
+    let gpu = Arc::new(Gpu::build()?);
+    let mut renderer = Renderer::on(gpu.clone());
+    let mut frame = bars_frame(crate::scene_desc::Quality::High);
+    frame.fixture_cones[1].intensity = 0.0;
+    let mut lit = Vec::new();
+    for i in 0..4 {
+        frame.time = i as f32 / 60.0;
+        lit = renderer.render_next(&frame, 160, 120, 1)?;
+    }
+    frame.fixture_cones[0].intensity = 0.0;
+    frame.fixture_cones[1].intensity = 3.2;
+    frame.time += 1.0 / 60.0;
+    let next = renderer.render_next(&frame, 160, 120, 1)?;
+    let fresh = Renderer::on(gpu).render_next(&frame, 160, 120, 1)?;
+    // What the first bar lit, and what of the second frame differs from a
+    // renderer that never saw it lit.
+    let gone: f64 = lit
+        .iter()
+        .zip(&fresh)
+        .map(|(&a, &b)| f64::from(a.saturating_sub(b)))
+        .sum();
+    let left: f64 = next
+        .iter()
+        .zip(&fresh)
+        .map(|(&a, &b)| (f64::from(a) - f64::from(b)).abs())
+        .sum();
+    assert!(gone > 10_000.0, "the first bar must light the haze: {gone}");
+    assert!(
+        left < 0.01 * gone,
+        "the dark bar left {left} of its {gone} in the haze"
+    );
+    Ok(())
+}

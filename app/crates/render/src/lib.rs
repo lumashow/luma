@@ -53,6 +53,7 @@ mod medium;
 pub mod metrics;
 pub mod overlay;
 pub mod panel;
+mod panel_volume;
 mod pass_profile;
 pub mod photometry;
 mod post;

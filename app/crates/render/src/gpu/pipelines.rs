@@ -18,7 +18,9 @@ use super::materials::{
 use super::scene_pipelines::{ScenePipelineSource, mesh_vertex_layout};
 use super::stats::RendererProfile;
 use super::targets::shadow_texture_array;
-use super::wgsl::{beam_transport_wgsl, composite_wgsl, scene_bindings_wgsl, scene_wgsl, shader};
+use super::wgsl::{
+    beam_transport_wgsl, composite_wgsl, panel_volume_wgsl, scene_bindings_wgsl, scene_wgsl, shader,
+};
 use super::{Channels, Gpu, MSAA_SAMPLES, SCENE_FORMAT};
 
 impl Gpu {
@@ -275,6 +277,17 @@ impl Gpu {
                     13,
                     wgpu::ShaderStages::FRAGMENT | wgpu::ShaderStages::COMPUTE,
                 ),
+                // Each face's light in the haze (`panel_volume.rs`).
+                wgpu::BindGroupLayoutEntry {
+                    binding: 14,
+                    visibility: wgpu::ShaderStages::FRAGMENT | wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D3,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
                 crate::haze_sim::layout_entry(
                     wgpu::ShaderStages::FRAGMENT | wgpu::ShaderStages::COMPUTE,
                 ),
@@ -553,6 +566,40 @@ impl Gpu {
                 ),
                 module: &medium_cache_module,
                 entry_point: Some("build_cache"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                cache: None,
+            });
+        let panel_volume_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("panel-volume"),
+                entries: &[
+                    uniform_entry(0, wgpu::ShaderStages::COMPUTE),
+                    storage_entry(1, wgpu::ShaderStages::COMPUTE),
+                    storage_entry(2, wgpu::ShaderStages::COMPUTE),
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 3,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::StorageTexture {
+                            access: wgpu::StorageTextureAccess::WriteOnly,
+                            format: wgpu::TextureFormat::Rgba16Float,
+                            view_dimension: wgpu::TextureViewDimension::D3,
+                        },
+                        count: None,
+                    },
+                ],
+            });
+        let panel_volume_pipeline =
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("panel-volume"),
+                layout: Some(
+                    &device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                        label: Some("panel-volume"),
+                        bind_group_layouts: &[Some(&panel_volume_layout)],
+                        immediate_size: 0,
+                    }),
+                ),
+                module: &shader(&device, "panel-volume", &panel_volume_wgsl()),
+                entry_point: Some("bake_panels"),
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
                 cache: None,
             });
@@ -1293,6 +1340,8 @@ impl Gpu {
             haze_layout,
             medium_cache_layout,
             medium_cache_pipeline,
+            panel_volume_layout,
+            panel_volume_pipeline,
             shadow_hierarchy_pipelines,
             haze_sim,
             haze_field,

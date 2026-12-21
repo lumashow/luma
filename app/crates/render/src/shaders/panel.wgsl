@@ -18,7 +18,8 @@
 // edge as an angle; the beam's weight, the blur's width and half the lit
 // cells' extent; the lit cells' centre and spread; the same for each quarter
 // of them; each quarter's light, in its colour and in white; how many parts
-// the lit cells are in), then each part's bounds and its share of the light,
+// the lit cells are in, and the face's brick of light in the haze
+// (`panel_volume.rs`) or minus one), then each part's bounds and its share of the light,
 // then for a face with a texture the kernel's table, the pattern and its
 // blurred levels.
 

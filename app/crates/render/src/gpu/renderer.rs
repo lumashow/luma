@@ -93,6 +93,7 @@ impl Renderer {
         let visibility = crate::visibility::Visibility::new(device);
 
         let medium_cache = crate::medium::Cache::new(&gpu.device);
+        let panel_volume = crate::panel_volume::Atlas::new(&gpu.device);
         let shadow_hierarchy = crate::shadow_hierarchy::Targets::new(
             &gpu.device,
             FIXTURE_SHADOW_SIZE,
@@ -142,6 +143,7 @@ impl Renderer {
             targets: None,
             target_memory: super::target_memory::TargetMemory::new(),
             medium_cache,
+            panel_volume,
             shadow_hierarchy,
             last_live_camera: None,
             profiler,

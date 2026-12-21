@@ -114,6 +114,8 @@ struct FixtureShadowMatrix {
 @group(0) @binding(12) var shadow_ranges_extra: texture_2d_array<f32>;
 // The cells behind the cones that a face of cells casts (`panel.rs`).
 @group(0) @binding(13) var<storage, read> panel_data: array<vec4<f32>>;
+// Each face's light in the haze, baked for this frame (`panel_volume.rs`).
+@group(0) @binding(14) var panel_volume: texture_3d<f32>;
 
 @group(3) @binding(0) var camera_fog: texture_3d<f32>;
 
@@ -657,6 +659,50 @@ fn traced_interval(li: u32, ray: SceneRay, a: f32, b: f32) -> vec3<f32> {
     return interval_integral(li, ray, a, b, true);
 }
 
+/// A face's brick in the haze's volume, as the march reads it: the face's
+/// axes, its extent and depth (`panel_volume_map.wgsl`) and where the brick
+/// lies in the atlas. A negative `slot` is a face with no brick.
+struct PanelBrickView {
+    right: vec3<f32>,
+    up: vec3<f32>,
+    reach: vec2<f32>,
+    widen: f32,
+    depth: f32,
+    corner: vec3<f32>,
+    slot: f32,
+    texel: vec3<f32>,
+}
+
+fn panel_brick_view(li: u32) -> PanelBrickView {
+    let rest = light_rest[li];
+    let start = u32(rest.panel);
+    let head = panel_data[start];
+    var view: PanelBrickView;
+    view.right = head.xyz;
+    view.up = cross(rest.direction, head.xyz);
+    view.reach = panel_data[start + 2u].zw;
+    view.widen = rest.field_tangent * PANEL_WIDEN;
+    // How far the march carries the light (`beam_span`, `panel_volume::depth`).
+    view.depth = max(min(light_core[li].range, rest.handover * FOG_HANDOVER_BAND), 1e-3);
+    view.slot = panel_data[start + PANEL_HEAD - 1u].y;
+    view.corner = panel_brick_corner(u32(max(view.slot, 0.0)));
+    view.texel = 1.0 / vec3<f32>(textureDimensions(panel_volume));
+    return view;
+}
+
+/// The light the haze at `q` (from the cone's position) scatters toward the
+/// camera per unit of haze, read from the face's brick between its voxels.
+fn panel_brick_light(view: PanelBrickView, direction: vec3<f32>, q: vec3<f32>) -> vec3<f32> {
+    let h = dot(q, direction);
+    if h <= 0.0 { return vec3<f32>(0.0); }
+    let across = vec2<f32>(dot(q, view.right), dot(q, view.up))
+        / panel_brick_extent(view.reach, view.widen, view.depth, h);
+    if any(abs(across) > vec2<f32>(1.0)) { return vec3<f32>(0.0); }
+    let w = min(panel_brick_slice(h, view.depth), 1.0);
+    let texel = view.corner + vec3<f32>((across * 0.5 + 0.5) * (PANEL_BRICK.xy - 1.0), w * (PANEL_BRICK.z - 1.0)) + 0.5;
+    return textureSampleLevel(panel_volume, haze_noise_sampler, texel * view.texel, 0.0).rgb;
+}
+
 fn interval_integral(li: u32, ray: SceneRay, a: f32, b: f32, traced: bool) -> vec3<f32> {
     if b <= a { return vec3<f32>(0.0); }
     let core = light_core[li];
@@ -671,8 +717,10 @@ fn interval_integral(li: u32, ray: SceneRay, a: f32, b: f32, traced: bool) -> ve
     // resolve the cells the ray passes.
     let panel = rest.panel > 0.5;
     var panel_sum = vec3<f32>(0.0);
+    var brick: PanelBrickView;
     if panel {
         pieces = max(pieces, panel_pieces(rest.panel, rest.direction, oc + ray.dir * a, oc + ray.dir * b));
+        brick = panel_brick_view(li);
     }
     let nodes = array<f32, 4>(-0.8611363116, -0.3399810436, 0.3399810436, 0.8611363116);
     let weights = array<f32, 4>(0.3478548451, 0.6521451549, 0.6521451549, 0.3478548451);
@@ -704,13 +752,19 @@ fn interval_integral(li: u32, ray: SceneRay, a: f32, b: f32, traced: bool) -> ve
             let d2 = dot(q, q);
             let distance = sqrt(d2);
             if panel {
-                let cells = panel_scatter(rest.panel, rest.direction, rest.cos_beam, rest.cos_field, q, ray.dir);
+                // The face's light here toward the camera: its brick's, or
+                // for a face that has none, the cells' own.
+                var light: vec3<f32>;
+                if brick.slot >= 0.0 {
+                    light = panel_brick_light(brick, rest.direction, q);
+                } else {
+                    light = panel_tint(panel_scatter(rest.panel, rest.direction, rest.cos_beam, rest.cos_field, q, ray.dir))
+                        * (beam_range_falloff(distance, core.range) * (1.0 - grid_share(rest.handover, distance)));
+                }
                 let world = haze.camera_pos.xyz + ray.dir * t;
-                var value = beam_range_falloff(distance, core.range)
-                    * (1.0 - grid_share(rest.handover, distance))
-                    * haze_density_at(world) * mix(left_field, right_field, nodes[j] * 0.5 + 0.5);
+                var value = haze_density_at(world) * mix(left_field, right_field, nodes[j] * 0.5 + 0.5);
                 if traced { value *= stage_visibility(world, core.position); }
-                panel_sum += panel_tint(cells) * (value * h * (1.0 + tangent * tangent) * width * 0.5 * weights[j]);
+                panel_sum += light * (value * h * (1.0 + tangent * tangent) * width * 0.5 * weights[j]);
                 continue;
             }
             let angular = angular_profile(lens_cos_angle(q, rest.direction, rest.lens_distance, distance, rest.cos_field), rest.cos_beam, rest.cos_field);
