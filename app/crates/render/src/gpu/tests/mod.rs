@@ -1,3 +1,4 @@
+mod bounce;
 mod haze;
 mod haze_sim;
 mod quality;

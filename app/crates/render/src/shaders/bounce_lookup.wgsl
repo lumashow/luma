@@ -16,6 +16,13 @@ struct BounceFound {
     weight: f32,
 };
 
+// A disc speaks for its own surface: points that face as it does, as the
+// bake joins discs into one surface (`neighbours` in `bounce/bake.rs`). A
+// small face with no discs of its own, a wedge on the deck or a mixer on a
+// table, takes the air's light. Lit by the deck's discs, which face the
+// sky, it drew as a black square as far as they reach.
+const BOUNCE_SAME_FACING: f32 = 0.9;
+
 /// Whether `p` is on the disc's side of everything that stands by it.
 fn bounce_same_side(disc: BounceDisc, p: vec3<f32>) -> bool {
     return dot(disc.clip0.xyz, p) - disc.clip0.w >= -0.01
@@ -40,8 +47,8 @@ fn bounce_at(p: vec3<f32>, n: vec3<f32>) -> BounceFound {
         let disc = bounce_discs[j];
         let d = p - disc.pos;
         let t = 1.0 - dot(d, d) / (disc.reach * disc.reach);
-        if t <= 0.0 || !bounce_same_side(disc, lifted) { continue; }
-        let facing = max(dot(n, disc.normal), 0.0);
+        let facing = dot(n, disc.normal);
+        if t <= 0.0 || facing < BOUNCE_SAME_FACING || !bounce_same_side(disc, lifted) { continue; }
         let plane = saturate(1.0 - abs(dot(d, disc.normal)) / max(0.35 * disc.reach, 0.05));
         // Small discs speak louder where they are.
         let w = t * t / (disc.reach * disc.reach) * facing * facing * facing * facing * plane;
