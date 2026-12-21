@@ -248,18 +248,6 @@ impl Visualizer {
             let stage = &mut *stage;
             match (stage.scene.as_mut(), stage.gpu.as_mut()) {
                 (Some(scene), Some(gpu)) => {
-                    let key = IdleKey {
-                        time_bits: time.to_bits(),
-                        camera,
-                        size: (width, height),
-                        controls: key_controls.clone(),
-                        selected: selected_fixture_ids.clone(),
-                        selected_pieces: selected_piece_ids.clone(),
-                        gizmo_mode,
-                        gizmo_hover,
-                        universe: universe.clone(),
-                        display,
-                    };
                     let moving_haze = key_controls.settings(camera.fov_y_deg).haze_moves();
                     // A strobe keeps flashing on a paused show, and the
                     // footage look's grain and sway never hold still.
@@ -277,6 +265,20 @@ impl Visualizer {
                         stage.idle = None;
                         false
                     } else {
+                        // Built only here: a stage that cannot rest has no
+                        // use for a copy of the whole universe.
+                        let key = IdleKey {
+                            time_bits: time.to_bits(),
+                            camera,
+                            size: (width, height),
+                            controls: key_controls.clone(),
+                            selected: selected_fixture_ids.clone(),
+                            selected_pieces: selected_piece_ids.clone(),
+                            gizmo_mode,
+                            gizmo_hover,
+                            universe: universe.clone(),
+                            display,
+                        };
                         match &mut stage.idle {
                             Some((held, settle)) if *held == key => *settle == 0,
                             slot => {
