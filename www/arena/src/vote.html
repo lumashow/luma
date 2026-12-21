@@ -293,15 +293,29 @@ const calls = $("calls");
 const callBtns = [...document.querySelectorAll("#calls button")];
 const MIN_WATCH_MS = 2800;
 const INVITE_KEY = /^inv_[0-9a-f]{32}$/;
+const isOpenAiVote = location.pathname.replace(/\/$/, "").endsWith("/openai/vote");
+const evalSuite = isOpenAiVote ? "v6" : (new URLSearchParams(location.search).get("suite") || "").trim().toLowerCase();
+const EVAL_META = {
+  v6: { url: "/arena/openai", title: "Vote · OpenAI Perception Eval · Luma Arena" },
+};
+if (EVAL_META[evalSuite]) {
+  document.title = EVAL_META[evalSuite].title;
+  document.querySelectorAll('a.std, #end a.go').forEach(a => { a.href = EVAL_META[evalSuite].url; });
+  const stdLink = document.querySelector("a.std");
+  if (stdLink) stdLink.textContent = "Eval results";
+}
 
 let token = "";
 let now = null, sending = false, sound = false, paused = false;
 let shownAt = 0, votesDone = 0, lastVote = null, warmTimer = null, pairGen = 0, began = false, pendingUnmuted = false;
 
 async function ensureSession() {
-  const qsKey = new URLSearchParams(location.search).get("k");
+  const params = new URLSearchParams(location.search);
+  const qsKey = params.get("k");
   if (qsKey && INVITE_KEY.test(qsKey)) {
-    try { localStorage.setItem("arena-v2-key", qsKey); history.replaceState(null, "", location.pathname); } catch {}
+    params.delete("k");
+    const keep = params.toString();
+    try { localStorage.setItem("arena-v2-key", qsKey); history.replaceState(null, "", location.pathname + (keep ? "?" + keep : "")); } catch {}
     token = qsKey;
     return token;
   }
@@ -541,7 +555,8 @@ $("fb").onclick = () => pick("right");
 callBtns.forEach(b => b.onclick = () => pick(b.dataset.c));
 
 // Jump straight into the first live pair, no second start screen.
-api("pair").then(p => showPair(p, true)).catch(() => {
+const pairPath = evalSuite ? ("pair?suite=" + encodeURIComponent(evalSuite)) : "pair";
+api(pairPath).then(p => showPair(p, true)).catch(() => {
   said.textContent = "Could not load a pair. Reload to try again.";
 });
 

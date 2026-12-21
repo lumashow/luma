@@ -1,11 +1,11 @@
 // Luma Arena Worker: open public voting (no invite gate), silent anti-troll telemetry,
 // sentinel/check/repeat injection, R2 byte-range clip serving, and effort-tracked leaderboard.
 import votePage from "./vote.html";
-import ogImage from "./og.png";
 import icon from "./icon.png";
 import dusk from "./dusk.png";
-import { home, methodology, publicBoard, CSS, CSS_VERSION } from "./pages.js";
+import { home, methodology, openaiVideoEval, publicBoard, CSS, CSS_VERSION } from "./pages.js";
 import { recomputeAll } from "./recompute.js";
+import { ogPng } from "./og.js";
 
 const BASE = "/arena";
 const CLIP = /^\/arena\/clip\/([0-9a-f]{20})\.mp4$/;
@@ -14,7 +14,15 @@ const QID = /^[0-9a-f]{32}$/;
 const TOKEN = /^[A-Za-z0-9_-]{16,64}$/;
 const CHOICES = ["left", "right", "tie", "bad"];
 const activeSuite = env => String(env.ACTIVE_SUITE || "v4");
+const evalSuites = env => new Set(String(env.EVAL_SUITES || "").split(",").map(s => s.trim().toLowerCase()).filter(Boolean));
 const hiddenModels = env => new Set(String(env.HIDDEN_MODELS || "").split(",").map(s => s.trim()).filter(Boolean));
+function resolveVoteSuite(env, requested) {
+  const def = activeSuite(env);
+  if (!requested) return def;
+  const clean = String(requested).trim().toLowerCase();
+  if (clean === def || evalSuites(env).has(clean)) return clean;
+  return def;
+}
 
 export default {
   async fetch(request, env, ctx) {
@@ -29,7 +37,20 @@ export default {
         }
         return html(await home(env, await board(env, url.searchParams.get("suite"))), "public, max-age=15, stale-while-revalidate=60");
       }
-      if (path === BASE + "/vote") return reading ? html(votePage, "no-cache") : text(405, "");
+      if (path === BASE + "/vote") {
+        if (!reading) return text(405, "");
+        if (url.searchParams.get("suite") === "v6") {
+          return new Response(null, { status: 302, headers: { Location: BASE + "/openai/vote", "Cache-Control": "no-store", "Referrer-Policy": "no-referrer" } });
+        }
+        return html(votePage, "no-cache");
+      }
+      if (path === BASE + "/openai/vote") return reading ? html(votePage, "no-cache") : text(405, "");
+      if (path === BASE + "/openai") return reading ? html(openaiVideoEval(env, await board(env, "v6")), "public, max-age=15, stale-while-revalidate=60") : text(405, "");
+      if (path === BASE + "/openai-video") {
+        return reading
+          ? new Response(null, { status: 302, headers: { Location: BASE + "/openai", "Cache-Control": "no-store", "Referrer-Policy": "no-referrer" } })
+          : text(405, "");
+      }
       if (path === BASE + "/methodology") return reading ? html(methodology(await board(env, url.searchParams.get("suite")), env), "public, max-age=30, stale-while-revalidate=120") : text(405, "");
       if (path === BASE + "/site.css") {
         if (!reading) return text(405, "");
@@ -41,10 +62,11 @@ export default {
           ? new Response(dusk, { headers: { "Content-Type": "image/png", "Cache-Control": "public, max-age=604800", "X-Content-Type-Options": "nosniff" } })
           : text(405, "");
       }
-      if (path === BASE + "/og.png" || path === BASE + "/icon.png") {
-        return reading
-          ? new Response(path.endsWith("og.png") ? ogImage : icon, { headers: { "Content-Type": "image/png", "Cache-Control": "public, max-age=86400" } })
-          : text(405, "");
+      if (path === BASE + "/icon.png") {
+        return reading ? new Response(icon, { headers: { "Content-Type": "image/png", "Cache-Control": "public, max-age=86400" } }) : text(405, "");
+      }
+      if (path === BASE + "/og.png") {
+        return reading ? new Response(await preview(env), { headers: { "Content-Type": "image/png", "Cache-Control": "public, max-age=600" } }) : text(405, "");
       }
       if ((path === BASE + "/api/standings" || path === BASE + "/standings.json") && reading) return json(200, publicBoard(await board(env, url.searchParams.get("suite"))), "public, max-age=15, stale-while-revalidate=60");
       const clip = CLIP.exec(path);
@@ -58,7 +80,7 @@ export default {
     }
   },
   async scheduled(_event, env, ctx) {
-    ctx.waitUntil(recomputeAll(env).then(() => { kept = null; cached = null; }));
+    ctx.waitUntil(recomputeAll(env).then(() => { kept = null; cached = new Map(); }));
   },
 };
 
@@ -159,6 +181,15 @@ async function createSession(request, env) {
   return json(200, { token });
 }
 
+// The preview image is redrawn only when the published standings change.
+let drawn = null;
+async function preview(env) {
+  const pub = publicBoard(await board(env));
+  const key = JSON.stringify([pub.suite, pub.updated, pub.models.map(m => [m.model, m.rating, m.low, m.high])]);
+  if (drawn?.key !== key) drawn = { key, png: await ogPng(pub) };
+  return drawn.png;
+}
+
 // --- Public board cache ----------------------------------------------------------------------------------------------
 
 let kept = new Map();
@@ -183,7 +214,9 @@ async function board(env, requested = null) {
     featured: [],
   };
   try {
-    const [allPub, allModels, allPairings, featured] = await env.DB.batch([
+    const evalSet = evalSuites(env);
+    const featuredSuite = req && evalSet.has(req) ? req : votingSuite;
+    const [allPub, allModels, allPairings, featured, evalClips] = await env.DB.batch([
       env.DB.prepare("SELECT suite, key, value FROM published_v2"),
       env.DB.prepare(
         "SELECT s.suite, s.model, s.name, s.maker, s.effort, s.note, s.rating, s.low, s.high, s.won, s.lost, s.same, s.bad, s.tasks, " +
@@ -196,7 +229,10 @@ async function board(env, requested = null) {
         "SELECT f.left_clip AS left, f.right_clip AS right, l.title, l.venue, l.seconds " +
         "FROM featured_v2 f JOIN clips_v2 l ON l.name = f.left_clip AND l.uploaded = 1 AND l.suite = ? " +
         "JOIN clips_v2 r ON r.name = f.right_clip AND r.uploaded = 1 AND r.suite = ? ORDER BY f.position"
-      ).bind(votingSuite, votingSuite),
+      ).bind(featuredSuite, featuredSuite),
+      env.DB.prepare(
+        "SELECT name, task, section, author, title, venue, seconds FROM clips_v2 WHERE uploaded = 1 AND is_sentinel = 0 AND suite = ? ORDER BY task, section, author"
+      ).bind(featuredSuite),
     ]);
 
     const factsBySuite = new Map();
@@ -206,6 +242,7 @@ async function board(env, requested = null) {
       m[row.key] = row.value;
     }
     const available = [...factsBySuite.keys()].sort((a, b) => (a === votingSuite ? -1 : b === votingSuite ? 1 : b.localeCompare(a)));
+    const mainSuites = available.filter(id => !evalSet.has(id));
     const votingVotes = Number((factsBySuite.get(votingSuite) || {}).votes || 0);
     let displaySuite = votingSuite;
     if (req && factsBySuite.has(req)) {
@@ -240,8 +277,32 @@ async function board(env, requested = null) {
     out.models = modelsBySuite.get(displaySuite) || [];
     out.pairings = pairingsBySuite.get(displaySuite) || [];
     out.facts = factsBySuite.get(displaySuite) || {};
-    out.featured = featured.results;
-    out.suites = available.map(id => ({
+    if (featured.results.length) {
+      out.featured = featured.results;
+    } else if (req && evalSet.has(req)) {
+      // Build up to 4 blind preview pairs directly from uploaded eval clips (preferring section 1 drops).
+      const bySpot = new Map();
+      for (const c of evalClips.results) {
+        const k = `${c.task}|${c.section}`;
+        let list = bySpot.get(k);
+        if (!list) { list = []; bySpot.set(k, list); }
+        list.push(c);
+      }
+      const picks = [];
+      const seenTasks = new Set();
+      for (const list of bySpot.values()) {
+        if (list.length >= 2 && list[0].section === 1 && !seenTasks.has(list[0].task)) {
+          seenTasks.add(list[0].task);
+          const flip = (picks.length % 2) === 1;
+          const a = flip ? list[1] : list[0];
+          const b = flip ? list[0] : list[1];
+          picks.push({ left: a.name, right: b.name, title: a.title, venue: a.venue, seconds: a.seconds });
+          if (picks.length >= 4) break;
+        }
+      }
+      out.featured = picks;
+    }
+    out.suites = mainSuites.map(id => ({
       id,
       votes: Number((factsBySuite.get(id) || {}).votes || 0),
       voting: id === votingSuite,
@@ -329,8 +390,10 @@ function byteRange(header, size) {
 async function api(request, env, ctx, route) {
   const voter = await who(request, env);
   if (!voter) return json(401, { error: "session" });
+  const url = new URL(request.url);
   if (route === "pair" && request.method === "GET") {
-    const q = await question(env, voter);
+    const suite = resolveVoteSuite(env, url.searchParams.get("suite"));
+    const q = await question(env, voter, suite);
     return json(200, q || { done: true });
   }
   if (request.method !== "POST" || (route !== "vote" && route !== "undo")) return json(404, { error: "not found" });
@@ -394,7 +457,7 @@ async function vote(request, env, _ctx, voter, body) {
   ).bind(voter.id, q.suite, q.task, q.section, left, right, q.left_author, q.right_author, a, b, choice, q.kind, watchMs, soundOn, tel.ipHash, now).first();
   await env.DB.prepare("UPDATE voters_v2 SET last_seen = ? WHERE id = ?").bind(now, voter.id).run();
 
-  return json(200, { id: row.id, next: (await question(env, voter)) || { done: true } });
+  return json(200, { id: row.id, next: (await question(env, voter, q.suite)) || { done: true } });
 }
 
 async function undo(env, _ctx, voter, body) {
@@ -432,12 +495,13 @@ async function undo(env, _ctx, voter, body) {
 
 // --- Question selection with sentinel + check + repeat anti-troll probes ---------------------------------------------
 
-let cached = null;
-async function pool(env) {
-  const suite = activeSuite(env);
+let cached = new Map();
+async function pool(env, suite = activeSuite(env)) {
   const hidden = hiddenModels(env);
   const hiddenKey = [...hidden].sort().join(",");
-  if (cached && cached.suite === suite && cached.hiddenKey === hiddenKey && Date.now() - cached.at < 60_000) return cached;
+  const cacheKey = `${suite}|${hiddenKey}`;
+  const hit = cached && cached.get(cacheKey);
+  if (hit && Date.now() - hit.at < 60_000) return hit;
   const [clips, weights] = await env.DB.batch([
     env.DB.prepare("SELECT name, task, section, section_label, author, title, venue, seconds, is_sentinel FROM clips_v2 WHERE uploaded = 1 AND suite = ?").bind(suite),
     env.DB.prepare("SELECT a, b, weight, winner FROM weights_v2"),
@@ -469,13 +533,14 @@ async function pool(env) {
     }
   }
   const w = new Map(weights.results.map(x => [x.a + "|" + x.b, x]));
-  cached = { at: Date.now(), suite, hiddenKey, shared, sentinelSpots, weights: w };
-  return cached;
+  const entry = { at: Date.now(), suite, hiddenKey, shared, sentinelSpots, weights: w };
+  if (!cached) cached = new Map();
+  cached.set(cacheKey, entry);
+  return entry;
 }
 
-async function question(env, voter) {
-  const suite = activeSuite(env);
-  const { shared, sentinelSpots, weights } = await pool(env);
+async function question(env, voter, suite = activeSuite(env)) {
+  const { shared, sentinelSpots, weights } = await pool(env, suite);
   if (!shared.size) return null;
   const mine = (await env.DB.prepare(
     "SELECT task, section, left_clip, right_clip, left_author, right_author, a, b, choice, kind FROM votes_v2 WHERE voter = ? AND undone = 0 AND suite = ? ORDER BY id"

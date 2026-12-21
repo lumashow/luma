@@ -23,7 +23,8 @@ const num = n => Number(n || 0).toLocaleString("en-US");
 
 function thin(m, tasks) {
   const why = [];
-  if (tasks && m.tasks * 2 < tasks) why.push(`${m.tasks}/${tasks} tasks`);
+  const minTasks = Math.min(8, Math.ceil((tasks || 0) / 2));
+  if (tasks && m.tasks < minTasks) why.push(`${m.tasks}/${minTasks} tasks`);
   if (votesOf(m) < ENOUGH_VOTES) why.push(plural(votesOf(m), "vote"));
   return why.join(" · ");
 }
@@ -112,6 +113,8 @@ ${index ? `<link rel="canonical" href="${SITE}${path}">` : `<meta name="robots" 
 <meta property="og:title" content="${esc(title)}">
 <meta property="og:description" content="${esc(description)}">
 <meta property="og:image" content="${SITE}/og.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
 <meta name="twitter:card" content="summary_large_image">
 <link rel="icon" type="image/png" href="/arena/icon.png">
 <link rel="apple-touch-icon" href="/arena/icon.png">
@@ -155,7 +158,16 @@ function scale(models) {
 }
 
 function pairingsOf(board, model) {
-  const names = new Map(board.models.map(m => [m.model, m.name || m.model]));
+  const nameCounts = new Map();
+  for (const m of board.models) {
+    const n = m.name || m.model;
+    nameCounts.set(n, (nameCounts.get(n) || 0) + 1);
+  }
+  const names = new Map(board.models.map(m => {
+    const n = m.name || m.model;
+    const label = (nameCounts.get(n) || 0) > 1 && m.effort ? `${n} · ${effortLabel(m.effort)}` : n;
+    return [m.model, label];
+  }));
   return board.pairings
     .filter(p => p.a === model || p.b === model)
     .map(p => {
@@ -249,20 +261,24 @@ function matrix(board) {
   <p class="note">Each cell is the row model's share of trust-weighted points against the column model, in percent.</p>`;
 }
 
-function standings(board) {
+function standings(board, opts = {}) {
   const f = facts(board);
   const ms = board.models;
+  const colLabel = opts.colLabel || "Model";
+  const hideEffort = !!opts.hideEffort;
+  const lbClass = opts.evalMode ? "lb lb-eval" : "lb";
   if (!ms.length) {
-    return `<div class="empty">No standings have been published yet. <a class="quiet" href="/arena/vote">Cast the first votes</a>.</div>`;
+    return `<div class="empty">No standings have been published yet. <a class="quiet" href="${esc(opts.voteUrl || "/arena/vote")}">Cast the first votes</a>.</div>`;
   }
   const { lo, hi, at } = scale(ms);
   const ticks = [];
   for (let x = lo; x <= hi; x += 100) ticks.push(`<span class="${x === lo || x === hi || x === BASELINE ? "" : "minor"}" style="--x:${at(x)}">${x}</span>`);
   const rows = ms.map((m, i) => {
     const why = thin(m, f.tasks);
-    const effort = effortWord(m.effort);
+    const effort = hideEffort ? "" : effortWord(m.effort);
     const cost = fmtCost(m.avg_cost_usd), dur = fmtDur(m.avg_seconds);
-    const metaBits = [m.maker || "", cost ? `${cost}/song` : "", dur].filter(Boolean).join(" · ");
+    const subTag = m.subtitle || m.maker || "";
+    const metaBits = [subTag, cost ? `${cost}/song` : "", dur].filter(Boolean).join(" · ");
     return `<li class="lb-row${i === 0 ? " top" : ""}">
       <details>
         <summary aria-label="${esc(`${i + 1}. ${m.name}, Elo ${m.rating}, 90% interval ${m.low} to ${m.high}. Show record`)}">
@@ -280,9 +296,9 @@ function standings(board) {
     </li>`;
   }).join("");
 
-  return `<div class="lb">
+  return `<div class="${lbClass}">
     <div class="lb-head" aria-hidden="true">
-      <span>#</span><span>Model</span>
+      <span>#</span><span>${esc(colLabel)}</span>
       <span class="axis">${ticks.join("")}</span>
       <span class="n">Elo</span><span class="n">90% interval</span>
     </div>
@@ -292,9 +308,9 @@ function standings(board) {
     <summary><span>Full breakdown and head-to-head</span></summary>
     <h3>Breakdown</h3>
     <div class="scroll"><table class="tbl">
-      <thead><tr><th scope="col">Model</th><th scope="col" class="n">Elo</th><th scope="col" class="n">90% interval</th><th scope="col" class="n">Cost/song</th><th scope="col" class="n">Time/song</th><th scope="col" class="n">Won</th><th scope="col" class="n">Lost</th><th scope="col" class="n">Tie</th><th scope="col" class="n">Both weak</th><th scope="col" class="n">Votes</th><th scope="col" class="n">Tasks</th></tr></thead>
+      <thead><tr><th scope="col">${esc(colLabel)}</th><th scope="col" class="n">Elo</th><th scope="col" class="n">90% interval</th><th scope="col" class="n">Cost/song</th><th scope="col" class="n">Time/song</th><th scope="col" class="n">Won</th><th scope="col" class="n">Lost</th><th scope="col" class="n">Tie</th><th scope="col" class="n">Both weak</th><th scope="col" class="n">Votes</th><th scope="col" class="n">Tasks</th></tr></thead>
       <tbody>${ms.map(m => `<tr>
-        <th scope="row">${esc(m.name)} <span class="dim">${esc(effortLabel(m.effort))}</span></th>
+        <th scope="row">${esc(m.name)}${hideEffort ? "" : ` <span class="dim">${esc(effortLabel(m.effort))}</span>`}</th>
         <td class="n">${m.rating}</td><td class="n dim">${m.low}–${m.high}</td>
         <td class="n">${esc(fmtCost(m.avg_cost_usd) || "–")}</td><td class="n dim">${esc(fmtDur(m.avg_seconds) || "–")}</td>
         <td class="n">${num(m.won)}</td><td class="n">${num(m.lost)}</td><td class="n">${num(m.same)}</td><td class="n">${num(m.bad)}</td>
@@ -456,12 +472,12 @@ function suiteBar(board) {
   const voting = suites.find(s => s.voting);
   const defaultId = (voting && voting.votes >= (board.minSuiteVotes || 15)) ? voting.id : cur;
   const links = suites.map(s => {
-    const label = `${suiteLabel(s.id)} · ${num(s.votes)} ${s.votes === 1 ? "vote" : "votes"}`;
+    const label = suiteLabel(s.id);
     const active = s.id === cur;
     return `<a class="suite-tab" data-suite="${esc(s.id)}"${s.id === defaultId ? ' data-default="1"' : ""}${active ? ' aria-current="true"' : ""} href="/arena?suite=${encodeURIComponent(s.id)}">${esc(label)}</a>`;
   }).join(`<span class="suite-sep" aria-hidden="true">/</span>`);
   const fallbackNote = (voting && cur !== voting.id && voting.votes < (board.minSuiteVotes || 15))
-    ? `<p class="suite-note" data-for-suite="${esc(cur)}">Voting is now live on ${esc(suiteLabel(voting.id))} (${num(voting.votes)} of ${num(board.minSuiteVotes || 15)} verified votes needed to publish). Showing ${esc(suiteLabel(cur))} standings until ${esc(suiteLabel(voting.id))} is ready.</p>`
+    ? `<p class="suite-note" data-for-suite="${esc(cur)}">Voting is now live on ${esc(suiteLabel(voting.id))}. Showing ${esc(suiteLabel(cur))} standings until ${esc(suiteLabel(voting.id))} is ready.</p>`
     : "";
   return `<div class="suite-bar"><nav class="suite-nav" aria-label="Arena generation">${links}</nav>${fallbackNote}</div>`;
 }
@@ -481,11 +497,9 @@ export function home(env, board, notFound = false) {
   const f = facts(board);
   const voting = (board.suites || []).find(s => s.voting);
   const onFallback = voting && board.suite && board.suite !== voting.id;
-  const line = f.votes
-    ? (onFallback
-      ? `${num(f.votes)} verified votes (${esc(suiteLabel(board.suite))}) · voting now on ${esc(suiteLabel(voting.id))}`
-      : `${num(f.votes)} verified votes${f.day ? ` · updated ${esc(f.day)}` : ""}`)
-    : "No votes have been counted yet.";
+  const line = onFallback
+    ? `Showing ${esc(suiteLabel(board.suite))} · voting now on ${esc(suiteLabel(voting.id))}`
+    : (f.day ? `Updated ${esc(f.day)}` : "");
   const body = `<main class="hero" id="top">
     <div class="sky" aria-hidden="true"></div>
     ${bar("")}
@@ -498,7 +512,7 @@ export function home(env, board, notFound = false) {
         <a class="go" href="/arena/vote">Start voting</a>
         <a class="quiet" href="/arena/methodology">Methodology</a>
       </div>
-      <p class="fineprint">${line}</p>
+      ${line ? `<p class="fineprint">${line}</p>` : ""}
     </div>
     ${stageWindow(board)}
   </main>
@@ -652,5 +666,120 @@ export function methodology(board, env = {}) {
     path: "/methodology",
     body,
     cls: "doc-page",
+  });
+}
+
+// --- /arena/openai ----------------------------------------------------------------------------------------------------
+
+const OPENAI_TRIALS = {
+  "gpt-6.3-astra · max · native-av": {
+    name: "Native audio + video",
+    subtitle: "No Luma music tools",
+  },
+  "gpt-6.3-astra · max · video": {
+    name: "Luma + native audio + video",
+    subtitle: "All tools enabled",
+  },
+  "gpt-6.3-astra · max": {
+    name: "Luma + native audio",
+    subtitle: "No video plugin",
+  },
+  "gpt-6.3-astra · max · luma-tools": {
+    name: "Luma tools only",
+    subtitle: "No native audio or video",
+  },
+};
+
+export function openaiVideoEval(env, board) {
+  const f = facts(board);
+  const trialBoard = {
+    ...board,
+    models: (board.models || []).map(m => {
+      const t = OPENAI_TRIALS[m.model];
+      return t ? { ...m, name: t.name, subtitle: t.subtitle } : m;
+    }),
+  };
+  const line = `GPT-6.3 Astra · max reasoning · ${num(f.tasks || 32)} songs · ${f.day ? `updated ${esc(f.day)}` : "blind voting open"}`;
+  const body = `<main class="hero" id="top">
+    <div class="sky" aria-hidden="true"></div>
+    ${bar("/openai")}
+    <div class="pitch">
+      <h1>Native audio &amp; video vs. custom music tools</h1>
+      <p>A controlled 4-trial blind eval of GPT-6.3 Astra at max reasoning effort across 32 fresh songs and 32 distinct venues, comparing OpenAI's native audio and Codex video plugin against Luma's DSP analysis tools.</p>
+      <div class="actions">
+        <a class="go" href="/arena/openai/vote">Vote on this eval</a>
+        <a class="quiet" href="/arena">Main leaderboard</a>
+      </div>
+      <p class="fineprint">${line}</p>
+    </div>
+    ${stageWindow(board)}
+  </main>
+
+  <section class="section" id="standings" aria-labelledby="standings-h">
+    <div class="inner">
+      <div class="section-head">
+        <h2 id="standings-h">Results</h2>
+        <p>Every trial runs GPT-6.3 Astra at max reasoning effort on one connected Elo scale. Only the perception inputs change; open any row for its head-to-head record, cost, and timing.</p>
+      </div>
+      ${standings(trialBoard, { colLabel: "Trial", hideEffort: true, evalMode: true, voteUrl: "/arena/openai/vote" })}
+    </div>
+  </section>
+
+  <section class="section" id="setup" aria-labelledby="setup-h">
+    <div class="inner">
+      <div class="section-head">
+        <h2 id="setup-h">Experiment setup</h2>
+        <p>Four perception trials of GPT-6.3 Astra (max effort) connected via 8 shared bridge songs across 32 previously unscored songs and 32 distinct approved venues.</p>
+      </div>
+      <div class="scroll"><table class="tbl">
+        <thead><tr><th scope="col">Trial</th><th scope="col">Visual feedback</th><th scope="col">Audio &amp; music tools</th><th scope="col" class="n">Songs</th><th scope="col" class="n">Native listens</th><th scope="col" class="n">Video A/V views</th></tr></thead>
+        <tbody>
+          <tr>
+            <th scope="row">Native audio + video</th>
+            <td>Stage MP4s via Codex video plugin</td>
+            <td>Beat grid + raw native audio (no Luma music tools)</td>
+            <td class="n">24</td>
+            <td class="n">15 med (24/24)</td>
+            <td class="n">13 med (24/24)</td>
+          </tr>
+          <tr>
+            <th scope="row">Luma + native audio + video</th>
+            <td>Stage MP4s via Codex video plugin</td>
+            <td>Luma stems, MERT, onsets, grids + native audio</td>
+            <td class="n">16</td>
+            <td class="n">on</td>
+            <td class="n">15.5 med (16/16)</td>
+          </tr>
+          <tr>
+            <th scope="row">Luma + native audio</th>
+            <td>Still PNG renders &amp; filmstrips</td>
+            <td>Luma stems, MERT, onsets, grids + native audio</td>
+            <td class="n">16</td>
+            <td class="n">on</td>
+            <td class="n dim">0 (0/16)</td>
+          </tr>
+          <tr>
+            <th scope="row">Luma tools only</th>
+            <td>Still PNG renders &amp; filmstrips</td>
+            <td>Luma stems, MERT, onsets, grids (no native audio)</td>
+            <td class="n">16</td>
+            <td class="n dim">0 (0/16)</td>
+            <td class="n dim">0 (0/16)</td>
+          </tr>
+        </tbody>
+      </table></div>
+      <p class="note">Songs span 8 balanced lighting genres (House/Disco 25%, Bass/Dubstep 19%, Techno/Trance 13%, DnB/Breaks 13%, Hip-Hop/Trap 13%, Pop/Synth 6%, Rock/Indie 6%, Ambient/Live 6%). Each trial lights the complete song; three contrasting downbeat-aligned 15–20s sections per song are rendered for blind voting. Eight shared bridge songs pair Native audio + video directly against both Luma + native audio and Luma + native audio + video, connecting all four trials on one Bradley–Terry Elo ladder.</p>
+    </div>
+  </section>
+  ${footer()}`;
+
+  return page({
+    title: "OpenAI Perception Eval · Luma Arena",
+    description: "Controlled 4-trial blind eval of GPT-6.3 Astra at max reasoning effort comparing OpenAI native audio and Codex video perception against Luma's custom music analysis tools across 32 songs.",
+    path: "/openai",
+    body,
+    script: HOME_SCRIPT,
+    cls: "home-page",
+    sky: true,
   });
 }

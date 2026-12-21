@@ -9,6 +9,7 @@ const DISPLAY_NAMES = {
   "claude-sonnet-4-6": ["Claude Sonnet 4.6", "Anthropic"],
   "claude-haiku-5-5": ["Claude Haiku 5.5", "Anthropic"],
   "claude-haiku-4-5": ["Claude Haiku 4.5", "Anthropic"],
+  "gpt-6.3-astra": ["GPT-6.3 Astra", "OpenAI"],
   "gpt-6.2-sol": ["GPT-6.2 Sol", "OpenAI"],
   "gpt-6.2-astra": ["GPT-6.2 Astra", "OpenAI"],
   "gpt-6.1-terra": ["GPT-6.1 Terra", "OpenAI"],
@@ -16,11 +17,19 @@ const DISPLAY_NAMES = {
   "gemini-4-neon": ["Gemini 4 Neon", "Google"],
 };
 
+const PROFILE_LABELS = {
+  "video": "video plugin",
+  "video-raw": "video plugin, no audio tools",
+  "native-av": "native audio + video",
+  "luma-tools": "Luma tools only",
+  "raw": "no audio tools",
+};
+
 function parseAuthor(author) {
-  const sep = " \u00b7 ";
-  const idx = author.indexOf(sep);
-  const modelId = (idx >= 0 ? author.slice(0, idx) : author).trim();
-  let effort = (idx >= 0 ? author.slice(idx + sep.length) : "").trim().toLowerCase();
+  const parts = String(author || "").split(" \u00b7 ").map(s => s.trim());
+  const modelId = parts[0] || "";
+  let effort = (parts[1] || "").toLowerCase();
+  const profile = (parts[2] || "").toLowerCase();
   let name, maker;
   if (DISPLAY_NAMES[modelId]) {
     [name, maker] = DISPLAY_NAMES[modelId];
@@ -32,10 +41,17 @@ function parseAuthor(author) {
     else if (modelId.startsWith("luma-")) maker = "Luma";
     else maker = "";
   }
+  if (profile) {
+    const label = PROFILE_LABELS[profile] || profile;
+    name = `${name} (${label})`;
+  }
   if (maker === "Luma" && !effort) effort = "local";
-  const note = effort && effort !== "local"
+  const baseNote = effort && effort !== "local"
     ? `${effort} reasoning`
     : (effort === "local" ? "local 3D model" : "");
+  const note = profile
+    ? [baseNote, PROFILE_LABELS[profile] || profile].filter(Boolean).join(" \u00b7 ")
+    : baseNote;
   return { name, maker, effort, note };
 }
 
@@ -212,7 +228,18 @@ const ELO_SCALE = 400 / Math.log(10);
 const eloOf = t => 1500 + ELO_SCALE * t;
 
 export async function recomputeAll(env) {
-  const suite = String(env.ACTIVE_SUITE || "v4");
+  const active = String(env.ACTIVE_SUITE || "v4");
+  const extra = String(env.EVAL_SUITES || "")
+    .split(",")
+    .map(s => s.trim().toLowerCase())
+    .filter(s => s && s !== active);
+  await recomputeSuite(env, active, true);
+  for (const s of extra) {
+    await recomputeSuite(env, s, false);
+  }
+}
+
+async function recomputeSuite(env, suite, updateWeights) {
   const hidden = new Set(String(env.HIDDEN_MODELS || "").split(",").map(s => s.trim()).filter(Boolean));
   const [clipRes, sentRes, weightRes, voteRes] = await env.DB.batch([
     env.DB.prepare("SELECT task, section, author, is_sentinel FROM clips_v2 WHERE uploaded = 1 AND suite = ?").bind(suite),
@@ -344,14 +371,16 @@ export async function recomputeAll(env) {
     }
   }
 
-  // 4) Persist atomically in D1 batch (scoped to active suite so archived suites stay intact!)
+  // 4) Persist atomically in D1 batch (scoped to suite so other suites stay intact!)
   const stmts = [
-    env.DB.prepare("DELETE FROM weights_v2"),
     env.DB.prepare("DELETE FROM standings_v2 WHERE suite = ?").bind(suite),
     env.DB.prepare("DELETE FROM head_to_head_v2 WHERE suite = ?").bind(suite),
     env.DB.prepare("DELETE FROM published_v2 WHERE suite = ?").bind(suite),
   ];
 
+  if (updateWeights) {
+    stmts.unshift(env.DB.prepare("DELETE FROM weights_v2"));
+  }
   for (const [a, b] of pairings) {
     const pk = `${a}|${b}`;
     const pair = pts.get(pk) || [0, 0];
@@ -359,7 +388,7 @@ export async function recomputeAll(env) {
     const clear = (pair[0] + pair[1]) >= 8 && Math.abs((theta[a] || 0) - (theta[b] || 0)) > 1.6;
     const winner = clear ? ((theta[a] || 0) > (theta[b] || 0) ? a : b) : null;
     stmts.push(
-      env.DB.prepare("INSERT INTO weights_v2 (a, b, weight, winner) VALUES (?, ?, ?, ?)")
+      env.DB.prepare("INSERT OR REPLACE INTO weights_v2 (a, b, weight, winner) VALUES (?, ?, ?, ?)")
         .bind(a, b, Math.round(wNorm * 100000) / 100000, winner)
     );
   }

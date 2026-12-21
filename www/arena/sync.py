@@ -97,6 +97,7 @@ DISPLAY_NAMES = {
     "claude-sonnet-4-6": ("Claude Sonnet 4.6", "Anthropic"),
     "claude-haiku-5-5": ("Claude Haiku 5.5", "Anthropic"),
     "claude-haiku-4-5": ("Claude Haiku 4.5", "Anthropic"),
+    "gpt-6.3-astra": ("GPT-6.3 Astra", "OpenAI"),
     "gpt-6.2-sol": ("GPT-6.2 Sol", "OpenAI"),
     "gpt-6.2-astra": ("GPT-6.2 Astra", "OpenAI"),
     "gpt-6.1-terra": ("GPT-6.1 Terra", "OpenAI"),
@@ -105,11 +106,21 @@ DISPLAY_NAMES = {
 }
 
 
+PROFILE_LABELS = {
+    "video": "video plugin",
+    "video-raw": "video plugin, no audio tools",
+    "native-av": "native audio + video",
+    "luma-tools": "Luma tools only",
+    "raw": "no audio tools",
+}
+
+
 def parse_author(author: str) -> tuple[str, str, str, str]:
     """Return (display_name, maker, effort, note) from canonical author string."""
-    model_id, _, effort = author.partition(" \u00b7 ")
-    model_id = model_id.strip()
-    effort = effort.strip().lower()
+    parts = [p.strip() for p in author.split(" \u00b7 ")]
+    model_id = parts[0] if parts else ""
+    effort = parts[1].lower() if len(parts) > 1 else ""
+    profile = parts[2].lower() if len(parts) > 2 else ""
     if model_id in DISPLAY_NAMES:
         name, maker = DISPLAY_NAMES[model_id]
     else:
@@ -124,9 +135,17 @@ def parse_author(author: str) -> tuple[str, str, str, str]:
             maker = "Luma"
         else:
             maker = ""
+    if profile:
+        label = PROFILE_LABELS.get(profile, profile)
+        name = f"{name} ({label})"
     if maker == "Luma" and not effort:
         effort = "local"
-    note = f"{effort} reasoning" if effort and effort != "local" else ("local 3D model" if effort == "local" else "")
+    base_note = f"{effort} reasoning" if effort and effort != "local" else ("local 3D model" if effort == "local" else "")
+    if profile:
+        label = PROFILE_LABELS.get(profile, profile)
+        note = " \u00b7 ".join(x for x in (base_note, label) if x)
+    else:
+        note = base_note
     return name, maker, effort, note
 
 
@@ -372,7 +391,9 @@ def cmd_load_clips(path: Path, suite: str) -> None:
         stmts.append(f"DELETE FROM clips_v2 WHERE suite = {q(suite)} AND name NOT IN ({', '.join(map(q, names))})")
     for name, c in zip(names, clips):
         author = c["author"]
-        model_id, _, effort = author.partition(" \u00b7 ")
+        parts = [p.strip() for p in author.split(" \u00b7 ")]
+        model_id = parts[0] if parts else ""
+        effort = parts[1].lower() if len(parts) > 1 else ""
         stmts.append(
             f"DELETE FROM clips_v2 WHERE suite = {q(suite)} AND task = {q(c['task'])} AND section = {q(c['section'])} AND author = {q(author)} AND name != {q(name)}"
         )
@@ -667,6 +688,7 @@ MODEL_PRICING = {
     "claude-sonnet-4-6": (3.00, 0.30,  3.75, 15.00),
     "claude-haiku-5-5":  (0.10, 0.01,  0.125, 0.50),
     "claude-haiku-4-5":  (1.00, 0.10,  1.25,  5.00),
+    "gpt-6.3-astra":     (8.00, 0.40,  0.00, 40.00),
     "gpt-6.2-astra":     (8.00, 0.40,  0.00, 40.00),
     "gpt-6.2-sol":       (2.00, 0.10,  0.00, 10.00),
     "gpt-6.1-terra":     (1.00, 0.10,  0.00,  5.00),

@@ -9,7 +9,7 @@
   "routes": [{ "pattern": "luma.show/arena*", "zone_name": "luma.show" }],
   "rules": [
     { "type": "Text", "globs": ["**/*.html", "**/*.css"], "fallthrough": true },
-    { "type": "Data", "globs": ["**/*.png"], "fallthrough": true }
+    { "type": "Data", "globs": ["**/*.png", "**/*.ttf"], "fallthrough": true }
   ],
   "d1_databases": [{ "binding": "DB", "database_name": "luma-arena", "database_id": "2f6b8ff3-aae7-4a57-a55a-745bcedd9f3e" }],
   "r2_buckets": [{ "binding": "CLIPS", "bucket_name": "luma-arena-clips" }],
@@ -17,6 +17,7 @@
   "vars": {
     "ACTIVE_SUITE": "v5",
     "FALLBACK_SUITE": "v4",
+    "EVAL_SUITES": "v6",
     "MIN_SUITE_VOTES": "15",
     "SENTINEL": "0.05",
     "CHECK": "0.10",
