@@ -97,7 +97,7 @@ function bar(here) {
   </header>`;
 }
 
-function page({ title, description, path, body, script = "", index = true, cls = "", sky = false }) {
+function page({ title, description, path, body, script = "", index = true, cls = "", sky = false, ogImage = "/og.png" }) {
   return `<!doctype html>
 <html lang="en">
 <head>
@@ -112,7 +112,7 @@ ${index ? `<link rel="canonical" href="${SITE}${path}">` : `<meta name="robots" 
 <meta property="og:site_name" content="Luma Arena">
 <meta property="og:title" content="${esc(title)}">
 <meta property="og:description" content="${esc(description)}">
-<meta property="og:image" content="${SITE}/og.png">
+<meta property="og:image" content="${SITE}${ogImage}">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
 <meta name="twitter:card" content="summary_large_image">
@@ -690,15 +690,19 @@ const OPENAI_TRIALS = {
   },
 };
 
-export function openaiVideoEval(env, board) {
-  const f = facts(board);
-  const trialBoard = {
+export function openaiTrialBoard(board) {
+  return {
     ...board,
     models: (board.models || []).map(m => {
       const t = OPENAI_TRIALS[m.model];
       return t ? { ...m, name: t.name, subtitle: t.subtitle } : m;
     }),
   };
+}
+
+export function openaiVideoEval(env, board) {
+  const f = facts(board);
+  const trialBoard = openaiTrialBoard(board);
   const line = `GPT-6.3 Astra · max reasoning · ${num(f.tasks || 32)} songs · ${f.day ? `updated ${esc(f.day)}` : "blind voting open"}`;
   const body = `<main class="hero" id="top">
     <div class="sky" aria-hidden="true"></div>
@@ -777,6 +781,7 @@ export function openaiVideoEval(env, board) {
     title: "OpenAI Perception Eval · Luma Arena",
     description: "Controlled 4-trial blind eval of GPT-6.3 Astra at max reasoning effort comparing OpenAI native audio and Codex video perception against Luma's custom music analysis tools across 32 songs.",
     path: "/openai",
+    ogImage: "/openai/og.png",
     body,
     script: HOME_SCRIPT,
     cls: "home-page",

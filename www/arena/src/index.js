@@ -3,7 +3,7 @@
 import votePage from "./vote.html";
 import icon from "./icon.png";
 import dusk from "./dusk.png";
-import { home, methodology, openaiVideoEval, publicBoard, CSS, CSS_VERSION } from "./pages.js";
+import { home, methodology, openaiTrialBoard, openaiVideoEval, publicBoard, CSS, CSS_VERSION } from "./pages.js";
 import { recomputeAll } from "./recompute.js";
 import { ogPng } from "./og.js";
 
@@ -67,6 +67,9 @@ export default {
       }
       if (path === BASE + "/og.png") {
         return reading ? new Response(await preview(env), { headers: { "Content-Type": "image/png", "Cache-Control": "public, max-age=600" } }) : text(405, "");
+      }
+      if (path === BASE + "/openai/og.png") {
+        return reading ? new Response(await preview(env, "openai"), { headers: { "Content-Type": "image/png", "Cache-Control": "public, max-age=600" } }) : text(405, "");
       }
       if ((path === BASE + "/api/standings" || path === BASE + "/standings.json") && reading) return json(200, publicBoard(await board(env, url.searchParams.get("suite"))), "public, max-age=15, stale-while-revalidate=60");
       const clip = CLIP.exec(path);
@@ -181,13 +184,29 @@ async function createSession(request, env) {
   return json(200, { token });
 }
 
-// The preview image is redrawn only when the published standings change.
-let drawn = null;
-async function preview(env) {
-  const pub = publicBoard(await board(env));
-  const key = JSON.stringify([pub.suite, pub.updated, pub.models.map(m => [m.model, m.rating, m.low, m.high])]);
-  if (drawn?.key !== key) drawn = { key, png: await ogPng(pub) };
-  return drawn.png;
+// The preview images are redrawn only when the published standings change.
+const drawn = new Map();
+async function preview(env, kind = "main") {
+  const isOpenai = kind === "openai";
+  const raw = await board(env, isOpenai ? "v6" : null);
+  const pub = publicBoard(isOpenai ? openaiTrialBoard(raw) : raw);
+  const key = JSON.stringify([kind, pub.suite, pub.updated, pub.models.map(m => [m.model, m.rating, m.low, m.high])]);
+  const prev = drawn.get(kind);
+  if (prev?.key !== key) {
+    const opts = isOpenai
+      ? {
+          title: "GPT-6.3 Astra Perception Eval",
+          titleSize: 46,
+          kicker: "OPENAI EVAL",
+          badge: "MAX EFFORT",
+          footerLeft: "Native audio & video vs. custom music tools · 32 songs",
+          footerRight: "luma.show/arena/openai",
+          tall: true,
+        }
+      : undefined;
+    drawn.set(kind, { key, png: await ogPng(pub, opts) });
+  }
+  return drawn.get(kind).png;
 }
 
 // --- Public board cache ----------------------------------------------------------------------------------------------
