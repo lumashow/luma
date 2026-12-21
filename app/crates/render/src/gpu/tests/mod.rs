@@ -12,7 +12,7 @@ use glam::{Mat4, Vec3};
 use crate::colour::hex_srgb;
 use crate::frame::{Camera, DirectionalLight, Draw, FixtureCone, Frame, MaterialTextures};
 use crate::overlay::{Overlay, OverlayDepth};
-use crate::scene_desc::DebugView;
+use crate::scene_desc::{DebugView, Quality};
 use luma_scene::mesh::{Material, MeshData, Vertex};
 
 use super::{Channels, Renderer};
@@ -330,6 +330,74 @@ fn fragment_counts_follow_unprofiled_frames_and_resizes() -> anyhow::Result<()> 
     let resized = renderer.fragment_stats()?.expect("resized receiver");
     assert!(resized.0 > 0 && resized.0 <= 64 * 48 && resized.0 < first.0);
     assert!(resized.1 > resized.0 && resized.1 < first.1);
+    Ok(())
+}
+
+#[test]
+fn laying_depth_first_draws_the_same_picture() -> anyhow::Result<()> {
+    let mut renderer = Renderer::new()?;
+    let mut frame = fixture_surface_frame(64);
+    let floor = frame.meshes[0].clone();
+    frame.meshes.push(MeshData {
+        key: "procedural/truss/test".into(),
+        ..floor
+    });
+    let card = |mesh: usize, model: Mat4, base_color: Vec3| Draw {
+        mesh,
+        model,
+        material: Material {
+            base_color,
+            roughness: 0.3,
+            metallic: 0.5,
+            ..Material::default()
+        },
+        textures: MaterialTextures::default(),
+        editor_object: None,
+    };
+    // Coplanar with the floor and drawn after it: the later draw shows.
+    frame.draws.push(card(
+        0,
+        Mat4::from_scale(Vec3::new(0.2, 0.2, 1.0)),
+        Vec3::new(0.8, 0.1, 0.02),
+    ));
+    // A far card, then a nearer one across it, then a tilted lattice card
+    // (shaded per sample) through both: each was lit, then overwritten.
+    frame.draws.push(card(
+        0,
+        Mat4::from_scale_rotation_translation(
+            Vec3::splat(0.15),
+            glam::Quat::IDENTITY,
+            Vec3::new(0.3, 0.0, 0.5),
+        ),
+        Vec3::new(0.1, 0.7, 0.2),
+    ));
+    frame.draws.push(card(
+        0,
+        Mat4::from_scale_rotation_translation(
+            Vec3::splat(0.1),
+            glam::Quat::IDENTITY,
+            Vec3::new(0.4, 0.1, 0.9),
+        ),
+        Vec3::new(0.2, 0.3, 0.9),
+    ));
+    frame.draws.push(card(
+        1,
+        Mat4::from_scale_rotation_translation(
+            Vec3::new(0.02, 0.3, 1.0),
+            glam::Quat::from_rotation_y(0.7),
+            Vec3::new(0.35, 0.05, 0.7),
+        ),
+        Vec3::new(0.9, 0.9, 0.9),
+    ));
+    for quality in Quality::ALL {
+        frame.quality = quality;
+        renderer.early_depth = false;
+        let reference = renderer.render(&frame, 127, 97, 1)?;
+        renderer.early_depth = true;
+        let laid = renderer.render(&frame, 127, 97, 1)?;
+        assert!(reference.iter().any(|&v| v > 0), "{quality:?} drew nothing");
+        assert_eq!(reference, laid, "{quality:?}");
+    }
     Ok(())
 }
 

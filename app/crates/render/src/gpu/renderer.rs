@@ -102,6 +102,7 @@ impl Renderer {
         let bounce = crate::bounce::Bounce::new(&gpu.device);
         let haze_glow = crate::haze_glow::Glow::new(&gpu.device, &gpu.queue);
         let laser_maps = crate::laser::Maps::new(&gpu.device);
+        let early_depth = gpu.adapter_profile.backend != "Metal";
         Self {
             gpu,
             fog_blocks_valid: false,
@@ -131,6 +132,7 @@ impl Renderer {
             geometry_shadows: false,
             visibility_reference: false,
             surface_depth_cull: true,
+            early_depth,
             reference: false,
             upload_stats: UploadStats {
                 geometry: 0,

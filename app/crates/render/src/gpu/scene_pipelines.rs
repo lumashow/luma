@@ -12,6 +12,9 @@ pub(super) struct ScenePipelines {
     pub(super) compass: wgpu::RenderPipeline,
     pub(super) cables: wgpu::RenderPipeline,
     pub(super) fading_wall: wgpu::RenderPipeline,
+    /// Every opaque draw's depth, no colour: drawn first in the scene pass
+    /// so the lit draws shade only the surface each sample shows.
+    pub(super) depth: wgpu::RenderPipeline,
 }
 
 /// Everything [`ScenePipelines`] is built from, kept so a second sample count
@@ -56,7 +59,11 @@ pub(super) fn mesh_vertex_layout() -> wgpu::VertexBufferLayout<'static> {
 
 impl ScenePipelineSource {
     pub(super) fn build(&self, device: &wgpu::Device, samples: u32) -> ScenePipelines {
-        let lit = |label: &str, vs: &str, fs: &str, blend: Option<wgpu::BlendState>| {
+        let pipeline = |label: &str,
+                        vs: &str,
+                        fs: &str,
+                        blend: Option<wgpu::BlendState>,
+                        write_mask: wgpu::ColorWrites| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(label),
                 layout: Some(&self.layout),
@@ -72,7 +79,7 @@ impl ScenePipelineSource {
                     targets: &[Some(wgpu::ColorTargetState {
                         format: SCENE_FORMAT,
                         blend,
-                        write_mask: wgpu::ColorWrites::ALL,
+                        write_mask,
                     })],
                     compilation_options: wgpu::PipelineCompilationOptions::default(),
                 }),
@@ -86,7 +93,17 @@ impl ScenePipelineSource {
                 cache: None,
             })
         };
+        let lit = |label: &str, vs: &str, fs: &str, blend: Option<wgpu::BlendState>| {
+            pipeline(label, vs, fs, blend, wgpu::ColorWrites::ALL)
+        };
         let scene = lit("scene", "vs_main", "fs_main", None);
+        let depth = pipeline(
+            "scene-depth",
+            "vs_main",
+            "fs_depth",
+            None,
+            wgpu::ColorWrites::empty(),
+        );
         let truss = (samples > 1).then(|| lit("truss", "vs_truss", "fs_truss", None));
         let ground = lit("ground", "vs_main", "fs_ground", None);
         // Lit as any surface is, then laid over the room by how much of it
@@ -229,6 +246,7 @@ impl ScenePipelineSource {
             compass,
             cables,
             fading_wall,
+            depth,
         }
     }
 }

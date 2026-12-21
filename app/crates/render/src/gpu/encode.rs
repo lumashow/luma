@@ -1188,10 +1188,11 @@ impl Renderer {
             // The sun cascades leave the ground out (`with_ground` false): it
             // only receives, and its own depth in the map was what a grazing
             // sun needed a large receiver offset against.
+            let white_material = self.gpu.white_material.clone();
             let draw_depth = |pass: &mut wgpu::RenderPass, with_ground: bool| {
                 pass.set_vertex_buffer(0, vertex_buf.slice(..));
                 pass.set_index_buffer(index_buf.slice(..), wgpu::IndexFormat::Uint32);
-                pass.set_bind_group(1, &self.gpu.white_material, &[]);
+                pass.set_bind_group(1, &white_material, &[]);
                 let mut start = 0;
                 while start < opaque {
                     let mesh = frame.draws[start].mesh;
@@ -1542,6 +1543,7 @@ impl Renderer {
                 },
             );
             let samples = budget.msaa;
+            let early_depth = self.early_depth;
             let encode_scene = scene_encoder(|encoder, pass_queries, gpu, queries| {
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("scene"),
@@ -1578,6 +1580,15 @@ impl Renderer {
                 pass.set_bind_group(0, &lit_bg, &[]);
                 pass.set_bind_group(2, &environment_bg, &[]);
                 pass.set_bind_group(3, &cluster_bg, &[]);
+                // Depth first (`Gpu::early_depth`): each sample then shades
+                // only the surface it shows. Every lit draw lands on the
+                // depth laid here (`VsOut::clip` is invariant) and passes
+                // the test at equality, so the picture is the same, coplanar
+                // draws included.
+                if early_depth {
+                    pass.set_pipeline(&pipelines.depth);
+                    draw_depth(&mut pass, true);
+                }
                 if !floor_draws.is_empty() {
                     pass.set_pipeline(&pipelines.ground);
                     draw_range(&mut pass, &floor_draws);

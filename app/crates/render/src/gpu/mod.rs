@@ -277,6 +277,13 @@ pub struct Renderer {
     reference: bool,
     fog_blocks_valid: bool,
     surface_depth_cull: bool,
+    /// Whether the scene pass lays its opaque depth down before it shades.
+    /// An immediate-mode GPU shades every fragment that passes the depth
+    /// test as it arrives, so without it a surface behind a later, nearer
+    /// one is lit and then overwritten. Apple's GPUs (Metal) remove hidden
+    /// surfaces in the tile before shading, and the extra geometry would
+    /// buy them nothing.
+    early_depth: bool,
     upload_stats: UploadStats,
     targets: Option<Targets>,
     target_memory: target_memory::TargetMemory,

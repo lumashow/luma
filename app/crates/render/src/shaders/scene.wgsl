@@ -20,7 +20,10 @@ const RECIPROCAL_PI: f32 = 0.31830988618;
 @group(1) @binding(5) var material_sampler: sampler;
 
 struct VsOut {
-    @builtin(position) clip: vec4<f32>,
+    // Invariant: the scene pass lays its depth down with this vertex stage
+    // before it shades (`fs_depth`), and every lit draw must then land on
+    // exactly that depth to pass the test.
+    @builtin(position) @invariant clip: vec4<f32>,
     @location(0) world: vec3<f32>,
     // Match on_surface. Extrapolating a curved normal to an uncovered
     // pixel centre can turn it into the light and draw a dotted rim.
@@ -527,7 +530,7 @@ fn smith_g1(cos_theta: f32, alpha: f32) -> f32 {
 // The truss mesh carries the tube axis as its tangent. Each covered
 // sample needs its own normal: a whole highlight can fit between centres.
 struct TrussOut {
-    @builtin(position) clip: vec4<f32>,
+    @builtin(position) @invariant clip: vec4<f32>,
     @location(0) world: vec3<f32>,
     @location(1) @interpolate(perspective, sample) normal: vec3<f32>,
     @location(2) @interpolate(flat) instance: u32,
@@ -1027,6 +1030,13 @@ fn ground_cloud_shadow(span: GroundSpan) -> f32 {
         sum += cloud_shadow_at(aerial_cloud_shadow, aerial_sampler, shadow, aerial_sky.sun.xyz, at);
     }
     return sum / f32(count);
+}
+
+/// The scene pass's depth, laid before anything shades
+/// (`ScenePipelines::depth`). Its colour is masked off.
+@fragment
+fn fs_depth() -> @location(0) vec4<f32> {
+    return vec4<f32>(0.0);
 }
 
 // Store the shading invocation's centre depth separately in every covered
