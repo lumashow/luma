@@ -358,7 +358,7 @@ def fit_bradley_terry(weighted_votes: list[tuple[dict, float]], models: list[str
         p = [math.exp(t) for t in theta]
         new_theta = []
         for i in range(n):
-            denom = l2 * 2.0  # prior pull toward 0
+            denom = (l2 * 2.0) / (p[i] + 1.0)  # prior pull toward 0 (dummy 1500 opponent)
             for j in range(n):
                 if i == j:
                     continue
