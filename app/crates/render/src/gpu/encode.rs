@@ -445,7 +445,14 @@ impl Renderer {
         // Each face of cells the compute kernels can see gets a brick of
         // its light in the haze, baked below from this frame alone.
         let panel_bricks = if grid_fog {
-            crate::panel_volume::bricks(&cores, &rests, view_proj, frame.camera.eye)
+            crate::panel_volume::bricks(
+                &cores,
+                &rests,
+                &panel_words,
+                view_proj,
+                frame.camera.eye,
+                height,
+            )
         } else {
             Vec::new()
         };

@@ -19,7 +19,8 @@
 //!
 //! Nothing is kept from one frame to the next: every brick handed out is
 //! baked again from this frame's cells and camera before the haze reads it,
-//! and a face given no brick is read through `panel_scatter` as before.
+//! and a face given no brick, one so near that its voxels would show or one
+//! past the budget, is read through `panel_scatter` as before.
 
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3};
@@ -36,6 +37,10 @@ const BRICK_BYTES: usize = (BRICK[0] * BRICK[1] * BRICK[2]) as usize * 8;
 /// nearest faces take the bricks.
 pub(crate) const BUDGET_BYTES: usize = 32 << 20;
 pub(crate) const MAX_BRICKS: usize = BUDGET_BYTES / BRICK_BYTES;
+/// The widest a brick's voxels may be on screen at its face, in pixels. Nearer
+/// than that the cells' beams would show the voxels as steps, so the face
+/// has no brick and the march takes its cells' own light.
+const VOXEL_PX: f32 = 2.5;
 /// How much wider than the field's own spread a brick opens: far off, a
 /// quarter of the cells is one cone widened by its spread (`panel_cone`),
 /// up to an eighth wider than the field.
@@ -82,14 +87,17 @@ fn depth(core: &LightCore, rest: &LightRest) -> f32 {
 }
 
 /// The bricks for this frame's cones: one for each face whose light can be
-/// seen, nearest the eye first, at most [`MAX_BRICKS`]. `cores` and `rests`
-/// are the cones as the haze reads them; a face's start in `panel_data` is
-/// its rest's `panel`. Each brick's `slot` is its place in the list.
+/// seen and whose voxels are no wider than [`VOXEL_PX`] in a picture `height`
+/// pixels tall, nearest the eye first, at most [`MAX_BRICKS`]. `cores` and
+/// `rests` are the cones as the haze reads them; a face's start in `words`,
+/// the packed panels, is its rest's `panel`. Each brick's `slot` is its place in the list.
 pub(crate) fn bricks(
     cores: &[LightCore],
     rests: &[LightRest],
+    words: &[[f32; 4]],
     view_proj: Mat4,
     eye: Vec3,
+    height: u32,
 ) -> Vec<Brick> {
     // The four sides of the view: together they keep only what is in front
     // of the eye, and a light's reach is a ball about its lens.
@@ -101,6 +109,8 @@ pub(crate) fn bricks(
         rows[2] - rows[1],
     ]
     .map(|plane| plane / plane.truncate().length().max(1e-12));
+    // Pixels to a metre, a metre from the eye.
+    let scale = view_proj.row(1).truncate().length() * height as f32 / 2.0;
     let mut seen: Vec<(f32, Brick)> = cores
         .iter()
         .zip(rests)
@@ -111,7 +121,11 @@ pub(crate) fn bricks(
             let inside = sides
                 .iter()
                 .all(|plane| plane.dot(centre.extend(1.0)) >= -depth);
-            inside.then(|| {
+            let [_, _, right, up] = words[rest.panel as usize + 2];
+            let voxel = (2.0 * right / (BRICK[0] - 1) as f32).max(2.0 * up / (BRICK[1] - 1) as f32);
+            let nearest = centre.distance(eye) - right.hypot(up);
+            let fine = voxel * scale <= VOXEL_PX * nearest;
+            (inside && fine).then(|| {
                 (
                     centre.distance_squared(eye),
                     Brick {
@@ -260,6 +274,11 @@ mod tests {
             * Mat4::look_at_rh(Vec3::ZERO, Vec3::Y, Vec3::Z)
     }
 
+    /// Packed panels whose every face reaches `reach` each way from its cone.
+    fn faces_of(reach: f32) -> Vec<[f32; 4]> {
+        vec![[reach; 4]; 512]
+    }
+
     #[test]
     fn bricks_go_to_the_faces_in_view_nearest_first_up_to_the_cap() {
         let lights = [
@@ -274,7 +293,7 @@ mod tests {
             cone(Vec3::new(6.0, 3.0, 0.0), 160.0),
         ];
         let (cores, rests): (Vec<_>, Vec<_>) = lights.into_iter().unzip();
-        let seen = bricks(&cores, &rests, view(), Vec3::ZERO);
+        let seen = bricks(&cores, &rests, &faces_of(0.1), view(), Vec3::ZERO, 100);
         let faces: Vec<_> = seen.iter().map(|brick| brick.panel).collect();
         assert_eq!(faces, [160.0, 40.0]);
         assert_eq!(seen.iter().map(|b| b.slot).collect::<Vec<_>>(), [0.0, 1.0]);
@@ -283,9 +302,24 @@ mod tests {
             .map(|i| cone(Vec3::new(0.0, 3.0 + i as f32, 0.0), 40.0 + i as f32))
             .collect();
         let (cores, rests): (Vec<_>, Vec<_>) = crowd.into_iter().unzip();
-        let seen = bricks(&cores, &rests, view(), Vec3::ZERO);
+        let seen = bricks(&cores, &rests, &faces_of(0.1), view(), Vec3::ZERO, 100);
         assert_eq!(seen.len(), MAX_BRICKS);
         assert!(seen.windows(2).all(|pair| pair[0].panel < pair[1].panel));
+    }
+
+    #[test]
+    fn a_face_near_enough_to_show_its_voxels_gets_no_brick() {
+        let given = |away: f32, height: u32| {
+            let (core, rest) = cone(Vec3::new(0.0, away, 0.0), 40.0);
+            let words = faces_of(0.5);
+            !bricks(&[core], &[rest], &words, view(), Vec3::ZERO, height).is_empty()
+        };
+        assert!(given(40.0, 1000) && !given(1.0, 1000));
+        // Inside the face's own reach there is no distance to be fine at.
+        assert!(!given(0.1, 1000));
+        // The same view on a finer screen shows voxels a coarser one hides.
+        assert!((1..40).any(|away| given(away as f32, 500) && !given(away as f32, 2000)));
+        assert!((1..40).all(|away| given(away as f32, 500) || !given(away as f32, 2000)));
     }
 
     #[test]
