@@ -27,7 +27,8 @@ struct BounceDisc {
 struct BounceField {
     // xyz: the corner of the grid that finds discs. w: its cell, metres.
     origin: vec4<f32>,
-    // xyz: its cells along each axis. w: 1 when the bounce is live.
+    // xyz: its cells along each axis. w: 1 when the bounce is live, 2 when
+    // it is live and a pixel the low pictures miss takes the air's at once.
     dims: vec4<f32>,
     // xyz: the first air point. w: metres between air points.
     air_origin: vec4<f32>,

@@ -190,47 +190,35 @@ fn shadowed_floor_frame(quality: Quality) -> Frame {
 }
 
 #[test]
-fn low_quality_draws_no_fixture_shadows() -> anyhow::Result<()> {
-    let mut renderer = Renderer::new()?;
+fn low_quality_draws_fixture_shadows() -> anyhow::Result<()> {
     let energy = |pixels: &[u8]| {
         pixels
             .chunks_exact(4)
             .map(|pixel| u64::from(pixel[0]) + u64::from(pixel[1]) + u64::from(pixel[2]))
             .sum::<u64>()
     };
+    let mut unshadowed = shadowed_floor_frame(Quality::Low);
+    unshadowed.fixture_shadows = false;
+    let open = Renderer::new()?.render(&unshadowed, WIDTH, HEIGHT, 1)?;
 
-    let shadowed = renderer.render(&shadowed_floor_frame(Quality::Medium), WIDTH, HEIGHT, 1)?;
+    let mut renderer = Renderer::new()?;
+    let shadowed = renderer.render(&shadowed_floor_frame(Quality::Low), WIDTH, HEIGHT, 1)?;
     assert!(
         renderer.shadowed_fixture_count() > 0 && renderer.shadow_stats().redrawn_maps > 0,
-        "Medium drew no fixture shadow map"
-    );
-
-    // The same renderer, switched down: no map is assigned, drawn or
-    // reduced, and the floor under the plate takes the lamp's light.
-    let open = renderer.render(&shadowed_floor_frame(Quality::Low), WIDTH, HEIGHT, 1)?;
-    let stats = renderer.shadow_stats();
-    assert_eq!(
-        renderer.shadowed_fixture_count(),
-        0,
-        "Low kept a fixture shadow map"
-    );
-    assert_eq!(
-        (stats.redrawn_maps, stats.hierarchy_layers),
-        (0, 0),
-        "Low drew or reduced a fixture shadow map"
+        "Low drew no fixture shadow map"
     );
     let changed = shadowed
         .chunks_exact(4)
         .zip(open.chunks_exact(4))
-        .filter(|(medium, low)| medium[..3] != low[..3])
+        .filter(|(shadowed, open)| shadowed[..3] != open[..3])
         .count();
     assert!(
         changed > 100,
-        "the plate shadows the floor at Low too: {changed} pixels differ"
+        "the plate casts no shadow at Low: {changed} pixels differ"
     );
     assert!(
         energy(&open) > energy(&shadowed),
-        "lighting the floor unshadowed made it darker"
+        "the plate's shadow made the floor brighter"
     );
     Ok(())
 }

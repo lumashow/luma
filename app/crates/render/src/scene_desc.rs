@@ -271,17 +271,18 @@ impl Default for BounceView {
 /// moves. `Low` keeps Medium's budgets and marches no haze at all: each
 /// beam is a closed-form line integral through uniform haze, with no haze
 /// shadows, gobos or density variation, and there are no sun shafts and no
-/// haze glow. Low also draws no fixture shadows, so surfaces take every
-/// fixture's light unshadowed, and estimates ambient visibility at half
-/// resolution. Callers lower the haze and output resolutions themselves,
-/// because those are already their own settings.
+/// haze glow. Low also redraws fewer moved fixture shadow maps a frame,
+/// takes the bounced light's first bounce alone and more coarsely, and
+/// estimates ambient visibility at half resolution. Callers lower the haze
+/// and output resolutions themselves, because those are already their own
+/// settings.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Quality {
     #[default]
     High,
     Medium,
-    /// No volumetric marching and no fixture shadows: analytic beams.
+    /// No volumetric marching: analytic beams.
     Low,
 }
 

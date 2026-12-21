@@ -14,7 +14,8 @@
 //!   that frame.
 //! - **Spread** (`bounce_spread.wgsl`): each receiver adds up what its
 //!   links bring it. A disc sends that on in the next frame's relight, so
-//!   the light goes a bounce further each frame.
+//!   the light goes a bounce further each frame; at `Low` it stops at the
+//!   first ([`stage::Bounces`]).
 //! - **Low pictures** (`bounce_low.wgsl`): at every few pixels of the depth
 //!   prepass, the bounce of the discs on the surface there.
 //! - **Sample** (`bounce_sample.wgsl`): the scene pass takes a big
@@ -37,7 +38,7 @@ use wgpu::util::DeviceExt;
 
 use crate::frame::{Draw, Frame};
 use crate::quality::QualityBudget;
-use stage::{Stage, AIR_MAX, BLOCK};
+use stage::{Bounces, Stage, AIR_MAX, BLOCK};
 
 /// The low pictures' size, texels: they are cut to the output's size over
 /// the level's step, and the step grows when that would not fit. 1080p
@@ -378,6 +379,8 @@ pub(crate) struct Bounce {
     stages: u64,
     /// Output pixels per texel of the low pictures this frame.
     step: u32,
+    search: bool,
+    bounces: Bounces,
     /// Whether this is a live view, which takes the bake when it comes and
     /// carries the light a bounce a frame. Otherwise each frame stands on
     /// its own, as a still or a film frame must: the bake is waited for and
@@ -442,6 +445,8 @@ impl Bounce {
             empty: Lookup::empty(device),
             stages: 0,
             step: 4,
+            search: true,
+            bounces: Bounces::Many,
             live_view: false,
         }
     }
@@ -591,6 +596,8 @@ impl Bounce {
                 self.finish(pipelines, device);
             }
         }
+        self.bounces = budget.bounces;
+        self.search = budget.search;
         self.step = budget
             .step
             .max(size.0.div_ceil(LOW_SIZE.0))
@@ -603,7 +610,14 @@ impl Bounce {
             .stage
             .as_ref()
             .map_or_else(Field::default, |stage| stage.field);
-        field.dims[3] = f32::from(u8::from(self.live()));
+        // 1 live, 2 live without the search ([`stage::Budget::search`]).
+        field.dims[3] = if !self.live() {
+            0.0
+        } else if self.search {
+            1.0
+        } else {
+            2.0
+        };
         field.air_dims[3] = self.step as f32;
         field.eye = Vec3::from(frame.camera.eye)
             .extend(HIGHLIGHT_WIDENING)
@@ -711,7 +725,12 @@ impl Bounce {
         };
         let (mut relight_timestamps, mut spread_timestamps) =
             (relight_timestamps, spread_timestamps);
-        for bounce in 0..if self.live_view { 1 } else { STILL_BOUNCES } {
+        let many = self.bounces == Bounces::Many;
+        for bounce in 0..if many && !self.live_view {
+            STILL_BOUNCES
+        } else {
+            1
+        } {
             {
                 let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                     label: Some("bounce-relight"),
@@ -719,7 +738,9 @@ impl Bounce {
                 });
                 pass.set_pipeline(&pipelines.relight);
                 pass.set_bind_group(0, scene, &[]);
-                let first = usize::from(!self.live_view && bounce == 0);
+                // What the discs gathered goes out again: the last frame's
+                // in a live view, the bounce before's in a still.
+                let first = usize::from(!many || (!self.live_view && bounce == 0));
                 pass.set_bind_group(1, &stage.relight[first], &[]);
                 pass.set_bind_group(2, environment, &[]);
                 pass.set_bind_group(3, clusters, &[]);

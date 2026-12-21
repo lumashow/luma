@@ -6,7 +6,8 @@
 // One that no texel saw (an edge, a narrow face) looks its own discs up
 // (`bounce_lookup.wgsl`). Anything no disc speaks for (a truss, a fixture)
 // takes it from the nearest points in the air, each of which holds the
-// light landing on six faces.
+// light landing on six faces. At a level that does not search, a pixel the
+// low pictures miss takes the air's at once.
 
 @group(2) @binding(6) var bounce_matte: texture_2d<f32>;
 @group(2) @binding(7) var<uniform> bounce_field: BounceField;
@@ -50,6 +51,23 @@ fn bounce_air_light(g: vec3<f32>, d: vec3<f32>) -> vec3<f32> {
             + w.z * textureLoad(bounce_air, vec3<i32>(at.xy, at.z + faces.z * dims.z), 0).rgb);
     }
     return out;
+}
+
+/// `bounce_air_light` with the texture unit blending the eight points: three
+/// filtered reads in place of twenty-four loads, for a level that does not
+/// search. Each read is held half a texel inside its face's slab, so the
+/// filter never blends two faces.
+fn bounce_air_filtered(g: vec3<f32>, d: vec3<f32>) -> vec3<f32> {
+    let dims = bounce_field.air_dims.xyz;
+    let size = vec3<f32>(textureDimensions(bounce_air));
+    let at = clamp(g, vec3<f32>(0.0), dims - 1.0) + 0.5;
+    let w = d * d;
+    let faces = vec3<f32>(select(1.0, 0.0, d.x >= 0.0), select(3.0, 2.0, d.y >= 0.0), select(5.0, 4.0, d.z >= 0.0));
+    let uv = at.xy / size.xy;
+    let z = (at.z + faces * dims.z) / size.z;
+    return w.x * textureSampleLevel(bounce_air, environment_sampler, vec3<f32>(uv, z.x), 0.0).rgb
+        + w.y * textureSampleLevel(bounce_air, environment_sampler, vec3<f32>(uv, z.y), 0.0).rgb
+        + w.z * textureSampleLevel(bounce_air, environment_sampler, vec3<f32>(uv, z.z), 0.0).rgb;
 }
 
 /// One texel of the low pictures, weighed by whether it saw the surface
@@ -105,6 +123,7 @@ fn bounce_light(
         return result;
     }
     result.weight = 1.0;
+    let search = bounce_field.dims.w < 1.5;
     let step = bounce_field.air_dims.w;
     let last = vec2<i32>(ceil(globals.viewport.xy / step)) - 1;
     let at = pixel / step - 0.5;
@@ -121,7 +140,7 @@ fn bounce_light(
         mirror += share * tap.mirror;
         total += share;
     }
-    if total <= 0.05 {
+    if total <= 0.05 && search {
         // A thin face: its own texels may be a step further out.
         matte = vec3<f32>(0.0);
         mirror = vec3<f32>(0.0);
@@ -140,13 +159,18 @@ fn bounce_light(
         result.mirror = mirror / total;
         return result;
     }
+    let g = (world - bounce_field.air_origin.xyz) / bounce_field.air_origin.w;
+    if !search {
+        result.diffuse = bounce_air_filtered(g, n) * RECIPROCAL_PI;
+        result.specular = bounce_air_filtered(g, r) * RECIPROCAL_PI;
+        return result;
+    }
     let found = bounce_at(world, n);
     if found.weight > 0.0 {
         result.diffuse = found.matte * RECIPROCAL_PI;
         result.mirror = found.mirror;
         return result;
     }
-    let g = (world - bounce_field.air_origin.xyz) / bounce_field.air_origin.w;
     result.diffuse = bounce_air_light(g, n) * RECIPROCAL_PI;
     result.specular = bounce_air_light(g, r) * RECIPROCAL_PI;
     return result;

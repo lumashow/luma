@@ -202,51 +202,65 @@ fn hall(quality: Quality, lit: bool) -> Frame {
     frame
 }
 
+/// At Low the wall takes the bounce from the air in front of it, not from
+/// its own discs, and the deck's red still reaches it.
 #[test]
 fn a_lit_deck_colours_the_wall_behind_it() {
-    let mut renderer = Renderer::new().unwrap();
-    let mut frame = hall(Quality::High, true);
-    let at = project(&frame, Vec3::new(-1.0, 2.9, 2.6));
-    let mut wall = |bounce: bool, renderer: &mut Renderer| {
-        frame.bounce.enabled = bounce;
-        let pixels = renderer.render(&frame, WIDTH, HEIGHT, 1).unwrap();
-        capture(
-            &format!("hall-bounce-{}", if bounce { "on" } else { "off" }),
-            &pixels,
-            WIDTH,
-            HEIGHT,
+    for quality in [Quality::High, Quality::Low] {
+        let mut renderer = Renderer::new().unwrap();
+        let mut frame = hall(quality, true);
+        let at = project(&frame, Vec3::new(-1.0, 2.9, 2.6));
+        let mut wall = |bounce: bool, renderer: &mut Renderer| {
+            frame.bounce.enabled = bounce;
+            let pixels = renderer.render(&frame, WIDTH, HEIGHT, 1).unwrap();
+            capture(
+                &format!(
+                    "hall-bounce-{}-{}",
+                    quality.as_str(),
+                    if bounce { "on" } else { "off" }
+                ),
+                &pixels,
+                WIDTH,
+                HEIGHT,
+            );
+            mean(&pixels, at, 12)
+        };
+        let on = wall(true, &mut renderer);
+        let off = wall(false, &mut renderer);
+        eprintln!("{quality:?} wall over the deck: bounce on {on:.3}, off {off:.3}");
+        let redness = |c: Vec3| c.x / (0.5 * (c.y + c.z)).max(1e-3);
+        assert!(
+            on.x > off.x * 1.5 + 0.01,
+            "{quality:?}: the wall is no brighter: {on} against {off}"
         );
-        mean(&pixels, at, 12)
-    };
-    let on = wall(true, &mut renderer);
-    let off = wall(false, &mut renderer);
-    eprintln!("wall over the deck: bounce on {on:.3}, off {off:.3}");
-    let redness = |c: Vec3| c.x / (0.5 * (c.y + c.z)).max(1e-3);
-    assert!(
-        on.x > off.x * 1.5 + 0.01,
-        "the wall is no brighter: {on} against {off}"
-    );
-    assert!(redness(on) > 1.5, "the wall took no red: {on}");
+        assert!(redness(on) > 1.5, "{quality:?}: the wall took no red: {on}");
+    }
 }
 
-fn bare_hall(eye: Vec3, target: Vec3) -> Frame {
+fn bare_hall(eye: Vec3, target: Vec3, quality: Quality) -> Frame {
     frame_with(
         VenueEnvironment::indoor(0.0).with_floor(Floor::Concrete),
         Some([20.0, 14.0, 7.0]),
         eye,
         target,
-        Quality::High,
+        quality,
         Vec::new(),
     )
 }
 
 /// A tube is too thin to carry discs of its own: it takes its bounce from
 /// the air round it. Over a floor lit green it is green underneath, and
-/// dark with the bounce off.
+/// dark with the bounce off, at every level that has the bounce.
 #[test]
 fn a_tube_over_a_lit_floor_takes_its_colour() {
+    for quality in [Quality::High, Quality::Low] {
+        tube_over_a_lit_floor(quality);
+    }
+}
+
+fn tube_over_a_lit_floor(quality: Quality) {
     let mut renderer = Renderer::new().unwrap();
-    let mut frame = bare_hall(Vec3::new(0.0, -5.0, 0.6), Vec3::new(0.0, 0.0, 2.0));
+    let mut frame = bare_hall(Vec3::new(0.0, -5.0, 0.6), Vec3::new(0.0, 0.0, 2.0), quality);
     add_boxes(
         &mut frame,
         &[(Vec3::new(0.0, 0.0, 2.0), Vec3::new(6.0, 0.06, 0.06), MATTE)],
@@ -261,7 +275,11 @@ fn a_tube_over_a_lit_floor_takes_its_colour() {
         frame.bounce.enabled = bounce;
         let pixels = renderer.render(&frame, WIDTH, HEIGHT, 1).unwrap();
         capture(
-            &format!("tube-bounce-{}", if bounce { "on" } else { "off" }),
+            &format!(
+                "tube-bounce-{}-{}",
+                quality.as_str(),
+                if bounce { "on" } else { "off" }
+            ),
             &pixels,
             WIDTH,
             HEIGHT,
@@ -270,18 +288,25 @@ fn a_tube_over_a_lit_floor_takes_its_colour() {
     };
     let on = tube(true, &mut renderer);
     let off = tube(false, &mut renderer);
-    eprintln!("tube over the pool: bounce on {on:.3}, off {off:.3}");
+    eprintln!("{quality:?} tube over the pool: bounce on {on:.3}, off {off:.3}");
     assert!(
         on.y > off.y + 0.02,
-        "the tube took nothing: {on} against {off}"
+        "{quality:?}: the tube took nothing: {on} against {off}"
     );
-    assert!(on.y > 2.0 * on.x.max(on.z), "the tube is not green: {on}");
+    assert!(
+        on.y > 2.0 * on.x.max(on.z),
+        "{quality:?}: the tube is not green: {on}"
+    );
 }
 
 #[test]
 fn a_wall_keeps_the_light_on_its_own_side() {
     let mut renderer = Renderer::new().unwrap();
-    let mut frame = bare_hall(Vec3::new(0.0, -7.0, 5.0), Vec3::new(0.0, 0.0, 0.0));
+    let mut frame = bare_hall(
+        Vec3::new(0.0, -7.0, 5.0),
+        Vec3::new(0.0, 0.0, 0.0),
+        Quality::High,
+    );
     add_boxes(
         &mut frame,
         &[(Vec3::new(0.0, 0.0, 1.5), Vec3::new(0.2, 8.0, 3.0), MATTE)],
@@ -318,6 +343,30 @@ fn a_light_turned_off_leaves_no_bounce_behind() {
         .render(&hall(Quality::High, false), WIDTH, HEIGHT, 1)
         .unwrap();
     assert_ne!(dark, lit);
+    assert!(dark == after, "the hall kept light after its lamp went out");
+}
+
+/// A live view carries the light a bounce further each frame, but Low takes
+/// the first bounce alone: the frame after its lamp goes out, the hall is
+/// as dark as one that was never lit.
+#[test]
+fn at_low_a_light_turned_off_leaves_no_bounce_behind_in_a_live_view() {
+    let render = |renderer: &mut Renderer, lit: bool, bounce: bool| {
+        let mut frame = hall(Quality::Low, lit);
+        frame.bounce.enabled = bounce;
+        renderer.render(&frame, WIDTH, HEIGHT, 1).unwrap()
+    };
+    let mut renderer = Renderer::new().unwrap();
+    // A still bakes the hall at once; the live frames after it share it.
+    let dark = render(&mut renderer, false, true);
+    let unbounced = render(&mut renderer, true, false);
+    renderer.set_live_bounce(true);
+    let mut lit = Vec::new();
+    for _ in 0..4 {
+        lit = render(&mut renderer, true, true);
+    }
+    let after = render(&mut renderer, false, true);
+    assert_ne!(lit, unbounced, "the lamp's light did not bounce at Low");
     assert!(dark == after, "the hall kept light after its lamp went out");
 }
 
@@ -422,16 +471,22 @@ fn stage() -> Vec<Piece> {
 /// A real stage in a hall: decks, subs and a flown truss, under two
 /// coloured washes. The truss and the subs are small things, lit from the
 /// air: with the bounce on, the truss over the lit deck is brighter
-/// underneath than with it off.
+/// underneath than with it off, at Low too.
 #[test]
 fn a_truss_over_a_lit_deck_is_lit_from_below() {
+    for quality in [Quality::High, Quality::Low] {
+        truss_over_a_lit_deck(quality);
+    }
+}
+
+fn truss_over_a_lit_deck(quality: Quality) {
     let mut renderer = Renderer::new().unwrap();
     let mut frame = frame_with(
         VenueEnvironment::indoor(0.0).with_floor(Floor::Concrete),
         Some([24.0, 18.0, 9.0]),
         Vec3::new(9.0, -10.0, 6.5),
         Vec3::new(0.0, 3.0, 2.5),
-        Quality::High,
+        quality,
         stage(),
     );
     // Bright: the deck is black.
@@ -449,7 +504,11 @@ fn a_truss_over_a_lit_deck_is_lit_from_below() {
         frame.bounce.enabled = bounce;
         let pixels = renderer.render(&frame, WIDTH, HEIGHT, 1).unwrap();
         capture(
-            &format!("stage-bounce-{}", if bounce { "on" } else { "off" }),
+            &format!(
+                "stage-bounce-{}-{}",
+                quality.as_str(),
+                if bounce { "on" } else { "off" }
+            ),
             &pixels,
             WIDTH,
             HEIGHT,
@@ -465,21 +524,29 @@ fn a_truss_over_a_lit_deck_is_lit_from_below() {
     // The far span, over the deck between the pools.
     let at = project(&frame, Vec3::new(-2.5, 5.7, 7.0));
     let (lit, dark) = (mean(&on, at, 6), mean(&off, at, 6));
-    eprintln!("truss over the deck: bounce on {lit:.3}, off {dark:.3}");
+    eprintln!("{quality:?} truss over the deck: bounce on {lit:.3}, off {dark:.3}");
     assert!(
         lit.x > dark.x + 0.01,
-        "the truss took nothing from the deck: {lit} against {dark}"
+        "{quality:?}: the truss took nothing from the deck: {lit} against {dark}"
     );
 }
 
 /// A dark case stands against a wall lit by the floor's bounce. The wall
 /// over it is shaded by it, smoothly: along a row just over the case no
 /// pixel steps away from its neighbour, as it did when the case's own
-/// darkness spilt onto the wall in blocks.
+/// darkness spilt onto the wall in blocks. At Low too, which reads the
+/// wall's own discs from coarser pictures: the air's points in and round
+/// the case, blended in, made it nearly black.
 #[test]
 fn a_dark_case_against_a_wall_leaves_the_wall_alone() {
+    for quality in [Quality::High, Quality::Low] {
+        case_against_a_wall(quality);
+    }
+}
+
+fn case_against_a_wall(quality: Quality) {
     let mut renderer = Renderer::new().unwrap();
-    let mut frame = bare_hall(Vec3::new(0.0, -4.0, 1.5), Vec3::new(0.0, 2.9, 1.2));
+    let mut frame = bare_hall(Vec3::new(0.0, -4.0, 1.5), Vec3::new(0.0, 2.9, 1.2), quality);
     let black = Material {
         base_color: Vec3::splat(0.02),
         ..MATTE
@@ -497,7 +564,12 @@ fn a_dark_case_against_a_wall_leaves_the_wall_alone() {
         Vec3::ONE,
     ));
     let pixels = renderer.render(&frame, WIDTH, HEIGHT, 1).unwrap();
-    capture("case-against-wall", &pixels, WIDTH, HEIGHT);
+    capture(
+        &format!("case-against-wall-{}", quality.as_str()),
+        &pixels,
+        WIDTH,
+        HEIGHT,
+    );
     let (left, row) = project(&frame, Vec3::new(-0.9, 2.9, 1.06));
     let (right, _) = project(&frame, Vec3::new(0.9, 2.9, 1.06));
     let red = |x: u32| f32::from(pixels[((row * WIDTH + x) * 4) as usize]) / 255.0;
@@ -505,11 +577,17 @@ fn a_dark_case_against_a_wall_leaves_the_wall_alone() {
         .map(|x| (red(x + 1) - red(x)).abs())
         .fold(0.0, f32::max);
     eprintln!(
-        "wall over the case: {:.3} at its middle, steps of {step:.3} at most",
+        "{quality:?} wall over the case: {:.3} at its middle, steps of {step:.3} at most",
         red((left + right) / 2)
     );
-    assert!(red((left + right) / 2) > 0.03, "the wall took no bounce");
-    assert!(step < 0.03, "the wall over the case steps by {step}");
+    assert!(
+        red((left + right) / 2) > 0.03,
+        "{quality:?}: the wall took no bounce"
+    );
+    assert!(
+        step < 0.03,
+        "{quality:?}: the wall over the case steps by {step}"
+    );
 }
 
 /// A pool of light on the floor of an empty hall reaches the floor far from

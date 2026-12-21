@@ -7,8 +7,9 @@ use crate::scene_desc::Quality;
 /// `High` is the reference picture: its shadow walk is the one the renderer
 /// had before the levels existed. Its plain-beam piece cap and shadow redraw
 /// budget are new, and measured to leave the picture unchanged. `Medium` is
-/// a laptop GPU's budget. `Low` is `Medium` without the march, without
-/// fixture shadows and with ambient visibility at half resolution.
+/// a laptop GPU's budget. `Low` is `Medium` without the march, with fewer
+/// shadow redraws, one cheaper bounce and ambient visibility at half
+/// resolution.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct QualityBudget {
     /// Whether the haze is marched. Without it no volumetric pass runs —
@@ -98,6 +99,8 @@ impl QualityBudget {
                     discs: 12_000.0,
                     error: 0.02,
                     step: 1,
+                    search: true,
+                    bounces: crate::bounce::stage::Bounces::Many,
                 }),
                 haze_sim: Some(400_000.0),
                 sun_shafts: (2, 24),
@@ -138,6 +141,8 @@ impl QualityBudget {
                     discs: 4_000.0,
                     error: 0.04,
                     step: 8,
+                    search: true,
+                    bounces: crate::bounce::stage::Bounces::Many,
                 }),
                 haze_sim: Some(100_000.0),
                 sun_shafts: (4, 12),
@@ -158,11 +163,21 @@ impl QualityBudget {
                 min_light_intensity: 0.01,
                 dark_cone: 1e-4,
             },
+            // Fixture shadows, but fewer moved maps redrawn a frame. The
+            // bounce is Medium's first alone, with half as fine low pictures,
+            // and what they miss takes the air's at once.
             Quality::Low => Self {
                 marched: false,
-                fixture_shadows: false,
+                shadow_redraws: 4,
                 ambient_divisor: 2,
-                bounce: None,
+                bounce: Some(crate::bounce::stage::Budget {
+                    spacing: 0.8,
+                    discs: 4_000.0,
+                    error: 0.04,
+                    step: 16,
+                    search: false,
+                    bounces: crate::bounce::stage::Bounces::One,
+                }),
                 haze_sim: None,
                 haze_resolution_cap: Some(0.25),
                 frame_rate: 120.0,
@@ -210,6 +225,13 @@ mod tests {
             assert!(above.marched || !below.marched);
             assert!(below.haze_sim.unwrap_or(0.0) <= above.haze_sim.unwrap_or(0.0));
             assert!(above.fixture_shadows || !below.fixture_shadows);
+            assert!(below.shadow_redraws <= above.shadow_redraws);
+            if let Some(below) = below.bounce {
+                let above = above.bounce.expect("a level above one with bounce has it");
+                assert!(below.discs <= above.discs && below.spacing >= above.spacing);
+                assert!(below.error >= above.error && below.bounces <= above.bounces);
+                assert!(below.step >= above.step && (above.search || !below.search));
+            }
             assert!(below.frame_rate >= above.frame_rate);
             assert!(below.min_light_intensity >= above.min_light_intensity);
             assert!(below.dark_cone >= above.dark_cone);

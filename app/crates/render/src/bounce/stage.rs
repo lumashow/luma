@@ -26,6 +26,17 @@ const PIECE_SHARE: f32 = 0.45;
 /// Discs a relight workgroup lights (`bounce_relight.wgsl`).
 pub(crate) const BLOCK: usize = 64;
 
+/// How many times the light bounces.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Bounces {
+    /// Once, this frame's direct light alone: nothing of one frame's light
+    /// is left in the next.
+    One,
+    /// On and on: a live view carries the light a bounce further each
+    /// frame, and a still takes `STILL_BOUNCES` in its one frame.
+    Many,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Budget {
     /// Metres between discs on a small stage.
@@ -36,6 +47,11 @@ pub(crate) struct Budget {
     pub error: f32,
     /// Output pixels per texel of the low pictures, along each axis.
     pub step: u32,
+    /// Whether a pixel the low pictures miss (an edge, a thin face) looks
+    /// further, in the texels round it and then among its own discs, before
+    /// it takes the air's bounce. Without, it takes the air's at once.
+    pub search: bool,
+    pub bounces: Bounces,
 }
 
 pub(crate) struct Input {
