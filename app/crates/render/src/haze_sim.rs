@@ -15,10 +15,7 @@
 //! cells as the quality level spends (400 000 at High), each holding the
 //! velocity on three faces and the temperature, and a haze grid twice as
 //! fine. The cell is cubic and as small as that budget allows, so a bigger
-//! room gets coarser air, not a grid that stops short. The numbers that
-//! drive it (a moving head's heat, a hazer's cycle and jet, the drafts, the
-//! drag, how long haze lasts) follow SIMPLE STAGE's haze module for
-//! Sentinel.
+//! room gets coarser air, not a grid that stops short.
 //!
 //! It steps at a fixed 30 Hz toward the frame's time, so the same times give
 //! the same haze: a render that plays from the start and one that plays live

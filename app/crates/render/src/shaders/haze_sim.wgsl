@@ -88,7 +88,7 @@ const TOTAL_SCALE: f32 = 64.0;
 // seconds.
 const HOLD_S: f32 = 20.0;
 
-// ---- the house air (after SIMPLE STAGE's haze module for Sentinel): supply
+// ---- the house air: supply
 // low in the back corners, blowing toward the stage, and extract in the
 // roof, a little behind the middle. The audience is at +y.
 struct Vent {
