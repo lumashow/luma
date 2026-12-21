@@ -272,8 +272,8 @@ impl Default for BounceView {
 /// beam is a closed-form line integral through uniform haze, with no haze
 /// shadows, gobos or density variation, and there are no sun shafts and no
 /// haze glow. Low also redraws fewer moved fixture shadow maps a frame,
-/// takes the bounced light's first bounce alone and more coarsely, and
-/// estimates ambient visibility at half resolution. Callers lower the haze
+/// takes the bounced light more coarsely, and estimates ambient visibility
+/// at half resolution. Callers lower the haze
 /// and output resolutions themselves, because those are already their own
 /// settings.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]

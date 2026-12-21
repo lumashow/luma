@@ -299,34 +299,47 @@ fn tube_over_a_lit_floor(quality: Quality) {
     );
 }
 
+/// A wall across the hall, floor to ceiling, and a wash on the ceiling on
+/// one side of it. The ceiling's bounce lights the floor at the wall's foot
+/// on its own side, and none reaches the floor just across the wall, which
+/// would see the lit ceiling but for the wall.
 #[test]
 fn a_wall_keeps_the_light_on_its_own_side() {
+    for quality in Quality::ALL {
+        wall_between(quality);
+    }
+}
+
+fn wall_between(quality: Quality) {
     let mut renderer = Renderer::new().unwrap();
-    let mut frame = bare_hall(
-        Vec3::new(0.0, -7.0, 5.0),
-        Vec3::new(0.0, 0.0, 0.0),
-        Quality::High,
-    );
+    let mut frame = bare_hall(Vec3::new(0.0, -7.0, 5.0), Vec3::new(0.0, 0.0, 0.0), quality);
     add_boxes(
         &mut frame,
-        &[(Vec3::new(0.0, 0.0, 1.5), Vec3::new(0.2, 8.0, 3.0), MATTE)],
+        &[(Vec3::new(0.0, 0.0, 3.5), Vec3::new(0.2, 8.0, 7.0), MATTE)],
     );
     frame.fixture_cones.push(wash(
-        Vec3::new(2.0, 0.0, 6.5),
-        Vec3::new(2.0, 0.0, 0.0),
+        Vec3::new(3.0, 0.0, 0.5),
+        Vec3::new(3.0, 0.0, 7.0),
         Vec3::ONE,
     ));
     let pixels = renderer.render(&frame, WIDTH, HEIGHT, 1).unwrap();
-    capture("wall-between", &pixels, WIDTH, HEIGHT);
-    // The floor a little way from the wall's foot, on each side, outside
-    // the pool itself.
+    capture(
+        &format!("wall-between-{}", quality.as_str()),
+        &pixels,
+        WIDTH,
+        HEIGHT,
+    );
+    // The floor a little way from the wall's foot, on each side.
     let near = mean(&pixels, project(&frame, Vec3::new(0.5, -2.5, 0.0)), 4);
     let far = mean(&pixels, project(&frame, Vec3::new(-0.5, -2.5, 0.0)), 4);
-    eprintln!("floor by the wall: lit side {near:.3}, far side {far:.3}");
-    assert!(near.x > 0.02, "the lit side took no bounce: {near}");
+    eprintln!("{quality:?} floor by the wall: lit side {near:.3}, far side {far:.3}");
+    assert!(
+        near.x > 0.02,
+        "{quality:?}: the lit side took no bounce: {near}"
+    );
     assert!(
         far.x < 0.15 * near.x,
-        "light came through the wall: {far} against {near}"
+        "{quality:?}: light came through the wall: {far} against {near}"
     );
 }
 
@@ -346,28 +359,36 @@ fn a_light_turned_off_leaves_no_bounce_behind() {
     assert!(dark == after, "the hall kept light after its lamp went out");
 }
 
-/// A live view carries the light a bounce further each frame, but Low takes
-/// the first bounce alone: the frame after its lamp goes out, the hall is
-/// as dark as one that was never lit.
+/// A live view takes the bounce of each frame's own light, at every level:
+/// the frame after its lamp goes out, the hall is as dark as one that was
+/// never lit.
 #[test]
-fn at_low_a_light_turned_off_leaves_no_bounce_behind_in_a_live_view() {
-    let render = |renderer: &mut Renderer, lit: bool, bounce: bool| {
-        let mut frame = hall(Quality::Low, lit);
-        frame.bounce.enabled = bounce;
-        renderer.render(&frame, WIDTH, HEIGHT, 1).unwrap()
-    };
-    let mut renderer = Renderer::new().unwrap();
-    // A still bakes the hall at once; the live frames after it share it.
-    let dark = render(&mut renderer, false, true);
-    let unbounced = render(&mut renderer, true, false);
-    renderer.set_live_bounce(true);
-    let mut lit = Vec::new();
-    for _ in 0..4 {
-        lit = render(&mut renderer, true, true);
+fn a_light_turned_off_leaves_no_bounce_behind_in_a_live_view() {
+    for quality in Quality::ALL {
+        let render = |renderer: &mut Renderer, lit: bool, bounce: bool| {
+            let mut frame = hall(quality, lit);
+            frame.bounce.enabled = bounce;
+            renderer.render(&frame, WIDTH, HEIGHT, 1).unwrap()
+        };
+        let mut renderer = Renderer::new().unwrap();
+        // A still bakes the hall at once; the live frames after it share it.
+        let dark = render(&mut renderer, false, true);
+        let unbounced = render(&mut renderer, true, false);
+        renderer.set_live_bounce(true);
+        let mut lit = Vec::new();
+        for _ in 0..4 {
+            lit = render(&mut renderer, true, true);
+        }
+        let after = render(&mut renderer, false, true);
+        assert_ne!(
+            lit, unbounced,
+            "{quality:?}: the lamp's light did not bounce"
+        );
+        assert!(
+            dark == after,
+            "{quality:?}: the hall kept light after its lamp went out"
+        );
     }
-    let after = render(&mut renderer, false, true);
-    assert_ne!(lit, unbounced, "the lamp's light did not bounce at Low");
-    assert!(dark == after, "the hall kept light after its lamp went out");
 }
 
 /// A camera outside a room looks in through the wall on its side, which is
@@ -590,9 +611,9 @@ fn case_against_a_wall(quality: Quality) {
     );
 }
 
-/// A pool of light on the floor of an empty hall reaches the floor far from
-/// it only by way of the walls and ceiling, so that floor is brighter in a
-/// hall painted light than in the same hall painted dark.
+/// A wash on a wall of an empty hall lights the floor in front of it, out
+/// of the wash's own reach, only by way of the wall, so that floor is
+/// brighter in a hall painted light than in the same hall painted dark.
 #[test]
 fn lighter_walls_send_more_light_round_the_room() {
     let mut renderer = Renderer::new().unwrap();
@@ -606,21 +627,21 @@ fn lighter_walls_send_more_light_round_the_room() {
         );
         render.room = Some([12.0, 14.0, 5.0]);
         render.wall_shade = shade;
-        let mut frame = frame_of(render, eye, Vec3::new(3.0, 0.0, 0.0), Vec::new());
+        let mut frame = frame_of(render, eye, Vec3::new(-2.0, 0.0, 0.0), Vec::new());
         frame.fixture_cones.push(wash(
-            Vec3::new(-3.0, 0.0, 4.5),
-            Vec3::new(-3.0, 0.0, 0.0),
+            Vec3::new(-3.5, 0.0, 4.0),
+            Vec3::new(-6.0, 0.0, 2.0),
             Vec3::ONE,
         ));
         let pixels = renderer.render(&frame, WIDTH, HEIGHT, 1).unwrap();
         capture(&format!("walls-{shade}"), &pixels, WIDTH, HEIGHT);
-        mean(&pixels, project(&frame, Vec3::new(4.0, 0.0, 0.0)), 6).length()
+        mean(&pixels, project(&frame, Vec3::new(-2.0, 0.0, 0.0)), 6).length()
     };
     let (dark, light) = (floor(0.03), floor(0.7));
-    eprintln!("far floor: dark walls {dark:.4}, light walls {light:.4}");
+    eprintln!("floor before the wall: dark walls {dark:.4}, light walls {light:.4}");
     assert!(
         light > 1.5 * dark && light > dark + 0.01,
-        "the far floor is no brighter under light walls: {light} against {dark}"
+        "the floor is no brighter under light walls: {light} against {dark}"
     );
 }
 

@@ -10,10 +10,8 @@
 // A fixture that turns red sends red off the floor in the frame it turns.
 // Beams and haze are left out: discs are surfaces.
 //
-// A disc sends out its matte colour times the light landing on it: the
-// direct light found here, and the bounced light the last frame gathered
-// for it (`bounce_spread.wgsl`), so each frame carries the light one bounce
-// further.
+// A disc sends out its matte colour times the direct light found here: the
+// light bounces once, and nothing of one frame's light is left in the next.
 //
 // Each workgroup is 64 discs that lie together. It first lists, in
 // workgroup memory, the fixtures whose cone can reach the ball round them,
@@ -24,10 +22,9 @@ const BOUNCE_LIGHTS: u32 = 127u;
 // The ball round each workgroup's discs: xyz its centre, w its radius.
 @group(1) @binding(17) var<storage, read> bounce_balls: array<vec4<f32>>;
 @group(1) @binding(19) var<storage, read_write> bounce_radiosity: array<vec4<f32>>;
-// x: fixture cones in `fixture_cores`. y: discs. z: 1 to send out the direct
-// light alone, which starts a still's bounces from nothing. The relight's
-// group 3 binds every cone of the rig in source order, not the camera's
-// light index's in-view subset, so a pool behind the camera still bounces.
+// x: fixture cones in `fixture_cores`. y: discs. The relight's group 3 binds
+// every cone of the rig in source order, not the camera's light index's
+// in-view subset, so a pool behind the camera still bounces.
 @group(1) @binding(20) var<uniform> bounce_total: vec4<u32>;
 
 var<workgroup> bounce_light_count: atomic<u32>;
@@ -197,11 +194,7 @@ fn bounce_relight(
         return;
     }
     let disc = bounce_discs[id.x];
-    var landing = bounce_sky_light(disc) + bounce_fixture_light(disc, lights)
+    let landing = bounce_sky_light(disc) + bounce_fixture_light(disc, lights)
         + bounce_laser_light(disc);
-    if bounce_total.z == 0u {
-        // What the last frame gathered for it (`bounce_spread.wgsl`).
-        landing += bounce_landed[id.x * 2u].rgb;
-    }
     bounce_radiosity[id.x] = vec4<f32>(disc.matte * landing, 0.0);
 }

@@ -13,9 +13,8 @@
 //!   pass's own functions. A fixture that turns red sends red off the floor
 //!   that frame.
 //! - **Spread** (`bounce_spread.wgsl`): each receiver adds up what its
-//!   links bring it. A disc sends that on in the next frame's relight, so
-//!   the light goes a bounce further each frame; at `Low` it stops at the
-//!   first ([`stage::Bounces`]).
+//!   links bring it: one bounce of this frame's direct light. Nothing of
+//!   one frame's light is left in the next, so a blackout is black at once.
 //! - **Low pictures** (`bounce_low.wgsl`): at every few pixels of the depth
 //!   prepass, the bounce of the discs on the surface there.
 //! - **Sample** (`bounce_sample.wgsl`): the scene pass takes a big
@@ -38,7 +37,7 @@ use wgpu::util::DeviceExt;
 
 use crate::frame::{Draw, Frame};
 use crate::quality::QualityBudget;
-use stage::{Bounces, Stage, AIR_MAX, BLOCK};
+use stage::{Stage, AIR_MAX, BLOCK};
 
 /// The low pictures' size, texels: they are cut to the output's size over
 /// the level's step, and the step grows when that would not fit. 1080p
@@ -50,9 +49,6 @@ const SETTLE_FRAMES: u32 = 8;
 /// How much an emitter's size in a disc's sky widens the disc's highlight
 /// of it, so the highlights of neighbouring emitters join up.
 const HIGHLIGHT_WIDENING: f32 = 0.3;
-/// Bounces a still's light goes in its one frame: past these a matte room
-/// has a hundredth of its light left to send.
-const STILL_BOUNCES: u32 = 4;
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 
 pub(crate) fn prelude() -> &'static str {
@@ -324,8 +320,7 @@ struct Resident {
     patches: u32,
     groups: u32,
     air_points: u32,
-    /// The relight's group, and a still's first bounce's.
-    relight: [wgpu::BindGroup; 2],
+    relight: wgpu::BindGroup,
     spread: wgpu::BindGroup,
     lookup: Lookup,
 }
@@ -364,10 +359,8 @@ pub(crate) struct Bounce {
     /// Every fixture cone of the frame in source order, for the relight's
     /// group 3, and how many there are.
     cones: Option<(wgpu::Buffer, wgpu::Buffer, usize)>,
-    /// `bounce_total` in `bounce_relight.wgsl`: as each frame of a live view
-    /// reads it, and as a still's first bounce does, which sends out the
-    /// direct light alone.
-    total: [wgpu::Buffer; 2],
+    /// `bounce_total` in `bounce_relight.wgsl`.
+    total: wgpu::Buffer,
     /// The frame's [`crate::scene_desc::BounceView`] and its level: off,
     /// surfaces take the house's flat fill.
     enabled: bool,
@@ -380,11 +373,8 @@ pub(crate) struct Bounce {
     /// Output pixels per texel of the low pictures this frame.
     step: u32,
     search: bool,
-    bounces: Bounces,
-    /// Whether this is a live view, which takes the bake when it comes and
-    /// carries the light a bounce a frame. Otherwise each frame stands on
-    /// its own, as a still or a film frame must: the bake is waited for and
-    /// the light goes [`STILL_BOUNCES`] bounces in the frame.
+    /// Whether this is a live view, which takes the bake when it comes.
+    /// Otherwise the bake is waited for, as a still or a film frame must.
     live_view: bool,
 }
 
@@ -433,10 +423,7 @@ impl Bounce {
             field: uniform("bounce-field", std::mem::size_of::<Field>()),
             written: None,
             cones: None,
-            total: [
-                uniform("bounce-total", 16),
-                uniform("bounce-total-first", 16),
-            ],
+            total: uniform("bounce-total", 16),
             enabled: false,
             key: None,
             held: (None, 0),
@@ -446,7 +433,6 @@ impl Bounce {
             stages: 0,
             step: 4,
             search: true,
-            bounces: Bounces::Many,
             live_view: false,
         }
     }
@@ -505,13 +491,11 @@ impl Bounce {
             queue.write_buffer(rest_buffer, 0, bytemuck::cast_slice(&rests[..count]));
         }
         let discs = self.stage.as_ref().map_or(0, |stage| stage.discs);
-        for (first, total) in self.total.iter().enumerate() {
-            queue.write_buffer(
-                total,
-                0,
-                bytemuck::cast_slice(&[count as u32, discs, first as u32, 0]),
-            );
-        }
+        queue.write_buffer(
+            &self.total,
+            0,
+            bytemuck::cast_slice(&[count as u32, discs, 0, 0]),
+        );
     }
 
     pub(crate) fn cone_buffers(&self) -> Option<(&wgpu::Buffer, &wgpu::Buffer)> {
@@ -596,7 +580,6 @@ impl Bounce {
                 self.finish(pipelines, device);
             }
         }
-        self.bounces = budget.bounces;
         self.search = budget.search;
         self.step = budget
             .step
@@ -665,16 +648,14 @@ impl Bounce {
             counts: [discs as u32, patches as u32, groups as u32, air_points],
             eye: [0.0; 4],
         };
-        let relight = [0, 1].map(|first: usize| {
-            device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("bounce-relight"),
-                layout: &pipelines.relight_layout,
-                entries: &[
-                    entry(17, balls.as_entire_binding()),
-                    entry(19, radiosity.as_entire_binding()),
-                    entry(20, self.total[first].as_entire_binding()),
-                ],
-            })
+        let relight = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("bounce-relight"),
+            layout: &pipelines.relight_layout,
+            entries: &[
+                entry(17, balls.as_entire_binding()),
+                entry(19, radiosity.as_entire_binding()),
+                entry(20, self.total.as_entire_binding()),
+            ],
         });
         let spread = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("bounce-spread"),
@@ -723,43 +704,31 @@ impl Bounce {
         let Some(stage) = self.stage.as_ref().filter(|_| self.enabled) else {
             return;
         };
-        let (mut relight_timestamps, mut spread_timestamps) =
-            (relight_timestamps, spread_timestamps);
-        let many = self.bounces == Bounces::Many;
-        for bounce in 0..if many && !self.live_view {
-            STILL_BOUNCES
-        } else {
-            1
-        } {
-            {
-                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("bounce-relight"),
-                    timestamp_writes: relight_timestamps.take(),
-                });
-                pass.set_pipeline(&pipelines.relight);
-                pass.set_bind_group(0, scene, &[]);
-                // What the discs gathered goes out again: the last frame's
-                // in a live view, the bounce before's in a still.
-                let first = usize::from(!many || (!self.live_view && bounce == 0));
-                pass.set_bind_group(1, &stage.relight[first], &[]);
-                pass.set_bind_group(2, environment, &[]);
-                pass.set_bind_group(3, clusters, &[]);
-                pass.dispatch_workgroups(stage.discs.div_ceil(BLOCK as u32), 1, 1);
-            }
+        {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("bounce-spread"),
-                timestamp_writes: spread_timestamps.take(),
+                label: Some("bounce-relight"),
+                timestamp_writes: relight_timestamps,
             });
-            pass.set_bind_group(0, &stage.spread, &[]);
-            for (pipeline, count) in pipelines.spread.iter().zip([
-                stage.patches,
-                stage.groups,
-                stage.discs,
-                stage.air_points,
-            ]) {
-                pass.set_pipeline(pipeline);
-                pass.dispatch_workgroups(count.div_ceil(64), 1, 1);
-            }
+            pass.set_pipeline(&pipelines.relight);
+            pass.set_bind_group(0, scene, &[]);
+            pass.set_bind_group(1, &stage.relight, &[]);
+            pass.set_bind_group(2, environment, &[]);
+            pass.set_bind_group(3, clusters, &[]);
+            pass.dispatch_workgroups(stage.discs.div_ceil(BLOCK as u32), 1, 1);
+        }
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("bounce-spread"),
+            timestamp_writes: spread_timestamps,
+        });
+        pass.set_bind_group(0, &stage.spread, &[]);
+        for (pipeline, count) in pipelines.spread.iter().zip([
+            stage.patches,
+            stage.groups,
+            stage.discs,
+            stage.air_points,
+        ]) {
+            pass.set_pipeline(pipeline);
+            pass.dispatch_workgroups(count.div_ceil(64), 1, 1);
         }
     }
 

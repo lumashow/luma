@@ -8,7 +8,7 @@ use crate::scene_desc::Quality;
 /// had before the levels existed. Its plain-beam piece cap and shadow redraw
 /// budget are new, and measured to leave the picture unchanged. `Medium` is
 /// a laptop GPU's budget. `Low` is `Medium` without the march, with fewer
-/// shadow redraws, one cheaper bounce and ambient visibility at half
+/// shadow redraws, a cheaper bounce and ambient visibility at half
 /// resolution.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct QualityBudget {
@@ -100,7 +100,6 @@ impl QualityBudget {
                     error: 0.02,
                     step: 1,
                     search: true,
-                    bounces: crate::bounce::stage::Bounces::Many,
                 }),
                 haze_sim: Some(400_000.0),
                 sun_shafts: (2, 24),
@@ -142,7 +141,6 @@ impl QualityBudget {
                     error: 0.04,
                     step: 8,
                     search: true,
-                    bounces: crate::bounce::stage::Bounces::Many,
                 }),
                 haze_sim: Some(100_000.0),
                 sun_shafts: (4, 12),
@@ -164,8 +162,8 @@ impl QualityBudget {
                 dark_cone: 1e-4,
             },
             // Fixture shadows, but fewer moved maps redrawn a frame. The
-            // bounce is Medium's first alone, with half as fine low pictures,
-            // and what they miss takes the air's at once.
+            // bounce is Medium's with half as fine low pictures, and what
+            // they miss takes the air's at once.
             Quality::Low => Self {
                 marched: false,
                 shadow_redraws: 4,
@@ -176,7 +174,6 @@ impl QualityBudget {
                     error: 0.04,
                     step: 16,
                     search: false,
-                    bounces: crate::bounce::stage::Bounces::One,
                 }),
                 haze_sim: None,
                 haze_resolution_cap: Some(0.25),
@@ -229,7 +226,7 @@ mod tests {
             if let Some(below) = below.bounce {
                 let above = above.bounce.expect("a level above one with bounce has it");
                 assert!(below.discs <= above.discs && below.spacing >= above.spacing);
-                assert!(below.error >= above.error && below.bounces <= above.bounces);
+                assert!(below.error >= above.error);
                 assert!(below.step >= above.step && (above.search || !below.search));
             }
             assert!(below.frame_rate >= above.frame_rate);

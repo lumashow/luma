@@ -4,8 +4,7 @@
 //
 // `radiosity` holds what each emitter sends out, W/m2: discs, then patches,
 // then groups. `landed` holds two values a disc: the bounced light landing
-// on it, which the next frame's relight sends out again (a bounce more each
-// frame, at no cost), and the bounced light it mirrors toward the eye.
+// on it, and the bounced light it mirrors toward the eye.
 
 struct BouncePatch { start: u32, count: u32, group: u32, area: f32 };
 struct BounceGroup { start: u32, count: u32, area: f32, pad: f32 };
