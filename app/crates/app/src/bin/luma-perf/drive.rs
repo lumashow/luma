@@ -78,9 +78,12 @@ impl Driver {
                 return Ok(found);
             }
             if started.elapsed() > PATIENCE {
+                // Controls, not the words around them: a chat's text would
+                // fill the list.
                 let seen: Vec<String> = nodes
                     .iter()
-                    .take(60)
+                    .filter(|node| node.role != "text" && node.role != "chip")
+                    .take(80)
                     .map(|node| format!("{}:{}", node.role, node.label))
                     .collect();
                 return Err(format!(
