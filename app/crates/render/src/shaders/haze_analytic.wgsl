@@ -101,21 +101,48 @@ fn analytic_beam(li: u32, ray: SceneRay) -> vec3<f32> {
     return tint * (sum * half / h * rest.intensity * rest.haze_gain * haze.tuning.w * sigma);
 }
 
+// A pixel whose ray crosses many beams is the dispatch's longest thread, and
+// a quarter-size target has too few pixels for the GPU to hide it behind the
+// others. So each pixel deals its lights out over `ANALYTIC_LANES` lanes,
+// which add their sums. A workgroup is `ANALYTIC_TILE` (`pipelines.rs`)
+// pixels a side.
+const ANALYTIC_LANES: u32 = 4u;
+var<workgroup> analytic_sums: array<vec3<f32>, ANALYTIC_TILE * ANALYTIC_TILE * ANALYTIC_LANES>;
+
 // Linear view depth in alpha, as the marched kernels write it, so the
 // composite's bilateral upsample reads this target the same way.
-@compute @workgroup_size(8, 8)
-fn analytic_haze(@builtin(global_invocation_id) id: vec3<u32>) {
+@compute @workgroup_size(ANALYTIC_TILE * ANALYTIC_TILE * ANALYTIC_LANES)
+fn analytic_haze(@builtin(workgroup_id) group: vec3<u32>,
+                 @builtin(local_invocation_index) local: u32) {
     let size = vec2<u32>(u32(haze.transport.w), u32(haze.transport.z));
-    if any(id.xy >= size) { return; }
-    let frag = vec2<f32>(id.xy) + 0.5;
+    let deal = local % ANALYTIC_LANES;
+    let cell = local / ANALYTIC_LANES;
+    let id = group.xy * ANALYTIC_TILE + vec2<u32>(cell % ANALYTIC_TILE, cell / ANALYTIC_TILE);
+    let inside = all(id < size);
+    let frag = vec2<f32>(min(id, size - 1u)) + 0.5;
     let ray = scene_ray(frag);
     var scattered = vec3<f32>(0.0);
-    if haze.params.y >= 0.001 {
+    if inside && haze.params.y >= 0.001 {
+        // Lane `deal` takes lights deal, deal + LANES, …: the lanes of a pixel
+        // each step to their own next light, so all of them integrate at once.
         var cursor = lights_along(frag * haze.tiles.xy);
         var li = 0u;
-        while light_index_next(&cursor, &li) {
+        var skip = deal;
+        loop {
+            var more = light_index_next(&cursor, &li);
+            for (; more && skip > 0u; skip -= 1u) {
+                more = light_index_next(&cursor, &li);
+            }
+            if !more { break; }
             scattered += analytic_beam(li, ray);
+            skip = ANALYTIC_LANES - 1u;
         }
     }
-    textureStore(analytic_out, vec2<i32>(id.xy), vec4<f32>(scattered, ray.view_depth));
+    analytic_sums[local] = scattered;
+    workgroupBarrier();
+    if !inside || deal != 0u { return; }
+    for (var lane = 1u; lane < ANALYTIC_LANES; lane += 1u) {
+        scattered += analytic_sums[local + lane];
+    }
+    textureStore(analytic_out, vec2<i32>(id), vec4<f32>(scattered, ray.view_depth));
 }

@@ -2030,7 +2030,11 @@ impl Renderer {
                     pass.set_bind_group(0, &bind_group, &[]);
                     pass.set_bind_group(1, &light_index_bg, &[]);
                     pass.set_bind_group(2, &output, &[]);
-                    pass.dispatch_workgroups(haze_size.0.div_ceil(8), haze_size.1.div_ceil(8), 1);
+                    pass.dispatch_workgroups(
+                        haze_size.0.div_ceil(super::pipelines::ANALYTIC_TILE),
+                        haze_size.1.div_ceil(super::pipelines::ANALYTIC_TILE),
+                        1,
+                    );
                     continue;
                 }
                 // The fill and classify passes never sample the medium cache, but

@@ -130,6 +130,37 @@ fn analytic_beams_fade_from_the_source() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Low's haze deals each pixel's lights out over several lanes. Nine lamps in
+/// one place at a ninth of the power each are one lamp's beam: no light is
+/// dropped or taken twice.
+#[test]
+fn analytic_haze_takes_every_light_of_a_pixel() -> anyhow::Result<()> {
+    let mut renderer = Renderer::new()?;
+    let one = beam_frame(Quality::Low, 0.6);
+    let mut nine = beam_frame(Quality::Low, 0.6);
+    let lamp = one.fixture_cones[0];
+    nine.fixture_cones = vec![
+        crate::frame::FixtureCone {
+            intensity: lamp.intensity / 9.0,
+            ..lamp
+        };
+        9
+    ];
+    let one = renderer.render(&one, WIDTH, HEIGHT, 1)?;
+    let nine = renderer.render(&nine, WIDTH, HEIGHT, 1)?;
+    let lit = brightness(&one, on_beam());
+    assert!(
+        lit > brightness(&one, off_beam()) + 10.0,
+        "no beam: {lit} on it"
+    );
+    let ninths = brightness(&nine, on_beam());
+    assert!(
+        (ninths - lit).abs() < 1.0,
+        "nine ninths {ninths} against the one lamp {lit}"
+    );
+    Ok(())
+}
+
 /// A lamp over the floor with a dark plate between them, seen from above
 /// and to the side, with no haze and no fill: every lit pixel is the lamp's.
 fn shadowed_floor_frame(quality: Quality) -> Frame {

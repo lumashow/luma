@@ -1016,7 +1016,8 @@ impl Gpu {
                     &device,
                     "haze-analytic",
                     &format!(
-                        "{haze_field_prelude}{fixture_light}{light_index_prelude}{haze_visibility}{beam_transport}{}",
+                        "{haze_field_prelude}{fixture_light}{light_index_prelude}{haze_visibility}{beam_transport}\
+                         const ANALYTIC_TILE: u32 = {ANALYTIC_TILE}u;\n{}",
                         include_str!("../shaders/haze_analytic.wgsl")
                     ),
                 ),
@@ -1341,6 +1342,9 @@ impl Gpu {
         }
     }
 }
+
+/// Haze pixels along each side of one `haze_analytic.wgsl` workgroup.
+pub(super) const ANALYTIC_TILE: u32 = 4;
 
 const ADD: wgpu::BlendComponent = wgpu::BlendComponent {
     src_factor: wgpu::BlendFactor::One,
