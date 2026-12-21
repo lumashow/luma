@@ -470,9 +470,10 @@ fn beam_scatter_cached(li: u32, ray: SceneRay) -> vec3<f32> {
     let span = lane_span(li, ray);
     let lookup = cache_slot(li);
     let share = block_one_subgroup && cache_params.params.z != 0u;
-    // Nothing to read, write or share: the plain traversal. Shares the single
-    // `beam_shadow_integral` call at the tail so the driver compiles one copy
-    // of the shadow-map march instead of three.
+    // Nothing to read, write or share: the plain traversal, recorded and
+    // replayed. A walk too long to record shares the single integrating
+    // `beam_shadow_integral` call at the tail, so the driver compiles one copy
+    // of the shadow-map march's quadrature instead of three.
     if lookup.slot == CACHE_NONE || (lookup.mode == 0u && !share) {
         if span.y <= span.x { return vec3<f32>(0.0); }
         if haze.shadow.x <= 0.0 { return lit_interval(li, ray, span.x, span.y); }
@@ -480,6 +481,12 @@ fn beam_scatter_cached(li: u32, ray: SceneRay) -> vec3<f32> {
             if haze.shadow.z > 0.0 { return traced_interval(li, ray, span.x, span.y); }
             return lit_interval(li, ray, span.x, span.y);
         }
+        // Walk first, integrate after: inside the walk each lane integrates a
+        // run at the step it closes it, so the block runs the quadrature once
+        // per step at which any lane closes one; replayed, the lanes
+        // integrate their runs together. The same calls in the same order.
+        record_traversal(li, ray, span);
+        if cache_count <= CACHE_K { return recorded_replay(li, ray); }
     } else {
         let live = span.y > span.x;
         // Whole-lit lanes, from the header in read mode, else from a traversal
