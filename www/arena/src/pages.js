@@ -484,7 +484,9 @@ function suiteBar(board) {
 
 function suitePanels(board) {
   const suites = board.suites || [];
-  if (suites.length < 2 || !board.bySuite) return standings(board);
+  if (suites.length < 2 || !board.bySuite || !suites.some(s => s.id === board.suite)) {
+    return standings(board, board.suite === "v6" ? { voteUrl: "/arena/vote?suite=v6" } : {});
+  }
   return suites.map(s => {
     const sub = board.bySuite[s.id];
     if (!sub) return "";
@@ -509,7 +511,7 @@ export function home(env, board, notFound = false) {
         ? "The page you asked for is not part of the arena. The standings are below, and the vote is one click away."
         : "AI models light the same bars of a song on the same stage. You watch two at once, without names, and pick the show you would rather see live."}</p>
       <div class="actions">
-        <a class="go" href="/arena/vote">Start voting</a>
+        <a class="go" href="${board.suite === "v6" && board.votingSuite !== "v6" ? "/arena/vote?suite=v6" : "/arena/vote"}">Start voting</a>
         <a class="quiet" href="/arena/methodology">Methodology</a>
       </div>
       ${line ? `<p class="fineprint">${line}</p>` : ""}
@@ -671,6 +673,19 @@ export function methodology(board, env = {}) {
 
 // --- /arena/openai ----------------------------------------------------------------------------------------------------
 
+export const OPENAI_ABLATION_MODELS = new Set([
+  "gpt-6.3-astra · max · native-av",
+  "gpt-6.3-astra · max · video",
+  "gpt-6.3-astra · max",
+  "gpt-6.3-astra · max · luma-tools",
+]);
+
+export const OPENAI_ABLATION_ONLY = new Set([
+  "gpt-6.3-astra · max · native-av",
+  "gpt-6.3-astra · max",
+  "gpt-6.3-astra · max · luma-tools",
+]);
+
 const OPENAI_TRIALS = {
   "gpt-6.3-astra · max · native-av": {
     name: "Native audio + video",
@@ -693,11 +708,32 @@ const OPENAI_TRIALS = {
 export function openaiTrialBoard(board) {
   return {
     ...board,
-    models: (board.models || []).map(m => {
-      const t = OPENAI_TRIALS[m.model];
-      return t ? { ...m, name: t.name, subtitle: t.subtitle } : m;
-    }),
+    models: (board.models || [])
+      .filter(m => OPENAI_ABLATION_MODELS.has(m.model))
+      .map(m => {
+        const t = OPENAI_TRIALS[m.model];
+        return t ? { ...m, name: t.name, subtitle: t.subtitle } : m;
+      }),
+    pairings: (board.pairings || []).filter(
+      p => OPENAI_ABLATION_MODELS.has(p.a) && OPENAI_ABLATION_MODELS.has(p.b)
+    ),
   };
+}
+
+export function mainPairedBoard(board) {
+  if (!board) return board;
+  const filterSuite = s => (!s || s.suite !== "v6") ? s : {
+    ...s,
+    models: (s.models || []).filter(m => !OPENAI_ABLATION_ONLY.has(m.model)),
+    pairings: (s.pairings || []).filter(
+      p => !OPENAI_ABLATION_ONLY.has(p.a) && !OPENAI_ABLATION_ONLY.has(p.b)
+    ),
+  };
+  const next = filterSuite(board);
+  if (next.bySuite && next.bySuite.v6) {
+    next.bySuite = { ...next.bySuite, v6: filterSuite(next.bySuite.v6) };
+  }
+  return next;
 }
 
 export function openaiVideoEval(env, board) {

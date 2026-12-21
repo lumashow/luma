@@ -295,14 +295,14 @@ const MIN_WATCH_MS = 2800;
 const INVITE_KEY = /^inv_[0-9a-f]{32}$/;
 const isOpenAiVote = location.pathname.replace(/\/$/, "").endsWith("/openai/vote");
 const evalSuite = isOpenAiVote ? "v6" : (new URLSearchParams(location.search).get("suite") || "").trim().toLowerCase();
-const EVAL_META = {
-  v6: { url: "/arena/openai", title: "Vote · OpenAI Perception Eval · Luma Arena" },
-};
-if (EVAL_META[evalSuite]) {
-  document.title = EVAL_META[evalSuite].title;
-  document.querySelectorAll('a.std, #end a.go').forEach(a => { a.href = EVAL_META[evalSuite].url; });
+const votePool = isOpenAiVote ? "openai" : "main";
+if (isOpenAiVote) {
+  document.title = "Vote · OpenAI Perception Eval · Luma Arena";
+  document.querySelectorAll('a.std, #end a.go').forEach(a => { a.href = "/arena/openai"; });
   const stdLink = document.querySelector("a.std");
   if (stdLink) stdLink.textContent = "Eval results";
+} else if (evalSuite) {
+  document.querySelectorAll('a.std, #end a.go').forEach(a => { a.href = "/arena?suite=" + encodeURIComponent(evalSuite) + "#standings"; });
 }
 
 let token = "";
@@ -483,6 +483,7 @@ async function pick(choice) {
     choice,
     watch_ms: watchMs,
     sound_on: sound ? 1 : 0,
+    pool: votePool,
   };
   try {
     const res = await api("vote", payload);
@@ -495,7 +496,7 @@ async function pick(choice) {
     }
     if (res && res.error) {
       said.textContent = "Session refreshed. Loading next pair.";
-      const fresh = await api("pair");
+      const fresh = await api(pairPath);
       showPair(fresh, false);
       sending = false;
       return;
@@ -555,7 +556,10 @@ $("fb").onclick = () => pick("right");
 callBtns.forEach(b => b.onclick = () => pick(b.dataset.c));
 
 // Jump straight into the first live pair, no second start screen.
-const pairPath = evalSuite ? ("pair?suite=" + encodeURIComponent(evalSuite)) : "pair";
+const pairParams = new URLSearchParams();
+if (evalSuite) pairParams.set("suite", evalSuite);
+if (votePool !== "main") pairParams.set("pool", votePool);
+const pairPath = pairParams.toString() ? ("pair?" + pairParams.toString()) : "pair";
 api(pairPath).then(p => showPair(p, true)).catch(() => {
   said.textContent = "Could not load a pair. Reload to try again.";
 });
