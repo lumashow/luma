@@ -336,10 +336,10 @@ after it. A new migration adds its line here.
 - `20261220045000_placed_models.sql` — before any shared model placements.
   This server-only trigger refuses the new `glb:<sha256>@…` spelling below
   format 10. No row or sync rule changes. Publish compatible readers on
-  both channels before raising the minimum and enabling import.
-  Keep `RESIZE_MODELS` and the agent’s `IMPORT_GLB` off in the format 10
-  readers. Remove both gates in a later release after checking both
-  manifests, raising the minimum and confirming older clients disconnected.
+  both channels before raising the minimum. Keep `RESIZE_MODELS` and MVR
+  import off until a later release after older clients have disconnected.
+  The agent's `venue.import_glb` uses a plain `glb:<sha256>` and the floor
+  socket with `u`, `v`, `trim` and `roll`, which format 7 already accepts.
 - `20261220050100_dmx_blocks.sql` — after
   `20261220042000_multipatch.sql` and before deploying the client that uploads
   `dmx_blocks` with every patch, which is refused without it. The sync rules

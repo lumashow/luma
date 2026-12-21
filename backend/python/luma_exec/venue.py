@@ -1802,9 +1802,10 @@ class Venue:
             print(booth.id, booth.warnings)
             v.render(view="quarter_left", sun=30)
 
-        In Blender, work in metres with Z up. Put the foot at world zero,
-        export glTF Binary with the default +Y up conversion and embed textures.
-        Each import makes a new piece. Use `v.remove(booth)` to discard a preview.
+        In Blender, work in metres with Z up and the foot at world zero.
+        At zero yaw, Blender +Y faces the audience. Export glTF Binary with
+        the default +Y up conversion and embed textures. Each import makes a
+        new piece. Removing a piece leaves its file in the venue.
         Use `import_gdtf` for a light with controls. The agent's `nodes()` reports
         the origin and zero size for a GLB. Use the source mesh for measurements.
         """
