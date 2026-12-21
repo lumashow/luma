@@ -993,6 +993,60 @@ luma.views.arrange.open(tracks[0])
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_python_program_places_two_copies_of_one_glb() {
+    use luma_scene::mesh::{box_mesh, export::glb, Material};
+    let Some(f) = Fixture::new("venue GLB import").await else {
+        return;
+    };
+    let (venue, thread) = f.empty_venue().await;
+    let path = f._dir.path().join("stage box.glb");
+    let bytes = glb(&box_mesh(glam::Vec3::ONE), &Material::default());
+    std::fs::write(&path, &bytes).unwrap();
+    let code = format!(
+        r#"
+from pathlib import Path
+v = luma.venue
+src = Path({})
+a = v.import_glb(src, at=(2, -3, 1), yaw=90, label="Left")
+copy = Path("right.glb")
+copy.write_bytes(src.read_bytes())
+b = v.import_glb(copy, at=(-2, 3))
+copy.write_bytes(b"broken")
+try:
+    v.import_glb(copy)
+    raise AssertionError("accepted a broken GLB")
+except luma.VenueRefused as e:
+    assert "right.glb" in str(e)
+left, = v.nodes(label="Left")
+right, = v.nodes(label="right.glb")
+assert (left.id, right.id) == (a.id, b.id) and a.id != b.id
+assert left.at == (2, -3) and left.z == 1
+assert right.at == (-2, 3) and right.z == 0
+assert left.catalog_ref == right.catalog_ref
+v.remove(b)
+assert [n.id for n in v.nodes(kind="piece")] == [a.id]
+"#,
+        json!(path)
+    );
+    let out = f.run_in_venue(&thread, &venue, &code).await;
+    expect_ok(&out, "place a GLB twice");
+    let files = f.live.venue_files.list(&venue).await.unwrap();
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].hash, luma_scene::asset::FileHash::of(&bytes));
+    let transform: String = sqlx::query_scalar(
+        "SELECT transform FROM venue_nodes WHERE venue_id = ? AND label = 'Left'",
+    )
+    .bind(&venue)
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    let pose: luma_scene::venue::LocalTransform = serde_json::from_str(&transform).unwrap();
+    let right = pose.matrix().transform_vector3(glam::DVec3::X);
+    assert!(luma_scene::build::facade_from_three(right).abs_diff_eq(glam::DVec3::Y, 1e-9));
+    f.service.shutdown_all();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_python_program_imports_the_gdtf_it_wrote_and_patches_it_as_its_turn() {
     let Some(f) = Fixture::new("venue import").await else {
         return;

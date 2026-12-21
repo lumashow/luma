@@ -130,6 +130,16 @@ impl From<String> for StageError {
     }
 }
 
+impl From<VenueFileError> for StageError {
+    fn from(error: VenueFileError) -> Self {
+        match error {
+            VenueFileError::Refused(refusal) => refusal.into(),
+            VenueFileError::Invalid(why) => Self::Refused(why),
+            error => Self::Internal(error.to_string()),
+        }
+    }
+}
+
 impl From<Refusal> for StageError {
     fn from(refusal: Refusal) -> Self {
         let message = refusal.to_string();
@@ -346,57 +356,50 @@ impl<'a> Stage<'a> {
         self.report(access, &node_id).await
     }
 
-    /// Stand the GLB `bytes` in the room at `transform`, relative to its root:
-    /// the file becomes the venue's, and a piece names it by its hash. What
-    /// the stage cannot show of the model is a warning on the report.
-    ///
-    /// No command reaches this yet: a transform-placed node syncs only once
-    /// the server takes them.
-    pub async fn place_model(
+    /// Keep the GLB and place its origin relative to the venue root. Read
+    /// once, so even an export over the source cannot change what we validated.
+    pub(crate) async fn place_model(
         &self,
         files: &VenueFiles,
-        name: &str,
-        bytes: Vec<u8>,
+        path: &Path,
+        label: Option<&str>,
         transform: LocalTransform,
     ) -> Result<PlacementReport> {
-        // Read before it is kept, so the venue never holds a file the stage
-        // cannot draw.
-        let (bytes, model) = tokio::task::spawn_blocking(move || {
-            let model = import::from_slice(&bytes);
-            (bytes, model)
+        let owner = files.editor(self.venue_id).await?;
+        let source = path.to_owned();
+        let (bytes, omitted) = tokio::task::spawn_blocking(move || {
+            let bytes = crate::sync::venue_files::read_file(&source).map_err(|e| e.to_string())?;
+            import::from_slice(&bytes)
+                .map(|model| (bytes, model.omitted))
+                .map_err(|e| format!("{e:#}"))
         })
         .await
-        .map_err(|error| StageError::Internal(error.to_string()))?;
-        let omitted = model
-            .map_err(|error| StageError::Refused(format!("`{name}` cannot be read: {error:#}")))?
-            .omitted;
-        // The file before what names it: rows sync in the order written.
-        let file = files
-            .import(
-                self.venue_id,
-                name,
-                MODEL_MEDIA_TYPE,
-                std::io::Cursor::new(bytes),
-                self.attribution,
-            )
-            .await
-            .map_err(|error| match error {
-                VenueFileError::Refused(refusal) => refusal.into(),
-                VenueFileError::Invalid(why) => StageError::Refused(why),
-                error => StageError::Internal(error.to_string()),
-            })?;
-
+        .map_err(|error| StageError::Internal(error.to_string()))?
+        .map_err(|error| {
+            StageError::Refused(format!("Cannot read {}: {error:#}", path.display()))
+        })?;
+        let staged = files.stage(std::io::Cursor::new(bytes)).await?;
+        let catalog_ref = ModelRef::from(staged.hash.clone()).to_string();
+        let name = crate::sync::venue_files::plain_name(&path.to_string_lossy());
         let mut access = self.write().await?;
+        if access.principal() != owner {
+            return Err(StageError::Refused(
+                "The account changed during model import".into(),
+            ));
+        }
         let root = venue_graph_db::root_id(&mut access)
             .await?
             .ok_or_else(|| StageError::NotFound("this venue has no graph root".into()))?;
-        let catalog_ref = ModelRef::from(file.hash).to_string();
+        // One transaction, with the file row queued before what names it.
+        files
+            .add(&mut access, staged, &name, MODEL_MEDIA_TYPE)
+            .await?;
         let node_id = self
             .insert(
                 &mut access,
                 NodeKind::Piece.as_str(),
                 Some(&catalog_ref),
-                Some(&file.name),
+                Some(label.unwrap_or(&name)),
                 BTreeMap::new(),
                 Edge::free(root, transform),
             )
@@ -405,7 +408,7 @@ impl<'a> Stage<'a> {
         report.warnings.extend(
             omitted
                 .iter()
-                .map(|omission| format!("`{}` is drawn without {omission}", file.name)),
+                .map(|omission| format!("`{name}` is drawn without {omission}")),
         );
         Ok(report)
     }

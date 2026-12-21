@@ -9,7 +9,7 @@ use crate::models::fixtures::FixtureEntry;
 use crate::services::group_derivation;
 use crate::sync::supabase::STALL;
 use crate::sync::triggers::Attribution;
-use crate::sync::venue_files::{FileHash, VenueFiles};
+use crate::sync::venue_files::{read_file, FileHash, VenueFiles};
 
 /// Where a package's file is published, named by its SHA-256.
 const PACKAGES_URL: &str = "https://download.luma.show/fixtures/objects";
@@ -124,7 +124,7 @@ async fn acquire_from(
     let hash = package.gdtf.sha256.clone();
     let held = match files.fetch(venue_id, &hash).await {
         Ok(path) => tokio::task::spawn_blocking(move || {
-            let bytes = imported::read_file(&path).ok()?;
+            let bytes = read_file(&path).ok()?;
             (FileHash::of(&bytes) == hash).then_some(bytes)
         })
         .await
@@ -187,7 +187,7 @@ pub async fn import_gdtf(
     attribution: Attribution<'_>,
 ) -> Result<(Vec<FixtureEntry>, imported::Modes), CommandError> {
     let label = path.display().to_string();
-    let bytes = tokio::task::spawn_blocking(move || imported::read_file(&path))
+    let bytes = tokio::task::spawn_blocking(move || read_file(&path))
         .await
         .map_err(|error| CommandError::Internal(error.to_string()))?
         .map_err(|error| CommandError::Invalid(format!("{label}: {error}")))?;
