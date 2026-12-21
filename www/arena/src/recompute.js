@@ -206,7 +206,7 @@ function fitBradleyTerry(wvotes, models, l2 = 0.02, iters = 75) {
     for (let i = 0; i < n; i++) expT[i] = Math.exp(theta[i]);
     let mean = 0;
     for (let i = 0; i < n; i++) {
-      let denom = l2 * 2;
+      let denom = (l2 * 2) / (expT[i] + 1);
       const row = i * n;
       for (let j = 0; j < n; j++) {
         if (i === j) continue;
