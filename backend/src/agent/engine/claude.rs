@@ -449,9 +449,11 @@ const CURATED: &[(&str, &str, &[&str])] = &[
     ("claude-fable-5-2", "Fable 5.2", FULL_EFFORT),
     ("claude-fable-5-1", "Fable 5.1", FULL_EFFORT),
     ("claude-fable-5", "Fable 5", FULL_EFFORT),
+    ("claude-opus-5-6", "Opus 5.6", FULL_EFFORT),
     ("claude-opus-5-5", "Opus 5.5", FULL_EFFORT),
     ("claude-opus-4-8", "Opus 4.8", FULL_EFFORT),
     ("claude-opus-4-7", "Opus 4.7", FULL_EFFORT),
+    ("claude-sonnet-5-6", "Sonnet 5.6", FULL_EFFORT),
     ("claude-sonnet-5-5", "Sonnet 5.5", FULL_EFFORT),
     ("claude-haiku-4-5", "Haiku 4.5", &[]),
 ];
@@ -463,16 +465,19 @@ const FULL_EFFORT: &[&str] = &["low", "medium", "high", "xhigh", "max"];
 /// from the model's page under platform.claude.com/docs/en/models/, read
 /// 2026-10-01, and the windows Claude Code 2.1.286 reported in turns agree
 /// (Fable 5.1, Opus 5.5, Sonnet 5: 1M; Haiku 4.5: 200K). Fable 5.2 and
-/// Haiku 5.5 are from Anthropic's model table as of 2026-11-03.
+/// Haiku 5.5 are from Anthropic's model table as of 2026-11-03, Opus 5.6 and
+/// Sonnet 5.6 as of 2026-12-10.
 const WINDOWS: &[(&str, u32)] = &[
     ("claude-fable-5-2", 1_000_000),
     ("claude-fable-5-1", 1_000_000),
     ("claude-fable-5", 1_000_000),
+    ("claude-opus-5-6", 1_000_000),
     ("claude-opus-5-5", 1_000_000),
     ("claude-opus-5", 1_000_000),
     ("claude-opus-4-8", 1_000_000),
     ("claude-opus-4-7", 1_000_000),
     ("claude-opus-4-6", 1_000_000),
+    ("claude-sonnet-5-6", 1_000_000),
     ("claude-sonnet-5-5", 1_000_000),
     ("claude-sonnet-5", 1_000_000),
     ("claude-sonnet-4-6", 1_000_000),
