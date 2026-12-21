@@ -10,7 +10,7 @@ pub(super) fn os_version() -> Device {
 }
 
 /// Installed memory in whole gigabytes, or 0 where it cannot be read.
-pub(super) fn ram_gb() -> u32 {
+pub(crate) fn ram_gb() -> u32 {
     let bytes = ram_bytes().unwrap_or(0);
     u32::try_from((bytes + (1 << 29)) >> 30).unwrap_or(0)
 }
@@ -111,14 +111,38 @@ fn model_text() -> Option<String> {
     None
 }
 
-// Windows needs Win32 calls nothing here links yet: it reports its cores and
-// display, and neither its version nor its memory.
+// Windows reports its memory, cores and display, and not its version.
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn os_version_text() -> Option<String> {
     None
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(target_os = "windows")]
+fn ram_bytes() -> Option<u64> {
+    // MEMORYSTATUSEX, of which only the size and the installed memory are read.
+    #[repr(C)]
+    struct MemoryStatus {
+        length: u32,
+        memory_load: u32,
+        total_phys: u64,
+        avail_phys: u64,
+        total_page_file: u64,
+        avail_page_file: u64,
+        total_virtual: u64,
+        avail_virtual: u64,
+        avail_extended_virtual: u64,
+    }
+    extern "system" {
+        fn GlobalMemoryStatusEx(buffer: *mut MemoryStatus) -> i32;
+    }
+    // SAFETY: every field is an integer, for which zero is a valid value.
+    let mut status: MemoryStatus = unsafe { std::mem::zeroed() };
+    status.length = u32::try_from(std::mem::size_of::<MemoryStatus>()).ok()?;
+    // SAFETY: `status` is a MEMORYSTATUSEX whose length says so.
+    (unsafe { GlobalMemoryStatusEx(&mut status) } != 0).then_some(status.total_phys)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
 fn ram_bytes() -> Option<u64> {
     None
 }

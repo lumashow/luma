@@ -624,13 +624,35 @@ async fn run_one(
         return Err(error);
     }
 
+    // A step waiting for a slot is still queued, like one waiting for setup.
+    let slot = ctx.worker_slot(false).await?;
     if let Some(report) = report {
         report.started(p.name());
     }
     let _running = ctx.activity().running(track_id, p.name());
 
     let started = std::time::Instant::now();
-    let result = p.run(ctx, track_id).await;
+    let mut result = p.run(ctx, track_id).await;
+    drop(slot);
+    // Out of memory says what ran beside the worker more than it says what
+    // the worker needs, so it gets one more try with nothing beside it. Only
+    // what fails alone too is the track's failure.
+    if let Some(error) = result.as_ref().err().filter(|error| out_of_memory(error)) {
+        ctx.checkpoint()?;
+        log::info!(
+            "[preprocessing] {} ran out of memory on track {track_id}; running it alone: {}",
+            p.name(),
+            failures::headline(error)
+        );
+        let _alone = ctx.worker_slot(true).await?;
+        result = p.run(ctx, track_id).await.map_err(|error| {
+            if out_of_memory(&error) {
+                format!("Not enough memory, even with nothing else analysing: {error}")
+            } else {
+                error
+            }
+        });
+    }
     let took = started.elapsed();
     let usage = ctx.workers().usage();
     // The only stage-cost record the pipeline keeps. Emitted for failures too,
@@ -681,6 +703,15 @@ async fn run_one(
             Err(reason)
         }
     }
+}
+
+/// Whether a worker's `error` is the machine running out of memory, its own
+/// or the graphics card's.
+fn out_of_memory(error: &str) -> bool {
+    matches!(
+        crate::usage::failure::Failure::read(error).reason,
+        "out_of_memory" | "gpu_out_of_memory"
+    )
 }
 
 /// Multi-track entry point: per-track scheduling delegates to
@@ -1361,6 +1392,76 @@ mod tests {
                 "a skipped track hides why: {error}"
             );
         }
+    }
+
+    /// A step that runs out of memory the first time it runs, as one does
+    /// beside too many others, and has enough on its own.
+    #[derive(Default)]
+    struct ShortOfMemory {
+        runs: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl Preprocessor for ShortOfMemory {
+        fn name(&self) -> &'static str {
+            "short_of_memory"
+        }
+        fn version(&self) -> u32 {
+            1
+        }
+        fn inputs(&self) -> &'static [Artifact] {
+            &[Artifact::Audio]
+        }
+        fn output(&self) -> Artifact {
+            Artifact::Genre
+        }
+        fn artifact_table(&self) -> &'static str {
+            "track_genres"
+        }
+        async fn run(&self, _ctx: &PreprocessorContext<'_>, _track_id: &str) -> Result<(), String> {
+            if self.runs.fetch_add(1, Ordering::Relaxed) == 0 {
+                Err("Python worker failed: [WinError 1455] The paging file is too small for this operation to complete.".into())
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    /// Running out of memory is not the track's failure until the step has
+    /// run out of it alone: the step runs again, and its success leaves no
+    /// failure behind.
+    #[tokio::test]
+    async fn a_step_that_runs_out_of_memory_runs_again_alone() {
+        let directory = tempfile::tempdir().unwrap();
+        let services = library(directory.path()).await;
+        let pool = &services.db.0;
+        let track = tracks_db::get_track_by_id(pool, "t1")
+            .await
+            .unwrap()
+            .unwrap();
+        let lease = services
+            .analysis_tasks
+            .lease(services.analysis_tasks.current_epoch().unwrap())
+            .unwrap();
+        let ctx = PreprocessorContext::new(
+            pool,
+            &services.storage,
+            &services.workers,
+            &track,
+            services.storage.stems_root(),
+            lease.guard(),
+        );
+        let step = ShortOfMemory::default();
+
+        let result = run_one(&ctx, "t1", &step, None, &Breaker::default()).await;
+
+        assert_eq!(result, Ok(()));
+        assert_eq!(step.runs.load(Ordering::Relaxed), 2);
+        let recorded: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM preprocessing_failures")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        assert_eq!(recorded, 0, "the step that succeeded alone left a failure");
     }
 
     /// Only an unbroken run of one failure pauses a step: a success, or a

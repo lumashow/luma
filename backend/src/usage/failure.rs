@@ -40,6 +40,11 @@ const REASONS: &[(&str, &[&str])] = &[
             "cannot allocate memory",
             "can't allocate memory",
             "signal: 9",
+            // Windows has no room left to commit, so it cannot even map a
+            // library: torch's own fail to load.
+            "paging file is too small",
+            "winerror 1455",
+            "os error 1455)",
         ],
     ),
     (
@@ -440,6 +445,14 @@ mod tests {
             ),
             (
                 "Python worker (signal: 9 (SIGKILL)) exited unsuccessfully",
+                "out_of_memory",
+            ),
+            (
+                "Python worker failed: [WinError 1455] The paging file is too small for this operation to complete. Error loading \"C:\\x\\torch\\lib\\cudnn_cnn_infer64_8.dll\" or one of its dependencies.",
+                "out_of_memory",
+            ),
+            (
+                "Python worker failed: Unable to allocate 1.2 GiB for an array with shape (1025, 160000) and data type complex64\n\nnumpy.core._exceptions._ArrayMemoryError: Unable to allocate 1.2 GiB",
                 "out_of_memory",
             ),
             (

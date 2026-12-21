@@ -41,6 +41,8 @@ pub mod failure;
 pub mod log;
 mod machine;
 
+pub(crate) use machine::ram_gb;
+
 use failure::Failure;
 
 /// How many events wait behind a send. Past it the oldest is dropped: a
