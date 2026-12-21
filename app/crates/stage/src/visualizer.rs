@@ -262,7 +262,7 @@ struct Stage {
     /// drawn.
     pane: Rect,
     exports: camera_export::Exports,
-    readout: String,
+    readout: Readout,
     clock: StageClock,
 }
 

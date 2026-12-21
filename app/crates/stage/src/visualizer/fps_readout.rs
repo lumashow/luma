@@ -97,6 +97,54 @@ fn rate(value: Option<f32>) -> String {
     value.map_or_else(|| "—".to_string(), |v| format!("{v:.0}"))
 }
 
+/// The readout's two numbers, bound to their text elements so that a new
+/// reading reaches the screen without the view running again. Uncapped they
+/// change on most frames, and a commit for each cost the UI thread more than
+/// the stage's own frame assembly. A bound text keeps the box it was laid out
+/// in, so the view runs again only when the chip's [`Shape`] changes.
+pub(super) struct Readout {
+    fps: rune::LiveText,
+    rendered: rune::LiveText,
+    /// What the readout last published; `None` before it has.
+    shape: Option<Shape>,
+}
+
+impl Default for Readout {
+    fn default() -> Self {
+        Self {
+            fps: rune::LiveText::new(""),
+            rendered: rune::LiveText::new(""),
+            shape: None,
+        }
+    }
+}
+
+/// What a bound text cannot change in place: whether there are numbers at
+/// all, and how many characters, so how wide, each is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Shape {
+    Idle,
+    Rates { fps: usize, rendered: usize },
+}
+
+impl Readout {
+    /// Binds the two numbers to `fps` and `rendered`; true when the chip must
+    /// be laid out again.
+    fn publish(&mut self, resting: bool, fps: String, rendered: String) -> bool {
+        let shape = if resting {
+            Shape::Idle
+        } else {
+            Shape::Rates {
+                fps: fps.chars().count(),
+                rendered: rendered.chars().count(),
+            }
+        };
+        self.fps.set(fps);
+        self.rendered.set(rendered);
+        self.shape.replace(shape) != Some(shape)
+    }
+}
+
 impl Visualizer {
     /// The stage's frames do not rebuild the view on their own, and the
     /// readout's numbers move with them.
@@ -104,23 +152,25 @@ impl Visualizer {
         if !matches!(self.status, Status::Live) || !self.render_controls.frame_rate_shown {
             return false;
         }
-        // The graph moves every frame.
-        if self.fps_panel.is_open() {
-            return true;
-        }
         let mut stage = self.stage.borrow_mut();
-        let shown = if stage.resting {
-            String::new()
-        } else {
-            let reading = fps_reading(&stage);
-            format!("{} {}", rate(reading.fps), rate(reading.rendered))
-        };
-        if stage.readout == shown {
-            return false;
-        }
-        stage.readout = shown;
-        true
+        let stage = &mut *stage;
+        let reading = fps_reading(stage);
+        let reshaped =
+            stage
+                .readout
+                .publish(stage.resting, rate(reading.fps), rate(reading.rendered));
+        // The graph moves every frame.
+        reshaped || self.fps_panel.is_open()
     }
+}
+
+/// A rate bound to `live`, in tabular figures: a reading of as many
+/// characters is as wide, so it fills the box the last layout made for one.
+fn rate_value(live: &rune::LiveText) -> El {
+    text(&*live.get())
+        .font(luma_ui::fonts::sans(12., luma_ui::fonts::MEDIUM).features("'tnum' 1"))
+        .color(ladder::foreground())
+        .live_text(live)
 }
 
 fn stat_value(value: impl Into<String>, weight: f32) -> El {
@@ -136,33 +186,28 @@ pub(super) fn fps_overlay(state: &Visualizer) -> Option<El> {
     if !matches!(state.status, Status::Live) || !state.render_controls.frame_rate_shown {
         return None;
     }
-    let (resting, reading) = {
-        let stage = state.stage.borrow();
-        (stage.resting, fps_reading(&stage))
-    };
+    let stage = state.stage.borrow();
     // A resting stage is not rendering slowly, it is not rendering at all —
     // a number here, stale or zero, would read as one or the other.
-    let summary: Vec<El> = if resting {
+    let summary: Vec<El> = if stage.resting {
         vec![stat_value("Idle", luma_ui::fonts::MEDIUM).agent_node(Role::Text, "FPS IDLE")]
     } else {
-        let fps = rate(reading.fps);
+        let Readout { fps, rendered, .. } = &stage.readout;
         vec![
-            stat_value(fps.clone(), luma_ui::fonts::MEDIUM)
-                .agent_node(Role::Text, format!("FPS {fps}")),
+            rate_value(fps).agent_node(Role::Text, format!("FPS {}", fps.get())),
             luma_ui::float::label("fps ·"),
-            stat_value(rate(reading.rendered), luma_ui::fonts::MEDIUM),
+            rate_value(rendered),
             luma_ui::float::label("rendered"),
         ]
     };
     if state.fps_panel.is_open() {
-        let stage = state.stage.borrow();
         // The readout's own toggle closes it: a stats panel is watched while
         // the camera moves, so a press on the stage must not dismiss it.
         luma_ui::float::mount(luma_ui::float::anchored_below(
             "frame-stats",
             "fps-overlay",
             luma_ui::float::Dismiss::<Luma>::Never,
-            stats_panel(&stage, reading),
+            stats_panel(&stage, fps_reading(&stage)),
         ));
     }
     let trigger = luma_ui::button("", luma_ui::Enabled::Yes)
@@ -399,5 +444,28 @@ mod rendered_rate_tests {
             (after - before).abs() < before * 0.05,
             "{before} then {after}"
         );
+    }
+}
+
+#[cfg(test)]
+mod readout_tests {
+    use super::Readout;
+
+    /// A reading that only changes digits reaches the chip through its bound
+    /// texts; one that changes the chip's shape lays it out again.
+    #[test]
+    fn only_a_new_shape_lays_the_readout_out_again() {
+        let mut readout = Readout::default();
+        assert!(readout.publish(false, "61".into(), "64".into()), "first");
+        assert!(!readout.publish(false, "59".into(), "71".into()));
+        assert_eq!(
+            (&*readout.fps.get(), &*readout.rendered.get()),
+            ("59", "71")
+        );
+        assert!(readout.publish(false, "101".into(), "71".into()), "a digit");
+        assert!(readout.publish(true, "101".into(), "71".into()), "idle");
+        assert!(!readout.publish(true, "99".into(), "70".into()));
+        assert!(readout.publish(false, "99".into(), "70".into()), "awake");
+        assert!(readout.publish(false, "—".into(), "70".into()), "no rate");
     }
 }
