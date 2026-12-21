@@ -1784,6 +1784,38 @@ class Venue:
         """
         return self._gdtf_import("venue.acquire_fixture", {"id": str(id)})
 
+    def import_glb(
+        self,
+        path: str | Path,
+        *,
+        at: Any = (0, 0),
+        yaw: float = 0,
+        label: str | None = None,
+    ) -> Placement:
+        """Copy a self-contained GLB into this venue as one piece of scenery.
+
+        `at=(u, v)` or `(u, v, z)` places the file's origin in metres. Positive
+        `yaw` turns stage right toward the audience, in degrees around that origin.
+        The default label is the filename. Copies share the file.
+
+            booth = v.import_glb("booth.glb", at=(0, -2), label="DJ booth")
+            print(booth.id, booth.warnings)
+            v.render(view="quarter_left", sun=30)
+
+        In Blender, work in metres with Z up. Put the foot at world zero,
+        export glTF Binary with the default +Y up conversion and embed textures.
+        Each import makes a new piece. Use `v.remove(booth)` to discard a preview.
+        Use `import_gdtf` for a light with controls. The agent's `nodes()` reports
+        the origin and zero size for a GLB. Use the source mesh for measurements.
+        """
+        payload = {
+            "path": str(Path(path).expanduser().resolve()),
+            "at": _point3("at", at),
+            "yaw": _finite("yaw", yaw),
+            "label": None if label is None else str(label),
+        }
+        return Placement(self._verb("venue.import_glb", payload))
+
     def import_gdtf(self, path: str | Path) -> GdtfImport:
         """Import a `.gdtf` file you made or were given into this venue.
 

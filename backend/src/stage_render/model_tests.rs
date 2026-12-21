@@ -95,11 +95,13 @@ const AT: DVec3 = DVec3::new(2.0, 0.0, 0.0);
 async fn reopened(directory: &Path) -> (AppServices, String, String) {
     let services = signed_in(directory, resources()).await;
     let venue = create_venue(&services, "Room".into(), None).await.unwrap();
+    let path = directory.join("boxes.glb");
+    std::fs::write(&path, two_boxes()).unwrap();
     let report = Stage::new(&services.db.0, &resources(), &venue.id)
         .place_model(
             services.venue_files(),
-            "boxes.glb",
-            two_boxes(),
+            &path,
+            None,
             LocalTransform::new(AT, glam::DQuat::IDENTITY).unwrap(),
         )
         .await
@@ -354,15 +356,48 @@ async fn a_batch_says_when_it_loses_geometry() {
 }
 
 #[tokio::test]
+async fn a_failed_placement_does_not_publish_the_model() {
+    let directory = tempfile::tempdir().unwrap();
+    let services = signed_in(directory.path(), resources()).await;
+    let venue = create_venue(&services, "Room".into(), None).await.unwrap();
+    let path = directory.path().join("boxes.glb");
+    std::fs::write(&path, two_boxes()).unwrap();
+    sqlx::query(
+        "CREATE TRIGGER refuse_piece BEFORE INSERT ON venue_nodes WHEN NEW.kind = 'piece'
+         BEGIN SELECT RAISE(ABORT, 'no room'); END",
+    )
+    .execute(&services.db.0)
+    .await
+    .unwrap();
+    let result = Stage::new(&services.db.0, &resources(), &venue.id)
+        .place_model(
+            services.venue_files(),
+            &path,
+            None,
+            LocalTransform::IDENTITY,
+        )
+        .await;
+    assert!(result.unwrap_err().to_string().contains("no room"));
+    assert!(services
+        .venue_files()
+        .list(&venue.id)
+        .await
+        .unwrap()
+        .is_empty());
+}
+
+#[tokio::test]
 async fn bytes_that_are_not_a_model_are_refused_and_not_kept() {
     let directory = tempfile::tempdir().unwrap();
     let services = signed_in(directory.path(), resources()).await;
     let venue = create_venue(&services, "Room".into(), None).await.unwrap();
+    let path = directory.path().join("notes.glb");
+    std::fs::write(&path, b"not a model").unwrap();
     let refused = Stage::new(&services.db.0, &resources(), &venue.id)
         .place_model(
             services.venue_files(),
-            "notes.glb",
-            b"not a model".to_vec(),
+            &path,
+            None,
             LocalTransform::IDENTITY,
         )
         .await;

@@ -19,6 +19,7 @@
 //! Nothing here is for the UI thread: it reads disks and waits on networks.
 
 use std::collections::{HashMap, HashSet};
+use std::io::{self, Read as _};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime};
@@ -50,6 +51,26 @@ const BUCKET: &str = "venue-files";
 /// The bucket's limit, and the table's
 /// (`supabase/migrations/20261218120000_venue_files.sql`).
 pub const MAX_FILE_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Apply the venue file limit even if the source grows during the read.
+pub(crate) fn read_file(path: &Path) -> io::Result<Vec<u8>> {
+    let metadata = path.metadata()?;
+    if !metadata.is_file() {
+        return Err(io::Error::other("expected a regular file"));
+    }
+    let too_large = || io::Error::other("the file is too large");
+    if metadata.len() > MAX_FILE_BYTES {
+        return Err(too_large());
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)?
+        .take(MAX_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_FILE_BYTES {
+        return Err(too_large());
+    }
+    Ok(bytes)
+}
 
 /// Where a file is written until it is whole and checked: a folder no venue's
 /// id can spell.
@@ -213,11 +234,6 @@ impl VenueFiles {
         attribution: Attribution<'_>,
     ) -> Result<VenueFile, VenueFileError> {
         let principal = self.editor(venue_id).await?;
-        if !is_path_segment(venue_id) {
-            return Err(VenueFileError::Invalid(
-                "This venue's id cannot hold files".into(),
-            ));
-        }
         if !is_media_type(media_type) {
             return Err(VenueFileError::Invalid(format!(
                 "Not a media type: {media_type:?}"
@@ -260,6 +276,11 @@ impl VenueFiles {
         let venue = VenueAccess::<Read>::read(&self.pool, VenueResource::Venue(venue_id)).await?;
         if !venue.capability().edit {
             return Err(Refusal::NotFound.into());
+        }
+        if !is_path_segment(venue_id) {
+            return Err(VenueFileError::Invalid(
+                "This venue's id cannot hold files".into(),
+            ));
         }
         Ok(venue.principal().to_owned())
     }
@@ -919,7 +940,7 @@ fn is_media_type(text: &str) -> bool {
 
 /// The last part of a path from any system, as something safe to show and to
 /// name a file in an export.
-fn plain_name(name: &str) -> String {
+pub(crate) fn plain_name(name: &str) -> String {
     let last = name.rsplit(['/', '\\']).next().unwrap_or_default();
     let plain: String = last.chars().filter(|c| !c.is_control()).take(255).collect();
     match plain.trim() {

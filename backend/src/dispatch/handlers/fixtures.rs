@@ -606,8 +606,8 @@ mod tests {
             .unwrap()
             .set_len(crate::sync::venue_files::MAX_FILE_BYTES + 1)
             .unwrap();
-        assert!(imported::read_file(&source).is_err());
-        assert!(imported::read_file(directory.path()).is_err());
+        assert!(crate::sync::venue_files::read_file(&source).is_err());
+        assert!(crate::sync::venue_files::read_file(directory.path()).is_err());
         assert!(services.venue_files().list(&room).await.unwrap().is_empty());
     }
 }

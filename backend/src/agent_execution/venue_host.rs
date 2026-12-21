@@ -47,6 +47,10 @@ use luma_scene::environment::{HazeAppearance, SkyParams, VenueEnvironment, Venue
 use luma_scene::venue_tiles::TileMap;
 use luma_scene::View;
 
+/// The worker tests use disposable venues. Keep app and CLI writes closed
+/// through the format 10 reader rollout, including the first reader release.
+pub(crate) const IMPORT_GLB: bool = cfg!(test);
+
 /// Construct only from host-resolved scope.
 pub struct VenueHost {
     runtime: Handle,
@@ -516,6 +520,28 @@ impl VenueHost {
         self.files
             .as_deref()
             .ok_or_else(|| HostCallError::new("forbidden", "this venue takes no imports from here"))
+    }
+
+    async fn import_glb(&self, request: ModelRequest) -> Result<Value, HostCallError> {
+        if !IMPORT_GLB {
+            return Err(
+                StageError::Refused("GLB import is not enabled in this build".into()).into(),
+            );
+        }
+        let origin = luma_scene::build::three_from_facade(request.at.into());
+        let turn = glam::DQuat::from_rotation_y(request.yaw.to_radians());
+        let transform = luma_scene::venue::LocalTransform::new(origin, turn)
+            .map_err(|error| StageError::Refused(error.to_string()))?;
+        let report = self
+            .stage()
+            .place_model(
+                self.files()?,
+                &request.path,
+                request.label.as_deref(),
+                transform,
+            )
+            .await?;
+        self.placed(report).await
     }
 
     /// [`crate::services::fixtures::import_gdtf`], the patch page's own
@@ -1466,6 +1492,7 @@ impl HostCallHandler for VenueHost {
                     "venue.groups" => self.groups().await,
                     "venue.group" => self.group(decode(payload)?).await,
                     "venue.fixtures" => self.fixtures().await,
+                    "venue.import_glb" => self.import_glb(decode(payload)?).await,
                     "venue.import_gdtf" => self.import_gdtf(decode(payload)?).await,
                     "venue.acquire_fixture" => self.acquire_fixture(decode(payload)?).await,
                     "venue.patch" => self.patch(decode(payload)?).await,
@@ -1801,6 +1828,15 @@ fn patched(value: Option<f64>, current: f32) -> f32 {
 /// A page, not the library: the answer is read by a model, and a thousand
 /// fixtures is a context window rather than an answer.
 const FIXTURE_PAGE_MAX: usize = 100;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ModelRequest {
+    path: PathBuf,
+    at: [f64; 3],
+    yaw: f64,
+    label: Option<String>,
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]

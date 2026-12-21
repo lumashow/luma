@@ -31,7 +31,16 @@ use crate::storage::StorageRoot;
 /// Public because it is the contract for *any* host that exposes this kernel —
 /// `luma-cli mcp` hands the same text to an out-of-process coding agent, and a
 /// second wording would be a second tool.
-pub const PYTHON_TOOL_DESCRIPTION: &str = include_str!("../prompts/python-tool.md");
+pub const PYTHON_TOOL_DESCRIPTION: &str = if crate::agent_execution::venue_host::IMPORT_GLB {
+    concat!(
+        include_str!("../prompts/python-tool.md"),
+        "\n- For custom scenery, use `luma.venue.import_glb(path, at=(u, v, z), yaw=degrees, label=name)`. ",
+        "You can export a self-contained GLB from Blender using a script you wrote. ",
+        "Read `help(luma.venue.import_glb)` first, check the placement warnings and render the result."
+    )
+} else {
+    include_str!("../prompts/python-tool.md")
+};
 
 /// Above this total, remaining figures are not sent to the model.
 const MAX_MODEL_FIGURE_BYTES: usize = 6_000_000;
