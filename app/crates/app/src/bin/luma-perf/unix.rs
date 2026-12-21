@@ -21,7 +21,7 @@
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::drive::{Driver, Node, center, find, read_nodes};
 use crate::{frames, gpu};
@@ -364,7 +364,11 @@ fn open_score(driver: &Driver, venue: &str, track: &str) -> Result<(), String> {
         })?;
         let scores = format!("Scores of {track}");
         if find(&driver.nodes(), "card", &scores).is_none() {
-            search_track(driver, track)?;
+            if !search_track(driver, track, open)? {
+                return driver.until("the timeline", |nodes| {
+                    find(nodes, "card", "Waveform").map(|_| ())
+                });
+            }
             driver.press("row", track)?;
         }
         // The scores column lists the newest score first.
@@ -391,13 +395,36 @@ fn open_score(driver: &Driver, venue: &str, track: &str) -> Result<(), String> {
 /// searching for it. A search typed before the field took focus is lost, so
 /// it is cleared and typed again until the row shows. The field is labelled
 /// with its text once it has some, so it is found once, while empty.
-fn search_track(driver: &Driver, track: &str) -> Result<(), String> {
+///
+/// The venue may still bring back the score it was left on, which closes
+/// the list: false when that score is `open` instead.
+fn search_track(
+    driver: &Driver,
+    track: &str,
+    open: impl Fn(&[Node]) -> bool,
+) -> Result<bool, String> {
     if find(&driver.nodes(), "row", track).is_some() {
-        return Ok(());
+        return Ok(true);
     }
-    let field = driver.until("the input \"Search tracks\"", |nodes| {
-        find(nodes, "input", "Search tracks").map(|node| center(node.bounds))
+    let mut asked = Instant::now();
+    let field = driver.until("the input \"Search tracks\" or the score", |nodes| {
+        if open(nodes) {
+            return Some(None);
+        }
+        if let Some(node) = find(nodes, "input", "Search tracks") {
+            return Some(Some(center(node.bounds)));
+        }
+        // Something closed the list before it took the search: open it again.
+        let closed = find(nodes, "card", "Track list").is_none();
+        if closed && asked.elapsed() > Duration::from_secs(2) {
+            asked = Instant::now();
+            let _ = driver.action("luma::ShowTrackList");
+        }
+        None
     })?;
+    let Some(field) = field else {
+        return Ok(false);
+    };
     for _ in 0..3 {
         driver.click(field)?;
         driver.wait(Duration::from_millis(300));
@@ -407,7 +434,7 @@ fn search_track(driver: &Driver, track: &str) -> Result<(), String> {
         driver.type_text(track)?;
         for _ in 0..50 {
             if find(&driver.nodes(), "row", track).is_some() {
-                return Ok(());
+                return Ok(true);
             }
             driver.wait(Duration::from_millis(200));
         }
