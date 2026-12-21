@@ -3,7 +3,10 @@
 import votePage from "./vote.html";
 import icon from "./icon.png";
 import dusk from "./dusk.png";
-import { home, methodology, openaiTrialBoard, openaiVideoEval, publicBoard, CSS, CSS_VERSION } from "./pages.js";
+import {
+  home, methodology, openaiTrialBoard, mainPairedBoard, openaiVideoEval, publicBoard,
+  OPENAI_ABLATION_MODELS, OPENAI_ABLATION_ONLY, CSS, CSS_VERSION,
+} from "./pages.js";
 import { recomputeAll } from "./recompute.js";
 import { ogPng } from "./og.js";
 
@@ -35,14 +38,10 @@ export default {
         if (url.searchParams.has("k")) {
           return new Response(null, { status: 302, headers: { Location: BASE + "/vote" + url.search, "Cache-Control": "no-store", "Referrer-Policy": "no-referrer" } });
         }
-        return html(await home(env, await board(env, url.searchParams.get("suite"))), "public, max-age=15, stale-while-revalidate=60");
+        return html(await home(env, mainPairedBoard(await board(env, url.searchParams.get("suite")))), "public, max-age=15, stale-while-revalidate=60");
       }
       if (path === BASE + "/vote") {
-        if (!reading) return text(405, "");
-        if (url.searchParams.get("suite") === "v6") {
-          return new Response(null, { status: 302, headers: { Location: BASE + "/openai/vote", "Cache-Control": "no-store", "Referrer-Policy": "no-referrer" } });
-        }
-        return html(votePage, "no-cache");
+        return reading ? html(votePage, "no-cache") : text(405, "");
       }
       if (path === BASE + "/openai/vote") return reading ? html(votePage, "no-cache") : text(405, "");
       if (path === BASE + "/openai") return reading ? html(openaiVideoEval(env, await board(env, "v6")), "public, max-age=15, stale-while-revalidate=60") : text(405, "");
@@ -189,7 +188,7 @@ const drawn = new Map();
 async function preview(env, kind = "main") {
   const isOpenai = kind === "openai";
   const raw = await board(env, isOpenai ? "v6" : null);
-  const pub = publicBoard(isOpenai ? openaiTrialBoard(raw) : raw);
+  const pub = publicBoard(isOpenai ? openaiTrialBoard(raw) : mainPairedBoard(raw));
   const key = JSON.stringify([kind, pub.suite, pub.updated, pub.models.map(m => [m.model, m.rating, m.low, m.high])]);
   const prev = drawn.get(kind);
   if (prev?.key !== key) {
@@ -412,7 +411,8 @@ async function api(request, env, ctx, route) {
   const url = new URL(request.url);
   if (route === "pair" && request.method === "GET") {
     const suite = resolveVoteSuite(env, url.searchParams.get("suite"));
-    const q = await question(env, voter, suite);
+    const votePool = url.searchParams.get("pool") === "openai" ? "openai" : "main";
+    const q = await question(env, voter, suite, votePool);
     return json(200, q || { done: true });
   }
   if (request.method !== "POST" || (route !== "vote" && route !== "undo")) return json(404, { error: "not found" });
@@ -476,7 +476,8 @@ async function vote(request, env, _ctx, voter, body) {
   ).bind(voter.id, q.suite, q.task, q.section, left, right, q.left_author, q.right_author, a, b, choice, q.kind, watchMs, soundOn, tel.ipHash, now).first();
   await env.DB.prepare("UPDATE voters_v2 SET last_seen = ? WHERE id = ?").bind(now, voter.id).run();
 
-  return json(200, { id: row.id, next: (await question(env, voter, q.suite)) || { done: true } });
+  const votePool = body.pool === "openai" ? "openai" : "main";
+  return json(200, { id: row.id, next: (await question(env, voter, q.suite, votePool)) || { done: true } });
 }
 
 async function undo(env, _ctx, voter, body) {
@@ -515,10 +516,10 @@ async function undo(env, _ctx, voter, body) {
 // --- Question selection with sentinel + check + repeat anti-troll probes ---------------------------------------------
 
 let cached = new Map();
-async function pool(env, suite = activeSuite(env)) {
+async function pool(env, suite = activeSuite(env), votePool = "main") {
   const hidden = hiddenModels(env);
   const hiddenKey = [...hidden].sort().join(",");
-  const cacheKey = `${suite}|${hiddenKey}`;
+  const cacheKey = `${suite}|${votePool}|${hiddenKey}`;
   const hit = cached && cached.get(cacheKey);
   if (hit && Date.now() - hit.at < 60_000) return hit;
   const [clips, weights] = await env.DB.batch([
@@ -527,7 +528,13 @@ async function pool(env, suite = activeSuite(env)) {
   ]);
   const spots = new Map();
   for (const c of clips.results) {
-    if (!c.is_sentinel && hidden.has(c.author)) continue;
+    if (!c.is_sentinel) {
+      if (hidden.has(c.author)) continue;
+      if (suite === "v6") {
+        if (votePool === "openai" && !OPENAI_ABLATION_MODELS.has(c.author)) continue;
+        if (votePool !== "openai" && OPENAI_ABLATION_ONLY.has(c.author)) continue;
+      }
+    }
     const at = c.task + "|" + c.section;
     if (!spots.has(at)) {
       spots.set(at, { task: c.task, section: c.section, title: c.title, venue: c.venue, seconds: c.seconds, by: {}, sentinel: null });
@@ -552,14 +559,14 @@ async function pool(env, suite = activeSuite(env)) {
     }
   }
   const w = new Map(weights.results.map(x => [x.a + "|" + x.b, x]));
-  const entry = { at: Date.now(), suite, hiddenKey, shared, sentinelSpots, weights: w };
+  const entry = { at: Date.now(), suite, votePool, hiddenKey, shared, sentinelSpots, weights: w };
   if (!cached) cached = new Map();
   cached.set(cacheKey, entry);
   return entry;
 }
 
-async function question(env, voter, suite = activeSuite(env)) {
-  const { shared, sentinelSpots, weights } = await pool(env, suite);
+async function question(env, voter, suite = activeSuite(env), votePool = "main") {
+  const { shared, sentinelSpots, weights } = await pool(env, suite, votePool);
   if (!shared.size) return null;
   const mine = (await env.DB.prepare(
     "SELECT task, section, left_clip, right_clip, left_author, right_author, a, b, choice, kind FROM votes_v2 WHERE voter = ? AND undone = 0 AND suite = ? ORDER BY id"

@@ -315,9 +315,13 @@ async function recomputeSuite(env, suite, updateWeights) {
     const pk = `${a}|${b}`;
     const pair = pts.get(pk) || [0, 0];
     const nAb = pair[0] + pair[1];
+    const ta = modelTasks.get(a), tb = modelTasks.get(b);
+    let sharedTasks = 0;
+    if (ta && tb) for (const t of ta) if (tb.has(t)) sharedTasks++;
+    const avgVotesPerTask = nAb / Math.max(sharedTasks, 1);
     const pAb = 1 / (1 + Math.exp(-((theta[a] || 0) - (theta[b] || 0))));
     const close = Math.max(pAb * (1 - pAb), nAb < 4 ? 0.08 : 0.01);
-    const sc = (close / (nAb + 2)) * ((modelVar.get(a) || 4) + (modelVar.get(b) || 4));
+    const sc = (close / (avgVotesPerTask + 1)) * ((modelVar.get(a) || 4) + (modelVar.get(b) || 4));
     rawScores.set(pk, sc);
     totScore += sc;
   }
