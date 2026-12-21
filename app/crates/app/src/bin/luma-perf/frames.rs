@@ -103,6 +103,10 @@ impl Recorder {
         }
     }
 
+    pub fn recording(&self) -> bool {
+        self.shared.recording.load(Ordering::Relaxed)
+    }
+
     pub fn start(&self) {
         *self.state() = State {
             started: Some(Instant::now()),

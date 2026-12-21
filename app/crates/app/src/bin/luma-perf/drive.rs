@@ -110,6 +110,19 @@ impl Driver {
             .map(|_| ())
     }
 
+    /// Type `text` into the focused control.
+    pub fn type_text(&self, text: &str) -> Result<(), String> {
+        self.call("input", json!({ "type": "type", "text": text }))
+            .map(|_| ())
+    }
+
+    /// Write a PNG of the frame the window presented to `path`.
+    pub fn snap(&self, path: &Path) -> Result<(), String> {
+        let path =
+            std::path::absolute(path).map_err(|error| format!("{}: {error}", path.display()))?;
+        self.call("snap", json!({ "path": path })).map(|_| ())
+    }
+
     /// Run the action named `name`, as its key binding would.
     pub fn action(&self, name: &str) -> Result<(), String> {
         let action =

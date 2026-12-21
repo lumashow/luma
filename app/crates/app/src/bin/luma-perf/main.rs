@@ -16,6 +16,20 @@
 //! exactly the recorded seconds: the command starts when recording does, with
 //! `{pid}` replaced by this process's id, and is interrupted when it stops.
 //!
+//! `--vsync off` presents without waiting for the display, so the frame rate
+//! is what the frames cost rather than the refresh rate.
+//!
+//! `--press ROLE:LABEL`, repeated, presses those controls in order once the
+//! score is open, to compare a view switch on and off:
+//! `--press 'toggle:Render settings' --press toggle:Debug --press 'toggle:Bounced light'`.
+//!
+//! `--still FILE` writes a PNG of the window paused where the playhead
+//! landed, before playing: the same picture from run to run, to compare.
+//!
+//! `--report FILE` writes the report as JSON. Rune reads this process's
+//! arguments too, so a flag of its own (`--out`, `--snap`) is never one of
+//! these.
+//!
 //! `LUMA_CONFIG_DIR` must be a copy of a library (`scripts/perf/copy_library.py`):
 //! opening one runs migrations and stores session state. It never syncs.
 //!
