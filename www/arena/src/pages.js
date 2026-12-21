@@ -743,7 +743,7 @@ export function openaiVideoEval(env, board) {
             <td>Stage MP4s via Codex video plugin</td>
             <td>Beat grid + raw native audio (no Luma music tools)</td>
             <td class="n">24</td>
-            <td class="n">15 med (24/24)</td>
+            <td class="n">48.5 med (24/24)</td>
             <td class="n">13 med (24/24)</td>
           </tr>
           <tr>
@@ -751,7 +751,7 @@ export function openaiVideoEval(env, board) {
             <td>Stage MP4s via Codex video plugin</td>
             <td>Luma stems, MERT, onsets, grids + native audio</td>
             <td class="n">16</td>
-            <td class="n">on</td>
+            <td class="n">48 med (16/16)</td>
             <td class="n">15.5 med (16/16)</td>
           </tr>
           <tr>
@@ -759,7 +759,7 @@ export function openaiVideoEval(env, board) {
             <td>Still PNG renders &amp; filmstrips</td>
             <td>Luma stems, MERT, onsets, grids + native audio</td>
             <td class="n">16</td>
-            <td class="n">on</td>
+            <td class="n">45.5 med (16/16)</td>
             <td class="n dim">0 (0/16)</td>
           </tr>
           <tr>
