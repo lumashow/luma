@@ -359,14 +359,12 @@ fn open_score(driver: &Driver, venue: &str, track: &str) -> Result<(), String> {
         driver.until("the track list", |nodes| {
             find(nodes, "card", "Track list").map(|_| ())
         })?;
+        driver.until("the tracks to load", |nodes| {
+            (!nodes.iter().any(|node| node.label == "Loading tracks…")).then_some(())
+        })?;
         let scores = format!("Scores of {track}");
         if find(&driver.nodes(), "card", &scores).is_none() {
-            // The list mounts only the rows in view: searching brings the
-            // track into it.
-            if find(&driver.nodes(), "row", track).is_none() {
-                driver.press("input", "Search tracks")?;
-                driver.type_text(track)?;
-            }
+            search_track(driver, track)?;
             driver.press("row", track)?;
         }
         // The scores column lists the newest score first.
@@ -387,6 +385,43 @@ fn open_score(driver: &Driver, venue: &str, track: &str) -> Result<(), String> {
     driver.until("the timeline", |nodes| {
         find(nodes, "card", "Waveform").map(|_| ())
     })
+}
+
+/// Bring `track`'s row into the list, which mounts only the rows in view, by
+/// searching for it. A search typed before the field took focus is lost, so
+/// it is cleared and typed again until the row shows. The field is labelled
+/// with its text once it has some, so it is found once, while empty.
+fn search_track(driver: &Driver, track: &str) -> Result<(), String> {
+    if find(&driver.nodes(), "row", track).is_some() {
+        return Ok(());
+    }
+    let field = driver.until("the input \"Search tracks\"", |nodes| {
+        find(nodes, "input", "Search tracks").map(|node| center(node.bounds))
+    })?;
+    for _ in 0..3 {
+        driver.click(field)?;
+        driver.wait(Duration::from_millis(300));
+        for _ in 0..40 {
+            driver.key("Backspace")?;
+        }
+        driver.type_text(track)?;
+        for _ in 0..50 {
+            if find(&driver.nodes(), "row", track).is_some() {
+                return Ok(());
+            }
+            driver.wait(Duration::from_millis(200));
+        }
+    }
+    let nodes = driver.nodes();
+    let said: Vec<&str> = nodes
+        .iter()
+        .filter(|node| matches!(node.role.as_str(), "input" | "row"))
+        .map(|node| node.label.as_str())
+        .collect();
+    Err(format!(
+        "searching for {track:?} never showed its row; inputs and rows: {}",
+        said.join(", ")
+    ))
 }
 
 /// The transport's readout, `M:SS / M:SS`: where it is, and the track's length.

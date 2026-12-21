@@ -116,6 +116,12 @@ impl Driver {
             .map(|_| ())
     }
 
+    /// Press the key named `name` in the focused control.
+    pub fn key(&self, name: &str) -> Result<(), String> {
+        self.call("input", json!({ "type": "key", "name": name }))
+            .map(|_| ())
+    }
+
     /// Write a PNG of the frame the window presented to `path`.
     pub fn snap(&self, path: &Path) -> Result<(), String> {
         let path =
