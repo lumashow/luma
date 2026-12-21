@@ -99,33 +99,16 @@ pub(super) struct Gpu {
     pub(super) assets: assets::Library,
     pub(super) picks: PickTimeline,
     pub(super) pick_cache: PickCache,
-    /// How long the GPU has lately worked on a frame, milliseconds, smoothed
-    /// ([`luma_render::AsyncPresentation::gpu`]). `None` before a frame has
-    /// come home.
-    pub(super) gpu_ms: Option<f32>,
-    /// How long the renderer's worker has lately taken to prepare and encode
-    /// a frame, milliseconds, smoothed. `None` before a frame has come home.
-    pub(super) encode_ms: Option<f32>,
     /// How long the window has lately taken over a frame that carried a
-    /// stage frame, milliseconds, smoothed. Those are the frames a stage
-    /// that overlaps would be made of; one that builds nothing is shorter.
+    /// stage frame, milliseconds, smoothed: when it will ask for the next.
+    /// Those are the frames a stage that keeps up would be made of; one that
+    /// builds nothing is shorter.
     pub(super) frame_ms: Option<f32>,
+    /// The last [`luma_render::DrawnFrame`] whose cost was counted.
+    pub(super) counted: u64,
     /// The display range frames are drawn for: an HDR frame read back is
     /// half-float linear, not BGRA8.
     pub(super) hdr: bool,
-}
-
-/// Whether a stage of the renderer that takes `stage_ms` over a frame, its
-/// worker or the GPU, finishes one inside every `frame_ms`. Then a frame
-/// started behind another reaches that stage as the other leaves it, and
-/// the stage never holds two. The GPU's time runs to when the worker saw the
-/// frame finish, a little late, which is the margin.
-fn keeps_up(stage_ms: Option<f32>, frame_ms: Option<f32>) -> bool {
-    matches!((stage_ms, frame_ms), (Some(stage), Some(frame)) if stage < frame)
-}
-
-fn smooth(smoothed: Option<f32>, latest: f32) -> Option<f32> {
-    Some(smoothed.map_or(latest, |smoothed| smoothed + 0.2 * (latest - smoothed)))
 }
 
 #[derive(Clone, Copy, Default)]
@@ -187,11 +170,11 @@ pub(super) struct CompletedFrame {
     pub(super) serial: u64,
     /// Physical pixels of `frame`.
     pub(super) size: (u32, u32),
-    pub(super) timings_serial: Option<u64>,
     pub(super) frame: StageFrame,
     pub(super) pick: PickSnapshot,
-    pub(super) draw_ms: f32,
-    pub(super) timings: Option<FrameTimings>,
+    /// What the frame the GPU finished last took. An earlier one than this,
+    /// when this one is shown while it is drawn.
+    pub(super) drawn: Option<DrawnFrame>,
     /// Spacing of the frames that have reached the screen, which is the only
     /// number here that reflects what the operator is actually seeing —
     /// `timings` describes a frame, this describes the stream of them.
@@ -205,8 +188,6 @@ pub(super) struct CompletedFrame {
     pub(super) queued_ms: f32,
     /// Always present — see `FrameSample::submit_total_ms`.
     pub(super) cpu: luma_render::CpuSpans,
-    pub(super) until_signalled_ms: Option<f32>,
-    pub(super) until_noticed_ms: Option<f32>,
     pub(super) shared_surface: bool,
     /// The UI-thread spans measured when *this* frame was submitted, not when
     /// it came back — which is what makes them comparable with `interval_ms`.
@@ -218,9 +199,8 @@ impl Gpu {
     /// state. Device submission, mapping and its blocking wait are owned by
     /// [`AsyncViewport`]'s renderer thread.
     ///
-    /// The caller submits when [`AsyncViewport::in_flight`] says no earlier
-    /// frame is, or [`Self::may_overlap`] says one may start behind it, and
-    /// calls [`Self::held`] on the prepaints in between.
+    /// The caller submits when [`Self::waits`] says nothing stands in the way,
+    /// and calls [`Self::held`] on the prepaints in between.
     #[profiling::function]
     pub(super) fn submit(&mut self, input: LiveFrameInputs<'_>) -> Result<(), String> {
         let LiveFrameInputs {
@@ -288,39 +268,34 @@ impl Gpu {
         Ok(())
     }
 
-    /// One at a time, the UI's build, the worker's encoding and the GPU's
-    /// rendering run back to back, and the stage shows a frame every second
-    /// or third time the window draws though each of the three is idle most
-    /// of that time. So while one frame is in flight, no other waits behind
-    /// it, and the worker and the GPU each keep up with the window, the next
-    /// one starts: its build overlaps the first one's encoding, and its
-    /// encoding the first one's rendering. A worker or a GPU that does not
-    /// keep up is left its one frame, as [`AsyncViewport::in_flight`] says
-    /// why.
-    pub(super) fn may_overlap(&self, slots: luma_render::Occupancy) -> bool {
-        use luma_render::Ahead;
-        let ahead = self.viewport.ahead();
-        // Each reason not to is a span of its own, so a profile counts how
-        // often the stage waited on what (`luma-perf` reports them).
-        if slots.rendering != 1 || !slots.startable || ahead == Ahead::Waiting {
-            profiling::scope!("stage waits: frames in flight");
-            false
-        } else if ahead == Ahead::Encoding && !keeps_up(self.encode_ms, self.frame_ms) {
-            profiling::scope!("stage waits: renderer behind");
-            false
-        } else if !keeps_up(self.gpu_ms, self.frame_ms) {
-            profiling::scope!("stage waits: GPU behind");
-            false
-        } else {
-            true
+    /// Whether a frame started now would only wait: [`AsyncViewport::wait`].
+    /// Each reason is a span of its own, so a profile counts how often the
+    /// stage waited on what (`luma-perf` reports them).
+    pub(super) fn waits(&self) -> Option<luma_render::Occupancy> {
+        let window = Duration::from_secs_f32(self.frame_ms.unwrap_or(0.0) / 1_000.0);
+        let (wait, slots) = self.viewport.wait(window);
+        match wait? {
+            Wait::Window => {
+                profiling::scope!("stage waits: a frame to show");
+            }
+            Wait::Renderer => {
+                profiling::scope!("stage waits: renderer behind");
+            }
+            Wait::Gpu => {
+                profiling::scope!("stage waits: GPU busy");
+            }
         }
+        Some(slots)
     }
 
     /// The time since the last prepaint was that frame's length. Call on every
     /// prepaint, before it submits or holds.
     pub(super) fn paced(&mut self, frame_gap_ms: f32) {
         if self.submission.submitted && frame_gap_ms > 0.0 {
-            self.frame_ms = smooth(self.frame_ms, frame_gap_ms);
+            self.frame_ms = Some(self.frame_ms.map_or(frame_gap_ms, |lately| {
+                // One long frame, or a rest, is not the window's pace.
+                lately + 0.2 * (frame_gap_ms.min(2.0 * lately) - lately)
+            }));
         }
     }
 
@@ -336,21 +311,20 @@ impl Gpu {
         };
     }
 
-    pub(super) fn latest(&mut self) -> Result<Option<CompletedFrame>, String> {
+    /// The next frame to show. Each frame drawn comes out of here once, in
+    /// order.
+    pub(super) fn next(&mut self) -> Result<Option<CompletedFrame>, String> {
         let completed = self
             .viewport
-            .take_latest()
+            .take_next()
             .transpose()
             .map_err(|error| format!("Could not render the frame: {error}"))?;
         let Some(presented) = completed else {
             return Ok(None);
         };
-        let draw_ms = presented.draw_time.as_secs_f32() * 1_000.0;
-        self.gpu_ms = smooth(self.gpu_ms, presented.gpu.as_secs_f32() * 1_000.0);
-        self.encode_ms = smooth(self.encode_ms, presented.cpu.total.as_secs_f32() * 1_000.0);
         let (width, height) = (presented.width, presented.height);
-        // Which path the frame came home on. `draw_ms` covers submit to
-        // observed completion, and on the CPU fallback that span contains a
+        // Which path the frame came home on. A drawn frame's time covers submit
+        // to observed completion, and on the CPU fallback that span contains a
         // full-viewport copy and buffer map that the GPU timestamps (scene
         // through composite) do not see — so without this, "draw_ms far exceeds
         // gpu_total_ms" has two very different explanations and no way to pick.
@@ -371,23 +345,15 @@ impl Gpu {
         Ok(Some(CompletedFrame {
             serial: presented.serial,
             size: (width, height),
-            timings_serial: presented.timings_serial,
             frame,
             pick: submitted.pick,
             spans: submitted.spans,
-            draw_ms,
-            timings: presented.timings,
+            drawn: presented.drawn,
             pacing: self.viewport.pacing(),
             redrawn_shadow_maps: presented.shadows.redrawn_maps as u32,
             clusters: presented.clusters,
             queued_ms: presented.queued.as_secs_f32() * 1_000.0,
             cpu: presented.cpu,
-            until_signalled_ms: presented
-                .until_signalled
-                .map(|gap| gap.as_secs_f32() * 1_000.0),
-            until_noticed_ms: presented
-                .until_noticed
-                .map(|gap| gap.as_secs_f32() * 1_000.0),
             shared_surface,
             interval_ms: presented
                 .since_previous
@@ -413,19 +379,4 @@ impl Gpu {
 /// direction for a switch whose wrong value is invisible in a screenshot.
 pub(super) fn stage_gpu_enabled() -> bool {
     luma_core::runtime::Runtime::with(|runtime| runtime.stage_gpu)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::keeps_up;
-
-    #[test]
-    fn frames_overlap_only_on_a_renderer_that_keeps_up() {
-        let frame = 1000.0 / 144.0;
-        assert!(keeps_up(Some(0.7 * frame), Some(frame)));
-        assert!(!keeps_up(Some(1.5 * frame), Some(frame)));
-        assert!(!keeps_up(Some(frame), Some(frame)));
-        assert!(!keeps_up(None, Some(frame)));
-        assert!(!keeps_up(Some(1.0), None), "before a frame was timed");
-    }
 }

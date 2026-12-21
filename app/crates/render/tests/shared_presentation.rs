@@ -81,7 +81,7 @@ fn draw_one() -> AsyncPresentation {
     viewport.submit(frame(), WIDTH, HEIGHT);
     let deadline = Instant::now() + Duration::from_secs(120);
     loop {
-        if let Some(result) = viewport.take_latest() {
+        if let Some(result) = viewport.take_next() {
             return result.expect("the frame rendered");
         }
         assert!(

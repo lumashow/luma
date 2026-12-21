@@ -100,7 +100,7 @@ pub struct FrameTimings {
     pub cpu_cluster_ms: f64,
 }
 
-/// A slot reads `Rendering` from the moment it is claimed, which is *before*
+/// A slot reads `Encoding` from the moment it is claimed, which is *before*
 /// this span runs — so a worker blocked anywhere in here shows two slots
 /// rendering, no work on the GPU, and a healthy UI thread. That is the
 /// signature every stall in this investigation has had, and it was invisible

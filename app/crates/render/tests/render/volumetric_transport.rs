@@ -231,7 +231,7 @@ fn wait_for_serial(viewport: &AsyncViewport, serial: u64) -> AsyncPresentation {
     let started = Instant::now();
     let deadline = started + WORKER_LIVENESS_TIMEOUT;
     loop {
-        if let Some(result) = viewport.take_latest() {
+        if let Some(result) = viewport.take_next() {
             let presentation = result.unwrap();
             if presentation.serial >= serial {
                 assert_eq!(
@@ -490,7 +490,8 @@ fn async_viewport_repeats_still_frames_and_matches_fresh_after_changes() {
         HEIGHT,
         1,
     );
-    if let Some(timings) = first.timings {
+    let drawn = first.drawn.as_ref().expect("a frame read back is finished");
+    if let Some((_, timings)) = &drawn.profiled {
         assert!(timings.cpu_encode_submit_ms >= 0.0);
         assert!(timings.gpu_total_ms >= timings.gpu_volumetric_ms);
     }

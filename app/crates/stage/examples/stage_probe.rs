@@ -126,7 +126,7 @@ impl Host for Probe {
         );
         let until = Instant::now() + Duration::from_secs(if rune::is_headless() { 120 } else { 0 });
         loop {
-            if let Some(result) = viewport.take_latest() {
+            if let Some(result) = viewport.take_next() {
                 match result {
                     Ok(presented) => {
                         self.delivered += 1;

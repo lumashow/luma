@@ -50,7 +50,7 @@ use luma_core::{Library, LibraryError, Luma};
 use luma_lib::models::universe::UniverseState;
 use luma_lib::stage_render;
 use luma_render::{
-    AsyncViewport, FrameTimings, MetricSummary, Moment, SubmitOutcome, assets, build_frame_at,
+    AsyncViewport, DrawnFrame, MetricSummary, Moment, SubmitOutcome, Wait, assets, build_frame_at,
     frame::EditorObject, house, scene_desc,
 };
 use luma_scene::{
@@ -245,7 +245,6 @@ struct Stage {
     last_present: Option<MetricSummary>,
     last_work: StageWork,
     hitches: HitchRing,
-    rendered: RenderedRate,
     /// A hitch report waiting for a caller that can reach the library. The
     /// paint closure notices the hitch but has no `Library`; `body` has one and
     /// runs every frame, so it drains this.

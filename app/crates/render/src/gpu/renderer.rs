@@ -254,6 +254,7 @@ impl Renderer {
             0,
             true,
             true,
+            &|| (),
         );
         pending
             .complete_blocking(&self.gpu.device)?
@@ -284,6 +285,7 @@ impl Renderer {
             0,
             true,
             true,
+            &|| (),
         );
         let completed = pending.complete_blocking(&self.gpu.device)?;
         let timing = completed
@@ -438,6 +440,7 @@ impl Renderer {
             0,
             false,
             false,
+            &|| (),
         );
         let completed = pending.complete_blocking(&self.gpu.device)?;
         *out = completed
@@ -486,9 +489,12 @@ impl Renderer {
             slot,
             true,
             false,
+            &|| (),
         )
     }
 
+    /// `turn` is called once the frame is encoded, and returns when its
+    /// commands may go on the queue.
     pub(crate) fn submit_live(
         &mut self,
         frame: &Frame,
@@ -499,6 +505,7 @@ impl Renderer {
         slot: usize,
         measure: bool,
         queued: Duration,
+        turn: &dyn Fn(),
     ) -> PendingFrame {
         let mut pending = self.submit_readback(
             frame,
@@ -509,6 +516,7 @@ impl Renderer {
             slot,
             true,
             measure,
+            turn,
         );
         // Profiling is diagnostic in the interactive viewport. A driver may
         // occasionally return an incomplete timestamp set while several GPU
@@ -517,7 +525,7 @@ impl Renderer {
         if let Some(profile) = &mut pending.profile {
             profile.strict_timestamps = false;
         }
-        pending.queued = queued;
+        pending.facts.queued = queued;
         pending
     }
 

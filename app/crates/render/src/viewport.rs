@@ -24,16 +24,16 @@
 //!
 //! *Measuring* the pacing is here, though, and is not the same thing. Deciding
 //! when to repaint needs a window; observing how far apart the repaints landed
-//! needs only the seam they cross, which is [`AsyncViewport::take_latest`]. See
+//! needs only the seam they cross, which is [`AsyncViewport::take_next`]. See
 //! [`Pacing`] for why that measurement has to exist beside the GPU timings
 //! rather than instead of them.
 
 use crate::share::Surface;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use crate::frame::Frame;
-use crate::gpu::{Channels, FrameTimings, Gpu, PendingFrame, Renderer};
+use crate::gpu::{Channels, FrameFacts, FrameTimings, Gpu, PendingFrame, Renderer};
 use crate::gpu::{CpuSpans, ShadowStats};
 use crate::light_index::LightIndexStats;
 use crate::metrics::MetricSummary;
@@ -72,7 +72,7 @@ pub const PRESENTATION_SLOTS: usize = 5;
 
 /// The renderer and the window compositor submit to one queue, which runs
 /// what it is given in order: a compositor frame that samples a surface was
-/// submitted before [`AsyncViewport::take_latest`] releases that surface, so
+/// submitted before [`AsyncViewport::take_next`] releases that surface, so
 /// the renderer's next write to it lands after the read. The one surface that
 /// must not be written is the one the UI still holds and will paint again.
 ///
@@ -83,9 +83,8 @@ pub const PRESENTATION_SLOTS: usize = 5;
 /// renderer's usable depth at two.
 const RESERVED: usize = 3;
 
-// Reserving every slot would leave the worker nowhere to draw and
-// `Slots::announce` nowhere to report a dead renderer. Checked here rather than
-// asserted at runtime because it is a property of two constants.
+// Reserving every slot would leave the worker nowhere to draw. Checked here
+// rather than asserted at runtime because it is a property of two constants.
 const _: () = assert!(
     RESERVED < PRESENTATION_SLOTS,
     "at least one presentation slot must stay unreserved"
@@ -163,9 +162,8 @@ pub struct Presentation<'a> {
     /// End-to-end wall time for this draw, including synchronous readback.
     pub draw_time: Duration,
 }
-
 /// Unlike [`Presentation`], this can cross the worker/UI boundary. Pixels are
-/// retained by an `Arc`, so taking the latest frame never waits for or borrows
+/// retained by an `Arc`, so taking the next frame never waits for or borrows
 /// the renderer.
 pub struct AsyncPresentation {
     pub serial: u64,
@@ -175,23 +173,10 @@ pub struct AsyncPresentation {
     pub width: u32,
     /// Physical pixels down.
     pub height: u32,
-    /// `width * height` BGRA8 texels, wherever they live.
+    /// `width * height` BGRA8 texels, wherever they live. The GPU may still
+    /// be drawing a [`Presented::Shared`] one: what is put on the same queue
+    /// from now on runs after it.
     pub image: Presented,
-    /// End-to-end time spent on the renderer thread.
-    pub draw_time: Duration,
-    /// Independent CPU encode/submit and GPU pass timings from the most
-    /// recently profiled frame, which is usually an earlier one than this.
-    ///
-    /// A profiled frame carries a second command submission and can retire
-    /// after newer unprofiled images. Retaining its timings lets the stats
-    /// display report GPU work even when that image was discarded as stale.
-    /// `timings_serial` identifies the original submission for attribution.
-    /// `None` until the first profile lands, and on adapters without timestamp
-    /// queries, which still present frames.
-    pub timings: Option<FrameTimings>,
-    /// Submission that owns `timings`. May differ from `serial`; consumers
-    /// must deduplicate by this value before counting GPU measurements.
-    pub timings_serial: Option<u64>,
     /// What the fixture-shadow passes submitted for this frame. Always present:
     /// counted while encoding rather than measured by the adapter.
     pub shadows: ShadowStats,
@@ -204,8 +189,23 @@ pub struct AsyncPresentation {
     pub queued: Duration,
     /// Where the CPU time between claiming this frame's slot and handing it to
     /// the driver went. Always present, and the only view of the span in which
-    /// a slot already reads `Rendering` but nothing has reached the GPU.
+    /// a slot already reads `Encoding` but nothing has reached the GPU.
     pub cpu: CpuSpans,
+    /// Wall time since the previous frame was handed over, or `None` for the
+    /// first. Read it against `drawn` to attribute a hitch — see [`Pacing`].
+    pub since_previous: Option<Duration>,
+    /// The frame the GPU finished last, which is an earlier one than this
+    /// when this one is shown while it is drawn. `None` before the first.
+    pub drawn: Option<DrawnFrame>,
+}
+
+/// What a frame took, known once the GPU has finished it.
+#[derive(Debug, Clone)]
+pub struct DrawnFrame {
+    pub serial: u64,
+    /// End-to-end time from the renderer thread starting it to that thread
+    /// seeing it finished.
+    pub draw_time: Duration,
     /// `draw_time`, split at the driver's completion callback: how long the
     /// GPU took to say it was done, and how long after that the worker
     /// noticed. A big second half is nobody looking, not anything being slow.
@@ -218,9 +218,13 @@ pub struct AsyncPresentation {
     /// finished this one. Unlike `draw_time`, no wait behind another frame
     /// is in it, so it says whether the GPU keeps up with a frame rate.
     pub gpu: Duration,
-    /// Wall time since the previous frame was handed over, or `None` for the
-    /// first. Read it against `timings` to attribute a hitch — see [`Pacing`].
-    pub since_previous: Option<Duration>,
+    /// How long the worker took to prepare and encode it.
+    pub encode: Duration,
+    /// Independent CPU encode/submit and GPU pass timings from the most
+    /// recently profiled frame, one in [`PROFILE_EVERY`], and that frame's
+    /// serial: consumers count each serial once. `None` until the first
+    /// profile lands, and on adapters without timestamp queries.
+    pub profiled: Option<(u64, FrameTimings)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -433,20 +437,40 @@ impl Recorder {
         ))
     }
 }
-
 /// A bounded set of GPU output slots ([`PRESENTATION_SLOTS`]) binds in-flight
-/// work. The UI only
-/// calls [`Self::submit`] and [`Self::take_latest`], both short mutex operations;
-/// device creation, queue submission, `map_async` polling and retirement all
-/// live on the owned renderer thread. One additional descriptor is coalesced
+/// work. The UI only submits and takes, both short mutex operations; device
+/// creation, queue submission, `map_async` polling and retirement all live on
+/// the owned renderer thread. One additional descriptor is coalesced
 /// newest-wins while all GPU slots are occupied, rather than back-pressuring
 /// the UI thread.
+///
+/// # Every frame drawn is shown, once and in order
+///
+/// A descriptor that waits may be replaced by a newer one, for nothing was
+/// drawn. Once the worker starts it, a frame is never dropped:
+/// [`Self::take_next`] hands out the oldest frame not yet handed out, and no
+/// slot is drawn into again before its frame was. So a caller that shows what
+/// it takes shows every frame the GPU spent time on, and the rate of frames
+/// drawn is the rate of frames shown.
+///
+/// Handing out the oldest would add a frame of delay for each one that waits,
+/// so none should: [`Self::wait`] says when to start a frame, and it never
+/// starts one while another is there to be taken.
+///
+/// # A shared frame is shown while the GPU draws it
+///
+/// Where the frame is a texture on the window's own device, the window's
+/// commands run after the frame's on the one queue whether or not they read
+/// it. To have the CPU see the frame finished before the window may sample it
+/// bought nothing, and cost up to a refresh. So such a frame is there to be
+/// taken as soon as its commands are on the queue. A frame read back over the
+/// CPU is there once its pixels are.
 pub struct AsyncViewport {
-    shared: Arc<Shared<FrameRequest, anyhow::Result<AsyncPresentation>>>,
+    shared: Arc<Shared<FrameRequest, AsyncPresentation, anyhow::Error>>,
     next_serial: u64,
     subframes: u32,
     range: DisplayRange,
-    /// Behind a lock because [`Self::take_latest`] takes `&self`: the caller
+    /// Behind a lock because [`Self::take_next`] takes `&self`: the caller
     /// holding a shared viewport is the one presenting frames, and making it
     /// take `&mut` to be measured would push this measurement's cost into
     /// every call site's borrow shape.
@@ -466,38 +490,37 @@ struct FrameRequest {
     submitted: Instant,
 }
 
-struct Shared<J, R> {
-    slots: Mutex<Slots<J, R>>,
+struct Shared<J, P, E> {
+    slots: Mutex<Slots<J, P, E>>,
     work: Condvar,
-    /// What the worker has finished, counted where frames retire rather than
-    /// where they are presented.
-    ///
-    /// `complete` drops any result at or below `last_presented` — so the frames
-    /// that stalled are exactly the ones whose timings are discarded, and no
-    /// `FrameSample` ever carries them. Without a count taken on the retire
-    /// path, a stall in which the worker completes nothing and one in which it
-    /// completes frames the UI then throws away look identical from a report.
-    finished: Finished,
 }
 
-/// Worker completions, readable from the UI thread without taking the slot lock.
-#[derive(Default)]
-struct Finished {
-    /// Frames retired since the viewport opened, delivered or discarded.
-    count: std::sync::atomic::AtomicU64,
-    /// The most recently retired frame's submit-to-completion span, in
-    /// microseconds. Microseconds because this is a lock-free scalar and a
-    /// `Duration` is two words.
-    last_signalled_us: std::sync::atomic::AtomicU64,
+impl<J, P, E> Shared<J, P, E> {
+    fn new() -> Self {
+        Self {
+            slots: Mutex::new(Slots::default()),
+            work: Condvar::new(),
+        }
+    }
+
+    fn slots(&self) -> MutexGuard<'_, Slots<J, P, E>> {
+        self.slots.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn wait_turn(&self, during: u64) {
+        drop(
+            self.work
+                .wait_timeout_while(self.slots(), TURN, |slots| !slots.may_go(during))
+                .unwrap_or_else(PoisonError::into_inner),
+        );
+    }
 }
 
-struct Slots<J, R> {
-    gpu: [GpuSlot<R>; PRESENTATION_SLOTS],
+/// The frames between the UI thread and the renderer's worker: the one that
+/// waits, the ones in the presentation slots, and what they have lately cost.
+struct Slots<J, P, E> {
+    gpu: [GpuSlot<P>; PRESENTATION_SLOTS],
     queued: Option<Queued<J>>,
-    /// Greatest serial handed to the presentation caller. GPU maps may retire
-    /// out of order, so no later completion at or below this boundary may
-    /// become Ready — including an error from an obsolete frame.
-    last_presented: u64,
     /// Slots handed to the presentation caller, most recent first, that no new
     /// frame may be rendered into.
     ///
@@ -508,15 +531,61 @@ struct Slots<J, R> {
     /// renderer is deliberate: this is the only place that knows which frame
     /// reached the screen.
     reserved: [Option<usize>; RESERVED],
-    /// The worker has begun a frame and is still on its CPU half: preparing
-    /// and encoding it, before anything is on the GPU.
-    preparing: bool,
+    /// Why the renderer stopped, or lost a frame. It is about the renderer
+    /// and not about a frame, so it goes out before any picture.
+    fault: Option<E>,
+    window: WindowTurn,
+    /// What frames lately cost, or `None` before one has come home.
+    cost: Option<FrameCost>,
+    /// The frame the GPU finished last.
+    drawn: Option<DrawnFrame>,
+    /// Frames the GPU has finished since the viewport opened.
+    finished: u64,
     stopped: bool,
 }
 
 struct Queued<J> {
     serial: u64,
+    /// The window's frame this one was submitted during, by [`WindowTurn`].
+    during: u64,
     job: J,
+}
+
+/// Which of the window's own frames are on the GPU's queue, counted from the
+/// first that was announced.
+///
+/// The window submits a stage frame while it builds a frame of its own. The
+/// queue runs in order, so whichever of the two reaches it first is done
+/// first, and a window frame behind a stage frame shows what was typed or
+/// scrolled that much later. It goes first: the stage frame's commands wait
+/// until the window's are on the queue.
+#[derive(Default)]
+struct WindowTurn {
+    begun: u64,
+    queued: u64,
+}
+
+/// What a stage frame lately cost, smoothed, for telling when the GPU will be
+/// free.
+#[derive(Clone, Copy)]
+struct FrameCost {
+    /// [`DrawnFrame::gpu`].
+    gpu: Duration,
+    /// [`DrawnFrame::encode`].
+    encode: Duration,
+    /// When the GPU finished its last frame.
+    free: Instant,
+}
+
+impl FrameCost {
+    fn after(lately: Option<Self>, now: Self) -> Self {
+        let smooth = |lately: Duration, now: Duration| lately.mul_f32(0.8) + now.mul_f32(0.2);
+        lately.map_or(now, |lately| Self {
+            gpu: smooth(lately.gpu, now.gpu),
+            encode: smooth(lately.encode, now.encode),
+            free: now.free,
+        })
+    }
 }
 
 /// The counts, not just a "full" flag: `RESERVED` slots are held because their
@@ -529,11 +598,12 @@ struct Queued<J> {
 pub struct Occupancy {
     /// Slots with nothing in them.
     pub idle: u8,
-    /// Slots with a frame on the GPU.
+    /// Slots with a frame being encoded or on the GPU.
     pub rendering: u8,
     /// Slots holding a finished frame nobody has taken yet.
     pub ready: u8,
-    /// Slots withheld because the frame in them is still being displayed.
+    /// Slots withheld because the frame in them is still being displayed. One
+    /// of them may be rendering too: it is shown while it is drawn.
     pub reserved: u8,
     /// Whether this submission could have been started immediately. False is
     /// the state that makes a frame wait, and so the state `queued_ms`
@@ -541,15 +611,26 @@ pub struct Occupancy {
     pub startable: bool,
 }
 
+/// A window that draws faster than this is not held to its pace: nobody sees a
+/// frame of it come this much late.
+const UNSEEN: Duration = Duration::from_millis(8);
+
+/// How long a stage frame waits for the window's own at most ([`WindowTurn`]).
+/// The window says when it is done, a few milliseconds later. Going first
+/// costs that window frame time, and waiting for one that never says costs
+/// the stage.
+const TURN: Duration = Duration::from_millis(8);
+
+/// Why a frame started now would not be shown sooner than one started later.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Ahead {
-    /// Nothing: the worker would start it at once.
-    Nothing,
-    /// The frame the worker is preparing and encoding: it would start when
-    /// that one is the GPU's.
-    Encoding,
-    /// A frame still waiting for the worker, which it would replace.
-    Waiting,
+pub enum Wait {
+    /// A frame is there that the window has not shown.
+    Window,
+    /// The worker is still encoding the frame before, and takes longer over
+    /// one than the window does.
+    Renderer,
+    /// The GPU has enough to do until the window asks again.
+    Gpu,
 }
 
 static TIMINGS_WATCH: std::sync::OnceLock<Box<dyn Fn(&FrameTimings) + Send + Sync>> =
@@ -584,28 +665,61 @@ fn tell(moment: StageMoment) {
     }
 }
 
-enum GpuSlot<R> {
+/// One presentation slot: a target the renderer draws into and the window
+/// shows from.
+enum GpuSlot<P> {
     Idle,
-    Rendering { serial: u64 },
-    Ready { serial: u64, result: R },
+    /// The worker is preparing and encoding the frame: nothing of it is on
+    /// the GPU.
+    Encoding {
+        serial: u64,
+    },
+    /// The GPU has had it since `since`.
+    Drawing {
+        serial: u64,
+        since: Instant,
+        shows: Shows<P>,
+    },
+    /// Drawn, and not yet taken.
+    Ready {
+        serial: u64,
+        picture: P,
+    },
 }
 
-impl<J, R> Default for Slots<J, R> {
+/// What the window can do with a frame the GPU has not finished.
+enum Shows<P> {
+    /// Nothing: its pixels come back when it is done.
+    WhenDrawn,
+    /// Show it. The window's commands run after the frame's.
+    Now(P),
+    /// It does already.
+    Taken,
+}
+
+impl<J, P, E> Default for Slots<J, P, E> {
     fn default() -> Self {
         Self {
             gpu: std::array::from_fn(|_| GpuSlot::Idle),
             queued: None,
-            last_presented: 0,
             reserved: [None; RESERVED],
-            preparing: false,
+            fault: None,
+            window: WindowTurn::default(),
+            cost: None,
+            drawn: None,
+            finished: 0,
             stopped: false,
         }
     }
 }
 
-impl<J, R> Slots<J, R> {
+impl<J, P, E> Slots<J, P, E> {
     fn submit(&mut self, serial: u64, job: J) -> (SubmitOutcome, Option<J>) {
-        let replaced = self.queued.replace(Queued { serial, job });
+        let replaced = self.queued.replace(Queued {
+            serial,
+            during: self.window.begun,
+            job,
+        });
         replaced.map_or((SubmitOutcome::Queued, None), |old| {
             (
                 SubmitOutcome::Replaced {
@@ -620,82 +734,29 @@ impl<J, R> Slots<J, R> {
     fn occupancy(&self) -> Occupancy {
         let mut census = Occupancy {
             startable: self.startable_slot().is_some(),
+            reserved: self.reserved.iter().flatten().count() as u8,
             ..Occupancy::default()
         };
-        for (index, slot) in self.gpu.iter().enumerate() {
-            if self.reserved.contains(&Some(index)) {
-                census.reserved += 1;
-            }
+        for slot in &self.gpu {
             match slot {
                 GpuSlot::Idle => census.idle += 1,
-                GpuSlot::Rendering { .. } => census.rendering += 1,
+                GpuSlot::Encoding { .. } | GpuSlot::Drawing { .. } => census.rendering += 1,
                 GpuSlot::Ready { .. } => census.ready += 1,
             }
         }
         census
     }
 
-    fn in_flight(&self) -> bool {
-        self.queued.is_some()
-            || self
-                .gpu
-                .iter()
-                .any(|slot| matches!(slot, GpuSlot::Rendering { .. }))
-    }
-
-    /// The slot a new frame would be rendered into. Idle first; failing that,
-    /// a completed frame the UI has not consumed and no longer needs to.
-    /// Reserved slots are neither, whatever state they are in.
+    /// The slot a new frame would be rendered into: one with no frame in it,
+    /// that the window no longer reads.
     ///
-    /// # Why the newest completed frame is never recyclable
-    ///
-    /// Recycling exists so a ring full of stale completions cannot deadlock the
-    /// worker. But the *newest* completed frame is not stale — it is precisely
-    /// what the next `take_latest` will present. Overwriting it renders a frame
-    /// nobody ever sees, and worse, hides the completion: the slot goes back to
-    /// `Rendering`, so the census the UI reads never shows a `Ready` frame and
-    /// the stall is invisible from every field that describes slots.
-    ///
-    /// At [`PRESENTATION_SLOTS`] minus [`RESERVED`] — two usable slots — that
-    /// is not a rare race but the steady state. The UI queues a descriptor
-    /// every frame, so the worker almost always has work waiting; when one of
-    /// the two usable slots is `Rendering` and the other has just completed,
-    /// the only recyclable slot *is* the newest, and the worker takes it. The
-    /// UI then finds nothing ready, submits again, and the cycle repeats for as
-    /// long as the phasing holds — measured at 15 completed frames destroyed
-    /// across one 163 ms freeze, with the GPU signalling healthily at 19–21 ms
-    /// throughout.
+    /// Never one whose frame is still to be shown, however many wait behind
+    /// it. Recycling the newest finished frame because the worker had more to
+    /// do once cost 15 finished frames across a 163 ms freeze.
     fn startable_slot(&self) -> Option<usize> {
-        let free = |index: &usize| !self.reserved.contains(&Some(*index));
-        let ready = |slot: &GpuSlot<R>| match slot {
-            GpuSlot::Ready { serial, .. } => Some(*serial),
-            GpuSlot::Idle | GpuSlot::Rendering { .. } => None,
-        };
-        // Read across every slot, not just the free ones: a reserved slot's
-        // frame is still on screen and still the newest thing completed, and
-        // the answer must not change with the reservation rotation.
-        let newest_completed = self
-            .gpu
-            .iter()
-            .enumerate()
-            .filter_map(|(index, slot)| ready(slot).map(|serial| (index, serial)))
-            .max_by_key(|(_, serial)| *serial)
-            .map(|(index, _)| index);
-        self.gpu
-            .iter()
-            .enumerate()
-            .filter(|(index, _)| free(index))
-            .find(|(_, slot)| matches!(slot, GpuSlot::Idle))
-            .map(|(index, _)| index)
-            .or_else(|| {
-                self.gpu
-                    .iter()
-                    .enumerate()
-                    .filter(|(index, _)| free(index) && Some(*index) != newest_completed)
-                    .filter_map(|(index, slot)| ready(slot).map(|serial| (index, serial)))
-                    .min_by_key(|(_, serial)| *serial)
-                    .map(|(index, _)| index)
-            })
+        (0..PRESENTATION_SLOTS).find(|index| {
+            matches!(self.gpu[*index], GpuSlot::Idle) && !self.reserved.contains(&Some(*index))
+        })
     }
 
     /// Asks [`Self::startable_slot`] rather than restating its rule. A second
@@ -706,159 +767,259 @@ impl<J, R> Slots<J, R> {
         self.queued.is_some() && self.startable_slot().is_some()
     }
 
-    fn ahead(&self) -> Ahead {
-        if self.queued.is_some() {
-            Ahead::Waiting
-        } else if self.preparing {
-            Ahead::Encoding
-        } else {
-            Ahead::Nothing
-        }
-    }
-
-    /// The worker is
-    /// preparing it until it says [`Self::prepared`].
-    fn begin_latest(&mut self) -> Option<(usize, u64, J, Option<R>)> {
-        let slot = self.startable_slot()?;
-        let Queued { serial, job } = self.queued.take()?;
-        self.preparing = true;
-        let old = std::mem::replace(&mut self.gpu[slot], GpuSlot::Rendering { serial });
-        let displaced = match old {
-            GpuSlot::Ready { result, .. } => Some(result),
-            GpuSlot::Idle => None,
-            GpuSlot::Rendering { .. } => unreachable!("selected a busy GPU slot"),
-        };
-        Some((slot, serial, job, displaced))
-    }
-
-    /// [`Self::force_ready`] speaks for a frame that was in flight. This speaks
-    /// for the renderer itself, which is why it needs no slot to have been
-    /// rendering and no serial to have been issued: it mints one above every
-    /// serial in play so [`Self::take_latest`] cannot prefer a stale picture
-    /// over it.
-    ///
-    /// Returns whatever the chosen slot was holding, for the caller to release
-    /// once the state lock is gone.
-    fn announce(&mut self, result: R) -> Option<R> {
-        // `last_presented` alone is not the ceiling, and the case that proves
-        // it is the ordinary one: `fail_in_flight` runs first and turns every
-        // in-flight slot into a `Ready` failure, so `last_presented + 1` loses
-        // to a message installed one line earlier — no surviving picture
-        // required.
-        //
-        // The `Rendering` arm is unreachable from the only caller today, which
-        // drains in-flight slots before announcing. It is here so this method
-        // does not inherit that as an unwritten precondition: without it,
-        // announcing from a path that has not drained mints a *losing* serial,
-        // which fails silently rather than loudly. Not dead code — one token of
-        // fold buying a total function.
-        let ceiling = self
+    /// When the GPU is done with what it has and with the frame being
+    /// encoded, by what frames lately cost.
+    fn gpu_free_at(&self, cost: FrameCost, now: Instant) -> Instant {
+        let mut frames: Vec<(u64, Instant)> = self
             .gpu
             .iter()
             .filter_map(|slot| match slot {
-                GpuSlot::Ready { serial, .. } | GpuSlot::Rendering { serial } => Some(*serial),
-                GpuSlot::Idle => None,
+                GpuSlot::Encoding { serial } => Some((*serial, now)),
+                GpuSlot::Drawing { serial, since, .. } => Some((*serial, *since)),
+                GpuSlot::Idle | GpuSlot::Ready { .. } => None,
             })
-            .fold(self.last_presented, u64::max);
-        let free = |index: &usize| !self.reserved.contains(&Some(*index));
-        let slot = (0..PRESENTATION_SLOTS)
-            .filter(free)
-            .find(|index| matches!(self.gpu[*index], GpuSlot::Idle))
-            .or_else(|| (0..PRESENTATION_SLOTS).find(free))
-            .expect("RESERVED is below PRESENTATION_SLOTS, so a slot is free");
-        let displaced = std::mem::replace(
-            &mut self.gpu[slot],
-            GpuSlot::Ready {
-                serial: ceiling + 1,
-                result,
+            .collect();
+        frames.sort_unstable();
+        // A frame that is late is not finished before now.
+        frames.into_iter().fold(cost.free, |free, (_, had_it)| {
+            (free.max(had_it) + cost.gpu).max(now)
+        })
+    }
+
+    /// Whether to start a frame now, for a window that asks again in
+    /// `window`. `None`: start it.
+    ///
+    /// Frames on one queue run in turn, so one started behind another does
+    /// not finish sooner for being early: it only reads older inputs, and
+    /// puts more in front of the window's own frames. But one started after
+    /// the GPU ran out of work left it idle, for most of a refresh on a GPU
+    /// that takes a little longer than one. So a frame starts at the last of
+    /// the window's frames at which the GPU still has work: when it will be
+    /// free before the window asks again and that frame is encoded.
+    ///
+    /// Unless that makes the window late: its next frame runs behind this
+    /// one. A frame that can be drawn without doing so waits until it can. One
+    /// that is longer than the window has to spare makes a window frame late
+    /// whenever it starts, and does not wait for that.
+    fn wait(&self, now: Instant, window: Duration) -> Option<Wait> {
+        if self.queued.is_some() || self.startable_slot().is_none() {
+            return Some(Wait::Window);
+        }
+        let mut unshown = 0;
+        let mut encoding = false;
+        for slot in &self.gpu {
+            match slot {
+                GpuSlot::Ready { .. }
+                | GpuSlot::Drawing {
+                    shows: Shows::Now(_),
+                    ..
+                } => return Some(Wait::Window),
+                GpuSlot::Encoding { .. } => {
+                    unshown += 1;
+                    encoding = true;
+                }
+                GpuSlot::Drawing {
+                    shows: Shows::WhenDrawn,
+                    ..
+                } => unshown += 1,
+                GpuSlot::Idle
+                | GpuSlot::Drawing {
+                    shows: Shows::Taken,
+                    ..
+                } => {}
+            }
+        }
+        if unshown > 1 {
+            return Some(Wait::Window);
+        }
+        let busy = self
+            .gpu
+            .iter()
+            .any(|slot| matches!(slot, GpuSlot::Encoding { .. } | GpuSlot::Drawing { .. }));
+        if !busy {
+            return None;
+        }
+        let Some(cost) = self.cost else {
+            return Some(Wait::Gpu);
+        };
+        if encoding && cost.encode >= window {
+            return Some(Wait::Renderer);
+        }
+        let free = self.gpu_free_at(cost, now);
+        let next = now + window;
+        if free >= next + cost.encode {
+            return Some(Wait::Gpu);
+        }
+        // The window's next frame runs after this one, and has until the
+        // frame after that to be done.
+        let spare = window.max(UNSEEN);
+        let done = free.max(now + cost.encode) + cost.gpu;
+        (cost.gpu <= window + spare && done > next + spare).then_some(Wait::Gpu)
+    }
+
+    /// Whether a frame is on its way that has not been taken.
+    fn owes(&self) -> bool {
+        self.queued.is_some()
+            || self.fault.is_some()
+            || self.gpu.iter().any(|slot| {
+                !matches!(
+                    slot,
+                    GpuSlot::Idle
+                        | GpuSlot::Drawing {
+                            shows: Shows::Taken,
+                            ..
+                        }
+                )
+            })
+    }
+
+    /// The frame that waited, and the slot it is drawn into.
+    fn begin(&mut self) -> Option<(usize, Queued<J>)> {
+        let slot = self.startable_slot()?;
+        let next = self.queued.take()?;
+        self.gpu[slot] = GpuSlot::Encoding {
+            serial: next.serial,
+        };
+        Some((slot, next))
+    }
+
+    /// The window builds a frame of its own. The one before is on the queue.
+    fn window_draws(&mut self) {
+        self.window.queued = self.window.begun;
+        self.window.begun += 1;
+    }
+
+    /// That frame is on the queue.
+    fn window_drew(&mut self) {
+        self.window.queued = self.window.begun;
+    }
+
+    /// Whether a frame submitted `during` one of the window's may go on the
+    /// queue. Always, once nobody is left to announce the window's.
+    fn may_go(&self, during: u64) -> bool {
+        self.stopped || self.window.queued >= during
+    }
+
+    /// The frame's commands are on the GPU's queue. `picture` is what the
+    /// window can show of it from here on, if it need not wait for the end.
+    fn drawing(&mut self, slot: usize, since: Instant, picture: Option<P>) {
+        let GpuSlot::Encoding { serial } = self.gpu[slot] else {
+            panic!("a frame reaches the GPU from the worker");
+        };
+        self.gpu[slot] = GpuSlot::Drawing {
+            serial,
+            since,
+            shows: picture.map_or(Shows::WhenDrawn, Shows::Now),
+        };
+    }
+
+    /// The GPU has finished the frame. Hands `picture` back when the window
+    /// had it already.
+    fn finish(
+        &mut self,
+        slot: usize,
+        picture: P,
+        finished: Instant,
+        drawn: DrawnFrame,
+    ) -> Option<P> {
+        let drawing = std::mem::replace(&mut self.gpu[slot], GpuSlot::Idle);
+        let GpuSlot::Drawing { serial, shows, .. } = drawing else {
+            panic!("a finished frame was on the GPU");
+        };
+        self.finished += 1;
+        self.cost = Some(FrameCost::after(
+            self.cost,
+            FrameCost {
+                gpu: drawn.gpu,
+                encode: drawn.encode,
+                free: finished,
             },
-        );
-        match displaced {
-            GpuSlot::Ready { result, .. } => Some(result),
-            GpuSlot::Idle | GpuSlot::Rendering { .. } => None,
+        ));
+        self.drawn = Some(drawn);
+        if matches!(shows, Shows::Taken) {
+            return Some(picture);
         }
-    }
-
-    /// [`Self::complete`] drops a result at or below `last_presented`, because
-    /// presenting a stale *picture* would run time backwards. A failure is not
-    /// about its frame — it is about the renderer, and the renderer is gone —
-    /// so that rule must not apply to it.
-    ///
-    /// The stale case is ordinary rather than exotic: frames complete out of
-    /// order, so begin 21, begin 22, complete 22 and present it leaves slot 21
-    /// rendering with the boundary already past it. A worker that dies there had
-    /// its only in-flight result dropped, and dropping it is precisely the
-    /// silent freeze [`supervised_worker`] exists to prevent — `take_latest`
-    /// returns `None` for ever while the stage goes on painting its last good
-    /// frame and nothing anywhere says why.
-    ///
-    /// Kept separate from `complete` rather than teaching `complete` to tell a
-    /// picture from a failure: `Slots` is generic over what a frame *is*, and
-    /// the only caller that knows a result is an error is [`fail_in_flight`].
-    fn force_ready(&mut self, slot: usize, serial: u64, result: R) {
-        assert!(
-            matches!(&self.gpu[slot], GpuSlot::Rendering { serial: active } if *active == serial),
-            "failed frame owns its GPU slot"
-        );
-        self.gpu[slot] = GpuSlot::Ready { serial, result };
-    }
-
-    fn complete(&mut self, slot: usize, serial: u64, result: R) -> Option<R> {
-        assert!(
-            matches!(&self.gpu[slot], GpuSlot::Rendering { serial: active } if *active == serial),
-            "completed frame owns its GPU slot"
-        );
-        if serial <= self.last_presented {
-            self.gpu[slot] = GpuSlot::Idle;
-            return Some(result);
-        }
-        self.gpu[slot] = GpuSlot::Ready { serial, result };
+        self.gpu[slot] = GpuSlot::Ready { serial, picture };
         None
     }
 
-    /// Return only the freshest completed frame. Older completed frames can no
-    /// longer be shown without presenting time backwards, so release them.
-    fn take_latest(&mut self) -> Option<R> {
-        let newest = self
+    /// The frame in `slot` will never be finished. One that was not taken is
+    /// not there to be taken either: `fault` is what the caller hears.
+    fn lose(&mut self, slot: usize, fault: E) {
+        self.gpu[slot] = GpuSlot::Idle;
+        self.fault = Some(fault);
+    }
+
+    /// The thread that would have finished what is in flight is gone, and with
+    /// it the frame that waited. Whether a frame was on its way. A new worker
+    /// draws into targets of its own, so the slots are free to it.
+    fn worker_died(&mut self) -> bool {
+        self.queued = None;
+        let mut owed = false;
+        for slot in &mut self.gpu {
+            if matches!(slot, GpuSlot::Encoding { .. } | GpuSlot::Drawing { .. }) {
+                *slot = GpuSlot::Idle;
+                owed = true;
+            }
+        }
+        owed
+    }
+
+    /// The oldest frame not yet taken, once it can be shown; a fault before
+    /// any frame. A frame that cannot be shown yet holds back the ones after
+    /// it, which would otherwise be shown out of order.
+    fn take(&mut self) -> Option<Result<P, E>> {
+        if let Some(fault) = self.fault.take() {
+            return Some(Err(fault));
+        }
+        let (_, next) = self
             .gpu
             .iter()
             .enumerate()
             .filter_map(|(index, slot)| match slot {
-                GpuSlot::Ready { serial, .. } => Some((index, *serial)),
-                GpuSlot::Idle | GpuSlot::Rendering { .. } => None,
+                GpuSlot::Encoding { serial }
+                | GpuSlot::Ready { serial, .. }
+                | GpuSlot::Drawing {
+                    serial,
+                    shows: Shows::WhenDrawn | Shows::Now(_),
+                    ..
+                } => Some((*serial, index)),
+                GpuSlot::Idle
+                | GpuSlot::Drawing {
+                    shows: Shows::Taken,
+                    ..
+                } => None,
             })
-            .max_by_key(|(_, serial)| *serial)?;
-        // Only ever forward. `force_ready` admits a failure below this boundary
-        // on purpose, and taking one must not walk the mark backwards —
-        // `complete` reads it to reject stale completions, so lowering it would
-        // re-admit pictures this viewport has already moved past.
-        self.last_presented = self.last_presented.max(newest.1);
-        self.reserved.rotate_right(1);
-        self.reserved[0] = Some(newest.0);
-        let mut result = None;
-        for (index, slot) in self.gpu.iter_mut().enumerate() {
-            if matches!(slot, GpuSlot::Ready { .. }) {
-                let old = std::mem::replace(slot, GpuSlot::Idle);
-                if index == newest.0 {
-                    let GpuSlot::Ready { result: value, .. } = old else {
-                        unreachable!()
-                    };
-                    result = Some(value);
-                }
+            .min()?;
+        let picture = match std::mem::replace(&mut self.gpu[next], GpuSlot::Idle) {
+            GpuSlot::Ready { picture, .. } => picture,
+            GpuSlot::Drawing {
+                serial,
+                since,
+                shows: Shows::Now(picture),
+            } => {
+                self.gpu[next] = GpuSlot::Drawing {
+                    serial,
+                    since,
+                    shows: Shows::Taken,
+                };
+                picture
             }
-        }
-        result
+            pending => {
+                self.gpu[next] = pending;
+                return None;
+            }
+        };
+        self.reserved.rotate_right(1);
+        self.reserved[0] = Some(next);
+        Some(Ok(picture))
     }
 }
 
 impl AsyncViewport {
     #[must_use]
     pub fn new() -> Self {
-        let shared = Arc::new(Shared {
-            slots: Mutex::new(Slots::default()),
-            work: Condvar::new(),
-            finished: Finished::default(),
-        });
+        let shared = Arc::new(Shared::new());
         let worker = Arc::clone(&shared);
         std::thread::Builder::new()
             .name("luma-render".into())
@@ -899,11 +1060,7 @@ impl AsyncViewport {
     ) -> (u64, SubmitOutcome, Occupancy) {
         self.next_serial = self.next_serial.wrapping_add(1);
         let serial = self.next_serial;
-        let mut slots = self
-            .shared
-            .slots
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut slots = self.shared.slots();
         let (outcome, displaced) = slots.submit(
             serial,
             FrameRequest {
@@ -925,81 +1082,77 @@ impl AsyncViewport {
         (serial, outcome, occupancy)
     }
 
-    /// With
-    /// [`Ahead::Nothing`] and a frame in flight, that frame is the GPU's
-    /// alone, and the worker is free to prepare the next.
-    #[must_use]
-    pub fn ahead(&self) -> Ahead {
-        self.shared
-            .slots
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .ahead()
+    /// The window begins a frame of its own, and says [`Self::window_drew`]
+    /// when that frame's commands are on the queue: a stage frame submitted in
+    /// between goes on the queue after them. A window that never announces its
+    /// frames has none waited for.
+    pub fn window_draws(&self) {
+        self.shared.slots().window_draws();
+        self.shared.work.notify_one();
     }
 
-    /// A caller that paces itself submits when this is false, or behind one
-    /// frame that no other waits behind ([`Self::ahead`]) while the worker
-    /// and the GPU each finish a frame inside the caller's frame interval. Frames on one
-    /// queue run in turn, so on a GPU that does not keep up a second frame
-    /// submitted behind the first does not finish sooner: measured live, two
-    /// in flight each took twice as long, finished together, and
-    /// [`Self::take_latest`] threw one of each pair away.
-    #[must_use]
-    pub fn in_flight(&self) -> (bool, Occupancy) {
-        let slots = self
-            .shared
-            .slots
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        (slots.in_flight(), slots.occupancy())
+    pub fn window_drew(&self) {
+        self.shared.slots().window_drew();
+        self.shared.work.notify_one();
     }
 
+    /// Whether a frame submitted now is worth starting, for a window that
+    /// asks again in `window`: `None` when it is. Take what there is to take
+    /// first.
+    #[must_use]
+    pub fn wait(&self, window: Duration) -> (Option<Wait>, Occupancy) {
+        let slots = self.shared.slots();
+        (slots.wait(Instant::now(), window), slots.occupancy())
+    }
+
+    #[must_use]
+    pub fn occupancy(&self) -> Occupancy {
+        self.shared.slots().occupancy()
+    }
+
+    /// Whether a submitted frame has not been taken yet.
+    #[must_use]
+    pub fn owes(&self) -> bool {
+        self.shared.slots().owes()
+    }
+
+    /// The next frame to show, or why the renderer stopped; `None` when there
+    /// is nothing newer than the last frame taken.
+    ///
     /// This is the presentation seam, so it is also where the frame is timed
     /// against its predecessor — see [`Pacing`]. A failed frame is not paced:
     /// an error is not a picture, and spacing one against the last good frame
     /// would report an interval no viewer experienced.
     #[must_use]
-    pub fn take_latest(&self) -> Option<anyhow::Result<AsyncPresentation>> {
-        let taken = self
-            .shared
-            .slots
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take_latest();
-        match taken {
-            Some(Ok(mut presentation)) => {
-                tell(StageMoment::Taken {
-                    serial: presentation.serial,
-                    asked: presentation.asked,
-                });
-                presentation.since_previous = self
-                    .pacing
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .record();
-                Some(Ok(presentation))
-            }
-            other => other,
-        }
+    pub fn take_next(&self) -> Option<anyhow::Result<AsyncPresentation>> {
+        let (taken, drawn) = {
+            let mut slots = self.shared.slots();
+            (slots.take()?, slots.drawn.clone())
+        };
+        Some(taken.map(|mut presentation| {
+            tell(StageMoment::Taken {
+                serial: presentation.serial,
+                asked: presentation.asked,
+            });
+            presentation.drawn = drawn;
+            presentation.since_previous = self
+                .pacing
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .record();
+            presentation
+        }))
     }
 
-    /// Read this against the slot census. A stall in which the count does not
-    /// move is the GPU not signalling; a stall in which it climbs is the worker
-    /// completing frames the UI is discarding as stale. The two need opposite
-    /// fixes and no other field tells them apart, because `complete` drops a
-    /// stale result before any sample can carry its timings.
+    /// Frames the GPU has finished, and how long the last one took it from
+    /// its submission. Read this against the slot census. A stall in which the
+    /// count does not move is the GPU not signalling; one in which it climbs
+    /// is the window not showing what is there.
     #[must_use]
     pub fn finished(&self) -> (u64, Duration) {
-        use std::sync::atomic::Ordering;
-        (
-            self.shared.finished.count.load(Ordering::Relaxed),
-            Duration::from_micros(
-                self.shared
-                    .finished
-                    .last_signalled_us
-                    .load(Ordering::Relaxed),
-            ),
-        )
+        let slots = self.shared.slots();
+        let last = slots.drawn.as_ref().and_then(|drawn| drawn.until_signalled);
+        (slots.finished, last.unwrap_or_default())
     }
 
     /// The compositor declares a deliberate pause in presentation: the next
@@ -1014,18 +1167,18 @@ impl AsyncViewport {
     pub fn rest(&self) {
         self.pacing
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unwrap_or_else(PoisonError::into_inner)
             .previous = None;
     }
 
     /// Always available and independent of adapter timestamp support, which is
     /// why it is the metric to look at first: it says whether there is a
-    /// problem, and [`AsyncPresentation::timings`] says whose.
+    /// problem, and [`DrawnFrame`] says whose.
     #[must_use]
     pub fn pacing(&self) -> Option<MetricSummary> {
         self.pacing
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unwrap_or_else(PoisonError::into_inner)
             .summary()
     }
 
@@ -1033,7 +1186,7 @@ impl AsyncViewport {
     pub fn delivered(&self) -> u64 {
         self.pacing
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unwrap_or_else(PoisonError::into_inner)
             .delivered()
     }
 }
@@ -1063,32 +1216,17 @@ impl AsyncViewport {
 
 impl Drop for AsyncViewport {
     fn drop(&mut self) {
-        self.shared
-            .slots
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .stopped = true;
+        self.shared.slots().stopped = true;
         // Deliberately do not join: a GPU frame already in flight must not
         // turn closing a tab into a UI-thread wait.
         self.shared.work.notify_one();
     }
 }
 
-fn retire<J, R>(shared: &Shared<J, R>, slot: usize, serial: u64, result: R) {
-    let displaced = shared
-        .slots
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .complete(slot, serial, result);
-    // Pixel storage can be large. Release a stale result after the state lock
-    // is gone so UI submission/take cannot wait on its deallocation.
-    drop(displaced);
-}
-
 /// The worker owns a GPU device, and the ways it can die are not all in this
 /// crate's control: a wgpu validation error, a lost device, a driver fault and
 /// an ordinary bug all arrive as a panic on this thread. Without supervision
-/// that panic is *silent* — the thread disappears, `take_latest` returns `None`
+/// that panic is *silent* — the thread disappears, `take_next` returns `None`
 /// for ever, and the stage goes on painting its last good frame while the UI
 /// stays responsive. The picture freezes and nothing anywhere says why.
 ///
@@ -1101,7 +1239,7 @@ fn retire<J, R>(shared: &Shared<J, R>, slot: usize, serial: u64, result: R) {
 /// `render_worker` costs one set of shadow atlases and no shader compilation.
 /// A device that is genuinely gone is a different event with a different
 /// remedy — see [`Gpu::shared`].
-fn supervised_worker(shared: &Shared<FrameRequest, anyhow::Result<AsyncPresentation>>) {
+fn supervised_worker(shared: &Shared<FrameRequest, AsyncPresentation, anyhow::Error>) {
     supervise(shared, render_worker);
 }
 
@@ -1110,9 +1248,9 @@ fn supervised_worker(shared: &Shared<FrameRequest, anyhow::Result<AsyncPresentat
 /// — it runs exactly when the renderer is permanently broken, which is when the
 /// user most needs to be told — and a GPU-owning worker gives a test no seam to
 /// reach it through.
-fn supervise<J>(
-    shared: &Shared<J, anyhow::Result<AsyncPresentation>>,
-    worker: impl Fn(&Shared<J, anyhow::Result<AsyncPresentation>>),
+fn supervise<J, P>(
+    shared: &Shared<J, P, anyhow::Error>,
+    worker: impl Fn(&Shared<J, P, anyhow::Error>),
 ) {
     // Bounded: a renderer that dies immediately and for ever would otherwise
     // spin here rebuilding devices. After this many consecutive failures the
@@ -1134,52 +1272,24 @@ fn supervise<J>(
             "luma-render worker panicked ({}/{RESTARTS}): {reason}",
             attempt + 1
         );
-        let restarting = attempt < RESTARTS;
-        if fail_in_flight(shared, &reason) {
+        let mut slots = shared.slots();
+        if slots.stopped {
             return;
         }
-        if !restarting {
-            // `fail_in_flight` reports through the frames that were in flight,
-            // and correctly says nothing when there were none — on a restarting
-            // attempt that silence is right, because the worker usually comes
-            // back and a fabricated error over a good frame would be a lie.
-            //
-            // On the last attempt it is exactly wrong. Nothing is coming back,
-            // so silence here is the thread disappearing while the stage paints
-            // its last good frame for ever — the failure this whole function
-            // exists to prevent. And the two conditions correlate the wrong way:
-            // a worker that dies on entry dies before it starts anything, so the
-            // permanently-broken renderer is the one least likely to have had a
-            // frame in flight to carry the news.
-            //
-            // So terminal failure is announced in its own right. Deliberately
-            // not folded into `fail_in_flight`: that function's contract is
-            // "fail what was in flight", and teaching it which attempt this is
-            // would put a policy it has no business knowing next to the guard
-            // that keeps it quiet when nothing was in flight.
-            announce_terminal_failure(shared, &reason);
-            return;
+        // With nothing in flight a worker that comes back owes the caller
+        // nothing: an error over a good picture would be a lie. One that does
+        // not come back is reported whatever was in flight, for a worker that
+        // dies on entry never has anything in flight to say it with.
+        let owed = slots.worker_died();
+        if owed || attempt == RESTARTS {
+            // Not "restarting": the worker may, but the stage holds this until
+            // the pane is reopened.
+            slots.fault = Some(anyhow::anyhow!(
+                "the renderer stopped and this view will not resume \
+                 until it is reopened: {reason}"
+            ));
         }
     }
-}
-
-fn announce_terminal_failure<J>(
-    shared: &Shared<J, anyhow::Result<AsyncPresentation>>,
-    reason: &str,
-) {
-    let mut slots = shared
-        .slots
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if slots.stopped {
-        return;
-    }
-    let displaced = slots.announce(Err(anyhow::anyhow!(
-        "the renderer stopped and this view will not resume \
-         until it is reopened: {reason}"
-    )));
-    drop(slots);
-    drop(displaced);
 }
 
 fn panic_reason(payload: &Box<dyn std::any::Any + Send>) -> String {
@@ -1190,80 +1300,6 @@ fn panic_reason(payload: &Box<dyn std::any::Any + Send>) -> String {
         .unwrap_or_else(|| "panicked with a non-string payload".to_string())
 }
 
-/// Returns whether the viewport has been stopped, in which case there is
-/// nothing left to restart for.
-fn fail_in_flight<J>(shared: &Shared<J, anyhow::Result<AsyncPresentation>>, reason: &str) -> bool {
-    let mut slots = shared
-        .slots
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if slots.stopped {
-        return true;
-    }
-    // The queued descriptor is gone with the thread that would have drawn it.
-    slots.queued = None;
-    let mut failed = false;
-    for slot in 0..PRESENTATION_SLOTS {
-        if let GpuSlot::Rendering { serial } = slots.gpu[slot] {
-            // No slot goes straight to `Idle`. `Idle` means "nothing has ever
-            // been drawn here", which makes the slot immediately startable —
-            // and the renderer that just died may still have writes outstanding
-            // to that surface, so handing it to the restarted worker is an
-            // unfenced write-after-write.
-            //
-            // `force_ready` rather than `complete` because `complete` drops a
-            // result at or below `last_presented`, and out-of-order completion
-            // makes that state ordinary: a slot rendering an older serial than
-            // the one already presented is where a worker most plausibly dies.
-            // Every such failure would be dropped and the caller would never
-            // learn the renderer was gone.
-            //
-            // Deliberately not "restarting": the worker does restart, but the
-            // stage holds this failure until the pane is reopened, and a message
-            // promising recovery the UI does not deliver is worse than one that
-            // just says what happened.
-            //
-            // All of them carry the full message rather than one elected slot,
-            // so whichever `take_latest` surfaces says something useful.
-            let result = Err(anyhow::anyhow!(
-                "the renderer stopped and this view will not resume \
-                 until it is reopened: {reason}"
-            ));
-            slots.force_ready(slot, serial, result);
-            failed = true;
-        }
-    }
-    // A frame that finished before the worker died is still a valid picture, and
-    // `take_latest` returns the highest serial — so one surviving success above
-    // the failing serials wins, the errors are cleared away with it, and the
-    // caller is never told the renderer is gone. That is the plain case of a
-    // worker dying with a frame already in hand, not a corner of the staleness
-    // rule; it needs no help from `last_presented` to happen.
-    //
-    // Dropping those pictures is the deliberate exception to "no slot goes
-    // straight to `Idle`" above, and it is safe on both counts that make direct
-    // `Idle` dangerous there: their GPU work has completed, so nothing is
-    // writing the surface, and they were never presented, so nothing is
-    // displaying it.
-    //
-    // Only once a failure is actually installed. With nothing in flight there is
-    // no serial to carry a message on, and clearing the last good frame would
-    // trade a misleading picture for a blank one.
-    let mut stale = Vec::new();
-    if failed {
-        for slot in &mut slots.gpu {
-            if matches!(slot, GpuSlot::Ready { result: Ok(_), .. }) {
-                stale.push(std::mem::replace(slot, GpuSlot::Idle));
-            }
-        }
-    }
-    // Pixel storage can be large; release it once the state lock is gone so UI
-    // submission and take cannot wait on the deallocation.
-    drop(slots);
-    drop(stale);
-    false
-}
-
 /// A profiled frame carries a second command submission — the query resolve,
 /// which cannot ride in the frame's own buffer and stay honest (see
 /// `PendingProfile`). On the shared-surface path that extra work lands inside
@@ -1272,7 +1308,38 @@ fn fail_in_flight<J>(shared: &Shared<J, anyhow::Result<AsyncPresentation>>, reas
 /// and cheap enough to leave on.
 const PROFILE_EVERY: u64 = 16;
 
-fn render_worker(shared: &Shared<FrameRequest, anyhow::Result<AsyncPresentation>>) {
+/// A frame on the GPU.
+struct InFlight {
+    serial: u64,
+    asked: Instant,
+    /// When its commands were on the queue.
+    since: Instant,
+    pending: PendingFrame,
+}
+
+fn presentation(
+    serial: u64,
+    asked: Instant,
+    facts: FrameFacts,
+    image: Presented,
+) -> AsyncPresentation {
+    AsyncPresentation {
+        serial,
+        asked,
+        width: facts.width,
+        height: facts.height,
+        image,
+        shadows: facts.shadows,
+        clusters: facts.clusters,
+        queued: facts.queued,
+        cpu: facts.cpu,
+        // Both are the hand-over's to say.
+        since_previous: None,
+        drawn: None,
+    }
+}
+
+fn render_worker(shared: &Shared<FrameRequest, AsyncPresentation, anyhow::Error>) {
     // The frame-stats panel should show honest GPU time where the adapter can provide it,
     // without making timestamp support a requirement for opening a viewport.
     // Both arms borrow the same process-wide device, so the fallback costs a
@@ -1284,40 +1351,39 @@ fn render_worker(shared: &Shared<FrameRequest, anyhow::Result<AsyncPresentation>
             renderer
         })
         .map_err(|error| error.to_string());
-    let mut pending: [Option<(u64, Instant, PendingFrame)>; PRESENTATION_SLOTS] =
-        std::array::from_fn(|_| None);
+    let mut pending: [Option<InFlight>; PRESENTATION_SLOTS] = std::array::from_fn(|_| None);
     // Timestamp queries use a single ordered measurement stream. Ordinary
     // frames continue to occupy the remaining presentation slots around it.
     let mut profile_slot = None;
     let mut submitted = 0_u64;
-    // Outlives the frame it was measured on, per `AsyncPresentation::timings`.
-    let mut latest_timings = None;
-    // When the GPU finished the frame before, for `AsyncPresentation::gpu`.
+    // Outlives the frame it was measured on, per `DrawnFrame::profiled`.
+    let mut profiled = None;
+    // When the GPU finished the frame before, for `DrawnFrame::gpu`.
     let mut gpu_free: Option<Instant> = None;
     loop {
-        if shared
-            .slots
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .stopped
-        {
-            return;
-        }
-
         let next = {
-            let mut slots = shared
-                .slots
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            slots.begin_latest()
+            let mut slots = shared.slots();
+            if slots.stopped {
+                return;
+            }
+            slots.begin()
         };
-        if let Some((slot, serial, request, displaced)) = next {
-            drop(displaced);
+        if let Some((
+            slot,
+            Queued {
+                serial,
+                during,
+                job: request,
+            },
+        )) = next
+        {
             submitted += 1;
             let measure = profile_slot.is_none() && submitted.is_multiple_of(PROFILE_EVERY);
             match &mut renderer {
                 Ok(renderer) => {
-                    let readback = renderer.submit_live(
+                    // A device of its own has a queue of its own.
+                    let adopted = renderer.gpu().is_adopted();
+                    let frame = renderer.submit_live(
                         &request.frame,
                         request.width,
                         request.height,
@@ -1326,28 +1392,37 @@ fn render_worker(shared: &Shared<FrameRequest, anyhow::Result<AsyncPresentation>
                         slot,
                         measure,
                         request.submitted.elapsed(),
+                        &|| {
+                            if adopted {
+                                shared.wait_turn(during);
+                            }
+                        },
                     );
                     if measure {
                         profile_slot = Some(slot);
                     }
-                    pending[slot] = Some((serial, request.submitted, readback));
+                    let (asked, since) = (request.submitted, Instant::now());
+                    let picture = frame
+                        .shared()
+                        .map(|image| presentation(serial, asked, frame.facts, image));
+                    shared.slots().drawing(slot, since, picture);
+                    pending[slot] = Some(InFlight {
+                        serial,
+                        asked,
+                        since,
+                        pending: frame,
+                    });
                 }
-                Err(error) => retire(shared, slot, serial, Err(anyhow::anyhow!(error.clone()))),
+                Err(error) => shared.slots().lose(slot, anyhow::anyhow!(error.clone())),
             }
-            // The frame is the GPU's now, or failed: the worker's half is over.
-            shared
-                .slots
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .preparing = false;
         }
 
         if let Ok(renderer) = &renderer {
             if let Err(error) = renderer.poll_live() {
                 let message = error.to_string();
                 for (slot, in_flight) in pending.iter_mut().enumerate() {
-                    if let Some((serial, ..)) = in_flight.take() {
-                        retire(shared, slot, serial, Err(anyhow::anyhow!(message.clone())));
+                    if in_flight.take().is_some() {
+                        shared.slots().lose(slot, anyhow::anyhow!(message.clone()));
                     }
                 }
                 profile_slot = None;
@@ -1356,90 +1431,61 @@ fn render_worker(shared: &Shared<FrameRequest, anyhow::Result<AsyncPresentation>
 
         for (slot, in_flight) in pending.iter_mut().enumerate() {
             let completed = match in_flight.as_mut() {
-                Some((.., readback)) => readback.try_complete(),
+                Some(frame) => frame.pending.try_complete(),
                 None => continue,
             };
-            match completed {
-                Ok(None) => {}
-                Ok(Some(frame)) => {
-                    let (serial, asked, _) =
-                        in_flight.take().expect("completed readback was in flight");
-                    if profile_slot == Some(slot) {
-                        profile_slot = None;
-                    }
-                    if let Some(timings) = frame.profile {
-                        if let Some(watch) = TIMINGS_WATCH.get() {
-                            watch(&timings);
-                        }
-                        latest_timings = Some((serial, timings));
-                    }
-                    let gpu = {
-                        let begun = Instant::now()
-                            .checked_sub(frame.draw_time)
-                            .unwrap_or_else(Instant::now);
-                        let finished = begun + frame.until_signalled.unwrap_or(frame.draw_time);
-                        let had_it = (begun + frame.cpu.total).max(gpu_free.unwrap_or(begun));
-                        gpu_free = Some(finished);
-                        finished.saturating_duration_since(had_it)
-                    };
-                    tell(StageMoment::Drawn);
-                    // Counted here, before `retire` decides whether anyone gets
-                    // to see this frame: a frame dropped for being stale is
-                    // still a frame the GPU finished, and it is the only
-                    // evidence that the GPU was finishing anything at all.
-                    {
-                        use std::sync::atomic::Ordering;
-                        shared.finished.count.fetch_add(1, Ordering::Relaxed);
-                        if let Some(signalled) = frame.until_signalled {
-                            shared.finished.last_signalled_us.store(
-                                signalled.as_micros().min(u128::from(u64::MAX)) as u64,
-                                Ordering::Relaxed,
-                            );
-                        }
-                    }
-                    retire(
-                        shared,
-                        slot,
-                        serial,
-                        Ok(AsyncPresentation {
-                            serial,
-                            asked,
-                            width: frame.width,
-                            height: frame.height,
-                            image: frame.image,
-                            draw_time: frame.draw_time,
-                            timings: latest_timings.as_ref().map(|(_, timings)| timings.clone()),
-                            timings_serial: latest_timings.as_ref().map(|(serial, _)| *serial),
-                            shadows: frame.shadows,
-                            clusters: frame.clusters,
-                            queued: frame.queued,
-                            cpu: frame.cpu,
-                            until_signalled: frame.until_signalled,
-                            until_noticed: frame.until_noticed,
-                            gpu,
-                            // Stamped where the frame is handed over, not
-                            // where it finished: a frame that completes and
-                            // then waits for the UI to ask for it has not been
-                            // presented, and counting from here would hide
-                            // exactly the stall this measures.
-                            since_previous: None,
-                        }),
-                    );
-                }
-                Err(error) => {
-                    let (serial, ..) = in_flight.take().expect("failed readback was in flight");
-                    if profile_slot == Some(slot) {
-                        profile_slot = None;
-                    }
-                    retire(shared, slot, serial, Err(error));
-                }
+            if matches!(completed, Ok(None)) {
+                continue;
             }
+            let InFlight {
+                serial,
+                asked,
+                since,
+                ..
+            } = in_flight.take().expect("it just answered");
+            if profile_slot == Some(slot) {
+                profile_slot = None;
+            }
+            let frame = match completed {
+                Ok(frame) => frame.expect("one still in flight went on above"),
+                Err(error) => {
+                    shared.slots().lose(slot, error);
+                    continue;
+                }
+            };
+            if let Some(timings) = frame.profile {
+                if let Some(watch) = TIMINGS_WATCH.get() {
+                    watch(&timings);
+                }
+                profiled = Some((serial, timings));
+            }
+            let begun = Instant::now()
+                .checked_sub(frame.draw_time)
+                .unwrap_or_else(Instant::now);
+            let finished = begun + frame.until_signalled.unwrap_or(frame.draw_time);
+            let had_it = gpu_free.map_or(since, |free| free.max(since));
+            gpu_free = Some(finished);
+            tell(StageMoment::Drawn);
+            let shown = shared.slots().finish(
+                slot,
+                presentation(serial, asked, frame.facts, frame.image),
+                finished,
+                DrawnFrame {
+                    serial,
+                    draw_time: frame.draw_time,
+                    until_signalled: frame.until_signalled,
+                    until_noticed: frame.until_noticed,
+                    gpu: finished.saturating_duration_since(had_it),
+                    encode: frame.facts.cpu.total,
+                    profiled: profiled.clone(),
+                },
+            );
+            // Pixel storage can be large. Release it once the state lock is
+            // gone so UI submission/take cannot wait on its deallocation.
+            drop(shown);
         }
 
-        let slots = shared
-            .slots
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let slots = shared.slots();
         if slots.stopped {
             return;
         }
@@ -1450,328 +1496,132 @@ fn render_worker(shared: &Shared<FrameRequest, anyhow::Result<AsyncPresentation>
             let (guard, _) = shared
                 .work
                 .wait_timeout(slots, Duration::from_millis(1))
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                .unwrap_or_else(PoisonError::into_inner);
             drop(guard);
         } else {
             drop(
                 shared
                     .work
                     .wait(slots)
-                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+                    .unwrap_or_else(PoisonError::into_inner),
             );
         }
     }
 }
 
 #[cfg(test)]
-mod supervision {
-    use std::mem::discriminant;
+fn drawn(serial: u64, gpu: Duration, encode: Duration) -> DrawnFrame {
+    DrawnFrame {
+        serial,
+        draw_time: encode + gpu,
+        until_signalled: None,
+        until_noticed: None,
+        gpu,
+        encode,
+        profiled: None,
+    }
+}
 
+#[cfg(test)]
+mod supervision {
     use super::*;
 
-    fn shared() -> Shared<(), anyhow::Result<AsyncPresentation>> {
-        Shared {
-            slots: Mutex::new(Slots::default()),
-            work: Condvar::new(),
-            finished: Finished::default(),
-        }
+    fn shared() -> Shared<(), u64, anyhow::Error> {
+        Shared::new()
     }
 
-    /// A frame that completed before the worker died, for the census search
-    /// below. Only its serial is read.
-    fn picture(serial: u64) -> AsyncPresentation {
-        AsyncPresentation {
+    fn heard(shared: &Shared<(), u64, anyhow::Error>) -> Option<Result<u64, String>> {
+        let taken = shared.slots().take();
+        taken.map(|taken| taken.map_err(|error| error.to_string()))
+    }
+
+    /// Everything a slot can hold, by number.
+    const SHAPES: usize = 6;
+
+    fn shape(code: usize, serial: u64, since: Instant) -> GpuSlot<u64> {
+        let drawing = |shows| GpuSlot::Drawing {
             serial,
-            asked: Instant::now(),
-            width: 1,
-            height: 1,
-            image: Presented::Pixels(Vec::new()),
-            draw_time: Duration::ZERO,
-            timings: None,
-            timings_serial: None,
-            shadows: crate::gpu::ShadowStats::default(),
-            clusters: LightIndexStats::default(),
-            queued: Duration::ZERO,
-            cpu: crate::gpu::CpuSpans::default(),
-            until_signalled: None,
-            until_noticed: None,
-            gpu: Duration::ZERO,
-            since_previous: None,
+            since,
+            shows,
+        };
+        match code {
+            0 => GpuSlot::Idle,
+            1 => GpuSlot::Encoding { serial },
+            2 => drawing(Shows::WhenDrawn),
+            3 => drawing(Shows::Now(serial)),
+            4 => drawing(Shows::Taken),
+            _ => GpuSlot::Ready {
+                serial,
+                picture: serial,
+            },
         }
     }
 
-    #[derive(Clone, Copy, Debug)]
-    enum Shape {
-        Idle,
-        Rendering,
-        Finished,
-        Failed,
-    }
-
-    const SHAPES: [Shape; 4] = [
-        Shape::Idle,
-        Shape::Rendering,
-        Shape::Finished,
-        Shape::Failed,
-    ];
-
-    /// Every ordering of `1..=PRESENTATION_SLOTS` across the slots, so "which
-    /// slot holds the newest serial" is covered rather than assumed. Both
-    /// searches need it: the holes found here have all been orderings.
-    fn orderings() -> Vec<Vec<u64>> {
-        let mut out = Vec::new();
-        let mut current: Vec<u64> = (1..=PRESENTATION_SLOTS as u64).collect();
-        let mut counters = vec![0usize; PRESENTATION_SLOTS];
-        out.push(current.clone());
-        let mut index = 0;
-        while index < PRESENTATION_SLOTS {
-            if counters[index] < index {
-                current.swap(if index % 2 == 0 { 0 } else { counters[index] }, index);
-                out.push(current.clone());
-                counters[index] += 1;
-                index = 0;
-            } else {
-                counters[index] = 0;
-                index += 1;
-            }
-        }
-        out
-    }
-
-    fn shape_codes() -> std::ops::Range<usize> {
-        0..SHAPES.len().pow(PRESENTATION_SLOTS as u32)
-    }
-
-    fn shapes_of(code: usize) -> [Shape; PRESENTATION_SLOTS] {
-        let mut rest = code;
-        std::array::from_fn(|_| {
-            let shape = SHAPES[rest % SHAPES.len()];
-            rest /= SHAPES.len();
-            shape
-        })
-    }
-
-    fn install(
-        slots: &mut Slots<(), anyhow::Result<AsyncPresentation>>,
-        shapes: &[Shape; PRESENTATION_SLOTS],
-        serials: &[u64],
-        presented: u64,
-    ) {
-        for (index, shape) in shapes.iter().enumerate() {
-            let serial = serials[index];
-            slots.gpu[index] = match shape {
-                Shape::Idle => GpuSlot::Idle,
-                Shape::Rendering => GpuSlot::Rendering { serial },
-                Shape::Finished => GpuSlot::Ready {
-                    serial,
-                    result: Ok(picture(serial)),
-                },
-                Shape::Failed => GpuSlot::Ready {
-                    serial,
-                    result: Err(anyhow::anyhow!("an earlier frame failed")),
-                },
-            };
-        }
-        slots.last_presented = presented;
-    }
-
-    /// The rule has no exceptions worth carving: if any slot was `Rendering`,
-    /// the thread that would have finished it is gone, and a caller that is not
-    /// told keeps painting its last good frame for ever. So this enumerates
-    /// every census — each slot idle, rendering, holding a finished picture or
-    /// holding an earlier failure, across every serial ordering and every
-    /// position of the presented high-water mark — and asks the one question
-    /// the panic path exists to answer.
+    /// If the renderer died with any frame on its way, the thread that would
+    /// have finished it is gone, and a caller that is not told keeps painting
+    /// its last good frame for ever. So this enumerates every census — each
+    /// slot in each state, with and without an earlier fault nobody has heard
+    /// yet — and asks the one question the panic path exists to answer.
     ///
-    /// A search rather than cases because the two known holes here were both
-    /// *orderings*, not shapes: an elected slot below the high-water mark, and
-    /// a surviving picture above it. Neither is visible from a census drawn on
-    /// a whiteboard, and there is no reason to think a third would be.
+    /// With nothing on its way a worker that comes back owes nothing, and must
+    /// not take away what is there: an error over a good picture would be a
+    /// lie. One that gives up is heard whatever there was, over any picture
+    /// and any older fault, and no slot the window reads becomes one to draw
+    /// into.
     #[test]
-    fn a_dead_worker_is_reported_whatever_the_slots_were_holding() {
-        let orderings = orderings();
-        assert_eq!(orderings.len(), 120, "5! orderings of the serials");
-        let mut censuses = 0usize;
-        let mut with_nothing_in_flight = 0usize;
-
-        for code in shape_codes() {
-            let shapes = shapes_of(code);
-            let in_flight = shapes.iter().any(|s| matches!(s, Shape::Rendering));
-            for serials in &orderings {
-                for presented in 0..=PRESENTATION_SLOTS as u64 + 1 {
+    fn a_dead_worker_is_heard_whatever_the_slots_were_holding() {
+        let since = Instant::now();
+        for code in 0..SHAPES.pow(PRESENTATION_SLOTS as u32) {
+            let shapes: [usize; PRESENTATION_SLOTS] =
+                std::array::from_fn(|slot| code / SHAPES.pow(slot as u32) % SHAPES);
+            let on_its_way = shapes.iter().any(|shape| (1..=4).contains(shape));
+            let ready = shapes.iter().position(|shape| *shape == 5);
+            for earlier in [false, true] {
+                for gives_up in [false, true] {
                     let shared = shared();
-                    install(
-                        &mut shared.slots.lock().unwrap(),
-                        &shapes,
-                        serials,
-                        presented,
-                    );
-                    censuses += 1;
-
-                    // What the caller would have been handed had the worker
-                    // not died: the highest-serial slot holding anything.
-                    let untouched = shapes
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(index, shape)| match shape {
-                            Shape::Finished => Some((serials[index], true)),
-                            Shape::Failed => Some((serials[index], false)),
-                            Shape::Idle | Shape::Rendering => None,
-                        })
-                        .max_by_key(|(serial, _)| *serial)
-                        .map(|(_, ok)| ok);
-
-                    assert!(!fail_in_flight(&shared, "device lost"));
-
-                    let taken = shared.slots.lock().unwrap().take_latest();
-
-                    // With nothing in flight there is no serial to carry a
-                    // message on, so the panic path has nothing to report and
-                    // must not destroy what is there instead. Discarding the
-                    // last good picture would trade a misleading frame for a
-                    // blank one and tell the caller no more than it already
-                    // knew.
-                    if !in_flight {
-                        with_nothing_in_flight += 1;
-                        let handed = taken.map(|result| result.is_ok());
-                        assert_eq!(
-                            handed, untouched,
-                            "a panic with nothing in flight changed what the \
-                             caller is handed: shapes {shapes:?}, serials \
-                             {serials:?}, last_presented {presented}"
-                        );
-                        continue;
-                    }
-
-                    match taken {
-                        Some(Err(_)) => {}
-                        Some(Ok(_)) => panic!(
-                            "the renderer died and the caller was handed a picture \
-                             instead: shapes {shapes:?}, serials {serials:?}, \
-                             last_presented {presented}"
-                        ),
-                        None => panic!(
-                            "the renderer died silently: shapes {shapes:?}, \
-                             serials {serials:?}, last_presented {presented}"
-                        ),
-                    }
-                }
-            }
-        }
-
-        assert!(censuses > 800_000, "the search was trimmed: {censuses}");
-        assert!(
-            with_nothing_in_flight > 100_000,
-            "the zero-in-flight half of the space was not reached: \
-             {with_nothing_in_flight}"
-        );
-    }
-
-    /// The terminal announcement must outrank everything that survived the
-    /// worker, in every census it could be made from.
-    ///
-    /// `Slots::announce` mints its serial by folding over the slots, and the
-    /// question that fold answers is not obvious: `last_presented` alone is not
-    /// the ceiling, because a finished picture can sit above it — `fail_in_flight`
-    /// installs nothing when nothing was in flight, so it clears nothing either,
-    /// and that picture is exactly what would swallow the announcement. So this
-    /// enumerates the ceiling rather than arguing it: every census, every serial
-    /// ordering, every high-water position, and every reservation pattern, run
-    /// through the give-up path with a distinguishable reason.
-    ///
-    /// The reservation axis is here because `announce` writes into a slot, and
-    /// the one thing no part of this module may ever write into is a slot whose
-    /// surface is on screen.
-    #[test]
-    fn giving_up_outranks_whatever_survived_the_worker() {
-        /// Reservation patterns, including the ones that leave `announce` the
-        /// fewest slots to choose from.
-        const RESERVATIONS: [[Option<usize>; RESERVED]; 4] = [
-            [None, None, None],
-            [Some(0), Some(1), Some(2)],
-            [Some(4), Some(3), None],
-            [Some(1), None, None],
-        ];
-
-        let orderings = orderings();
-        let mut censuses = 0usize;
-        for code in shape_codes() {
-            let shapes = shapes_of(code);
-            for serials in &orderings {
-                for presented in [0, 3, PRESENTATION_SLOTS as u64 + 1] {
-                    for reserved in RESERVATIONS {
-                        // A reserved slot is always `Idle` in the real machine:
-                        // `take_latest` clears every `Ready` slot as it
-                        // reserves one, and `startable_slot` never hands a
-                        // reserved slot out, so nothing can put it back into
-                        // flight. `every_reachable_census_is_safe_live_and_self_consistent`
-                        // is what pins that. Censuses that contradict it are
-                        // unreachable, and asserting over them would be testing
-                        // a machine this is not.
-                        if reserved
-                            .iter()
-                            .flatten()
-                            .any(|index| !matches!(shapes[*index], Shape::Idle))
-                        {
-                            continue;
+                    {
+                        let mut slots = shared.slots();
+                        for (slot, code) in shapes.iter().enumerate() {
+                            slots.gpu[slot] = shape(*code, slot as u64 + 1, since);
                         }
-                        let shared = shared();
-                        let untouched = {
-                            let mut slots = shared.slots.lock().unwrap();
-                            install(&mut slots, &shapes, serials, presented);
-                            slots.reserved = reserved;
-                            // What the reserved slots hold before the panic
-                            // path runs, to prove `announce` did not take one.
-                            reserved
-                                .iter()
-                                .flatten()
-                                .map(|index| discriminant(&slots.gpu[*index]))
-                                .collect::<Vec<_>>()
-                        };
-                        censuses += 1;
-
-                        assert!(!fail_in_flight(&shared, "in flight when it died"));
-                        announce_terminal_failure(&shared, "gave up for good");
-
-                        {
-                            let slots = shared.slots.lock().unwrap();
-                            let after = reserved
-                                .iter()
-                                .flatten()
-                                .map(|index| discriminant(&slots.gpu[*index]))
-                                .collect::<Vec<_>>();
-                            assert_eq!(
-                                after, untouched,
-                                "the panic path wrote into a displayed slot: \
-                                 shapes {shapes:?}, reserved {reserved:?}"
-                            );
-                        }
-
-                        let taken = shared.slots.lock().unwrap().take_latest();
-                        let message = match taken {
-                            Some(Err(error)) => error.to_string(),
-                            Some(Ok(_)) => panic!(
-                                "a surviving picture outranked the terminal \
-                                 failure: shapes {shapes:?}, serials {serials:?}, \
-                                 last_presented {presented}, reserved {reserved:?}"
-                            ),
-                            None => panic!(
-                                "giving up said nothing: shapes {shapes:?}, \
-                                 serials {serials:?}, last_presented {presented}, \
-                                 reserved {reserved:?}"
-                            ),
-                        };
+                        slots.fault = earlier.then(|| anyhow::anyhow!("an earlier fault"));
+                        slots.reserved[0] = shapes.iter().position(|shape| *shape == 4);
+                    }
+                    let runs = std::cell::Cell::new(0);
+                    supervise(&shared, |_| {
+                        runs.set(runs.get() + 1);
+                        assert!(!gives_up && runs.get() > 1, "device lost");
+                    });
+                    let census = format!("{shapes:?}, earlier {earlier}, gives up {gives_up}");
+                    {
+                        let slots = shared.slots();
+                        let reserved = slots.reserved[0];
                         assert!(
-                            message.contains("gave up for good"),
-                            "an older failure outranked the terminal one: \
-                             {message} — shapes {shapes:?}, serials {serials:?}, \
-                             last_presented {presented}, reserved {reserved:?}"
+                            reserved.is_none() || slots.startable_slot() != reserved,
+                            "the slot on screen would be drawn into: {census}"
                         );
+                    }
+                    match heard(&shared) {
+                        Some(Err(said)) if on_its_way || gives_up => {
+                            assert!(said.contains("device lost"), "{said}: {census}");
+                            assert!(said.contains("reopened"), "{said}: {census}");
+                        }
+                        Some(Err(said)) => {
+                            assert!(earlier, "{said}: {census}");
+                            assert_eq!(said, "an earlier fault", "{census}");
+                        }
+                        Some(Ok(picture)) => {
+                            assert!(!on_its_way && !gives_up && !earlier, "{census}");
+                            assert_eq!(Some(picture as usize - 1), ready, "{census}");
+                        }
+                        None => {
+                            assert!(!on_its_way && !gives_up, "died silently: {census}");
+                            assert!(!earlier && ready.is_none(), "lost a frame: {census}");
+                        }
                     }
                 }
             }
         }
-        assert!(censuses > 400_000, "the search was trimmed: {censuses}");
     }
 
     #[test]
@@ -1784,330 +1634,125 @@ mod supervision {
         assert!(panic_reason(&odd_payload).contains("non-string"));
     }
 
-    /// A dead worker must hand its in-flight work back as an error. Leaving the
-    /// slots `Rendering` is precisely the silent freeze: the caller waits on a
-    /// frame that no thread is drawing any more.
+    /// The frame that waited went with the thread that would have drawn it,
+    /// and the next one is drawn by the worker that comes back.
     #[test]
-    fn in_flight_work_is_failed_rather_than_abandoned() {
+    fn a_restarted_worker_starts_from_free_slots() {
         let shared = shared();
         {
-            let mut slots = shared.slots.lock().unwrap();
-            slots.gpu[0] = GpuSlot::Rendering { serial: 7 };
-            slots.gpu[2] = GpuSlot::Rendering { serial: 9 };
-            slots.queued = Some(Queued {
-                serial: 11,
-                job: (),
-            });
+            let mut slots = shared.slots();
+            slots.submit(1, ());
+            slots.begin().expect("a free slot");
+            slots.submit(2, ());
         }
-
-        assert!(!fail_in_flight(&shared, "device lost"));
-
-        let mut slots = shared.slots.lock().unwrap();
-        assert!(
-            slots.queued.is_none(),
-            "the queued descriptor died with the thread"
-        );
-        let taken = slots.take_latest().expect("an error reached the caller");
-        let message = match taken {
-            Ok(_) => panic!("the presentation should be an error"),
-            Err(error) => error.to_string(),
-        };
-        assert!(message.contains("device lost"), "{message}");
-        assert!(message.contains("reopened"), "{message}");
-        assert!(
-            slots.gpu.iter().all(|slot| matches!(slot, GpuSlot::Idle)),
-            "no slot is left mid-flight"
-        );
+        let runs = std::cell::Cell::new(0);
+        supervise(&shared, |shared| {
+            runs.set(runs.get() + 1);
+            assert!(runs.get() > 1, "a transient fault");
+            let mut slots = shared.slots();
+            assert!(slots.begin().is_none(), "nothing waits any more");
+            assert_eq!(slots.occupancy().idle as usize, PRESENTATION_SLOTS);
+        });
+        assert_eq!(runs.get(), 2, "it panicked once and then ran clean");
+        assert!(matches!(heard(&shared), Some(Err(_))));
+        assert_eq!(heard(&shared), None, "said once");
     }
 
-    /// A dead worker whose in-flight serials are all older than the last
-    /// presented frame still has to say so.
-    ///
-    /// `complete` drops a result at or below `last_presented`, which is right
-    /// for a stale *picture* — presenting it would run time backwards — and
-    /// wrong for a stale *error*, because the error is not about that frame. It
-    /// is about the renderer, and the renderer is gone. Out-of-order completion
-    /// makes this ordinary rather than exotic: begin two frames, complete and
-    /// present the newer, and the older one is in flight with a serial below
-    /// the boundary.
-    ///
-    /// Dropping it is the silent freeze `supervised_worker` exists to prevent —
-    /// `take_latest` returns `None` for ever and the stage keeps painting its
-    /// last good frame with nothing anywhere saying why.
+    /// Dying is not reported into a viewport the UI has already torn down, and
+    /// nothing is restarted for it.
     #[test]
-    fn a_failure_older_than_the_presented_high_water_still_reaches_the_caller() {
+    fn a_stopped_viewport_is_told_nothing_and_not_restarted() {
         let shared = shared();
-        {
-            let mut slots = shared.slots.lock().unwrap();
-            // The state two frames leave behind when the newer one completes
-            // first and is presented: the older is still rendering, and the
-            // boundary has already moved past it.
-            slots.gpu[0] = GpuSlot::Rendering { serial: 21 };
-            slots.last_presented = 22;
-        }
-
-        assert!(!fail_in_flight(&shared, "device lost"));
-
-        let taken = shared.slots.lock().unwrap().take_latest();
-        let message = match taken {
-            Some(Err(error)) => error.to_string(),
-            Some(Ok(_)) => panic!("the renderer died; there is no picture to show"),
-            None => panic!("the renderer died silently: nothing reached the caller"),
-        };
-        assert!(message.contains("device lost"), "{message}");
-    }
-
-    /// `force_ready` admits a failure below the presentation boundary on
-    /// purpose. Taking one must not drag the boundary down with it: `complete`
-    /// reads that mark to reject stale completions, so lowering it would
-    /// re-admit pictures this viewport has already moved past.
-    #[test]
-    fn taking_a_failure_below_the_boundary_does_not_lower_it() {
-        let shared = shared();
-        {
-            let mut slots = shared.slots.lock().unwrap();
-            slots.gpu[0] = GpuSlot::Rendering { serial: 21 };
-            slots.last_presented = 22;
-        }
-
-        assert!(!fail_in_flight(&shared, "device lost"));
-
-        let mut slots = shared.slots.lock().unwrap();
-        assert!(
-            matches!(slots.take_latest(), Some(Err(_))),
-            "the failure still reaches the caller"
-        );
-        assert_eq!(
-            slots.last_presented, 22,
-            "the high-water mark only ever advances"
-        );
-    }
-
-    /// The branch that runs exactly when the renderer is permanently broken,
-    /// and so the one where silence costs most.
-    ///
-    /// A worker that dies on entry dies before it starts anything, so the
-    /// permanently-broken renderer is the one least likely to leave a frame in
-    /// flight for `fail_in_flight` to hang the news on. Nothing was in flight
-    /// here at all, which is the honest shape of that case.
-    #[test]
-    fn giving_up_reports_the_failure_even_with_nothing_in_flight() {
-        let shared = shared();
-        let attempts = std::cell::Cell::new(0_usize);
-
+        shared.slots().stopped = true;
+        let runs = std::cell::Cell::new(0);
         supervise(&shared, |_| {
-            attempts.set(attempts.get() + 1);
+            runs.set(runs.get() + 1);
             panic!("device lost");
         });
-
-        assert_eq!(
-            attempts.get(),
-            4,
-            "one initial run plus RESTARTS retries, then it gives up"
-        );
-        let taken = shared.slots.lock().unwrap().take_latest();
-        let message = match taken {
-            Some(Err(error)) => error.to_string(),
-            Some(Ok(_)) => panic!("the renderer is gone; there is no picture to show"),
-            None => panic!("the renderer gave up silently — the freeze with no explanation"),
-        };
-        assert!(message.contains("device lost"), "{message}");
-        assert!(message.contains("reopened"), "{message}");
+        assert_eq!(runs.get(), 1);
+        assert_eq!(heard(&shared), None);
     }
 
-    /// A worker that recovers must not have a failure announced over it: the
-    /// terminal report belongs to giving up, not to any panic.
+    /// One frame's own failure is heard too, and does not hold back the rest.
     #[test]
-    fn a_worker_that_recovers_leaves_no_failure_behind() {
+    fn a_lost_frame_is_heard_and_leaves_its_slot_free() {
         let shared = shared();
-        let attempts = std::cell::Cell::new(0_usize);
-
-        supervise(&shared, |_| {
-            attempts.set(attempts.get() + 1);
-            if attempts.get() == 1 {
-                panic!("a transient fault");
-            }
-        });
-
-        assert_eq!(attempts.get(), 2, "it panicked once and then ran clean");
-        assert!(
-            shared.slots.lock().unwrap().take_latest().is_none(),
-            "a recovered renderer owes the caller nothing"
-        );
-    }
-
-    /// Giving up must not resurrect a viewport the UI has already torn down.
-    #[test]
-    fn a_stopped_viewport_is_told_nothing_when_the_worker_gives_up() {
-        let shared = shared();
-        shared.slots.lock().unwrap().stopped = true;
-
-        supervise(&shared, |_| panic!("device lost"));
-
-        assert!(
-            shared.slots.lock().unwrap().take_latest().is_none(),
-            "nothing is reported into a stopped viewport"
-        );
-    }
-
-    #[test]
-    fn a_stopped_viewport_is_not_restarted() {
-        let shared = shared();
-        shared.slots.lock().unwrap().stopped = true;
-        assert!(fail_in_flight(&shared, "device lost"));
+        let mut slots = shared.slots();
+        slots.submit(1, ());
+        let (slot, _) = slots.begin().expect("a free slot");
+        slots.lose(slot, anyhow::anyhow!("out of memory"));
+        assert_eq!(slots.startable_slot(), Some(slot));
+        drop(slots);
+        assert_eq!(heard(&shared), Some(Err("out of memory".into())));
+        assert_eq!(heard(&shared), None);
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Ahead, GpuSlot, Slots, SubmitOutcome, PRESENTATION_SLOTS, RESERVED};
+    use super::*;
 
-    /// A worker with work queued and no idle slot may recycle a completed
-    /// frame, but never the newest one — that is the frame the next
-    /// `take_latest` presents. Recycling it destroys a frame the GPU finished
-    /// and leaves the slot reading `Rendering`, so the loss is invisible to
-    /// every census field.
-    ///
-    /// At two usable slots this is the ordinary case, not a corner: one slot
-    /// rendering, one just completed, a descriptor always waiting.
-    #[test]
-    fn the_newest_completed_frame_is_never_recycled_out_from_under_the_ui() {
-        let mut slots = Slots::<u32, u32>::default();
-        // Two reserved, exactly as a live viewport runs.
-        slots.reserved = [Some(2), Some(3), Some(4)];
+    type Ring = Slots<u64, u64, &'static str>;
 
-        // Slot 0 renders; slot 1 completes and is the newest thing there is.
-        slots.submit(1, 10);
-        let (rendering, _, _, _) = slots.begin_latest().expect("a free slot");
-        slots.submit(2, 20);
-        let (completing, serial, _, _) = slots.begin_latest().expect("the second free slot");
-        assert!(
-            slots.complete(completing, serial, 20).is_none(),
-            "it is ready"
-        );
+    const MS: Duration = Duration::from_millis(1);
 
-        // The UI has not looked yet, and the worker has more work waiting.
-        slots.submit(3, 30);
-        assert_eq!(
-            slots.startable_slot(),
-            None,
-            "the only recyclable slot holds the frame the UI is about to take"
-        );
-
-        // And the frame survives to be presented, which is the point.
-        assert_eq!(slots.take_latest(), Some(20));
-        assert!(
-            slots.startable_slot().is_some(),
-            "once taken, the slot is reusable and the worker is not wedged"
-        );
-        let _ = rendering;
+    /// The frame that waited reaches the GPU. `shared`: its picture can be
+    /// shown from then on.
+    fn start(slots: &mut Ring, at: Instant, shared: bool) -> usize {
+        let (slot, next) = slots.begin().expect("a free slot");
+        slots.drawing(slot, at, shared.then_some(next.serial));
+        slot
     }
 
-    /// The deadlock the recycling fallback exists to prevent must still not
-    /// happen: an *older* completed frame is still fair game.
+    fn finish(slots: &mut Ring, slot: usize, at: Instant) {
+        let GpuSlot::Drawing { serial, .. } = slots.gpu[slot] else {
+            panic!("only a frame on the GPU finishes");
+        };
+        slots.finish(slot, serial, at, drawn(serial, MS, MS));
+    }
+
+    /// Where the frame is a texture on the window's device, its commands are
+    /// ahead of the window's; where it comes back over the CPU, it is not
+    /// there before it is done.
     #[test]
-    fn an_older_completed_frame_is_still_recyclable() {
-        let mut slots = Slots::<u32, u32>::default();
-        slots.reserved = [None; RESERVED];
-        // Every slot completed, so there is no idle one to prefer and the
-        // fallback is the only thing under test.
-        let mut ready = Vec::new();
-        for serial in 1..=PRESENTATION_SLOTS as u64 {
-            slots.submit(serial, serial as u32 * 10);
-            let (slot, began, _, _) = slots.begin_latest().expect("a free slot");
-            slots.complete(slot, began, began as u32 * 10);
-            ready.push(slot);
+    fn a_shared_frame_is_shown_while_it_is_drawn_and_a_read_back_one_after() {
+        let now = Instant::now();
+        for shared in [true, false] {
+            let mut slots = Ring::default();
+            slots.submit(1, 1);
+            assert_eq!(slots.take(), None, "it waits for the worker");
+            let (slot, _) = slots.begin().expect("a free slot");
+            assert_eq!(slots.take(), None, "nothing of it is on the GPU");
+            slots.drawing(slot, now, shared.then_some(1));
+            assert_eq!(slots.take(), shared.then_some(Ok(1)));
+            finish(&mut slots, slot, now);
+            assert_eq!(slots.take(), (!shared).then_some(Ok(1)));
+            assert_eq!(slots.take(), None, "shown once");
+            assert!(!slots.owes());
         }
-        slots.submit(99, 990);
-        let startable = slots
-            .startable_slot()
-            .expect("an older frame may be recycled");
-        assert_ne!(
-            startable,
-            *ready.last().expect("slots were filled"),
-            "the newest completed frame is still protected"
-        );
-        assert_eq!(startable, ready[0], "the oldest is the one recycled");
     }
 
     #[test]
-    fn a_frame_waits_then_is_encoded_then_is_the_gpus() {
-        let mut slots = Slots::<u32, u32>::default();
-        assert_eq!(slots.ahead(), Ahead::Nothing, "nothing was submitted");
-        slots.submit(1, 10);
-        assert_eq!(slots.ahead(), Ahead::Waiting);
-        let (slot, serial, _, _) = slots.begin_latest().expect("a free slot");
-        assert_eq!(slots.ahead(), Ahead::Encoding);
-        slots.submit(2, 20);
-        assert_eq!(slots.ahead(), Ahead::Waiting, "the next waits behind it");
-        slots.preparing = false;
-        let _ = slots.begin_latest().expect("a second free slot");
-        slots.preparing = false;
-        assert_eq!(slots.ahead(), Ahead::Nothing, "both are on the GPU");
-        assert!(slots.in_flight());
-        slots.complete(slot, serial, 10);
-    }
-
-    #[test]
-    fn a_frame_is_in_flight_from_submission_until_it_completes() {
-        let mut slots = Slots::<u32, u32>::default();
-        assert!(!slots.in_flight(), "nothing was submitted");
-        slots.submit(1, 10);
-        assert!(slots.in_flight(), "it is waiting to start");
-        let (slot, serial, _, _) = slots.begin_latest().expect("a free slot");
-        assert!(slots.in_flight(), "it is on the GPU");
-        slots.complete(slot, serial, 10);
-        assert!(!slots.in_flight(), "it is ready, and the GPU is free");
-        assert_eq!(slots.take_latest(), Some(10));
-        assert!(!slots.in_flight());
-    }
-
-    #[test]
-    fn bounded_slots_coalesce_queued_work_and_never_backpressure_submitter() {
-        let mut slots = Slots::<u32, u32>::default();
+    fn a_waiting_frame_is_replaced_and_the_submitter_never_waits() {
+        let mut slots = Ring::default();
         assert_eq!(slots.submit(1, 10).0, SubmitOutcome::Queued);
         assert_eq!(
-            slots.submit(2, 20).0,
-            SubmitOutcome::Replaced { dropped_serial: 1 }
+            slots.submit(2, 20),
+            (SubmitOutcome::Replaced { dropped_serial: 1 }, Some(10))
         );
-        let (slot, serial, job, displaced) = slots.begin_latest().unwrap();
-        assert_eq!((slot, serial, job, displaced), (0, 2, 20, None));
-        assert_eq!(
-            slots
-                .gpu
-                .iter()
-                .filter(|slot| matches!(slot, GpuSlot::Rendering { .. }))
-                .count(),
-            1
-        );
-        assert!(slots.queued.is_none());
-
-        // Fill the rest, whatever the slot count is: one slot is already in
-        // flight, so this leaves every slot rendering.
-        for step in 1..PRESENTATION_SLOTS {
-            let serial = step as u64 + 2;
-            let job = serial as u32 * 10;
-            slots.submit(serial, job);
-            let (slot, began, queued, _) = slots
-                .begin_latest()
-                .expect("a free slot while the pipeline is filling");
-            assert_eq!((slot, began, queued), (step, serial, job));
+        let (_, next) = slots.begin().expect("a free slot");
+        assert_eq!((next.serial, next.job), (2, 20));
+        for serial in 3..=PRESENTATION_SLOTS as u64 + 1 {
+            slots.submit(serial, serial);
+            assert!(slots.begin().is_some(), "a free slot while the ring fills");
         }
-
-        let last = PRESENTATION_SLOTS as u64 + 2;
-        slots.submit(last, last as u32 * 10);
-        assert!(
-            slots.begin_latest().is_none(),
-            "all GPU slots are in flight"
-        );
-        // The submitter is never blocked: a further submission displaces the
-        // one still queued rather than waiting for a slot.
+        slots.submit(98, 98);
+        assert!(slots.begin().is_none(), "every slot is being drawn into");
         assert_eq!(
-            slots.submit(last + 1, 0).1,
-            Some(last as u32 * 10),
-            "the queued job is displaced, not the submitter blocked"
+            slots.submit(99, 99).1,
+            Some(98),
+            "the one that waits gives way, not the submitter"
         );
-        assert_eq!(slots.queued.as_ref().map(|job| job.serial), Some(last + 1));
     }
 
     /// The invariant a shared surface depends on: a frame that reached the
@@ -2115,324 +1760,380 @@ mod tests {
     /// the window's command buffers may still be sampling them.
     #[test]
     fn presented_slots_stay_reserved_for_three_generations() {
-        let mut slots = Slots::<u32, u32>::default();
-        let present = |slots: &mut Slots<u32, u32>, serial: u32| {
-            slots.submit(u64::from(serial), serial);
-            let (slot, gpu_serial, job, _) = slots.begin_latest().expect("a slot was free");
-            slots.complete(slot, gpu_serial, job);
-            assert_eq!(slots.take_latest(), Some(serial));
-            slot
-        };
-
-        let first = present(&mut slots, 1);
-        assert_eq!(slots.reserved, [Some(first), None, None]);
-        let second = present(&mut slots, 2);
-        assert_ne!(second, first, "the displayed frame's slot was reused");
-        assert_eq!(slots.reserved, [Some(second), Some(first), None]);
-
-        let third = present(&mut slots, 3);
-        assert!(third != first && third != second);
-        assert_eq!(slots.reserved, [Some(third), Some(second), Some(first)]);
-
-        let fourth = present(&mut slots, 4);
-        assert!(
-            fourth != first,
-            "the oldest reserved slot was reused too soon"
-        );
-        // Now the first presented slot ages out: nothing on screen and nothing
-        // already encoded still refers to it.
-        assert_eq!(slots.reserved, [Some(fourth), Some(third), Some(second)]);
-        let fifth = present(&mut slots, 5);
-        assert_eq!(fifth, first);
+        let now = Instant::now();
+        let mut slots = Ring::default();
+        let mut shown = Vec::new();
+        for serial in 1..=12 {
+            slots.submit(serial, serial);
+            let slot = start(&mut slots, now, true);
+            let held = &shown[shown.len().saturating_sub(RESERVED)..];
+            assert!(!held.contains(&slot), "drawn over slot {slot}: {shown:?}");
+            assert_eq!(slots.take(), Some(Ok(serial)));
+            finish(&mut slots, slot, now);
+            shown.push(slot);
+        }
+        shown.sort_unstable();
+        shown.dedup();
+        assert!(shown.len() > RESERVED, "a slot does come free again");
     }
 
-    /// The worker parks when it cannot start work and spins when it can, so
-    /// the two questions must have one answer. They did not once, and the
-    /// symptom was a wedged UI rather than a wrong picture.
+    /// The window's own frame goes on the queue before a stage frame that was
+    /// submitted while it was built.
     #[test]
-    fn the_startable_predicate_agrees_with_actually_starting() {
-        let mut slots = Slots::<u32, u32>::default();
-        assert!(!slots.can_begin(), "nothing is queued");
+    fn a_stage_frame_waits_for_the_window_frame_it_was_submitted_in() {
+        let mut slots = Ring::default();
+        slots.submit(1, 1);
+        let during = slots.begin().expect("a free slot").1.during;
+        assert!(slots.may_go(during), "a window that says nothing");
 
-        for serial in 1..=PRESENTATION_SLOTS as u32 {
-            slots.submit(u64::from(serial), serial);
-            assert!(slots.can_begin());
-            assert!(slots.begin_latest().is_some());
-        }
-        slots.submit(99, 99);
-        assert!(!slots.can_begin(), "every slot is rendering");
-        assert!(slots.begin_latest().is_none());
+        slots.window_draws();
+        slots.submit(2, 2);
+        let during = slots.begin().expect("a free slot").1.during;
+        assert!(!slots.may_go(during));
+        slots.window_drew();
+        assert!(slots.may_go(during));
 
-        // One completion does NOT free a slot while it is the newest frame the
-        // UI has not taken — recycling it is what destroyed 15 finished frames
-        // across a 163 ms freeze. Both questions must still agree, which is
-        // what this test is actually for.
-        slots.complete(0, 1, 1);
-        assert!(
-            !slots.can_begin(),
-            "the only completed frame is the one the UI is about to present"
-        );
-        assert!(slots.begin_latest().is_none());
+        slots.window_draws();
+        assert!(slots.may_go(during), "it waits for no later one");
+        slots.submit(3, 3);
+        let during = slots.begin().expect("a free slot").1.during;
+        assert!(!slots.may_go(during));
+        slots.window_draws();
+        assert!(slots.may_go(during), "the next one follows it on the queue");
 
-        // Taking it does not immediately reopen the worker either: the slot it
-        // freed becomes the reservation, and every other slot is still
-        // rendering. Whatever the answer, the predicate and the act must agree
-        // — which is the invariant this test exists for.
-        assert_eq!(slots.take_latest(), Some(1));
-        assert_eq!(slots.can_begin(), slots.startable_slot().is_some());
-        assert!(!slots.can_begin(), "the freed slot is now the reservation");
-        assert!(slots.begin_latest().is_none());
-
-        // Reserving the only recyclable slot must close the predicate too.
-        let mut reserved = Slots::<u32, u32>::default();
-        reserved.submit(1, 1);
-        let (slot, serial, job, _) = reserved.begin_latest().unwrap();
-        reserved.complete(slot, serial, job);
-        reserved.take_latest();
-        for other in 0..PRESENTATION_SLOTS {
-            if other != slot {
-                reserved.gpu[other] = GpuSlot::Rendering { serial: 50 };
-            }
-        }
-        reserved.submit(2, 2);
-        assert_eq!(reserved.reserved[0], Some(slot));
-        assert!(
-            !reserved.can_begin(),
-            "the presented slot is not somewhere to start work"
-        );
-        assert!(reserved.begin_latest().is_none());
+        slots.submit(4, 4);
+        let during = slots.begin().expect("a free slot").1.during;
+        slots.stopped = true;
+        assert!(slots.may_go(during), "closing waits for nobody");
     }
 
-    /// The recycling bug was a *phasing* bug: every individual step was
-    /// defensible and the loop they formed was not. Hand-written interleavings
-    /// pin the ones someone thought of, so this enumerates the rest — a
-    /// breadth-first search over every order of submit / begin / complete /
-    /// take, with serials collapsed to their rank so the space is finite.
+    /// Hand-written interleavings pin the ones someone thought of, so this
+    /// enumerates the rest: a breadth-first search over every order of submit,
+    /// begin, reach the GPU, finish and take, for both kinds of frame, with
+    /// serials collapsed to their rank so the space is finite.
     ///
-    /// The properties, in the order they would bite:
-    ///
-    /// - **Safety.** A slot the UI is displaying is never chosen to draw into.
-    ///   This is the invariant a shared `IOSurface` has instead of a copy.
-    /// - **Progress.** Whenever work is queued and nothing is startable, some
-    ///   slot must be `Rendering` — that completion is the only event that can
-    ///   reopen the worker, and without one the worker parks for ever holding a
-    ///   descriptor. Protecting the newest frame narrows the startable set, so
-    ///   this is precisely the property the fix could have broken.
-    /// - **Agreement.** `can_begin` and `begin_latest` answer the same question,
-    ///   or the worker spins on a queue it will not be allowed to start.
+    /// - **Shown once, in order.** What was taken is what was begun, from the
+    ///   first on, with nothing left out.
+    /// - **Safety.** A slot the window reads is never one to draw into.
+    /// - **Progress.** Whenever work waits and nothing can start, a frame is
+    ///   on its way or there to be taken. Without either the worker would park
+    ///   for ever holding a descriptor.
+    /// - **Agreement.** `can_begin` and `begin` answer the same question, or
+    ///   the worker spins on a queue it will not be allowed to start.
     #[test]
-    fn every_reachable_census_is_safe_live_and_self_consistent() {
+    fn every_frame_begun_is_shown_once_in_order_from_every_reachable_census() {
         use std::collections::{HashSet, VecDeque};
 
-        /// Slot states with serials replaced by their rank, which is all the
-        /// rule reads them for.
-        type Key = (
-            [(u8, usize); PRESENTATION_SLOTS],
-            usize,
-            usize,
-            [Option<usize>; RESERVED],
-        );
-
-        fn key(slots: &Slots<u64, u64>) -> Key {
-            let mut serials: Vec<u64> = slots
-                .gpu
-                .iter()
-                .filter_map(|slot| match slot {
-                    GpuSlot::Idle => None,
-                    GpuSlot::Rendering { serial } | GpuSlot::Ready { serial, .. } => Some(*serial),
-                })
-                .chain(slots.queued.iter().map(|queued| queued.serial))
-                .chain(std::iter::once(slots.last_presented))
-                .collect();
-            serials.sort_unstable();
-            serials.dedup();
-            let rank = |serial: u64| {
-                serials
-                    .binary_search(&serial)
-                    .expect("serial was collected")
-            };
-            let gpu = std::array::from_fn(|index| match &slots.gpu[index] {
-                GpuSlot::Idle => (0, 0),
-                GpuSlot::Rendering { serial } => (1, rank(*serial)),
-                GpuSlot::Ready { serial, .. } => (2, rank(*serial)),
-            });
-            let queued = slots
-                .queued
-                .as_ref()
-                .map_or(usize::MAX, |queued| rank(queued.serial));
-            (gpu, queued, rank(slots.last_presented), slots.reserved)
-        }
-
-        /// A state is carried as the action list that reaches it, so each node
-        /// can be replayed into a fresh `Slots` — cheaper than making `Slots`
-        /// clonable for a test.
         #[derive(Clone, Copy, Debug)]
         enum Step {
             Submit,
             Begin,
-            Complete(usize),
+            Draw { slot: usize, shared: bool },
+            Finish(usize),
             Take,
         }
 
-        fn replay(history: &[Step]) -> Slots<u64, u64> {
-            let mut slots = Slots::<u64, u64>::default();
-            let mut next = 0u64;
+        /// Slot states with serials replaced by their rank, which is all the
+        /// rules read them for.
+        type Key = (
+            [(u8, usize); PRESENTATION_SLOTS],
+            bool,
+            [Option<usize>; RESERVED],
+        );
+
+        fn state(slot: &GpuSlot<u64>) -> (u8, u64) {
+            match slot {
+                GpuSlot::Idle => (0, 0),
+                GpuSlot::Encoding { serial } => (1, *serial),
+                GpuSlot::Drawing { serial, shows, .. } => match shows {
+                    Shows::WhenDrawn => (2, *serial),
+                    Shows::Now(_) => (3, *serial),
+                    Shows::Taken => (4, *serial),
+                },
+                GpuSlot::Ready { serial, .. } => (5, *serial),
+            }
+        }
+
+        fn key(slots: &Ring) -> Key {
+            let mut serials: Vec<u64> = slots.gpu.iter().map(|slot| state(slot).1).collect();
+            serials.sort_unstable();
+            serials.dedup();
+            let rank = |serial| serials.binary_search(&serial).expect("collected");
+            let gpu = std::array::from_fn(|index| {
+                let (kind, serial) = state(&slots.gpu[index]);
+                (kind, rank(serial))
+            });
+            (gpu, slots.queued.is_some(), slots.reserved)
+        }
+
+        /// The ring after `history`, and the frames begun and taken on the way.
+        fn replay(history: &[Step], now: Instant) -> (Ring, Vec<u64>, Vec<u64>) {
+            let mut slots = Ring::default();
+            let (mut next, mut begun, mut taken) = (0, Vec::new(), Vec::new());
             for step in history {
-                match step {
+                match *step {
                     Step::Submit => {
                         next += 1;
                         slots.submit(next, next);
                     }
                     Step::Begin => {
-                        slots.begin_latest();
+                        let can = slots.can_begin();
+                        let began = slots.begin();
+                        assert_eq!(can, began.is_some(), "{history:?}");
+                        begun.extend(began.map(|(_, frame)| frame.serial));
                     }
-                    Step::Complete(slot) => {
-                        if let GpuSlot::Rendering { serial } = slots.gpu[*slot] {
-                            slots.complete(*slot, serial, serial);
+                    Step::Draw { slot, shared } => {
+                        if let GpuSlot::Encoding { serial } = slots.gpu[slot] {
+                            slots.drawing(slot, now, shared.then_some(serial));
                         }
                     }
-                    Step::Take => {
-                        slots.take_latest();
+                    Step::Finish(slot) => {
+                        if matches!(slots.gpu[slot], GpuSlot::Drawing { .. }) {
+                            finish(&mut slots, slot, now);
+                        }
                     }
+                    Step::Take => taken.extend(slots.take().map(|frame| frame.expect("no fault"))),
                 }
             }
-            slots
+            (slots, begun, taken)
         }
 
+        let now = Instant::now();
         let mut seen = HashSet::new();
-        let mut queue = VecDeque::new();
-        queue.push_back(Vec::<Step>::new());
-        seen.insert(key(&replay(&[])));
-        // The two censuses the rule is actually about. Asserting they were
-        // reached is what stops this from passing vacuously if the frontier
-        // ever stops generating the interesting half of the space.
-        let mut saw_blocked_on_newest = false;
-        let mut saw_older_recycled = false;
-
+        let mut queue = VecDeque::from([Vec::<Step>::new()]);
+        seen.insert(key(&replay(&[], now).0));
+        let mut full = false;
         while let Some(history) = queue.pop_front() {
-            let slots = replay(&history);
-
-            // Safety: the frame on screen is never the frame being drawn.
-            if let Some(startable) = slots.startable_slot() {
-                assert!(
-                    !slots.reserved.contains(&Some(startable)),
-                    "a displayed slot was offered for drawing: {history:?}"
-                );
-            }
-            for (index, slot) in slots.gpu.iter().enumerate() {
-                assert!(
-                    !(slots.reserved.contains(&Some(index))
-                        && matches!(slot, GpuSlot::Rendering { .. })),
-                    "slot {index} is displayed and rendering at once: {history:?}"
-                );
-            }
-
-            // Progress: if nothing can start, something must be able to finish.
-            if slots.queued.is_some() && slots.startable_slot().is_none() {
-                assert!(
-                    slots
-                        .gpu
-                        .iter()
-                        .any(|slot| matches!(slot, GpuSlot::Rendering { .. })),
-                    "the worker is wedged with work queued and no completion \
-                     outstanding: {history:?}"
-                );
-            }
-
-            let ready = |slot: &GpuSlot<u64>| match slot {
-                GpuSlot::Ready { serial, .. } => Some(*serial),
-                GpuSlot::Idle | GpuSlot::Rendering { .. } => None,
-            };
-            let completed = slots.gpu.iter().filter_map(ready).count();
-            match slots.startable_slot() {
-                None if completed == 1 && slots.queued.is_some() => {
-                    saw_blocked_on_newest = true;
-                }
-                Some(startable) if completed > 1 => {
-                    let newest = slots.gpu.iter().filter_map(ready).max();
-                    assert_ne!(
-                        ready(&slots.gpu[startable]),
-                        newest,
-                        "the newest completed frame was offered for recycling: {history:?}"
-                    );
-                    saw_older_recycled |= ready(&slots.gpu[startable]).is_some();
-                }
-                _ => {}
-            }
-
-            // Agreement: the predicate the worker parks on and the act.
-            assert_eq!(
-                slots.can_begin(),
-                slots.queued.is_some() && slots.startable_slot().is_some(),
-                "can_begin disagrees with startable_slot: {history:?}"
+            let (slots, begun, taken) = replay(&history, now);
+            assert!(
+                begun.starts_with(&taken),
+                "began {begun:?}, showed {taken:?}: {history:?}"
             );
-
-            // Depth is what makes this terminate at all; the frontier stops
-            // producing new keys well before it.
-            if history.len() >= 22 {
-                continue;
+            if let Some(slot) = slots.startable_slot() {
+                assert!(
+                    !slots.reserved.contains(&Some(slot)),
+                    "the slot on screen was offered for drawing: {history:?}"
+                );
             }
+            for slot in slots.reserved.iter().flatten() {
+                assert!(
+                    matches!(state(&slots.gpu[*slot]).0, 0 | 4),
+                    "the slot on screen holds another frame: {history:?}"
+                );
+            }
+            if slots.queued.is_some() && slots.startable_slot().is_none() {
+                full = true;
+                assert!(
+                    slots.gpu.iter().any(|slot| !matches!(slot, GpuSlot::Idle)),
+                    "wedged with work waiting: {history:?}"
+                );
+            }
+
             let mut steps = vec![Step::Submit, Step::Begin, Step::Take];
-            steps.extend((0..PRESENTATION_SLOTS).map(Step::Complete));
+            for slot in 0..PRESENTATION_SLOTS {
+                steps.push(Step::Finish(slot));
+                steps.extend([true, false].map(|shared| Step::Draw { slot, shared }));
+            }
             for step in steps {
                 let mut next = history.clone();
                 next.push(step);
-                if seen.insert(key(&replay(&next))) {
+                if seen.insert(key(&replay(&next, now).0)) {
                     queue.push_back(next);
                 }
             }
         }
+        assert!(full, "the search never filled the ring");
+    }
 
-        assert!(
-            saw_blocked_on_newest,
-            "the search never reached the census the fix is about"
-        );
-        assert!(
-            saw_older_recycled,
-            "the search never reached the census the anti-deadlock fallback is \
-             about"
-        );
+    /// A window that asks for a frame every `window` and is never held up, a
+    /// worker that encodes in `encode`, and a GPU that draws a stage frame in
+    /// `gpu` and runs what it is given in turn.
+    struct Stage {
+        window: Duration,
+        encode: Duration,
+        gpu: Duration,
+        shared: bool,
+        /// Starts a frame only when the GPU has nothing to do.
+        one_at_a_time: bool,
+    }
+
+    struct Run {
+        begun: Vec<u64>,
+        shown: Vec<u64>,
+        /// The longest a window frame took from being asked for to being done.
+        window_late: Duration,
+        /// The most window frames in a row that showed no new stage frame.
+        repeated: usize,
+    }
+
+    const TICKS: u32 = 600;
+
+    impl Stage {
+        fn run(&self) -> Run {
+            let begin = Instant::now();
+            let mut slots = Ring::default();
+            let mut gpu_free = begin;
+            // Slot, and when the GPU is done with it.
+            let mut drawing: Vec<(usize, Instant)> = Vec::new();
+            let (mut serial, mut repeats) = (0, 0);
+            let mut run = Run {
+                begun: Vec::new(),
+                shown: Vec::new(),
+                window_late: Duration::ZERO,
+                repeated: 0,
+            };
+            for tick in 0..TICKS {
+                let now = begin + self.window * tick;
+                drawing.retain(|&(slot, done)| {
+                    if done <= now {
+                        let GpuSlot::Drawing { serial, .. } = slots.gpu[slot] else {
+                            panic!("it was on the GPU");
+                        };
+                        slots.finish(slot, serial, done, drawn(serial, self.gpu, self.encode));
+                    }
+                    done > now
+                });
+                match slots.take() {
+                    Some(frame) => {
+                        run.shown.push(frame.expect("no fault"));
+                        repeats = 0;
+                    }
+                    // The first frames have yet to come, and teach the rule
+                    // what a frame costs.
+                    None if tick > 60 => repeats += 1,
+                    None => {}
+                }
+                run.repeated = run.repeated.max(repeats);
+                let starts = if self.one_at_a_time {
+                    drawing.is_empty()
+                } else {
+                    slots.wait(now, self.window).is_none()
+                };
+                // The window's own frame goes on the queue first.
+                let window_done = gpu_free.max(now) + self.window / 20;
+                gpu_free = window_done;
+                if tick > 60 {
+                    run.window_late = run.window_late.max(window_done - now);
+                }
+                if starts {
+                    serial += 1;
+                    slots.submit(serial, serial);
+                    let had_it = now + self.encode;
+                    run.begun.push(serial);
+                    let slot = start(&mut slots, had_it, self.shared);
+                    gpu_free = gpu_free.max(had_it) + self.gpu;
+                    drawing.push((slot, gpu_free));
+                }
+            }
+            run
+        }
+    }
+
+    fn stages() -> impl Iterator<Item = Stage> {
+        let window = Duration::from_micros(16_667);
+        [2, 8, 14, 18, 20, 24, 28, 36, 40, 55, 90]
+            .into_iter()
+            .flat_map(move |gpu| {
+                [true, false].map(|shared| Stage {
+                    window,
+                    encode: 2 * MS,
+                    gpu: gpu * MS,
+                    shared,
+                    one_at_a_time: false,
+                })
+            })
     }
 
     #[test]
-    fn newest_ready_frame_wins_and_releases_older_results() {
-        // Filled by assignment rather than by an array literal so the slot
-        // count can change without editing this test — which is exactly what
-        // it did.
-        let mut slots = Slots::<(), &'static str>::default();
-        slots.gpu[0] = GpuSlot::Ready {
-            serial: 7,
-            result: "old",
-        };
-        slots.gpu[1] = GpuSlot::Ready {
-            serial: 9,
-            result: "new",
-        };
-        assert_eq!(slots.take_latest(), Some("new"));
-        assert!(slots.gpu.iter().all(|slot| matches!(slot, GpuSlot::Idle)));
+    fn every_frame_drawn_is_shown_whatever_a_frame_costs() {
+        for stage in stages() {
+            let run = stage.run();
+            assert!(run.begun.starts_with(&run.shown), "{:?}", stage.gpu);
+            // All but the ones still on their way when the run ends.
+            assert!(run.begun.len() - run.shown.len() <= 2, "{:?}", stage.gpu);
+        }
     }
 
     #[test]
-    fn completion_older_than_the_presented_high_water_is_discarded() {
-        let mut slots = Slots::<(), Result<&'static str, &'static str>>::default();
-        slots.gpu[0] = GpuSlot::Rendering { serial: 8 };
-        slots.gpu[1] = GpuSlot::Ready {
-            serial: 9,
-            result: Ok("new"),
-        };
+    fn a_gpu_that_keeps_up_shows_a_new_frame_in_every_window_frame() {
+        for stage in stages().filter(|stage| stage.gpu < stage.window * 3 / 4) {
+            assert_eq!(stage.run().repeated, 0, "{:?}", stage.gpu);
+        }
+    }
 
-        assert_eq!(slots.take_latest(), Some(Ok("new")));
-        assert_eq!(slots.last_presented, 9);
-        assert_eq!(slots.complete(0, 8, Ok("stale")), Some(Ok("stale")));
-        assert_eq!(slots.take_latest(), None);
+    /// Started one at a time, a frame that takes a little longer than a
+    /// refresh is shown every second one and leaves the GPU idle in between.
+    #[test]
+    fn a_slow_gpu_is_not_left_idle_between_frames() {
+        let mut faster = 0;
+        for stage in stages() {
+            let rate = stage.run().shown.len();
+            let one = Stage {
+                one_at_a_time: true,
+                ..stage
+            };
+            let alone = one.run().shown.len();
+            assert!(rate + 1 >= alone, "{:?}: {rate} against {alone}", one.gpu);
+            faster += usize::from(rate * 5 > alone * 6);
+        }
+        assert!(faster > 0, "no GPU gained a fifth by overlapping frames");
+    }
 
-        slots.gpu[0] = GpuSlot::Rendering { serial: 7 };
-        assert_eq!(
-            slots.complete(0, 7, Err("stale error")),
-            Some(Err("stale error"))
-        );
-        assert_eq!(slots.take_latest(), None);
-        assert!(matches!(slots.gpu[0], GpuSlot::Idle));
+    /// The window's frames run behind the stage's on the one queue. A stage
+    /// frame that fits beside them does not make one late, but for the few
+    /// window frames' own work that the rule does not count; and a longer one
+    /// holds it up no longer than it takes itself.
+    #[test]
+    fn a_slow_stage_frame_holds_the_window_up_for_no_more_than_itself() {
+        for stage in stages() {
+            let run = stage.run();
+            let fits = stage.gpu < stage.window * 7 / 4;
+            let most = if fits {
+                stage.window * 6 / 5
+            } else {
+                stage.gpu + stage.encode + stage.window * 6 / 5
+            };
+            assert!(
+                run.window_late <= most,
+                "{:?}: {:?} over {most:?}",
+                stage.gpu,
+                run.window_late
+            );
+        }
+    }
+
+    /// Until a frame has come home nothing says how long one takes, and the
+    /// first builds every pipeline.
+    #[test]
+    fn frames_go_one_at_a_time_until_one_was_timed() {
+        let now = Instant::now();
+        let mut slots = Ring::default();
+        let window = 16 * MS;
+        assert_eq!(slots.wait(now, window), None);
+        slots.submit(1, 1);
+        assert_eq!(slots.wait(now, window), Some(Wait::Window), "one waits");
+        let slot = start(&mut slots, now, true);
+        assert_eq!(slots.wait(now, window), Some(Wait::Window), "take it first");
+        assert_eq!(slots.take(), Some(Ok(1)));
+        assert_eq!(slots.wait(now, window), Some(Wait::Gpu));
+        finish(&mut slots, slot, now + 4 * MS);
+        assert_eq!(slots.wait(now + 5 * MS, window), None);
+    }
+
+    /// A worker slower than the window would have one more frame wait behind
+    /// the one it encodes, each time.
+    #[test]
+    fn a_worker_that_falls_behind_is_given_no_more() {
+        let now = Instant::now();
+        let mut slots = Ring::default();
+        slots.submit(1, 1);
+        let slot = start(&mut slots, now, true);
+        assert_eq!(slots.take(), Some(Ok(1)));
+        slots.finish(slot, 1, now, drawn(1, MS, 5 * MS));
+        slots.submit(2, 2);
+        slots.begin().expect("a free slot");
+        assert_eq!(slots.wait(now, 4 * MS), Some(Wait::Renderer));
+        assert_eq!(slots.wait(now, 12 * MS), None);
     }
 }
 

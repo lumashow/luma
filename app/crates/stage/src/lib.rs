@@ -268,6 +268,15 @@ impl Host for Luma {
             };
         };
         let shown = state.prepaint(&self.library, slot);
+        if state.starts_after_window() {
+            // The next turn of the loop, when this frame is on the queue.
+            self.handle().update_if(|s, _| {
+                if let Some(state) = visualizer_mut(s) {
+                    state.window_drew();
+                }
+                false
+            });
+        }
         area_mut(self).visualizer = Some(state);
         shown
     }

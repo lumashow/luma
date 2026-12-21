@@ -26,7 +26,9 @@ use super::descriptors::{
 };
 use super::materials::{MaterialKey, TextureKey, material_bind_group, upload_texture_view};
 use super::pipelines::overlay_pipeline_index;
-use super::readback::{Completion, Finish, PendingFrame, PendingProfile, claim_start_timestamp};
+use super::readback::{
+    Completion, Finish, FrameFacts, PendingFrame, PendingProfile, claim_start_timestamp,
+};
 use super::stats::{CpuSpans, FixtureShadowCpuSpans, ShadowStats, SubmissionCpuSpans};
 use super::targets::PresentationTarget;
 use super::uniforms::{
@@ -54,6 +56,7 @@ impl Renderer {
         slot: usize,
         temporal: bool,
         measure: bool,
+        turn: &dyn Fn(),
     ) -> PendingFrame {
         assert!(
             slot < PRESENTATION_SLOTS,
@@ -2717,13 +2720,17 @@ impl Renderer {
                 .finish_and_recall_on_submit(&encoder);
             let finish_started = Instant::now();
             let commands = encoder.finish();
+            let finished = Instant::now();
+            turn();
             let submit_started = Instant::now();
+            // Whose turn it was before is no cost of this frame's.
+            let waited = submit_started - finished;
             self.gpu.queue.submit([commands]);
             if compact_plan.as_ref().is_some_and(|plan| plan.readback) {
                 self.compaction.start_readback();
             }
             let submitted = Instant::now();
-            let cpu_encode_submit = submitted - started;
+            let cpu_encode_submit = submitted - started - waited;
             let cpu = CpuSpans {
                 prepare: cluster_started - started,
                 clusters: clusters_done - cluster_started,
@@ -2734,7 +2741,7 @@ impl Renderer {
                 fixture_shadows: shadow_cpu,
                 submission: SubmissionCpuSpans {
                     staging: finish_started - staging_started,
-                    finish: submit_started - finish_started,
+                    finish: finished - finish_started,
                     submit: submitted - submit_started,
                 },
             };
@@ -2799,16 +2806,18 @@ impl Renderer {
                 });
             PendingFrame {
                 completion,
-                width: t_width,
-                height: t_height,
+                facts: FrameFacts {
+                    width: t_width,
+                    height: t_height,
+                    shadows: self.shadow_stats,
+                    clusters: self.light_index.stats(),
+                    // Overwritten by `submit_live`, which is the only caller that has
+                    // a queue to have waited in; the profiler submits directly.
+                    queued: Duration::ZERO,
+                    cpu,
+                },
                 started,
                 profile: pending_profile,
-                shadows: self.shadow_stats,
-                clusters: self.light_index.stats(),
-                // Overwritten by `submit_live`, which is the only caller that has
-                // a queue to have waited in; the profiler submits directly.
-                queued: Duration::ZERO,
-                cpu,
                 signalled: None,
             }
         }

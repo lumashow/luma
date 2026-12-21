@@ -460,9 +460,8 @@ impl Visualizer {
             assets,
             picks: PickTimeline::default(),
             pick_cache: PickCache::default(),
-            gpu_ms: None,
-            encode_ms: None,
             frame_ms: None,
+            counted: 0,
             exported: None,
             hdr: false,
         });

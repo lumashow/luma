@@ -52,7 +52,7 @@ use uniforms::FixtureShadowMatrix;
 pub(crate) use buffers::local_bounding_sphere;
 pub(crate) use camera::{camera_matrices, cascade_fits, sun_casters};
 pub(crate) use descriptors::{binding, rw_storage_entry, uniform_entry};
-pub(crate) use readback::PendingFrame;
+pub(crate) use readback::{FrameFacts, PendingFrame};
 pub use stats::{CpuSpans, FrameTimings, RendererProfile, ShadowStats, UploadStats};
 pub(crate) use wgsl::{scene_max as scene_max_wgsl, shader, specialize_wgsl_overrides};
 

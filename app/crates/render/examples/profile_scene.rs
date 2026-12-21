@@ -237,7 +237,7 @@ fn paced(
         if measuring && finished_at_warm.is_none() {
             finished_at_warm = Some(viewport.finished().0);
         }
-        if let Some(result) = viewport.take_latest() {
+        if let Some(result) = viewport.take_next() {
             let presented = result?;
             let at = Instant::now();
             let previous = last.replace(at);
@@ -246,15 +246,20 @@ fn paced(
                 if let Some(previous) = previous {
                     intervals.push(ms(at - previous));
                 }
-                draws.push(ms(presented.draw_time));
-                signalled.extend(presented.until_signalled.map(ms));
-                if presented.timings_serial != profiled {
-                    profiled = presented.timings_serial;
-                    gpu.extend(presented.timings.map(|t| t.gpu_total_ms));
+                if let Some(drawn) = presented.drawn {
+                    draws.push(ms(drawn.draw_time));
+                    signalled.extend(drawn.until_signalled.map(ms));
+                    if let Some((serial, timings)) = drawn.profiled {
+                        if profiled.replace(serial) != Some(serial) {
+                            gpu.push(timings.gpu_total_ms);
+                        }
+                    }
                 }
             }
         }
-        viewport.submit(build(now.as_secs_f32())?, width, height);
+        if viewport.wait(tick).0.is_none() {
+            viewport.submit(build(now.as_secs_f32())?, width, height);
+        }
         ticks += 1;
         // Sleep to the next tick boundary, as a display link would wake.
         let next = tick * ticks as u32;

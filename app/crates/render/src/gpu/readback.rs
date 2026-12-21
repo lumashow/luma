@@ -35,24 +35,25 @@ pub(super) enum Finish {
 /// pixels were never anywhere else, so only the completion signal is awaited.
 pub(crate) struct PendingFrame {
     pub(super) completion: Completion,
-    pub(super) width: u32,
-    pub(super) height: u32,
+    pub(crate) facts: FrameFacts,
     pub(super) started: Instant,
     pub(super) profile: Option<PendingProfile>,
-    /// Carried with the frame rather than read off the renderer later: by the
-    /// time a frame completes, the renderer has moved on and its counter
-    /// describes some other frame. Unlike `profile` this is always present —
-    /// it is counted while encoding, not measured by the adapter.
-    pub(super) shadows: ShadowStats,
-    /// Carried with the frame for the same reason as `shadows`: the renderer
-    /// has moved on by the time a frame completes, and its live counter then
-    /// describes a different frame.
-    pub(super) clusters: LightIndexStats,
-    pub(super) queued: Duration,
-    /// Always
-    /// present, unlike `profile` — see [`CpuSpans`].
-    pub(super) cpu: CpuSpans,
     pub(super) signalled: Option<Instant>,
+}
+
+/// What is known of a frame once it is encoded. Carried with it rather than
+/// read off the renderer later: by the time a frame completes, the renderer
+/// has moved on and its counters describe some other frame. Unlike a profile
+/// this is always present — it is counted while encoding, not measured by the
+/// adapter.
+#[derive(Clone, Copy)]
+pub(crate) struct FrameFacts {
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) shadows: ShadowStats,
+    pub(crate) clusters: LightIndexStats,
+    pub(crate) queued: Duration,
+    pub(crate) cpu: CpuSpans,
 }
 
 pub(super) enum Completion {
@@ -136,15 +137,10 @@ impl PendingProfile {
 }
 
 pub(crate) struct CompletedFrame {
-    pub(crate) width: u32,
-    pub(crate) height: u32,
+    pub(crate) facts: FrameFacts,
     pub(crate) image: Presented,
     pub(crate) draw_time: Duration,
     pub(crate) profile: Option<FrameTimings>,
-    pub(crate) shadows: ShadowStats,
-    pub(crate) clusters: LightIndexStats,
-    pub(crate) queued: Duration,
-    pub(crate) cpu: CpuSpans,
     /// Submit to the driver's completion callback — the GPU's own share of
     /// `draw_time`, including any wait to begin executing.
     pub(crate) until_signalled: Option<Duration>,
@@ -233,6 +229,16 @@ impl Completion {
 }
 
 impl PendingFrame {
+    /// The frame as the window may sample it, when that is a texture on the
+    /// window's own device: whatever goes on the queue from now on runs after
+    /// the frame, so the window need not wait to see it finished.
+    pub(crate) fn shared(&self) -> Option<Presented> {
+        match &self.completion {
+            Completion::Shared { surface, .. } => Some(Presented::Shared(surface.clone())),
+            Completion::Staged { .. } => None,
+        }
+    }
+
     /// # Why this polls rather than blocking
     ///
     /// One `PollType::Wait` was enough while every renderer owned a private
@@ -387,7 +393,7 @@ impl PendingFrame {
                 Some(FrameTimings {
                     passes,
                     exposure_ev,
-                    cpu: self.cpu,
+                    cpu: self.facts.cpu,
                     gpu_total_ms: span(start, composite_end),
                     gpu_volumetric_ms: if haze_ran {
                         span(scene_end, haze_end)
@@ -424,17 +430,12 @@ impl PendingFrame {
         } else {
             None
         };
-        let image = self.completion.image(self.width, self.height)?;
+        let image = self.completion.image(self.facts.width, self.facts.height)?;
         Ok(Some(CompletedFrame {
-            width: self.width,
-            height: self.height,
+            facts: self.facts,
             image,
             draw_time: self.started.elapsed(),
             profile,
-            shadows: self.shadows,
-            clusters: self.clusters,
-            queued: self.queued,
-            cpu: self.cpu,
             until_signalled: self
                 .signalled
                 .map(|at| at.saturating_duration_since(self.started)),
