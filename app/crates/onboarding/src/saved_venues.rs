@@ -65,11 +65,25 @@ impl SavedVenues {
     }
 }
 
-// Half-restored venues are skipped: what was saved stays the truth until
-// their score is back.
-fn snapshot(s: &Luma) -> Snapshot {
+impl Snapshot {
+    /// Whether this is `unopened` and `open` together, which share no venue.
+    fn is(
+        &self,
+        unopened: &BTreeMap<String, SavedVenue>,
+        open: &BTreeMap<String, SavedVenue>,
+    ) -> bool {
+        self.venues.len() == unopened.len() + open.len()
+            && self.venues.iter().all(|(venue, saved)| {
+                open.get(venue).or_else(|| unopened.get(venue)) == Some(saved)
+            })
+    }
+}
+
+/// The venues in the window, as they are saved. Half-restored venues are
+/// skipped: what was saved stays the truth until their score is back.
+fn open_venues(s: &Luma) -> BTreeMap<String, SavedVenue> {
     let unopened = &me(s).saved.unopened;
-    let mut venues = unopened.clone();
+    let mut venues = BTreeMap::new();
     for (venue, modes) in s.venues.sets(&s.workspace) {
         if unopened.contains_key(venue) {
             continue;
@@ -89,12 +103,20 @@ fn snapshot(s: &Luma) -> Snapshot {
             },
         );
     }
-    Snapshot { venues }
+    venues
 }
 
+/// Runs every frame, so the venues not yet restored, which can be many, are
+/// copied only when what is saved changes.
 pub(crate) fn save(s: &mut Luma) {
-    let snapshot = snapshot(s);
-    s.store_session(|s| &mut me_mut(s).saved.stored, snapshot);
+    let open = open_venues(s);
+    let saved = &me(s).saved;
+    if saved.stored.value().is(&saved.unopened, &open) {
+        return;
+    }
+    let mut venues = saved.unopened.clone();
+    venues.extend(open);
+    s.store_session(|s| &mut me_mut(s).saved.stored, Snapshot { venues });
 }
 
 pub(crate) fn read(
@@ -200,6 +222,33 @@ mod tests {
         assert_eq!(read.unopened, snapshot.venues);
         assert!(read.restoring("club"));
         assert!(!read.restoring("hall"));
+    }
+
+    fn venue(mode: Mode) -> SavedVenue {
+        SavedVenue {
+            mode,
+            bodies: Vec::new(),
+            front: None,
+        }
+    }
+
+    #[test]
+    fn a_snapshot_is_the_unopened_and_the_open_venues_together() {
+        let unopened = BTreeMap::from([("hall".to_string(), venue(Mode::Rig))]);
+        let open = BTreeMap::from([("club".to_string(), venue(Mode::Live))]);
+        let mut venues = unopened.clone();
+        venues.extend(open.clone());
+        let saved = Snapshot { venues };
+        assert!(saved.is(&unopened, &open));
+
+        let moved = BTreeMap::from([("club".to_string(), venue(Mode::Arrange))]);
+        assert!(!saved.is(&unopened, &moved), "a venue changed mode");
+        assert!(!saved.is(&BTreeMap::new(), &open), "a venue was restored");
+        let more = BTreeMap::from([
+            ("club".to_string(), venue(Mode::Live)),
+            ("park".to_string(), venue(Mode::Live)),
+        ]);
+        assert!(!saved.is(&unopened, &more), "a venue was opened");
     }
 
     #[test]
