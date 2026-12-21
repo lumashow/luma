@@ -231,18 +231,16 @@ fn quad_shared_scalar(li: u32, span: vec2<f32>) -> f32 {
 }
 
 // Each pixel bilinearly blends its quad's shared sum with the neighbouring
-// quads' (lanes ^2, ^16, ^18 — the same subgroup, so all of them shared this
-// light) at 2-pixel spacing, weighting a neighbour by how close its nearest
+// quads' (lanes ^2, ^16, ^18 — the same subgroup, so all of them shared too)
+// at 2-pixel spacing, weighting a neighbour by how close its nearest
 // hit is to ours, so a smooth field stops being a 2×2 box and a silhouette
-// never blends across the cut.
-fn quad_interpolate_scalar(sum: f32) -> f32 {
+// never blends across the cut. These are the weights of the own, horizontal,
+// vertical and diagonal quads' sums, normalised.
+fn quad_weights() -> vec4<f32> {
     let x = cache_lane & 7u;
     let y = cache_lane >> 3u;
     let wx = select(0.0, 0.25, ((x >> 1u) & 1u) != (x & 1u));
     let wy = select(0.0, 0.25, ((y >> 1u) & 1u) != (y & 1u));
-    let sh = subgroupShuffleXor(sum, 2u);
-    let sv = subgroupShuffleXor(sum, 16u);
-    let sd = subgroupShuffleXor(sum, 18u);
     let hh = subgroupShuffleXor(quad_hit_min, 2u);
     let hv = subgroupShuffleXor(quad_hit_min, 16u);
     let hd = subgroupShuffleXor(quad_hit_min, 18u);
@@ -250,11 +248,27 @@ fn quad_interpolate_scalar(sum: f32) -> f32 {
     let gh = select(0.0, 1.0, abs(hh - quad_hit_min) <= tol);
     let gv = select(0.0, 1.0, abs(hv - quad_hit_min) <= tol);
     let gd = select(0.0, 1.0, abs(hd - quad_hit_min) <= tol);
-    let w_h = wx * (1.0 - wy) * gh;
-    let w_v = (1.0 - wx) * wy * gv;
-    let w_d = wx * wy * gd;
-    let w_o = (1.0 - wx) * (1.0 - wy);
-    return (w_o * sum + w_h * sh + w_v * sv + w_d * sd) / (w_o + w_h + w_v + w_d);
+    let w = vec4<f32>((1.0 - wx) * (1.0 - wy), wx * (1.0 - wy) * gh, (1.0 - wx) * wy * gv, wx * wy * gd);
+    return w / (w.x + w.y + w.z + w.w);
+}
+
+fn quad_interpolate_scalar(sum: f32) -> f32 {
+    let w = quad_weights();
+    return w.x * sum + w.y * subgroupShuffleXor(sum, 2u) + w.z * subgroupShuffleXor(sum, 16u)
+        + w.w * subgroupShuffleXor(sum, 18u);
+}
+
+fn quad_interpolate_rgb(sum: vec3<f32>) -> vec3<f32> {
+    let w = quad_weights();
+    return w.x * sum + w.y * subgroupShuffleXor(sum, 2u) + w.z * subgroupShuffleXor(sum, 16u)
+        + w.w * subgroupShuffleXor(sum, 18u);
+}
+
+// Whether this block shares the grid's walk by quads (`grid_scatter`):
+// block-uniform, decided while every lane is still in the kernel.
+fn grid_quad_share() -> bool {
+    return block_one_subgroup && cache_params.params.z != 0u
+        && subgroupBallot(cache_in_bounds).x == 0xFFFFFFFFu;
 }
 
 fn quad_scale_shared(li: u32, ray: SceneRay, span: vec2<f32>, sum: f32) -> vec3<f32> {

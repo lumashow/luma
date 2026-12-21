@@ -61,11 +61,9 @@ fn shared_fog_visibility_updates_after_a_caster_moves() -> anyhow::Result<()> {
     Ok(())
 }
 
-#[test]
-fn shared_washes_preserve_colour_energy_and_reset_on_cues() -> anyhow::Result<()> {
-    let mut renderer = Renderer::new()?;
-    // One much brighter emitter and mixed colours challenge the shared
-    // grid and quad sharing against the per-ray reference.
+/// One much brighter emitter and mixed colours challenge the shared grid and
+/// quad sharing against the per-ray reference.
+fn washes_frame() -> crate::frame::Frame {
     let mut frame = fixture_surface_frame(137);
     frame.geometry_shadows = true;
     frame.haze_density = 0.7;
@@ -81,8 +79,15 @@ fn shared_washes_preserve_colour_energy_and_reset_on_cues() -> anyhow::Result<()
         };
     }
     frame.fixture_cones[136].intensity *= 80.0;
-    let reference = renderer.render_reference(&frame, 160, 120, 32)?;
-    let shared = renderer.render(&frame, 160, 120, 1)?;
+    frame
+}
+
+fn assert_reference_energy(
+    renderer: &mut Renderer,
+    frame: &crate::frame::Frame,
+) -> anyhow::Result<()> {
+    let reference = renderer.render_reference(frame, 160, 120, 32)?;
+    let shared = renderer.render(frame, 160, 120, 1)?;
     let energy = |p: &[u8], channel: usize| {
         p.chunks_exact(4)
             .map(|p| f64::from(p[channel]))
@@ -97,6 +102,14 @@ fn shared_washes_preserve_colour_energy_and_reset_on_cues() -> anyhow::Result<()
             "sharing changed channel {channel} energy: {actual} vs {expected}"
         );
     }
+    Ok(())
+}
+
+#[test]
+fn shared_washes_preserve_colour_energy_and_reset_on_cues() -> anyhow::Result<()> {
+    let mut renderer = Renderer::new()?;
+    let mut frame = washes_frame();
+    assert_reference_energy(&mut renderer, &frame)?;
     for i in 0..8 {
         frame.time = i as f32 / 60.0;
         renderer.render_next(&frame, 160, 120, 1)?;
@@ -110,6 +123,17 @@ fn shared_washes_preserve_colour_energy_and_reset_on_cues() -> anyhow::Result<()
     let fresh = renderer.render(&frame, 160, 120, 1)?;
     assert_eq!(cue, fresh, "a colour/dimmer cue retained stale fog history");
     Ok(())
+}
+
+/// At native size, quads share the beams' quadrature and the far-field
+/// grid's walk (`haze_cache.wgsl`, `haze.wgsl`) and keep the per-ray
+/// reference's energy.
+#[test]
+fn native_haze_shares_washes_without_losing_energy() -> anyhow::Result<()> {
+    let mut renderer = Renderer::new()?;
+    let mut frame = washes_frame();
+    frame.haze_resolution = 1.0;
+    assert_reference_energy(&mut renderer, &frame)
 }
 
 #[test]

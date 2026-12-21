@@ -446,6 +446,7 @@ fn compute_haze_hot(@builtin(workgroup_id) group: vec3<u32>,
             deterministic += beam_scatter_hot(li, ray);
         }
     }
+    let share = grid_quad_share();
     if !cache_in_bounds { return; }
-    textureStore(haze_out, vec2<i32>(pixel), native_output(frag, ray, deterministic));
+    textureStore(haze_out, vec2<i32>(pixel), native_output(frag, ray, deterministic, share));
 }
