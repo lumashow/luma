@@ -92,7 +92,9 @@ def q(v) -> str:
 
 DISPLAY_NAMES = {
     "claude-fable-5-2": ("Claude Fable 5.2", "Anthropic"),
+    "claude-opus-5-6": ("Claude Opus 5.6", "Anthropic"),
     "claude-opus-5-5": ("Claude Opus 5.5", "Anthropic"),
+    "claude-sonnet-5-6": ("Claude Sonnet 5.6", "Anthropic"),
     "claude-sonnet-5-5": ("Claude Sonnet 5.5", "Anthropic"),
     "claude-sonnet-4-6": ("Claude Sonnet 4.6", "Anthropic"),
     "claude-haiku-5-5": ("Claude Haiku 5.5", "Anthropic"),
@@ -683,7 +685,9 @@ def cmd_revoke(token: str) -> None:
 # Standard Tier API list pricing (USD per 1M tokens: input, cache_read, cache_write, output).
 MODEL_PRICING = {
     "claude-fable-5-2":  (8.00, 0.20, 10.00, 40.00),
+    "claude-opus-5-6":   (4.00, 0.20,  5.00, 20.00),
     "claude-opus-5-5":   (4.00, 0.20,  5.00, 20.00),
+    "claude-sonnet-5-6": (2.00, 0.10,  2.50, 10.00),
     "claude-sonnet-5-5": (2.00, 0.10,  2.50, 10.00),
     "claude-sonnet-4-6": (3.00, 0.30,  3.75, 15.00),
     "claude-haiku-5-5":  (0.10, 0.01,  0.125, 0.50),
