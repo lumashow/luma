@@ -1,7 +1,7 @@
 use glam::{DQuat, EulerRot};
 use luma_core::Luma;
 use luma_scene::asset::{Dimension, MODEL_SIZE_M};
-use luma_scene::audience::{self, Area, DENSITY_PARAM};
+use luma_scene::audience::{self, Area, DENSITY_PARAM, PHONES_PARAM};
 use luma_scene::coords;
 use luma_scene::venue::{Attachment, LocalTransform, MAX_OFFSET_M, NodeKind};
 use luma_ui::float;
@@ -309,7 +309,7 @@ pub(crate) fn selection_controls(s: &Luma, build: &Build) -> Option<(&'static st
 /// all of them.
 fn area_fields(s: &Luma, build: &Build, node: &str, area: &Area, card: El) -> El {
     let size = audience::size_m2(&area.outline);
-    let id = node.to_owned();
+    let (id, phones_of) = (node.to_owned(), node.to_owned());
     let mut card = card
         .child(note("area-size", format!("{size:.0} m²")))
         .child(field(
@@ -327,6 +327,20 @@ fn area_fields(s: &Luma, build: &Build, node: &str, area: &Area, card: El) -> El
             ),
         ));
     card = card
+        .child(field(
+            "Phones",
+            float::scrub(
+                "audience-phones",
+                build.phones(node) * 100.0,
+                0.0,
+                100.0,
+                5.0,
+                SELECTED_CARD_CONTROL_W,
+                move |s: &mut Luma, value: f64, tx: &mut Tx| {
+                    super::audience::set_people(s, &phones_of, PHONES_PARAM, value / 100.0, tx);
+                },
+            ),
+        ))
         .child(float::label("Dress code"))
         .child(crate::visualizer::dress_rows(
             node,

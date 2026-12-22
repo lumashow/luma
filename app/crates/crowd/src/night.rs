@@ -17,11 +17,11 @@ use glam::Vec2;
 
 use crate::chance::{chance, pick};
 use crate::library::{Build, Clip, Hand, Library, Moment, Style, Waits};
-use crate::milling::{heading, Feet, Party};
+use crate::milling::{Feet, Party, heading};
 use crate::near::Near;
-use crate::place::{parties, shares, Crowding, Decks, Floor};
+use crate::place::{Crowding, Decks, Floor, parties, shares};
 use crate::ways::Ways;
-use crate::{wardrobe, Cloth, Limbs, Motion, Person, Prop, COLORS};
+use crate::{COLORS, Cloth, Limbs, Motion, Person, Prop, wardrobe};
 
 pub(crate) const STEP_S: f64 = 0.25;
 /// The longest anyone is simulated for at once, seconds: a crowd nobody drew
@@ -123,8 +123,10 @@ pub(crate) struct Persona {
     /// How fast they go about waiting: nobody shifts their weight in time
     /// with anybody else.
     unhurried: f32,
-    /// In their hand all night. Everyone else has a phone in a pocket.
+    /// In their hand all night.
     brought: Option<Prop>,
+    /// How many of a crowd, 0 to 1, take their phones out before they do.
+    private: f32,
 }
 
 impl Persona {
@@ -215,12 +217,17 @@ const SETTLE_BEATS: f64 = 3.0;
 
 /// How often somebody starts what an arm can do, a second, when nobody near
 /// them does it.
-fn begins(clip: &Clip, brought: Option<Prop>, energy: f32) -> f32 {
+fn begins(clip: &Clip, brought: Option<Prop>, films: bool, music: &Music) -> f32 {
+    let energy = music.energy;
     match (clip.holds, brought) {
         // A drink is held like one whenever its owner is not busy dancing.
         (Some(Prop::Cup), Some(Prop::Cup)) => 0.5,
         (Some(Prop::GlowStick), Some(Prop::GlowStick)) => 0.1 * (0.2 + energy),
-        (Some(Prop::Phone), None) => 0.01 * (0.1 + energy),
+        // What everybody came for is what they want to keep.
+        (Some(Prop::Phone), None) if films => match music.moment() {
+            Some(_) => 0.12,
+            None => 0.01 * (0.1 + energy),
+        },
         (None, None | Some(Prop::GlowStick)) => 0.03 * energy,
         _ => 0.0,
     }
@@ -243,10 +250,12 @@ fn pace(clip: &Clip, bpm: f32) -> f32 {
 }
 
 /// How much someone would like to stand about like this.
-fn patience(clip: &Clip, build: Build, sociable: bool, brought: Option<Prop>) -> f32 {
-    if clip.holds.is_some() && brought.is_some() {
-        return 0.0;
-    }
+fn patience(clip: &Clip, build: Build, sociable: bool, films: bool) -> f32 {
+    let holds = match (clip.holds, films) {
+        (None, _) => 1.0,
+        (Some(_), true) => 3.0,
+        (Some(_), false) => return 0.0,
+    };
     let theirs = match clip.build {
         None => 1.0,
         Some(it) if it == build => 1.6,
@@ -254,8 +263,8 @@ fn patience(clip: &Clip, build: Build, sociable: bool, brought: Option<Prop>) ->
     };
     match clip.waits {
         None => 0.0,
-        Some(Waits::Alone) => theirs,
-        Some(Waits::Together) => theirs * if sociable { 1.5 } else { 0.0 },
+        Some(Waits::Alone) => holds * theirs,
+        Some(Waits::Together) => holds * theirs * if sociable { 1.5 } else { 0.0 },
     }
 }
 
@@ -465,7 +474,40 @@ impl Night {
                 ..0.16 => Some(Prop::GlowStick),
                 _ => None,
             },
+            private: roll(111),
         }
+    }
+
+    /// Stand on `floors` from now on, before `decks`, when all that is new is
+    /// how many phones there are: everybody stays who and where they are.
+    /// False, and nothing changes, when it is more than that.
+    #[must_use]
+    pub fn refit(&mut self, floors: &[Floor], decks: &[Decks]) -> bool {
+        let same = |(new, old): (&Floor, &Floor)| {
+            *new == Floor {
+                phones: new.phones,
+                ..old.clone()
+            }
+        };
+        let kept = floors.len() == self.floors.len()
+            && floors.iter().zip(&self.floors).all(same)
+            && self
+                .parties
+                .iter()
+                .filter_map(|party| party.decks)
+                .eq(decks.iter().copied());
+        if kept {
+            self.floors = floors.to_vec();
+        }
+        kept
+    }
+
+    /// Whether somebody ever takes their phone out. Whoever holds something
+    /// else has no hand for it.
+    fn films(&self, i: usize) -> bool {
+        let person = &self.people[i];
+        let floor = &self.floors[self.parties[person.party as usize].floor];
+        person.brought.is_none() && person.private < floor.phones
     }
 
     /// Somebody takes notice of the nearest few within [`REACH_M`].
@@ -680,6 +722,11 @@ impl Night {
             // A dance that no longer suits them ends with the bar.
             let danced = &library.clips[mood.dance.clip];
             let waited = danced.waits.is_some();
+            let films = self.films(i);
+            let raised =
+                |gesture: &Gesture| library.clips[gesture.dance.clip].holds == Some(Prop::Phone);
+            let filming = mood.gesture.as_ref().is_some_and(raised);
+            let pockets = danced.holds == Some(Prop::Phone) && !films;
             let waits = mood.into < if waited { MOVES } else { 0.6 * MOVES };
             let off = !waits && (danced.energy - mood.energy).abs() > 0.24;
             let since = mood
@@ -691,8 +738,10 @@ impl Night {
             let joins = moment == Some(Moment::Build)
                 && danced.is_danced()
                 && !waiting_for_it
+                && !filming
                 && roll(4) < dt * built * (0.08 + 0.5 * person.follows);
-            let struck = drops && danced.is_danced();
+            // Whoever films keeps to what they were at, but no hands stay up.
+            let struck = drops && danced.is_danced() && (!filming || danced.on.is_some());
             if let Some(walk) = self.gait(i, &mood) {
                 // Nobody waits for the bar to get out of the way.
                 let settled = if danced.travels.is_some() { 6.0 } else { 1.0 };
@@ -709,6 +758,7 @@ impl Night {
                 || danced.travels.is_some()
                 || joins && since > CHANGE_BEATS
                 || struck
+                || pockets && since > SETTLE_BEATS
                 || (music.beat >= mood.bored || off) && since > 6.0 && !waiting_for_it
             {
                 let next = if waits {
@@ -736,15 +786,23 @@ impl Night {
                 let keeps = if waited && !waits { 8.0 } else { 16.0 };
                 mood.bored = music.beat + keeps * (1.0 + 3.0 * f64::from(roll(2)));
             }
+            if let Some(gesture) = mood.gesture.as_mut().filter(|_| filming && !films) {
+                gesture.until = gesture.until.min(music.beat + CHANGE_BEATS);
+            }
             if mood
                 .gesture
                 .is_some_and(|gesture| music.beat >= gesture.until)
             {
                 mood.gesture = None;
             }
-            // Somebody going off has no arm to spare.
-            let busy = plays || (moment.is_some() && person.brought.is_none());
-            if mood.gesture.is_none() && mood.energy < 0.6 && !busy {
+            // Somebody going off has no arm to spare, but whoever has not let
+            // go yet may film it.
+            let calm = library.clips[mood.dance.clip].on.is_none();
+            let spare = match moment {
+                Some(_) => films && calm || person.brought.is_some() && mood.energy < 0.6,
+                None => mood.energy < 0.6,
+            };
+            if mood.gesture.is_none() && spare && !plays {
                 mood.gesture = self.gesture(i, near, &before, &music);
             }
             self.moods[i] = mood;
@@ -796,6 +854,7 @@ impl Night {
         let roll = |what: u32| chance(self.moment(self.steps), i as u32, 16 + what);
         let build = library.bodies[self.people[i].body].build;
         let walking = self.feet[i].is_walking();
+        let films = self.films(i);
         let rate = |clip: &Clip| {
             let hand = clip.hand.filter(|_| clip.waits.is_none())?;
             // On their way they only mind their drink.
@@ -809,7 +868,7 @@ impl Night {
                 })
             };
             let share = near.iter().filter(doing).count() as f32 / near.len().max(4) as f32;
-            let rate = begins(clip, self.people[i].brought, music.energy) * (1.0 + COPIES * share);
+            let rate = begins(clip, self.people[i].brought, films, music) * (1.0 + COPIES * share);
             (rate > 0.0 && clip.build.is_none_or(|it| it == build)).then_some((hand, rate))
         };
         let mut at = roll(0);
@@ -852,10 +911,11 @@ impl Night {
         let build = library.bodies[person.body].build;
         let party = &self.parties[person.party as usize];
         let sociable = party.inward && party.members.len() > 1;
+        let films = self.films(i);
         let roll = |what: u32| chance(self.moment(self.steps), i as u32, 32 + what);
         let weights = library.clips.iter().enumerate().map(|(clip, it)| {
             let same = now.is_some_and(|now| now.clip == clip);
-            patience(it, build, sociable, person.brought) * if same { 0.0 } else { 1.0 }
+            patience(it, build, sociable, films) * if same { 0.0 } else { 1.0 }
         });
         let clip = pick(weights, roll(0)).unwrap_or(0);
         Dance {
@@ -1010,6 +1070,7 @@ mod tests {
             height: 0.0,
             density: 1.0,
             dress: DressCode::Club,
+            phones: 0.2,
             front: Vec2::ZERO,
             room: None,
         };
@@ -1072,10 +1133,12 @@ mod tests {
         play(&mut night, 5.0, silence);
         let before: Vec<_> = night.people().map(|person| person.dance.beat).collect();
         play(&mut night, 0.5, silence);
-        assert!(night
-            .people()
-            .zip(before)
-            .all(|(person, before)| person.dance.beat != before));
+        assert!(
+            night
+                .people()
+                .zip(before)
+                .all(|(person, before)| person.dance.beat != before)
+        );
     }
 
     #[test]
@@ -1189,9 +1252,78 @@ mod tests {
         assert!(mean(&night, |mood| mood.energy) < loud * 0.75);
     }
 
+    /// How many have a phone in their hand.
+    fn phones(night: &Night) -> usize {
+        let holds = night.people().map(|person| person.holds);
+        holds.filter(|it| *it == Some(Prop::Phone)).count()
+    }
+
+    /// Everyone on a floor where this many take their phones out.
+    fn night_of(phones: f32, count: usize) -> Night {
+        let floors: Vec<Floor> = night(1)
+            .floors
+            .into_iter()
+            .map(|floor| Floor { phones, ..floor })
+            .collect();
+        Night::new(&floors, &[], count, 5)
+    }
+
+    #[test]
+    fn nobody_has_a_phone_where_there_are_none() {
+        let mut night = night_of(0.0, 600);
+        let music = |at: f64| {
+            let drop = Some(63.0);
+            (at > 10.0).then(|| Music {
+                drop,
+                ..song(0.9)(at)
+            })
+        };
+        for _ in 0..50 {
+            assert_eq!(phones(&night), 0);
+            play(&mut night, 1.0, music);
+        }
+    }
+
+    #[test]
+    fn more_phones_come_out_where_more_people_film() {
+        let out = [0.1, 0.4, 1.0].map(|share| {
+            let mut night = night_of(share, 600);
+            play(&mut night, 60.0, |at| Some(song(0.9)(at)));
+            let out = phones(&night);
+            assert!(out as f32 <= share * 600.0 * 1.3, "{out} of {share}");
+            out
+        });
+        assert!(out[0] > 0 && out[0] < out[1] && out[1] < out[2], "{out:?}");
+    }
+
+    #[test]
+    fn phones_go_away_without_anybody_else_changing_place() {
+        let mut night = night_of(1.0, 600);
+        play(&mut night, 40.0, |at| Some(song(0.9)(at)));
+        assert!(phones(&night) > 0);
+        let stood: Vec<_> = night.people().map(|person| person.position).collect();
+        let without = |night: &Night| -> Vec<Floor> {
+            let floors = night.floors.iter().cloned();
+            floors
+                .map(|floor| Floor {
+                    phones: 0.0,
+                    ..floor
+                })
+                .collect()
+        };
+        let mut floors = without(&night);
+        assert!(night.refit(&floors, &[]));
+        let stand: Vec<_> = night.people().map(|person| person.position).collect();
+        assert_eq!(stood, stand);
+        play(&mut night, 5.0, |at| Some(song(0.9)(at)));
+        assert_eq!(phones(&night), 0);
+        floors[0].density = 0.5;
+        assert!(!night.refit(&floors, &[]));
+    }
+
     #[test]
     fn phones_are_not_held_up_in_step() {
-        let mut night = night(600);
+        let mut night = night_of(1.0, 600);
         play(&mut night, 60.0, |at| Some(song(0.9)(at)));
         let clips = &Library::shipped().clips;
         let filming: Vec<Vec2> = night

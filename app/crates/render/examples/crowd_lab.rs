@@ -3,7 +3,7 @@
 //! ```text
 //! crowd_lab SNAPSHOT.json OUT [--people=N] [--eye=x,y,z --target=x,y,z] [--size=WxH]
 //!           [--area=x0,y0,x1,y1] [--facing=DEGREES] [--clip=NAME] [--line]
-//!           [--style=house] [--energy=0.8] [--from=SECONDS] [--seed=N] [--dress=club]
+//!           [--style=house] [--energy=0.8] [--from=SECONDS] [--seed=N] [--dress=club] [--phones=0.2]
 //!           [--models=DIR] [--scene=N] [--quality=high] [--fov=N] [--bpm=N] [--drop=BEAT] [--seconds=N] [--light=N] [--haze=N] [--cost] [--moving]
 //! ```
 //!
@@ -23,9 +23,9 @@ use glam::Vec3;
 use luma_crowd::library::{Hand, Library as Crowd};
 use luma_crowd::night::{Music, Night};
 use luma_crowd::place::Floor;
-use luma_crowd::{wardrobe, Motion, Person, Prop};
+use luma_crowd::{Motion, Person, Prop, wardrobe};
 use luma_render::scene_desc::{Geometry, Quality};
-use luma_render::{assets::Library, build_frame, Catalogue, Renderer};
+use luma_render::{Catalogue, Renderer, assets::Library, build_frame};
 use luma_scene::audience::DressCode;
 use luma_scene::mesh::import;
 
@@ -132,6 +132,7 @@ fn main() -> anyhow::Result<()> {
             height: 0.0,
             density: 1.0,
             dress,
+            phones: number("phones", luma_scene::audience::USUAL_PHONES as f32)?,
             front: frame
                 .decks(&scene.pieces)
                 .first()

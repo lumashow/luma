@@ -384,6 +384,9 @@ impl Visualizer {
         stage.crowd.moved(
             build.map(crate::stage::Build::areas).unwrap_or_default(),
             build.and_then(|build| build.dress(build.room().0)),
+            build.map_or(luma_scene::audience::USUAL_PHONES, |build| {
+                build.phones(build.room().0)
+            }),
         );
         // A new scene is a frame owed. The idle gate's key deliberately does
         // not carry scene contents, so a resting viewport handed a reloaded

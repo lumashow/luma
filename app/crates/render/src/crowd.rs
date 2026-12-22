@@ -21,9 +21,9 @@ use std::ops::Range;
 
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec2, Vec3};
-use luma_crowd::library::{Library, Sheet, Vertex, FRAMES_PER_BEAT};
+use luma_crowd::library::{FRAMES_PER_BEAT, Library, Sheet, Vertex};
 use luma_crowd::place::{Blocked, Decks, Floor};
-use luma_crowd::{Limbs, Motion, Person, Prop, COLORS};
+use luma_crowd::{COLORS, Limbs, Motion, Person, Prop};
 use luma_scene::audience::DressCode;
 
 use luma_scene::coords::{three_pose_from_data, three_to_world_basis};
@@ -207,19 +207,21 @@ impl Frame {
     }
 
     /// The floors an audience of `count` stands on: the areas somebody drew,
-    /// or the open floor before the stage. `dress` is the venue's code, for
-    /// whoever stands where there is no other. Each came to see who plays
+    /// or the open floor before the stage. `dress` is the venue's code and
+    /// `phones` its share of them, for whoever stands where there is no
+    /// other. Each came to see who plays
     /// nearest to it.
     #[must_use]
     pub fn floors(
         &self,
         areas: &[luma_scene::audience::Placed],
         dress: Option<DressCode>,
+        phones: f64,
         decks: &[Decks],
         count: usize,
     ) -> Vec<Floor> {
         let dress = dress.unwrap_or(DressCode::usual(self.sky.is_some()));
-        let mut open = self.floor_before_stage(dress, count);
+        let mut open = self.floor_before_stage(dress, phones as f32, count);
         let nearest = |outline: &[Vec2], or: Vec2| {
             let middle = outline.iter().sum::<Vec2>() / outline.len().max(1) as f32;
             let players = decks.iter().map(|decks| decks.at.truncate());
@@ -248,13 +250,14 @@ impl Frame {
                 height: placed.height as f32,
                 density: placed.area.density as f32,
                 dress: placed.area.dress.unwrap_or(dress),
+                phones: placed.area.phones.unwrap_or(phones) as f32,
                 front,
                 room: open.room,
             })
             .collect()
     }
 
-    fn floor_before_stage(&self, dress: DressCode, count: usize) -> Floor {
+    fn floor_before_stage(&self, dress: DressCode, phones: f32, count: usize) -> Floor {
         let (low, high) = self.solids().flatten().fold(
             (Vec2::splat(f32::MAX), Vec2::splat(f32::MIN)),
             |(low, high), p| (low.min(p.truncate()), high.max(p.truncate())),
@@ -270,7 +273,7 @@ impl Frame {
                 Vec3::from(walls.max).truncate(),
             )
         });
-        Floor::before(self.blocked(0.0), rig, room, dress, count)
+        Floor::before(self.blocked(0.0), rig, room, dress, phones, count)
     }
 }
 

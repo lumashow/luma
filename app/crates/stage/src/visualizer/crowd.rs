@@ -1,8 +1,8 @@
 //! The people on the stage's floor, dancing to the open score.
 
+use luma_crowd::Person;
 use luma_crowd::library::Style;
 use luma_crowd::night::{Music, Night};
-use luma_crowd::Person;
 use luma_lib::models::beat_grid::BeatGrid;
 use luma_patterns::BeatTimeline;
 use luma_scene::audience::{DressCode, Placed};
@@ -99,11 +99,7 @@ fn drops(bass: &[f32]) -> Vec<usize> {
             }
             let after = mean(&bass[i..i + after]) / loud;
             let rise = after - mean(&bass[i - before..i]) / loud;
-            if after > 0.6 {
-                rise
-            } else {
-                0.0
-            }
+            if after > 0.6 { rise } else { 0.0 }
         })
         .collect();
     let reach = seconds(8.0);
@@ -218,16 +214,21 @@ pub(super) struct Crowd {
     areas: Vec<Placed>,
     /// The venue's dress code, when it has one.
     dress: Option<DressCode>,
+    /// How many of the venue's people take their phones out.
+    phones: f64,
     night: Option<(u32, Night)>,
+    /// The scene is not the one `night` stands in.
+    moved: bool,
 }
 
 impl Crowd {
-    /// What stands on the floor has changed, or where people do or how they
-    /// dress.
-    pub(super) fn moved(&mut self, areas: Vec<Placed>, dress: Option<DressCode>) {
+    /// What stands on the floor may have changed, or where people do or what
+    /// they are like.
+    pub(super) fn moved(&mut self, areas: Vec<Placed>, dress: Option<DressCode>, phones: f64) {
         self.areas = areas;
         self.dress = dress;
-        self.night = None;
+        self.phones = phones;
+        self.moved = true;
     }
 
     /// Everyone at `clock`, seconds that only run on, hearing `music`.
@@ -242,10 +243,15 @@ impl Crowd {
         if count == 0 {
             return Vec::new();
         }
-        if self.night.as_ref().is_none_or(|(of, _)| *of != count) {
+        let same = self.night.as_mut().filter(|(of, _)| *of == count);
+        if self.moved || same.is_none() {
             let decks = frame.decks(pieces);
-            let floors = frame.floors(&self.areas, self.dress, &decks, count as usize);
-            self.night = Some((count, Night::new(&floors, &decks, count as usize, 1)));
+            let (dress, phones) = (self.dress, self.phones);
+            let floors = frame.floors(&self.areas, dress, phones, &decks, count as usize);
+            if !same.is_some_and(|(_, night)| night.refit(&floors, &decks)) {
+                self.night = Some((count, Night::new(&floors, &decks, count as usize, 1)));
+            }
+            self.moved = false;
         }
         let (_, night) = self.night.as_mut().expect("just made");
         night.advance(clock, music);

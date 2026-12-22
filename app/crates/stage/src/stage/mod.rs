@@ -40,7 +40,7 @@ pub(crate) mod preview;
 mod row;
 mod scene;
 
-pub(crate) use audience::dress;
+pub(crate) use audience::set_people;
 pub(crate) use build::Build;
 pub(crate) use edit::{commit_pose, set_param, set_room};
 pub use hierarchy::elements;

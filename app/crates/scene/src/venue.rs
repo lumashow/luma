@@ -232,11 +232,15 @@ impl Node {
     #[must_use]
     pub fn parameter_names(&self, edge: Option<&Edge>) -> Vec<&'static str> {
         // The room is not placed on anything: all it has is its size, its
-        // paint and its people's dress code.
+        // paint and what its people are like.
         if self.kind == NodeKind::Venue {
             return ROOM_PARAMS
                 .into_iter()
-                .chain([WALL_SHADE_PARAM, crate::audience::DRESS_PARAM])
+                .chain([
+                    WALL_SHADE_PARAM,
+                    crate::audience::DRESS_PARAM,
+                    crate::audience::PHONES_PARAM,
+                ])
                 .collect();
         }
         let mated = edge.is_some_and(|edge| edge.mate().is_some());
@@ -256,7 +260,11 @@ impl Node {
             }
         }
         if matches!(self.asset(), Some(AssetRef::Audience)) {
-            names.extend([crate::audience::DENSITY_PARAM, crate::audience::DRESS_PARAM]);
+            names.extend([
+                crate::audience::DENSITY_PARAM,
+                crate::audience::DRESS_PARAM,
+                crate::audience::PHONES_PARAM,
+            ]);
         }
         if mated {
             names.push("yaw");

@@ -25,7 +25,7 @@ use crate::dispatch::AppServices;
 use crate::error::CommandError;
 use crate::models::fixtures::PatchedFixture;
 use crate::models::venue_graph::{PlacementReport, Reach, ResolvedVenue, VenueGraphRows};
-use crate::services::stage_ops::{Frame, Stage, StageError};
+use crate::services::stage_ops::{AreaChange, Frame, Stage, StageError};
 
 fn stage<'a>(services: &'a AppServices, venue_id: &'a str) -> Stage<'a> {
     Stage::new(&services.db.0, &services.resources_root, venue_id)
@@ -174,6 +174,18 @@ pub async fn set_params(
         .await?)
 }
 
+/// Take a parameter off nodes.
+pub async fn clear_param(
+    services: &AppServices,
+    venue_id: String,
+    node_ids: Vec<String>,
+    key: String,
+) -> Result<(), CommandError> {
+    Ok(stage(services, &venue_id)
+        .clear_param(&node_ids, &key)
+        .await?)
+}
+
 /// Move nodes that are held by a transform, each in its parent's frame.
 pub async fn move_free(
     services: &AppServices,
@@ -224,7 +236,13 @@ pub async fn set_audience(
     outline: Vec<[f64; 2]>,
 ) -> Result<PlacementReport, CommandError> {
     Ok(stage(services, &venue_id)
-        .set_audience(node_id.as_deref(), Some(&outline), None, None, None, None)
+        .set_audience(
+            node_id.as_deref(),
+            AreaChange {
+                outline: Some(&outline),
+                ..AreaChange::default()
+            },
+        )
         .await?)
 }
 
@@ -294,7 +312,7 @@ impl From<StageError> for CommandError {
 
 #[cfg(test)]
 mod tests {
-    use luma_scene::audience::DressCode;
+    use luma_scene::audience::{DressCode, PHONES_PARAM};
     use std::path::{Path, PathBuf};
 
     use serde_json::{json, Value};
@@ -1224,7 +1242,13 @@ mod tests {
             let outline: Vec<[f64; 2]> = corners.iter().map(|at| at.to_array()).collect();
             json!({ "venueId": venue, "nodeId": node, "outline": outline })
         };
-        let areas = || async { super::stage(&services, &venue).audience().await.unwrap().1 };
+        let areas = || async {
+            super::stage(&services, &venue)
+                .audience()
+                .await
+                .unwrap()
+                .areas
+        };
         let near = |was: &[glam::DVec2], wanted: &[glam::DVec2]| {
             was.len() == wanted.len()
                 && was.iter().zip(wanted).all(|(a, b)| a.abs_diff_eq(*b, 1e-6))
@@ -1254,22 +1278,44 @@ mod tests {
         stage
             .set_audience(
                 Some(&id),
-                None,
-                None,
-                None,
-                Some(Some(DressCode::Club)),
-                None,
+                super::AreaChange {
+                    dress: Some(Some(DressCode::Club)),
+                    phones: Some(0.5),
+                    ..super::AreaChange::default()
+                },
             )
             .await
             .unwrap();
         dispatch(&services, "set_audience", &draw(Some(&id), &moved))
             .await
             .unwrap();
-        let (dress, now) = stage.audience().await.unwrap();
+        let now = stage.audience().await.unwrap();
+        let area = &now.areas[0].0.area;
         assert_eq!(
-            (dress, now[0].0.area.dress),
+            (now.dress, area.dress),
             (Some(DressCode::Rave), Some(DressCode::Club))
         );
+        assert_eq!(area.phones, Some(0.5));
+        // No phones in the venue is none in any area of it.
+        stage.set_phones(0.0).await.unwrap();
+        let now = stage.audience().await.unwrap();
+        assert_eq!((now.phones, now.areas[0].0.area.phones), (0.0, None));
+        assert!(stage.set_phones(1.5).await.is_err());
+        // As the inspector does both: a share of nought, and none.
+        let own = super::BTreeMap::from([(PHONES_PARAM.to_string(), 0.0)]);
+        stage
+            .set_params(&id, own, None, super::Frame::Plan)
+            .await
+            .unwrap();
+        assert_eq!(areas().await[0].0.area.phones, Some(0.0));
+        dispatch(
+            &services,
+            "clear_param",
+            &json!({ "venueId": venue, "nodeIds": [id], "key": PHONES_PARAM }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(areas().await[0].0.area.phones, None);
         // Nought, as the inspector writes it, is no code.
         let undressed =
             super::BTreeMap::from([(luma_scene::audience::DRESS_PARAM.to_string(), 0.0)]);

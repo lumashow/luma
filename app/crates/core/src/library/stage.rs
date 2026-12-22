@@ -317,6 +317,19 @@ impl Library {
         })
     }
 
+    /// Take a parameter off nodes.
+    pub fn clear_param(
+        &self,
+        venue_id: &str,
+        node_ids: Vec<String>,
+        key: &str,
+    ) -> impl Future<Output = Result<(), LibraryError>> + use<> {
+        let (venue_id, key) = (venue_id.to_owned(), key.to_owned());
+        self.call("clear_param", |services| async move {
+            handlers::stage::clear_param(&services, venue_id, node_ids, key).await
+        })
+    }
+
     /// `length_m` of `None` means "to whatever the ray found"; longer than that gap is
     /// refused, and equal to it writes the far-end check as well.
     pub fn extend(

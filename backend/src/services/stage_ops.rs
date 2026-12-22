@@ -203,6 +203,39 @@ pub struct Stage<'a> {
     attribution: Attribution<'a>,
 }
 
+/// What to change about an area the audience stands in: what is not given
+/// stays as it is.
+#[derive(Default)]
+pub struct AreaChange<'a> {
+    /// Its corners in plan, as `place` takes a point.
+    pub outline: Option<&'a [[f64; 2]]>,
+    pub height: Option<f64>,
+    pub density: Option<f64>,
+    /// `Some(None)` is the venue's own.
+    pub dress: Option<Option<DressCode>>,
+    pub phones: Option<f64>,
+    pub label: Option<&'a str>,
+}
+
+/// A venue's audience.
+pub struct Audience {
+    pub dress: Option<DressCode>,
+    /// How many ever take their phones out, 0 to 1.
+    pub phones: f64,
+    /// Each with what it is called.
+    pub areas: Vec<(audience::Placed, Option<String>)>,
+}
+
+fn check_phones(share: f64) -> Result<()> {
+    if (0.0..=1.0).contains(&share) {
+        Ok(())
+    } else {
+        Err(StageError::Refused(format!(
+            "a share of phones is 0 to 1, not {share}"
+        )))
+    }
+}
+
 impl<'a> Stage<'a> {
     #[must_use]
     pub fn new(pool: &'a SqlitePool, resources_root: &'a Path, venue_id: &'a str) -> Self {
@@ -559,6 +592,19 @@ impl<'a> Stage<'a> {
         self.report(access, node_id).await
     }
 
+    /// Take a parameter off nodes, which leaves each to what holds without.
+    pub async fn clear_param(&self, node_ids: &[String], key: &str) -> Result<()> {
+        let mut access = self.write().await?;
+        let ids: Vec<&str> = node_ids.iter().map(String::as_str).collect();
+        require_in_venue(&mut access, &ids).await?;
+        let none = BTreeMap::from([(key.to_string(), None)]);
+        for id in ids {
+            venue_graph_db::set_params(&mut access, id, &none).await?;
+        }
+        venue_graph::commit_graph(access).await?;
+        Ok(())
+    }
+
     /// Give the room a size, `[width, depth, height]` in metres, or take it
     /// away. A room with a size has four walls to build on, around a floor
     /// centred on the venue's origin, and a ceiling at its height.
@@ -632,20 +678,40 @@ impl<'a> Stage<'a> {
         Ok(())
     }
 
+    /// How many of the venue's people ever take their phones out, 0 to 1:
+    /// everybody's, so no area keeps a share of its own.
+    pub async fn set_phones(&self, share: f64) -> Result<()> {
+        check_phones(share)?;
+        let mut access = self.write().await?;
+        let graph = venue_graph::graph(&mut access).await?;
+        let said = |share| BTreeMap::from([(audience::PHONES_PARAM.to_string(), share)]);
+        venue_graph_db::set_params(&mut access, graph.root(), &said(Some(share))).await?;
+        for node in graph.nodes() {
+            if audience::Area::of(node).is_some_and(|area| area.phones.is_some()) {
+                venue_graph_db::set_params(&mut access, &node.id, &said(None)).await?;
+            }
+        }
+        venue_graph::commit_graph(access).await?;
+        Ok(())
+    }
+
     /// Draw an area of the floor the audience stands in, or change the one
-    /// `area` names. `outline` is its corners in plan, as `place` takes a
-    /// point, and what is not given stays as it is. A `dress` of `Some(None)`
-    /// is the venue's own.
+    /// `area` names.
     pub async fn set_audience(
         &self,
         area: Option<&str>,
-        outline: Option<&[[f64; 2]]>,
-        height: Option<f64>,
-        density: Option<f64>,
-        dress: Option<Option<DressCode>>,
-        label: Option<&str>,
+        change: AreaChange<'_>,
     ) -> Result<PlacementReport> {
+        let AreaChange {
+            outline,
+            height,
+            density,
+            dress,
+            phones,
+            label,
+        } = change;
         let refused = |why: String| StageError::Refused(why);
+        phones.map_or(Ok(()), check_phones)?;
         let mut access = self.write().await?;
         let graph = venue_graph::graph(&mut access).await?;
         let solved = luma_scene::venue::resolve(&graph, venue_graph::sockets(self.resources_root)?);
@@ -683,6 +749,7 @@ impl<'a> Stage<'a> {
             outline: outline.into_iter().map(|corner| corner - middle).collect(),
             density,
             dress: dress.unwrap_or_else(|| was.and_then(|was| was.area.dress)),
+            phones: phones.or_else(|| was.and_then(|was| was.area.phones)),
         }
         .params();
         params.extend([
@@ -725,18 +792,15 @@ impl<'a> Stage<'a> {
         self.report(access, &node_id).await
     }
 
-    /// The venue's dress code, every area the audience stands in, and what
-    /// each is called.
-    pub async fn audience(
-        &self,
-    ) -> Result<(Option<DressCode>, Vec<(audience::Placed, Option<String>)>)> {
+    /// Everywhere the audience stands, and what it is like.
+    pub async fn audience(&self) -> Result<Audience> {
         let mut access = self.read().await?;
         let graph = venue_graph::graph(&mut access).await?;
         let solved = luma_scene::venue::resolve(&graph, venue_graph::sockets(self.resources_root)?);
         let areas = audience::placed(&graph, |id| solved.pose(id).map(|pose| pose.world));
-        let dress = graph
-            .node(graph.root())
-            .and_then(|root| DressCode::of(&root.params));
+        let root = graph.node(graph.root()).map(|root| &root.params);
+        let dress = root.and_then(DressCode::of);
+        let phones = root.and_then(audience::phones);
         let areas = areas
             .into_iter()
             .map(|area| {
@@ -744,7 +808,11 @@ impl<'a> Stage<'a> {
                 (area, label)
             })
             .collect();
-        Ok((dress, areas))
+        Ok(Audience {
+            dress,
+            phones: phones.unwrap_or(audience::USUAL_PHONES),
+            areas,
+        })
     }
 
     /// Delete a selection of nodes and everything under them as one write: one
@@ -3127,6 +3195,9 @@ fn write_branch(
             ));
             if let Some(dress) = area.dress {
                 line.push_str(&format!("  dress={}", dress.label().to_lowercase()));
+            }
+            if let Some(phones) = area.phones {
+                line.push_str(&format!("  phones={phones:.2}"));
             }
         }
         for (key, value) in node.params.iter().filter(|_| area.is_none()) {

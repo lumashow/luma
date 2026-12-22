@@ -39,7 +39,7 @@ use crate::models::distribute::DistributeLayout;
 use crate::models::fixtures::FixtureEntry;
 use crate::models::universe::UniverseState;
 use crate::services::groups;
-use crate::services::stage_ops::{AimTarget, Draft, Filter, Stage, StageError};
+use crate::services::stage_ops::{AimTarget, AreaChange, Draft, Filter, Stage, StageError};
 use crate::stage_render::{self, Shot, VenueGeometry, MAX_DIMENSION};
 use crate::sync::triggers::TurnAttribution;
 use crate::sync::venue_files::VenueFiles;
@@ -1033,30 +1033,37 @@ impl VenueHost {
         Ok(json!({ "describe": self.stage().summary().await? }))
     }
 
-    /// Where the audience stands and how it dresses; given anything, changes
-    /// the venue's dress code, or draws or changes one area and says which.
+    /// Where the audience stands and what it is like; given anything, changes
+    /// that for the venue, or draws or changes one area and says which.
     async fn audience(&self, request: AudienceRequest) -> Result<Value, HostCallError> {
         if let Some(dress) = &request.venue_dress {
             self.stage().set_dress(dress_code(dress)?).await?;
+        }
+        if let Some(phones) = request.venue_phones {
+            self.stage().set_phones(phones).await?;
         }
         let changed = if request.changes() {
             let report = self
                 .stage()
                 .set_audience(
                     request.node_id.as_deref(),
-                    request.outline.as_deref(),
-                    request.height,
-                    request.density,
-                    request.dress.as_deref().map(dress_code).transpose()?,
-                    request.label.as_deref(),
+                    AreaChange {
+                        outline: request.outline.as_deref(),
+                        height: request.height,
+                        density: request.density,
+                        dress: request.dress.as_deref().map(dress_code).transpose()?,
+                        phones: request.phones,
+                        label: request.label.as_deref(),
+                    },
                 )
                 .await?;
             Some(report.node_id)
         } else {
             None
         };
-        let (dress, areas) = self.stage().audience().await?;
-        let areas: Vec<Value> = areas
+        let audience = self.stage().audience().await?;
+        let areas: Vec<Value> = audience
+            .areas
             .into_iter()
             .map(|(placed, label)| {
                 json!({
@@ -1066,11 +1073,17 @@ impl VenueHost {
                     "height": placed.height,
                     "density": placed.area.density,
                     "dress": dress_name(placed.area.dress),
+                    "phones": placed.area.phones.unwrap_or(audience.phones),
                     "size": luma_scene::audience::size_m2(&placed.area.outline),
                 })
             })
             .collect();
-        Ok(json!({ "changed": changed, "areas": areas, "dress": dress_name(dress) }))
+        Ok(json!({
+            "changed": changed,
+            "areas": areas,
+            "dress": dress_name(audience.dress),
+            "phones": audience.phones,
+        }))
     }
 
     /// Move one light, keeping its id.
@@ -1804,8 +1817,11 @@ struct AudienceRequest {
     density: Option<f64>,
     /// The area's own dress code, by name.
     dress: Option<String>,
-    /// The venue's.
+    /// How many of its people ever take their phones out, 0 to 1.
+    phones: Option<f64>,
+    /// The venue's of both.
     venue_dress: Option<String>,
+    venue_phones: Option<f64>,
     label: Option<String>,
 }
 
@@ -1816,6 +1832,7 @@ impl AudienceRequest {
             || self.height.is_some()
             || self.density.is_some()
             || self.dress.is_some()
+            || self.phones.is_some()
             || self.label.is_some()
     }
 }

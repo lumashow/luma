@@ -347,20 +347,16 @@ fn send_param_scrub(s: &mut Luma, tx: &mut Tx) {
     }
     scrub.queued = false;
     let (node, key, value) = (scrub.node.clone(), scrub.key.clone(), scrub.value);
-    let writes: Vec<_> = std::mem::take(&mut scrub.under)
-        .into_iter()
-        .map(|node| (node, 0.0))
-        .chain([(node, value)])
-        .map(|(node, value)| {
-            let params = BTreeMap::from([(key.clone(), value)]);
-            s.library.set_params(&venue, &node, params, None)
-        })
-        .collect();
+    let under = Some(std::mem::take(&mut scrub.under)).filter(|under| !under.is_empty());
+    let clear = under.map(|under| s.library.clear_param(&venue, under, &key));
+    let set = s
+        .library
+        .set_params(&venue, &node, BTreeMap::from([(key, value)]), None);
     let write = async move {
-        for write in writes {
-            write.await?;
+        if let Some(clear) = clear {
+            clear.await?;
         }
-        Ok::<_, LibraryError>(())
+        set.await
     };
     s.spawn(write, move |s, result, _| {
         match &result {

@@ -1,6 +1,6 @@
 use super::*;
 use luma_lib::settings::key;
-use luma_scene::audience::DressCode;
+use luma_scene::audience::{DRESS_PARAM, DressCode, PHONES_PARAM};
 use luma_ui::Borders as _;
 use luma_ui::float;
 use luma_ui::node::NodeFlags;
@@ -172,10 +172,25 @@ pub(crate) fn environment_panel(s: &Luma, state: &Visualizer) -> El {
     let mut rows = part(rows, "Haze", super::haze_rows(state, environment));
     if let Some(build) = state.build.as_ref() {
         let root = build.room().0;
+        let node = root.to_owned();
         rows = part(
             rows,
-            "Crowd dress code",
-            dress_rows(root, build.dress(root), "Auto"),
+            "Crowd",
+            col()
+                .gap(8.)
+                .child(super::scrub_row(
+                    "Phones (%)",
+                    (build.phones(root) * 100.0) as f32,
+                    0.0..=100.0,
+                    5.0,
+                    1.0,
+                    move |s: &mut Luma, percent: f32, tx: &mut Tx| {
+                        let share = f64::from(percent) / 100.0;
+                        crate::stage::set_people(s, &node, PHONES_PARAM, share, tx);
+                    },
+                ))
+                .child(float::label("Dress code"))
+                .child(dress_rows(root, build.dress(root), "Auto")),
         );
     }
     column("Environment", rows).agent_node(Role::Card, "Venue environment")
@@ -743,7 +758,7 @@ pub(crate) fn dress_rows(node: &str, chosen: Option<DressCode>, usual: &'static 
                     // Nought is no code: it leaves an area to the venue, and
                     // a venue to where it is.
                     let value = dress.map_or(0.0, DressCode::param);
-                    crate::stage::dress(s, &node, value, tx);
+                    crate::stage::set_people(s, &node, DRESS_PARAM, value, tx);
                 })
                 .agent_node(Role::Toggle, label)
         })

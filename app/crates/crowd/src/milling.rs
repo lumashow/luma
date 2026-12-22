@@ -9,7 +9,7 @@ use glam::Vec2;
 use crate::chance::chance;
 use crate::library::Library;
 use crate::night::{Night, STEP_S};
-use crate::place::{apart, ring, Decks};
+use crate::place::{Decks, apart, ring};
 
 /// How often a party moves to another spot, goes home, and somebody of it
 /// goes out for a while, a second.
@@ -511,6 +511,7 @@ mod tests {
             height: 0.0,
             density: 1.0,
             dress: DressCode::Club,
+            phones: 0.2,
             front: Vec2::new(0.0, -2.0),
             room: None,
         };

@@ -6,7 +6,7 @@ use std::collections::BinaryHeap;
 
 use glam::Vec2;
 
-use crate::place::{inside, Floor};
+use crate::place::{Floor, inside};
 
 /// The side of a cell, metres: what one person walking takes up.
 const CELL_M: f32 = 0.5;
@@ -75,11 +75,7 @@ impl Ways {
             let from = |p: &Vec2| p.distance(floor.front);
             let within = inside(&floor.outline, floor.front);
             let near = floor.outline.iter().map(from).fold(f32::MAX, f32::min);
-            if within {
-                0.0
-            } else {
-                near
-            }
+            if within { 0.0 } else { near }
         };
         let clear: Vec<f32> = floors.iter().map(|floor| nearest(floor)).collect();
         let open = (0..across * down)
@@ -297,6 +293,7 @@ mod tests {
             height: 0.0,
             density: 1.0,
             dress: DressCode::Club,
+            phones: 0.2,
             front: Vec2::new(0.0, -2.0),
             room,
         }

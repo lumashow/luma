@@ -3,13 +3,15 @@
 
 use glam::{DVec2, Vec2, Vec4};
 use luma_core::Luma;
-use luma_scene::audience::{self, Area, DressCode, Placed, DRESS_PARAM};
+use luma_scene::audience::{
+    self, Area, DRESS_PARAM, DressCode, PHONES_PARAM, Placed, USUAL_PHONES,
+};
 use luma_scene::build::three_from_facade;
 use luma_scene::{Camera, Ray};
 use luma_ui::float;
 use luma_ui::ladder;
 use luma_ui::node::{AgentNode as _, NodeFlags, Role};
-use rune::{canvas, el, row, text, Cursor, El, Phase, PointerPress, Shape, Tx};
+use rune::{Cursor, El, Phase, PointerPress, Shape, Tx, canvas, el, row, text};
 
 use super::build::Build;
 use super::edit::set_param_over;
@@ -95,6 +97,13 @@ impl Build {
             .find(|code| code.param() == param)
     }
 
+    /// How many of a node's people take their phones out, the share being
+    /// chosen included: an area's own or the venue's.
+    pub(crate) fn phones(&self, node: &str) -> f64 {
+        let usual = self.param(self.room().0, PHONES_PARAM, USUAL_PHONES);
+        self.param(node, PHONES_PARAM, usual)
+    }
+
     pub(crate) fn is_audience(&self, node: &str) -> bool {
         self.graph.node(node).is_some_and(|n| Area::of(n).is_some())
     }
@@ -124,18 +133,23 @@ fn under_pointer(s: &Luma, at: Vec2, height: f64) -> Option<DVec2> {
     on_level(&view.stage_pick_ray(at)?, height)
 }
 
-/// Dress whoever stands on `node` by the code `value` stands for. On the
-/// venue's root that is everybody, so no area keeps a code of its own.
-pub(crate) fn dress(s: &mut Luma, node: &str, value: f64, tx: &mut Tx) {
+/// Say what whoever stands on `node` is like: how they dress
+/// ([`DRESS_PARAM`]) or how many have their phones out ([`PHONES_PARAM`]). On
+/// the venue's root that is everybody, so no area keeps a value of its own.
+pub(crate) fn set_people(s: &mut Luma, node: &str, key: &'static str, value: f64, tx: &mut Tx) {
     let Some(build) = build_state(s) else {
         return;
     };
     let mut under = Vec::new();
     if build.room().0 == node {
-        let own = build.areas().into_iter().filter(|p| p.area.dress.is_some());
-        under.extend(own.map(|placed| placed.node));
+        let own = |area: &Placed| {
+            let node = build.graph.node(&area.node);
+            node.is_some_and(|node| node.params.lookup(key).is_some())
+        };
+        let areas = build.areas().into_iter().filter(own);
+        under.extend(areas.map(|placed| placed.node));
     }
-    set_param_over(s, node, under, DRESS_PARAM, value, tx);
+    set_param_over(s, node, under, key, value, tx);
 }
 
 pub(crate) fn start(s: &mut Luma, tx: &mut Tx) {
@@ -543,10 +557,12 @@ mod tests {
         // The edge back to the start too.
         assert_eq!(pulled(&was, Grip::Edge(3), from, to)[4], to);
         let moved = pulled(&was, Grip::Middle, from, to);
-        assert!(moved
-            .iter()
-            .zip(&was)
-            .all(|(now, was)| *now - *was == to - from));
+        assert!(
+            moved
+                .iter()
+                .zip(&was)
+                .all(|(now, was)| *now - *was == to - from)
+        );
     }
 
     #[test]

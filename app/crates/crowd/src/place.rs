@@ -88,6 +88,8 @@ pub struct Floor {
     /// How full it is beside the others there are.
     pub density: f32,
     pub dress: DressCode,
+    /// How many of its people ever take their phones out, 0 to 1.
+    pub phones: f32,
     /// What they came to see.
     pub front: Vec2,
     /// The insides of the walls round it: nobody walks through one, and who
@@ -161,6 +163,7 @@ impl Floor {
         rig: (Vec2, Vec2),
         room: Option<(Vec2, Vec2)>,
         dress: DressCode,
+        phones: f32,
         count: usize,
     ) -> Self {
         // The stage ends where little stands further out: a desk or a tower
@@ -190,6 +193,7 @@ impl Floor {
             height: 0.0,
             density: 1.0,
             dress,
+            phones,
             front: Vec2::new(middle, edge - 3.0),
             room,
         }
@@ -470,6 +474,7 @@ mod tests {
             height: 0.0,
             density: 1.0,
             dress: DressCode::Club,
+            phones: 0.2,
             front: Vec2::ZERO,
             room: None,
         }
@@ -550,6 +555,7 @@ mod tests {
             height,
             density,
             dress: DressCode::Club,
+            phones: 0.2,
             front: Vec2::new(0.0, -5.0),
             room: None,
         };

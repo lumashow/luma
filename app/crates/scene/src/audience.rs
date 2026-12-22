@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use glam::{DMat4, DVec2, DVec3};
 
 use crate::build::{facade_from_three, three_from_facade};
-use crate::venue::{Node, Params, VenueGraph, MAX_OFFSET_M};
+use crate::venue::{MAX_OFFSET_M, Node, Params, VenueGraph};
 
 /// What an area's node has for a `catalog_ref`.
 pub const AREA_REF: &str = "audience/area";
@@ -21,6 +21,22 @@ pub const DENSITY_PARAM: &str = "density";
 /// How an area's people dress ([`DressCode`]); on the venue's root, how those
 /// of every area without its own do.
 pub const DRESS_PARAM: &str = "dress";
+
+/// How many of an area's people ever take their phones out, 0 to 1: the
+/// music says when they do. On the venue's root, how many do in every area
+/// without its own.
+pub const PHONES_PARAM: &str = "phones";
+
+/// [`PHONES_PARAM`] where nobody has said.
+pub const USUAL_PHONES: f64 = 0.2;
+
+/// What [`PHONES_PARAM`] says on a node; `None` leaves it to the venue.
+#[must_use]
+pub fn phones(params: &Params) -> Option<f64> {
+    params
+        .lookup(PHONES_PARAM)
+        .map(|share| share.clamp(0.0, 1.0))
+}
 
 /// What a crowd came dressed for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -104,6 +120,8 @@ pub struct Area {
     pub density: f64,
     /// Its own dress code, when it has one.
     pub dress: Option<DressCode>,
+    /// Its own share of phones, when it has one.
+    pub phones: Option<f64>,
 }
 
 /// Why an outline is no area.
@@ -213,6 +231,7 @@ impl Area {
             outline,
             density: params.get(DENSITY_PARAM, 1.0).clamp(0.0, 1.0),
             dress: DressCode::of(params),
+            phones: phones(params),
         })
     }
 
@@ -229,6 +248,7 @@ impl Area {
             .chain([
                 (DENSITY_PARAM.to_owned(), Some(self.density)),
                 (DRESS_PARAM.to_owned(), self.dress.map(DressCode::param)),
+                (PHONES_PARAM.to_owned(), self.phones),
             ])
             .collect()
     }
@@ -295,6 +315,7 @@ mod tests {
             outline: corners(&[(0.0, 0.0), (4.0, 0.0), (5.0, 3.0), (0.0, 3.0)]),
             density: 0.4,
             dress: Some(DressCode::Club),
+            phones: Some(0.0),
         };
         assert_eq!(Area::of(&node(&area)), Some(area.clone()));
         let mut deck = node(&area);
@@ -308,11 +329,13 @@ mod tests {
             outline: corners(&[(0.0, 0.0), (4.0, 0.0), (5.0, 3.0), (0.0, 3.0)]),
             density: 1.0,
             dress: None,
+            phones: None,
         };
         let short = Area {
             outline: long.outline[..3].to_vec(),
             density: 1.0,
             dress: None,
+            phones: None,
         };
         let kept = short.params();
         for (key, value) in long.params() {

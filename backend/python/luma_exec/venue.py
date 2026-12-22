@@ -1256,10 +1256,11 @@ class AudienceArea:
     `outline` is its corners `(u, v)` in stage metres, `height` metres above
     the floor, `size` square metres. `density` is 0 to 1: how full it is beside
     the venue's other areas. `dress` is its own dress code, or `"auto"` for
-    the venue's.
+    the venue's. `phones` is 0 to 1: how many of its people ever take their
+    phones out.
     """
 
-    __slots__ = ("id", "label", "outline", "height", "density", "dress", "size")
+    __slots__ = ("id", "label", "outline", "height", "density", "dress", "phones", "size")
 
     def __init__(self, row: Mapping[str, Any]) -> None:
         self.id = str(row["id"])
@@ -1268,13 +1269,14 @@ class AudienceArea:
         self.height = float(row["height"])
         self.density = float(row["density"])
         self.dress = str(row["dress"])
+        self.phones = float(row["phones"])
         self.size = float(row["size"])
 
     def __repr__(self) -> str:
         corners = ", ".join(f"({u:g}, {v:g})" for u, v in self.outline)
         return (
             f"<{self.label or 'audience'} {self.id} {self.size:.0f} m2 "
-            f"density {self.density:g} dress {self.dress} at z={self.height:g}: {corners}>"
+            f"density {self.density:g} dress {self.dress} phones {self.phones:g} at z={self.height:g}: {corners}>"
         )
 
 
@@ -2651,7 +2653,9 @@ class Venue:
             return "the room is open floor" if shade is None else "the walls are repainted"
         return "the room is %g x %g x %g m" % size
 
-    def audience(self, *, dress: str | None = None) -> tuple[AudienceArea, ...]:
+    def audience(
+        self, *, dress: str | None = None, phones: float | None = None
+    ) -> tuple[AudienceArea, ...]:
         """The areas of the floor the audience stands in. With none, people
         stand on the open floor before the stage.
 
@@ -2660,8 +2664,16 @@ class Venue:
         `"festival"` (sun-faded cotton and denim), `"club"` (a night out:
         satin, shirts), `"street"` (boxy tees, hoodies, cargos), or `"auto"`:
         festival outdoors and warehouse indoors.
+
+        `phones=` is how many people ever take their phones out, 0 to 1, in
+        every area: 0 is a crowd without one, 0.2 a usual night, 1 most
+        of the crowd filming the drop. The music says when they do.
         """
-        payload = {} if dress is None else {"venueDress": str(dress)}
+        payload: dict[str, Any] = {}
+        if dress is not None:
+            payload["venueDress"] = str(dress)
+        if phones is not None:
+            payload["venuePhones"] = _finite("phones", phones)
         return tuple(AudienceArea(row) for row in self._verb("venue.audience", payload)["areas"])
 
     def audience_area(
@@ -2672,6 +2684,7 @@ class Venue:
         height: float | None = None,
         density: float | None = None,
         dress: str | None = None,
+        phones: float | None = None,
         label: str | None = None,
     ) -> AudienceArea:
         """Draw an area for the audience, or change one with `area=`.
@@ -2689,8 +2702,9 @@ class Venue:
         `height` is metres above the floor, for a balcony or a riser. `density`
         is 0 to 1, how full it is beside the other areas. `dress` is a dress
         code of its own, by the names `audience` has: `dress="club"` for a VIP
-        deck, `"auto"` for the venue's. How many people come
-        is the person's own Crowd dial, not the venue's.
+        deck, `"auto"` for the venue's. `phones` is its own share of people
+        with their phones out, as `audience` has it. How many people come is
+        the person's own Crowd dial, not the venue's.
         """
         payload: dict[str, Any] = {}
         if area is not None:
@@ -2706,6 +2720,8 @@ class Venue:
             payload["density"] = _finite("density", density)
         if dress is not None:
             payload["dress"] = str(dress)
+        if phones is not None:
+            payload["phones"] = _finite("phones", phones)
         if label is not None:
             payload["label"] = str(label)
         if not payload:

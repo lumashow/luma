@@ -254,7 +254,7 @@ class VenueGroupTests(unittest.TestCase):
     def test_an_audience_area_is_drawn_and_changed_by_its_handle(self) -> None:
         calls = []
         row = {"id": "a1", "label": "Pit", "outline": [[0, 1], [4, 1], [2, 5]],
-               "height": 0, "density": 1, "dress": "auto", "size": 8}
+               "height": 0, "density": 1, "dress": "auto", "phones": 0.2, "size": 8}
 
         def host_call(method, payload):
             calls.append((method, payload))
@@ -269,6 +269,10 @@ class VenueGroupTests(unittest.TestCase):
         self.assertEqual(calls[-1], ("venue.audience", {"nodeId": "a1", "dress": "club"}))
         venue.audience(dress="rave")
         self.assertEqual(calls[-1], ("venue.audience", {"venueDress": "rave"}))
+        venue.audience(phones=0)
+        self.assertEqual(calls[-1], ("venue.audience", {"venuePhones": 0.0}))
+        venue.audience_area(area=pit, phones=0.5)
+        self.assertEqual(calls[-1], ("venue.audience", {"nodeId": "a1", "phones": 0.5}))
         self.assertEqual([area.id for area in venue.audience()], ["a1"])
         self.assertEqual(calls[-1], ("venue.audience", {}))
         with self.assertRaises(LumaHostCallError):
