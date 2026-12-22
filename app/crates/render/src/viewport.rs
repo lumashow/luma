@@ -611,10 +611,6 @@ pub struct Occupancy {
     pub startable: bool,
 }
 
-/// A window that draws faster than this is not held to its pace: nobody sees a
-/// frame of it come this much late.
-const UNSEEN: Duration = Duration::from_millis(8);
-
 /// How long a stage frame waits for the window's own at most ([`WindowTurn`]).
 /// The window says when it is done, a few milliseconds later. Going first
 /// costs that window frame time, and waiting for one that never says costs
@@ -797,10 +793,10 @@ impl<J, P, E> Slots<J, P, E> {
     /// the window's frames at which the GPU still has work: when it will be
     /// free before the window asks again and that frame is encoded.
     ///
-    /// Unless that makes the window late: its next frame runs behind this
-    /// one. A frame that can be drawn without doing so waits until it can. One
-    /// that is longer than the window has to spare makes a window frame late
-    /// whenever it starts, and does not wait for that.
+    /// The window's next frame then runs behind it, and is late by as much as
+    /// a stage frame takes. Holding the stage back to spare the window cost
+    /// more: the window, whose frames wait for the display to give one back,
+    /// asked again only when the GPU had long run out of work.
     fn wait(&self, now: Instant, window: Duration) -> Option<Wait> {
         if self.queued.is_some() || self.startable_slot().is_none() {
             return Some(Wait::Window);
@@ -846,15 +842,7 @@ impl<J, P, E> Slots<J, P, E> {
             return Some(Wait::Renderer);
         }
         let free = self.gpu_free_at(cost, now);
-        let next = now + window;
-        if free >= next + cost.encode {
-            return Some(Wait::Gpu);
-        }
-        // The window's next frame runs after this one, and has until the
-        // frame after that to be done.
-        let spare = window.max(UNSEEN);
-        let done = free.max(now + cost.encode) + cost.gpu;
-        (cost.gpu <= window + spare && done > next + spare).then_some(Wait::Gpu)
+        (free >= now + window + cost.encode).then_some(Wait::Gpu)
     }
 
     /// Whether a frame is on its way that has not been taken.
@@ -2079,20 +2067,13 @@ mod tests {
         assert!(faster > 0, "no GPU gained a fifth by overlapping frames");
     }
 
-    /// The window's frames run behind the stage's on the one queue. A stage
-    /// frame that fits beside them does not make one late, but for the few
-    /// window frames' own work that the rule does not count; and a longer one
-    /// holds it up no longer than it takes itself.
+    /// The window's frames run behind the stage's on the one queue, and wait
+    /// for one of them at most.
     #[test]
     fn a_slow_stage_frame_holds_the_window_up_for_no_more_than_itself() {
         for stage in stages() {
             let run = stage.run();
-            let fits = stage.gpu < stage.window * 7 / 4;
-            let most = if fits {
-                stage.window * 6 / 5
-            } else {
-                stage.gpu + stage.encode + stage.window * 6 / 5
-            };
+            let most = stage.gpu + stage.encode + stage.window * 6 / 5;
             assert!(
                 run.window_late <= most,
                 "{:?}: {:?} over {most:?}",

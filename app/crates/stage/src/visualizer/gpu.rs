@@ -99,11 +99,8 @@ pub(super) struct Gpu {
     pub(super) assets: assets::Library,
     pub(super) picks: PickTimeline,
     pub(super) pick_cache: PickCache,
-    /// How long the window has lately taken over a frame that carried a
-    /// stage frame, milliseconds, smoothed: when it will ask for the next.
-    /// Those are the frames a stage that keeps up would be made of; one that
-    /// builds nothing is shorter.
-    pub(super) frame_ms: Option<f32>,
+    /// When the window will ask for the next frame.
+    pub(super) pace: Pace,
     /// The last [`luma_render::DrawnFrame`] whose cost was counted.
     pub(super) counted: u64,
     /// The display range frames are drawn for: an HDR frame read back is
@@ -272,8 +269,7 @@ impl Gpu {
     /// Each reason is a span of its own, so a profile counts how often the
     /// stage waited on what (`luma-perf` reports them).
     pub(super) fn waits(&self) -> Option<luma_render::Occupancy> {
-        let window = Duration::from_secs_f32(self.frame_ms.unwrap_or(0.0) / 1_000.0);
-        let (wait, slots) = self.viewport.wait(window);
+        let (wait, slots) = self.viewport.wait(self.pace.frame());
         match wait? {
             Wait::Window => {
                 profiling::scope!("stage waits: a frame to show");
@@ -286,17 +282,6 @@ impl Gpu {
             }
         }
         Some(slots)
-    }
-
-    /// The time since the last prepaint was that frame's length. Call on every
-    /// prepaint, before it submits or holds.
-    pub(super) fn paced(&mut self, frame_gap_ms: f32) {
-        if self.submission.submitted && frame_gap_ms > 0.0 {
-            self.frame_ms = Some(self.frame_ms.map_or(frame_gap_ms, |lately| {
-                // One long frame, or a rest, is not the window's pace.
-                lately + 0.2 * (frame_gap_ms.min(2.0 * lately) - lately)
-            }));
-        }
     }
 
     pub(super) fn held(&mut self, slots: luma_render::Occupancy) {
@@ -379,4 +364,63 @@ impl Gpu {
 /// direction for a switch whose wrong value is invisible in a screenshot.
 pub(super) fn stage_gpu_enabled() -> bool {
     luma_core::runtime::Runtime::with(|runtime| runtime.stage_gpu)
+}
+
+/// How long the window takes over a frame when nothing holds it up.
+///
+/// A stage frame ahead of the window's own on the GPU's queue makes one of
+/// them long, so a mean of them says more about the stage than about the
+/// window. The shorter ones are its own pace.
+#[derive(Default)]
+pub(super) struct Pace(std::collections::VecDeque<f32>);
+
+impl Pace {
+    const FRAMES: usize = 16;
+
+    /// The time since the last prepaint was that frame's length. Call on every
+    /// prepaint, before it submits or holds.
+    pub(super) fn drew(&mut self, frame_gap_ms: f32) {
+        if frame_gap_ms > 0.0 {
+            self.0.truncate(Self::FRAMES - 1);
+            self.0.push_front(frame_gap_ms);
+        }
+    }
+
+    /// The length a quarter of the latest frames were under.
+    fn frame(&self) -> Duration {
+        let mut lately: Vec<f32> = self.0.iter().copied().collect();
+        lately.sort_unstable_by(f32::total_cmp);
+        let own = lately.get(lately.len() / 4).copied().unwrap_or(0.0);
+        Duration::from_secs_f32(own / 1_000.0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Pace;
+
+    fn after(gaps: impl IntoIterator<Item = f32>) -> f32 {
+        let mut pace = Pace::default();
+        for gap in gaps {
+            pace.drew(gap);
+        }
+        pace.frame().as_secs_f32() * 1_000.0
+    }
+
+    #[test]
+    fn a_window_the_stage_holds_up_keeps_its_own_pace() {
+        // A slow stage frame makes two of three window frames long.
+        let held = [8.0, 14.0, 21.0].into_iter().cycle().take(60);
+        assert!((after(held) - 8.0).abs() < 0.1);
+    }
+
+    #[test]
+    fn a_window_that_slows_down_is_followed() {
+        let slowed = std::iter::repeat_n(8.0, 60).chain(std::iter::repeat_n(17.0, 20));
+        assert!((after(slowed) - 17.0).abs() < 0.1);
+        assert!(
+            after([]) < 0.1,
+            "nothing is known of a window that drew none"
+        );
+    }
 }

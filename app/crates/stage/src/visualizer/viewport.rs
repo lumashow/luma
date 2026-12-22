@@ -326,7 +326,7 @@ impl Visualizer {
                         // none builds nothing, and the clock, the settle
                         // count and a camera export wait for the prepaint
                         // that does.
-                        gpu.paced(spans.frame_gap_ms);
+                        gpu.pace.drew(spans.frame_gap_ms);
                         if !slot.still && !headless {
                             gpu.viewport.window_draws();
                         }
