@@ -2513,6 +2513,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "luma-crowd"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bytemuck",
+ "glam",
+ "luma-scene",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "luma-fixture"
 version = "0.1.0"
 dependencies = [
@@ -2562,6 +2574,7 @@ dependencies = [
  "half",
  "image",
  "log",
+ "luma-crowd",
  "luma-fixture",
  "luma-scene",
  "objc2",

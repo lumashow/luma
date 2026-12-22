@@ -1317,8 +1317,9 @@ impl NodeSockets for VenueSockets {
                     self.catalog.sockets(piece.id).to_vec()
                 }
             },
-            // Nothing has authored a venue's own model any sockets.
-            Some(AssetRef::Model(_)) => vec![origin_mount()],
+            // Nothing has authored a venue's own model any sockets, and an
+            // audience area has only its place.
+            Some(AssetRef::Model(_) | AssetRef::Audience) => vec![origin_mount()],
             // A venue outlives a catalog: the four ripped truss GLBs left the
             // palette, and rows naming them did not. Such a piece keeps an
             // origin to hang by, so its pose survives; the resolver reports it

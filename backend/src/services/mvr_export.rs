@@ -474,6 +474,7 @@ impl Assets<'_> {
                 return Ok(Geometry { source, matrix });
             }
             AssetRef::Catalog(piece) => piece,
+            AssetRef::Audience => return Err(Why::NoModel),
         };
         let name = self.catalog_model(piece, params).await?;
         Ok(whole(name))

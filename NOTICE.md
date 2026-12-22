@@ -10,6 +10,7 @@ own.
 | Luma fixture library | `resources/fixture-library/`, `harness/fixture-specs/` | CC0 1.0, from [lumashow/fixtures](https://github.com/lumashow/fixtures) |
 | Inter typeface (rsms/inter v4.1) | `assets/fonts/` | SIL Open Font License 1.1, [`assets/fonts/OFL.txt`](assets/fonts/OFL.txt) |
 | Floor materials | `resources/meshes/floors/` | CC0 1.0, from Poly Haven and ambientCG; see [its LICENSE.md](resources/meshes/floors/LICENSE.md) |
+| The crowd's people | `app/crates/crowd/assets/crowd.bin` | Bodies from Meta's [MHR](https://github.com/facebookresearch/MHR), Apache 2.0. Hair, hats, shoes and some of the clothes from the [MakeHuman community's asset packs](https://static.makehumancommunity.org/assets/assetpacks.html), in their CC0 1.0 editions. Their movement was made for Luma |
 | Service marks (Lobe Icons) | `app/crates/chat/assets/services/`, `app/crates/onboarding/assets/` | MIT, license beside them; each mark belongs to its owner |
 | Nucleo icons | `app/crates/ui-base/assets/nucleo/` | [Nucleo license](https://nucleoapp.com/license). Not covered by Luma's license: you may not reuse or redistribute them outside this project |
 | consonance-ACE | `backend/python/consonance-ACE` (submodule) | MIT |

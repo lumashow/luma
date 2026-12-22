@@ -191,6 +191,7 @@ impl Mark {
         let piece = match pose.asset() {
             Some(AssetRef::Catalog(piece)) => piece,
             Some(AssetRef::Model(_)) => return Some(point(Layer::Structure, MODEL)),
+            Some(AssetRef::Audience) => return None,
             None => return Some(point(Layer::Structure, UNKNOWN)),
         };
         Some(match piece.geometry {

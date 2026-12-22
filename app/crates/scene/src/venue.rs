@@ -231,9 +231,13 @@ impl Node {
     /// node placed by a transform has neither it nor a place on a surface.
     #[must_use]
     pub fn parameter_names(&self, edge: Option<&Edge>) -> Vec<&'static str> {
-        // The room is not placed on anything: all it has is its size.
+        // The room is not placed on anything: all it has is its size, its
+        // paint and its people's dress code.
         if self.kind == NodeKind::Venue {
-            return ROOM_PARAMS.into_iter().chain([WALL_SHADE_PARAM]).collect();
+            return ROOM_PARAMS
+                .into_iter()
+                .chain([WALL_SHADE_PARAM, crate::audience::DRESS_PARAM])
+                .collect();
         }
         let mated = edge.is_some_and(|edge| edge.mate().is_some());
         let mut names = if mated {
@@ -250,6 +254,9 @@ impl Node {
             if !names.contains(&family.param()) {
                 names.push(family.param());
             }
+        }
+        if matches!(self.asset(), Some(AssetRef::Audience)) {
+            names.extend([crate::audience::DENSITY_PARAM, crate::audience::DRESS_PARAM]);
         }
         if mated {
             names.push("yaw");
@@ -1347,14 +1354,15 @@ impl NodePose {
     /// Whether this pose stands for one physical object the set-piece layer
     /// draws — structure and props, one entry per thing in the room.
     ///
-    /// False for the three poses that are frames rather than objects:
+    /// False for the four poses that are frames rather than objects:
     /// - the **root**, which is the venue frame and has no geometry;
     /// - an **array anchor** (`array_index == None` on a [`NodeKind::Array`]),
     ///   which is the seat its members are spread over — it carries their
     ///   `catalog_ref`, so a consumer that does not skip it draws N+1 copies
     ///   with a second one on top of the middle member;
     /// - a node whose `catalog_ref` is absent, which has no geometry to stand
-    ///   for.
+    ///   for;
+    /// - an **audience area**, which is a place and not a thing.
     ///
     /// A [`NodeKind::Fixture`] is excluded too: it is a light, drawn from the
     /// patch with its own definition, not from the set-piece list.
@@ -1366,6 +1374,7 @@ impl NodePose {
     pub fn is_set_piece(&self) -> bool {
         self.catalog_ref.is_some()
             && !matches!(self.kind, NodeKind::Venue | NodeKind::Fixture)
+            && !matches!(self.asset(), Some(AssetRef::Audience))
             && !(self.kind == NodeKind::Array && self.array_index.is_none())
     }
 
