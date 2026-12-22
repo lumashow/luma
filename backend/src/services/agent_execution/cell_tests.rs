@@ -1052,6 +1052,50 @@ assert [n.id for n in v.nodes(kind="piece")] == [a.id]
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_model_and_its_floor_lights_move_and_copy_as_one() {
+    use luma_scene::mesh::{box_mesh, export::glb, Material};
+    let Some(f) = Fixture::new("venue assembly").await else {
+        return;
+    };
+    let (venue, thread) = f.empty_venue().await;
+    let path = f._dir.path().join("tree.glb");
+    std::fs::write(&path, glb(&box_mesh(glam::Vec3::ONE), &Material::default())).unwrap();
+    let code = format!(
+        r#"
+from math import dist
+v=luma.venue
+tree=v.import_glb({}, at=(1,-2,1))
+head=v.fixture_library("rogue r2 spot")[0]
+v.place(head.path, mode=head.mode(18), at=(2,-2),trim=2)
+lamp, = v.fixtures
+def check(node, u, v_, z):
+    row, = v.nodes(ids=[node])
+    assert dist(row.at, (u,v_)) < 1e-8 and abs(row.trim-z)<1e-8, row
+tree2, lamp2 = v.assembly(tree, at=(5,0,3), lights=[lamp], yaw=90, copy=True)
+assert tree2 != tree.id and lamp2 != lamp.id and len(v.fixtures)==2
+check(tree2,5,0,3)
+check(lamp2,5,1,4)
+check(lamp,2,-2,2)
+assert v.assembly(tree2, at=(-2,0),lights=[lamp2],yaw=180) == (tree2,lamp2)
+check(lamp2,-3,0,1)
+try:
+    v.assembly(tree,at=(6,1),lights=[lamp,lamp])
+    raise AssertionError("duplicate light")
+except luma.VenueRefused:
+    pass
+check(tree,1,-2,1)
+check(lamp,2,-2,2)
+v.assembly(tree,at=(7,7))
+check(tree,7,7,0)
+"#,
+        json!(path)
+    );
+    let out = f.run_in_venue(&thread, &venue, &code).await;
+    expect_ok(&out, "move an assembly");
+    f.service.shutdown_all();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_python_program_imports_the_gdtf_it_wrote_and_patches_it_as_its_turn() {
     let Some(f) = Fixture::new("venue import").await else {
         return;

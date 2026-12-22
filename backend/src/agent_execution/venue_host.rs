@@ -1470,8 +1470,11 @@ impl HostCallHandler for VenueHost {
     ) -> Result<Value, HostCallError> {
         context.check()?;
         let limit = match method {
-            // However long the download takes, up to the cell's own deadline.
-            "venue.acquire_fixture" => context.remaining().unwrap_or_default(),
+            // A cold GPU compiles pipelines before the first frame. Give it
+            // the same cancellable cell deadline as a fixture download.
+            "venue.acquire_fixture" | "venue.render" | "venue.draft.render" => {
+                context.remaining().unwrap_or_default()
+            }
             _ => call_limit(context)?,
         };
         self.runtime.block_on(supervise(
@@ -1500,6 +1503,20 @@ impl HostCallHandler for VenueHost {
                     "venue.place" => self.place(decode(payload)?).await,
                     "venue.attach" => self.attach(decode(payload)?).await,
                     "venue.extend" => self.extend(decode(payload)?).await,
+                    "venue.assembly" => {
+                        let req: AssemblyRequest = decode(payload)?;
+                        let ids = self
+                            .stage()
+                            .assembly(
+                                &req.model,
+                                &req.lights,
+                                req.at,
+                                req.yaw.map(f64::to_radians),
+                                req.copy,
+                            )
+                            .await?;
+                        Ok(json!({"ids":ids}))
+                    }
                     "venue.duplicate" => self.duplicate(decode(payload)?).await,
                     "venue.remove" => self.remove(decode(payload)?).await,
                     "venue.params" => self.params(decode(payload)?).await,
@@ -1966,6 +1983,16 @@ struct ExtendRequest {
     socket: String,
     /// Absent means "to whatever the ray found".
     length_m: Option<f64>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AssemblyRequest {
+    model: String,
+    lights: Vec<String>,
+    at: [f64; 3],
+    yaw: Option<f64>,
+    copy: bool,
 }
 
 #[derive(Deserialize)]

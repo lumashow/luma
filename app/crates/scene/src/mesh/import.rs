@@ -97,6 +97,7 @@ impl fmt::Display for Omission {
 /// What a model may still take up. A mesh is stored once and drawn by any
 /// number of nodes, so both what is stored and what is drawn are counted: the
 /// first is memory, the second every pass over the model.
+#[derive(Clone, Copy)]
 pub struct Budget {
     nodes: usize,
     /// Primitives, once per node that draws them.
@@ -115,6 +116,19 @@ pub struct Budget {
 }
 
 impl Budget {
+    /// The cost of a decode (before minus after), or what remains after
+    /// admitting an already decoded model at that same cost.
+    pub fn minus(mut self, other: Self) -> Result<Self> {
+        spend(&mut self.nodes, other.nodes, "nodes")?;
+        spend(&mut self.draws, other.draws, "parts")?;
+        spend(&mut self.vertices, other.vertices, "vertices")?;
+        spend(&mut self.indices, other.indices, "triangles")?;
+        spend(&mut self.drawn, other.drawn, "drawn elements")?;
+        spend(&mut self.encoded, other.encoded, "encoded bytes")?;
+        spend(&mut self.pixels, other.pixels, "pixels")?;
+        Ok(self)
+    }
+
     /// A fixture shares the stage with other models. All its modes together
     /// can use one such budget.
     #[must_use]
@@ -1500,7 +1514,11 @@ pub(super) mod tests {
             encoded: 0,
             pixels: 0,
         };
-        assert!(import_within(&model.glb(), &Siblings::new(), &mut exact()).is_ok());
+        let mut left = exact();
+        assert!(import_within(&model.glb(), &Siblings::new(), &mut left).is_ok());
+        let cost = exact().minus(left).unwrap();
+        let after_hit = exact().minus(cost).unwrap();
+        assert!(after_hit.minus(cost).is_err());
         for (budget, what) in [
             (
                 Budget {
