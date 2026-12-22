@@ -378,7 +378,14 @@ impl PendingFrame {
                     .passes
                     .iter()
                     .map(|&(name, begin, end)| {
-                        let (begin, end) = (timestamps[begin as usize], timestamps[end as usize]);
+                        (name, timestamps[begin as usize], timestamps[end as usize])
+                    })
+                    // The app loses the timing, not the picture, when the
+                    // driver drops a sample.
+                    .filter(|&(_, begin, end)| {
+                        profile.strict_timestamps || (begin > 0 && end >= begin)
+                    })
+                    .map(|(name, begin, end)| {
                         anyhow::ensure!(
                             begin > 0 && end >= begin,
                             "invalid {name} timestamps: {begin}..{end}"
