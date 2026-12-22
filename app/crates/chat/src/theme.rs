@@ -46,7 +46,6 @@ pub const MIN_COMPACT_INPUT_WIDTH: f32 = 200.0;
 /// Expanding and collapsing are this far apart, so a draft at the boundary
 /// does not flip the pill on every keystroke.
 pub const COLLAPSE_HYSTERESIS: f32 = 32.0;
-pub const PILL_BLUR: f32 = 16.0;
 pub const SEND_DIAMETER: f32 = 28.0;
 
 pub const PROMPT_CLIP_LINES: usize = 5;
