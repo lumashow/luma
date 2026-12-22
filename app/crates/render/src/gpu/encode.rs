@@ -1654,7 +1654,7 @@ impl Renderer {
                     draw_range(&mut pass, &floor_draws);
                 }
                 // Keep coplanar draws in depth-pass order. Only lattice tubes
-                // pay for shading at each MSAA sample.
+                // pay for a highlight at each MSAA sample.
                 if let Some(truss) = &pipelines.truss {
                     let lattice = |i: usize| {
                         luma_scene::truss::Truss::is_lattice(&frame.meshes[frame.draws[i].mesh].key)
