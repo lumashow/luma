@@ -251,6 +251,29 @@ class VenueGroupTests(unittest.TestCase):
         self.assertEqual(venue.generate_groups().names(), ("back_movers",))
         self.assertEqual(calls[-1], ("venue.generate_groups", {}))
 
+    def test_an_audience_area_is_drawn_and_changed_by_its_handle(self) -> None:
+        calls = []
+        row = {"id": "a1", "label": "Pit", "outline": [[0, 1], [4, 1], [2, 5]],
+               "height": 0, "density": 1, "dress": "auto", "size": 8}
+
+        def host_call(method, payload):
+            calls.append((method, payload))
+            return {"areas": [row], "changed": "a1" if payload else None}
+
+        venue = Venue({}, host_call=host_call, workspace=Path(tempfile.mkdtemp()))
+        pit = venue.audience_area([(0, 1), (4, 1), (2, 5)], label="Pit")
+        self.assertEqual(pit.outline, ((0.0, 1.0), (4.0, 1.0), (2.0, 5.0)))
+        venue.audience_area(area=pit, density=0.5)
+        self.assertEqual(calls[-1], ("venue.audience", {"nodeId": "a1", "density": 0.5}))
+        venue.audience_area(area=pit, dress="club")
+        self.assertEqual(calls[-1], ("venue.audience", {"nodeId": "a1", "dress": "club"}))
+        venue.audience(dress="rave")
+        self.assertEqual(calls[-1], ("venue.audience", {"venueDress": "rave"}))
+        self.assertEqual([area.id for area in venue.audience()], ["a1"])
+        self.assertEqual(calls[-1], ("venue.audience", {}))
+        with self.assertRaises(LumaHostCallError):
+            venue.audience_area()
+
     def test_the_laser_window_reads_and_sets(self) -> None:
         calls = []
 

@@ -43,6 +43,7 @@ use crate::services::stage_ops::{AimTarget, Draft, Filter, Stage, StageError};
 use crate::stage_render::{self, Shot, VenueGeometry, MAX_DIMENSION};
 use crate::sync::triggers::TurnAttribution;
 use crate::sync::venue_files::VenueFiles;
+use luma_scene::audience::DressCode;
 use luma_scene::environment::{HazeAppearance, SkyParams, VenueEnvironment, VenueHaze};
 use luma_scene::venue_tiles::TileMap;
 use luma_scene::View;
@@ -1032,6 +1033,46 @@ impl VenueHost {
         Ok(json!({ "describe": self.stage().summary().await? }))
     }
 
+    /// Where the audience stands and how it dresses; given anything, changes
+    /// the venue's dress code, or draws or changes one area and says which.
+    async fn audience(&self, request: AudienceRequest) -> Result<Value, HostCallError> {
+        if let Some(dress) = &request.venue_dress {
+            self.stage().set_dress(dress_code(dress)?).await?;
+        }
+        let changed = if request.changes() {
+            let report = self
+                .stage()
+                .set_audience(
+                    request.node_id.as_deref(),
+                    request.outline.as_deref(),
+                    request.height,
+                    request.density,
+                    request.dress.as_deref().map(dress_code).transpose()?,
+                    request.label.as_deref(),
+                )
+                .await?;
+            Some(report.node_id)
+        } else {
+            None
+        };
+        let (dress, areas) = self.stage().audience().await?;
+        let areas: Vec<Value> = areas
+            .into_iter()
+            .map(|(placed, label)| {
+                json!({
+                    "id": placed.node,
+                    "label": label,
+                    "outline": placed.area.outline.iter().map(|at| at.to_array()).collect::<Vec<_>>(),
+                    "height": placed.height,
+                    "density": placed.area.density,
+                    "dress": dress_name(placed.area.dress),
+                    "size": luma_scene::audience::size_m2(&placed.area.outline),
+                })
+            })
+            .collect();
+        Ok(json!({ "changed": changed, "areas": areas, "dress": dress_name(dress) }))
+    }
+
     /// Move one light, keeping its id.
     async fn move_light(&self, request: MoveRequest) -> Result<Value, HostCallError> {
         let socket = match (&request.host_node_id, request.face, request.stay) {
@@ -1555,6 +1596,7 @@ impl HostCallHandler for VenueHost {
                     "venue.distribute" => self.distribute(decode(payload)?).await,
                     "venue.move" => self.move_light(decode(payload)?).await,
                     "venue.room" => self.room(decode(payload)?).await,
+                    "venue.audience" => self.audience(decode(payload)?).await,
                     "venue.chain" => self.chain(decode(payload)?).await,
                     "venue.query" => self.query(decode(payload)?).await,
                     "venue.extent" => self.extent(decode(payload)?).await,
@@ -1749,6 +1791,55 @@ fn described_haze(haze: VenueHaze) -> Value {
         "no haze".to_string()
     });
     value
+}
+
+/// An audience area to draw, or with `node_id` to change; empty to read them.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct AudienceRequest {
+    node_id: Option<String>,
+    /// Its corners, `(u, v)` in plan metres.
+    outline: Option<Vec<[f64; 2]>>,
+    height: Option<f64>,
+    density: Option<f64>,
+    /// The area's own dress code, by name.
+    dress: Option<String>,
+    /// The venue's.
+    venue_dress: Option<String>,
+    label: Option<String>,
+}
+
+impl AudienceRequest {
+    fn changes(&self) -> bool {
+        self.node_id.is_some()
+            || self.outline.is_some()
+            || self.height.is_some()
+            || self.density.is_some()
+            || self.dress.is_some()
+            || self.label.is_some()
+    }
+}
+
+/// What an agent calls leaving a dress code to the venue.
+const AUTO_DRESS: &str = "auto";
+
+fn dress_code(name: &str) -> Result<Option<DressCode>, HostCallError> {
+    if name == AUTO_DRESS {
+        return Ok(None);
+    }
+    DressCode::named(name).map(Some).ok_or_else(|| {
+        let names = DressCode::ALL
+            .map(|code| code.label().to_lowercase())
+            .join(", ");
+        HostCallError::new(
+            "invalid_argument",
+            format!("`{name}` is no dress code: {names} or {AUTO_DRESS}"),
+        )
+    })
+}
+
+fn dress_name(dress: Option<DressCode>) -> String {
+    dress.map_or(AUTO_DRESS.to_string(), |code| code.label().to_lowercase())
 }
 
 /// The venue's laser window, in degrees; empty to read it.
