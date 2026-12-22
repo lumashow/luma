@@ -141,14 +141,11 @@ fn quad_prepare(frag: vec2<f32>, ray: SceneRay) {
     quad_share = cache_params.params.z != 0u && subgroupBallot(cache_in_bounds).x == 0xFFFFFFFFu;
     quad_ray = ray;
     quad_ray.hit_dist = quad_hit_min;
-    // The ray through the corner the four pixels share, built exactly as
-    // `scene_ray` builds a pixel ray.
+    // The ray through the corner the four pixels share.
     let size = vec2<f32>(haze.transport.w, haze.transport.z);
     let centre = floor(frag * 0.5) * 2.0 + 1.0;
     let uv = centre / size;
-    let ndc_xy = vec2<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
-    let far_world = world_from_ndc(vec3<f32>(ndc_xy, 0.5));
-    quad_ray.dir = normalize(far_world - haze.camera_pos.xyz);
+    quad_ray.dir = view_direction(uv);
     quad_ray.uv = uv;
     quad_ray.fog_span = medium_lighting_span(haze.medium, haze.camera_pos.xyz, quad_ray.dir, haze.shadow.w);
 }

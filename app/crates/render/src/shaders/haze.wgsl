@@ -52,7 +52,7 @@ fn native_lights(frag: vec2<f32>) -> LightCursor {
 }
 
 // The grid's light scattered toward the camera along `ray` from `near` to
-// what it hits: the grid's slices front to back (`integrate_grid`'s), from
+// what it hits: the grid's slices front to back (`light_grid`'s), from
 // slice `first` on, every `step`th; the light of each read between the
 // grid's columns at `uv`, the haze in it integrated along the ray
 // (`medium_integral`), each slice scattering `1 - e^-τ` of its light, dimmed
@@ -67,7 +67,6 @@ fn grid_slices(uv_at: vec2<f32>, ray: SceneRay, near: f32, first: u32, step: u32
     let depth = span.y - span.x;
     let last = min(u32(ceil(sqrt((end - span.x) / depth) * size.z)), u32(size.z));
     let begin = u32(sqrt((near_t - span.x) / depth) * size.z);
-    let prefix = f32(textureDimensions(camera_fog).z);
     var scattered = vec3<f32>(0.0);
     for (var k = begin + first; k < last; k += step) {
         let light = textureSampleLevel(fog_grid, haze_noise_sampler, vec3<f32>(uv, (f32(k) + 0.5) / size.z), 0.0).rgb * 256.0;
@@ -80,11 +79,9 @@ fn grid_slices(uv_at: vec2<f32>, ray: SceneRay, near: f32, first: u32, step: u32
         let stop = min(mix(span.x, span.y, b * b), end);
         if stop <= start { continue; }
         let tau = haze.depth.z * medium_integral(haze.medium, haze.camera_pos.xyz, ray.dir, start, stop);
-        // What reaches the slice's front from the camera (outdoors the air
-        // before the grid too), as `integrate_grid` stores it: the same
-        // prefix the beams before their handover are dimmed by
-        // (`transport_transmittance`).
-        let through = textureSampleLevel(camera_fog, haze_noise_sampler, vec3<f32>(uv, (f32(k) + 0.5) / prefix), 0.0).a;
+        // What the camera sees of the slice's front, by the volume the beams
+        // before their handover are dimmed by (`transport_transmittance`).
+        let through = camera_fog_at(uv_at, a);
         scattered += through * light * (1.0 - exp(-tau));
     }
     return scattered;

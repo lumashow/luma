@@ -125,14 +125,19 @@ fn transport_transmittance(ray: SceneRay, li: u32, t: f32, world: vec3<f32>) -> 
 
 fn camera_transmittance(ray: SceneRay, t: f32) -> f32 {
     if GRID_FOG {
-        let size = vec3<f32>(textureDimensions(camera_fog));
         let span = ray.fog_span;
-        let radial = sqrt(clamp((t - span.x) / max(span.y - span.x, 1e-5), 0.0, 1.0));
-        let z = (radial * (size.z - 1.0) + 0.5) / size.z;
-        let uv = clamp(ray.uv, 0.5 / size.xy, 1.0 - 0.5 / size.xy);
-        return textureSampleLevel(camera_fog, haze_noise_sampler, vec3<f32>(uv, z), 0.0).a;
+        return camera_fog_at(ray.uv, sqrt(clamp((t - span.x) / max(span.y - span.x, 1e-5), 0.0, 1.0)));
     }
     return exp(-medium_depth(ray.medium, t));
+}
+
+// The camera volume at `uv` of the picture, `radial` of the way through its
+// slices.
+fn camera_fog_at(uv: vec2<f32>, radial: f32) -> f32 {
+    let size = vec3<f32>(textureDimensions(camera_fog));
+    let at = clamp(uv, 0.5 / size.xy, 1.0 - 0.5 / size.xy);
+    return textureSampleLevel(camera_fog, haze_noise_sampler,
+        vec3<f32>(at, (radial * (size.z - 1.0) + 0.5) / size.z), 0.0).a;
 }
 
 fn haze_density_at(p: vec3<f32>) -> f32 {
@@ -301,6 +306,12 @@ struct SceneRay {
     fog_span: vec2<f32>,
 };
 
+// The view ray through `uv` of the picture.
+fn view_direction(uv: vec2<f32>) -> vec3<f32> {
+    let far_world = world_from_ndc(vec3<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 0.5));
+    return normalize(far_world - haze.camera_pos.xyz);
+}
+
 fn scene_ray(frag: vec2<f32>) -> SceneRay {
     // This target may be smaller than the depth buffer (`haze_resolution`), so
     // the ray is built from *this* pass's uv and the depth comes from this
@@ -329,9 +340,8 @@ fn scene_ray(frag: vec2<f32>) -> SceneRay {
     let raw_depth = select(far_raw, near_raw, checker == 1u);
     let view_depth = linear_view_depth(raw_depth);
 
+    let ray_dir = view_direction(uv);
     let ndc_xy = vec2<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
-    let far_world = world_from_ndc(vec3<f32>(ndc_xy, 0.5));
-    let ray_dir = normalize(far_world - haze.camera_pos.xyz);
     let world_hit = world_from_ndc(vec3<f32>(ndc_xy, raw_depth));
     let hit_dist = length(world_hit - haze.camera_pos.xyz);
 

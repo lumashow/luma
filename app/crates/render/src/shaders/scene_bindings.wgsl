@@ -158,8 +158,8 @@ struct FixtureShadowMatrix {
 @group(3) @binding(12) var fixture_shadow_map_extra: texture_depth_2d_array;
 // The cells behind the cones that a face of cells casts (`panel.rs`).
 @group(3) @binding(20) var<storage, read> panel_data: array<vec4<f32>>;
-// The far-field fog prefix (`haze_integrate.wgsl`): cumulative camera
-// transmittance in `.a` per fog column and quadratic radial slice. Read by
+// The haze's camera volume (`haze_camera.wgsl`): cumulative camera
+// transmittance in `.a` per column and quadratic radial slice. Read by
 // `surface_transmittance` when `globals.surface_fog.y` selects the grid.
 @group(3) @binding(13) var surface_fog_grid: texture_3d<f32>;
 // Per-tile surface depth split (`light_index_build.wgsl::surface_fill`):

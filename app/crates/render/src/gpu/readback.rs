@@ -332,7 +332,7 @@ impl PendingFrame {
             // Consecutive end samples partition the frame, per `QUERY_COUNT`.
             // A zero haze end means haze did not run; a whole-frame zero means
             // the driver dropped the samples.
-            let [start, scene_end, haze_end, composite_end, index0, index1, grid0, grid1, prepared, lit] =
+            let [start, scene_end, haze_end, composite_end, index0, index1, grid0, grid1, prepared] =
                 [
                     Base::Start,
                     Base::SceneEnd,
@@ -343,7 +343,6 @@ impl PendingFrame {
                     Base::GridStart,
                     Base::GridEnd,
                     Base::GridPrepared,
-                    Base::GridLit,
                 ]
                 .map(|sample| timestamps[sample as usize]);
             let haze_ran = haze_end > 0;
@@ -421,12 +420,7 @@ impl PendingFrame {
                         0.0
                     },
                     gpu_fog_light_ms: if profile.grid_fog {
-                        span(prepared, lit)
-                    } else {
-                        0.0
-                    },
-                    gpu_fog_integrate_ms: if profile.grid_fog {
-                        span(lit, grid1)
+                        span(prepared, grid1)
                     } else {
                         0.0
                     },

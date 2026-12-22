@@ -474,10 +474,6 @@ impl Renderer {
             .map(|c| frame.camera.eye.distance(c.position) + c.range)
             .fold(1.0_f32, f32::max)
             .min(camera_far);
-        // The surface takes outdoor camera transmittance from the far-field
-        // fog grid on frames that run the fog chain, so the scene pass is
-        // encoded after `fog-transmittance` then; otherwise it marches.
-        let scene_after_fog = grid_fog;
         // The bounced light (`bounce.rs`) takes this frame's stage. Where it
         // is live the house's flat fill, which stands in for the house
         // lamps' bounce off the floor, gives way to the bounce itself.
@@ -907,9 +903,7 @@ impl Renderer {
             depth_view,
             haze_view,
             fog_grid,
-            fog_integral,
-            fog_transmittance,
-            fog_tau,
+            fog_camera,
             fog_columns,
             fog_candidates,
             output_view,
@@ -943,9 +937,7 @@ impl Renderer {
                 t.depth.clone(),
                 t.haze.clone(),
                 t.fog.incident.clone(),
-                t.fog.integral.clone(),
-                t.fog.transmittance.clone(),
-                t.fog.tau.clone(),
+                t.fog.camera.clone(),
                 t.fog.columns.clone(),
                 t.fog.candidates.clone(),
                 presentation.view().clone(),
@@ -1033,7 +1025,7 @@ impl Renderer {
                             12,
                             wgpu::BindingResource::TextureView(&self.fixture_shadow_map_extra),
                         ),
-                        binding(13, wgpu::BindingResource::TextureView(&fog_transmittance)),
+                        binding(13, wgpu::BindingResource::TextureView(&fog_camera)),
                         binding(14, index_bindings.surface_splits.as_entire_binding()),
                         binding(15, wgpu::BindingResource::TextureView(&ambient_visibility)),
                         binding(16, wgpu::BindingResource::TextureView(&shaft_view)),
@@ -1052,7 +1044,7 @@ impl Renderer {
             .map(|(core, rest)| cluster_group("bounce-clusters", core, rest));
         // This block runs to the end of the function: `encode_scene` below
         // captures its draw closures and is called either here or, when the
-        // surface pass reads the fog grid, after `fog-integrate`.
+        // surface pass reads the camera volume, after `fog-camera`.
         {
             let mut pending_start = profile_resources.as_ref().map(|(queries, ..)| queries);
             let all_opaque: Vec<usize> = (0..opaque).collect();
@@ -1553,9 +1545,9 @@ impl Renderer {
             }
 
             // The scene pass reads nothing the haze chain writes unless the
-            // surface transmittance comes from the fog grid; then it is
-            // encoded after `fog-transmittance` instead of here, still ahead
-            // of the haze pass, so the legacy timestamp slots keep their order.
+            // surface transmittance comes from the camera volume; then it is
+            // encoded after `fog-camera` instead of here, still ahead of the
+            // haze pass, so the legacy timestamp slots keep their order.
             // The haze's glow, from every cone's light past its shadow map
             // and the lasers', before the surfaces read it.
             self.haze_glow.encode(
@@ -1654,7 +1646,7 @@ impl Renderer {
                     draw_range(&mut pass, &transparent[slot..=slot]);
                 }
             });
-            if !scene_after_fog {
+            if !grid_fog {
                 encode_scene(
                     &mut encoder,
                     &mut pass_queries,
@@ -1694,49 +1686,16 @@ impl Renderer {
                 .create_bind_group(&wgpu::BindGroupDescriptor {
                     label: Some("fog-grid-read"),
                     layout: &self.gpu.fog_grid_read_layout,
-                    entries: &[binding(
-                        0,
-                        wgpu::BindingResource::TextureView(&fog_integral),
-                    )],
+                    entries: &[binding(0, wgpu::BindingResource::TextureView(&fog_camera))],
                 });
-            let grid_integrate = self
+            let camera_write = self
                 .gpu
                 .device
                 .create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("fog-integrate"),
-                    layout: &self.gpu.fog_integrate_layout,
-                    entries: &[
-                        binding(0, wgpu::BindingResource::TextureView(&fog_integral)),
-                        binding(1, wgpu::BindingResource::TextureView(&fog_grid)),
-                        binding(2, wgpu::BindingResource::TextureView(&fog_columns)),
-                    ],
+                    label: Some("fog-camera"),
+                    layout: &self.gpu.fog_camera_layout,
+                    entries: &[binding(0, wgpu::BindingResource::TextureView(&fog_camera))],
                 });
-            let grid_transmittance =
-                self.gpu
-                    .device
-                    .create_bind_group(&wgpu::BindGroupDescriptor {
-                        label: Some("fog-transmittance"),
-                        layout: &self.gpu.fog_tau_write_layout,
-                        entries: &[
-                            binding(0, wgpu::BindingResource::TextureView(&fog_transmittance)),
-                            binding(1, wgpu::BindingResource::TextureView(&fog_grid)),
-                            binding(2, wgpu::BindingResource::TextureView(&fog_columns)),
-                            binding(3, wgpu::BindingResource::TextureView(&fog_tau)),
-                        ],
-                    });
-            let grid_integrate_reuse =
-                self.gpu
-                    .device
-                    .create_bind_group(&wgpu::BindGroupDescriptor {
-                        label: Some("fog-integrate-reuse"),
-                        layout: &self.gpu.fog_tau_read_layout,
-                        entries: &[
-                            binding(0, wgpu::BindingResource::TextureView(&fog_integral)),
-                            binding(1, wgpu::BindingResource::TextureView(&fog_grid)),
-                            binding(2, wgpu::BindingResource::TextureView(&fog_columns)),
-                            binding(3, wgpu::BindingResource::TextureView(&fog_tau)),
-                        ],
-                    });
             let grid_write = self
                 .gpu
                 .device
@@ -1823,12 +1782,11 @@ impl Renderer {
             // Compute-lane order: on a grid-fed surface frame the medium cache
             // and the compaction classify are encoded after the scene pass.
             // Nothing ahead of the scene reads either — `fog-prepare` and
-            // `fog-transmittance` bind the cache slot but never sample it, and
+            // `fog-camera` bind the cache slot but never sample it, and
             // `fog-grid`, the residual and the hot kernel all follow the scene —
-            // while ahead of `fog-prepare` they only delay the transmittance
-            // prefix the scene's fragment stage waits on.
-            let medium_cache_late = scene_after_fog && grid_fog;
-            if !medium_cache_late {
+            // while ahead of `fog-prepare` they only delay the camera volume the
+            // scene's fragment stage waits on.
+            if !grid_fog {
                 encode_medium_cache(&mut encoder, &mut pass_queries, &self.gpu);
             }
 
@@ -1918,17 +1876,6 @@ impl Renderer {
                     hot,
                 )
             };
-            let grid_read_transmittance =
-                self.gpu
-                    .device
-                    .create_bind_group(&wgpu::BindGroupDescriptor {
-                        label: Some("fog-grid-read-transmittance"),
-                        layout: &self.gpu.fog_grid_read_layout,
-                        entries: &[binding(
-                            0,
-                            wgpu::BindingResource::TextureView(&fog_transmittance),
-                        )],
-                    });
             for k in 0..haze_passes {
                 let uniform = HazeUniform {
                     medium,
@@ -2150,22 +2097,15 @@ impl Renderer {
                                 &crate::haze_compact::Groups {
                                     haze: &bind_group_early,
                                     light_index: &light_index_bg,
-                                    grid: &grid_read_transmittance,
+                                    grid: &grid_read,
                                 },
                                 &compact_bind_group(true, false),
                             );
                         }
                     };
-                    // Encoded after the scene on a grid-fed surface frame: the
-                    // classify writes only the interval cache and the residual
-                    // planes/list, whose first readers are the residual and hot
-                    // kernels behind `fog-integrate`.
-                    if !scene_after_fog {
-                        encode_classify(&mut encoder, &mut pass_queries);
-                    }
-                    // The prefix passes never sample the medium cache; the early
-                    // group binds the static field in its slot so they do not wait
-                    // for the medium-cache pass.
+                    // These two never sample the medium cache; the early group
+                    // binds the static field in its slot so they do not wait for
+                    // the medium-cache pass.
                     let prefix_group = &bind_group_early;
                     let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                         label: Some("fog-grid"),
@@ -2190,36 +2130,33 @@ impl Renderer {
                         1,
                     );
                     drop(pass);
-                    if scene_after_fog {
-                        // Grid-sourced surface transmittance: the camera prefix
-                        // needs only the columns, so the surface pass follows it
-                        // here and overlaps the lit grid as it used to overlap the
-                        // whole chain.
-                        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                            label: Some("fog-transmittance"),
-                            timestamp_writes: pass_queries.compute("fog-transmittance", None),
-                        });
-                        pass.set_pipeline(&self.gpu.fog_transmittance_pipeline);
-                        pass.set_bind_group(0, prefix_group, &[]);
-                        pass.set_bind_group(1, &light_index_bg, &[]);
-                        pass.set_bind_group(2, &grid_transmittance, &[]);
-                        pass.dispatch_workgroups(
-                            width.div_ceil(fog_tile),
-                            height.div_ceil(fog_tile),
-                            1,
-                        );
-                        drop(pass);
-                        encode_scene(
-                            &mut encoder,
-                            &mut pass_queries,
-                            &self.gpu,
-                            profile_resources.as_ref().map(|(queries, ..)| queries),
-                        );
-                        encode_classify(&mut encoder, &mut pass_queries);
-                    }
-                    if medium_cache_late {
-                        encode_medium_cache(&mut encoder, &mut pass_queries, &self.gpu);
-                    }
+                    // The surfaces' transmittance is the camera volume's, so
+                    // the scene pass follows it here and overlaps the lit grid.
+                    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                        label: Some("fog-camera"),
+                        timestamp_writes: pass_queries.compute("fog-camera", None),
+                    });
+                    pass.set_pipeline(&self.gpu.fog_camera_pipeline);
+                    pass.set_bind_group(0, prefix_group, &[]);
+                    pass.set_bind_group(1, &light_index_bg, &[]);
+                    pass.set_bind_group(2, &camera_write, &[]);
+                    pass.dispatch_workgroups(
+                        width.div_ceil(crate::fog_grid::CAMERA_TILE),
+                        height.div_ceil(crate::fog_grid::CAMERA_TILE),
+                        1,
+                    );
+                    drop(pass);
+                    encode_scene(
+                        &mut encoder,
+                        &mut pass_queries,
+                        &self.gpu,
+                        profile_resources.as_ref().map(|(queries, ..)| queries),
+                    );
+                    // The classify writes only the interval cache and the
+                    // residual planes and list, whose first readers are the
+                    // residual and hot kernels behind the grid.
+                    encode_classify(&mut encoder, &mut pass_queries);
+                    encode_medium_cache(&mut encoder, &mut pass_queries, &self.gpu);
                     self.fog_blocks_valid = true;
                     let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                         label: Some("fog-classify"),
@@ -2247,7 +2184,7 @@ impl Renderer {
                                 wgpu::ComputePassTimestampWrites {
                                     query_set: queries,
                                     beginning_of_pass_write_index: None,
-                                    end_of_pass_write_index: Base::GridLit.index(),
+                                    end_of_pass_write_index: Base::GridEnd.index(),
                                 }
                             }),
                         ),
@@ -2264,43 +2201,6 @@ impl Renderer {
                             .div_ceil(fog_tile)
                             .div_ceil(crate::fog_grid::BLOCK_SIDE),
                         crate::fog_grid::SLICES.div_ceil(crate::fog_grid::BLOCK_SIDE),
-                    );
-                    drop(pass);
-                    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                        label: Some("fog-integrate"),
-                        timestamp_writes: pass_queries.compute(
-                            "fog-integrate",
-                            profile_resources.as_ref().and_then(|(queries, ..)| {
-                                (k == 0).then_some(wgpu::ComputePassTimestampWrites {
-                                    query_set: queries,
-                                    beginning_of_pass_write_index: None,
-                                    end_of_pass_write_index: Base::GridEnd.index(),
-                                })
-                            }),
-                        ),
-                    });
-                    // `fog-transmittance` ran this frame iff the surface reads
-                    // the grid; its per-slice τ then replaces the density taps.
-                    if scene_after_fog {
-                        pass.set_pipeline(&self.gpu.fog_integrate_reuse_pipeline);
-                    } else {
-                        pass.set_pipeline(&self.gpu.fog_integrate_pipeline);
-                    }
-                    pass.set_bind_group(0, &bind_group, &[]);
-                    pass.set_bind_group(1, &light_index_bg, &[]);
-                    pass.set_bind_group(
-                        2,
-                        if scene_after_fog {
-                            &grid_integrate_reuse
-                        } else {
-                            &grid_integrate
-                        },
-                        &[],
-                    );
-                    pass.dispatch_workgroups(
-                        width.div_ceil(fog_tile),
-                        height.div_ceil(fog_tile),
-                        1,
                     );
                     drop(pass);
                     if let Some(plan) = compact_plan.as_ref() {

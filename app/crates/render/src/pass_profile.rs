@@ -30,16 +30,15 @@ pub(crate) enum Base {
     /// The light-index build's start and end.
     LightIndexStart,
     LightIndexEnd,
-    /// The fog grid's first pass's start, and its integrate's end.
+    /// The fog grid's first pass's start, and its lighting's end.
     GridStart,
     GridEnd,
-    /// The fog grid's prepare and lighting ends.
+    /// The fog grid's prepare's end.
     GridPrepared,
-    GridLit,
 }
 
 impl Base {
-    pub(crate) const COUNT: u32 = 10;
+    pub(crate) const COUNT: u32 = 9;
 
     #[must_use]
     pub(crate) fn index(self) -> Option<u32> {

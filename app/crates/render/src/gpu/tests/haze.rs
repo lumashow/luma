@@ -42,10 +42,10 @@ fn shared_fog_visibility_updates_after_a_caster_moves() -> anyhow::Result<()> {
             .as_ref()
             .unwrap()
             .fog
-            .integral
+            .incident
             .texture()
             .depth_or_array_layers(),
-        crate::fog_grid::SLICES + 1
+        crate::fog_grid::SLICES
     );
     frame.draws[1].model = Mat4::from_translation(Vec3::new(30.0, 0.0, 5.0));
     let open = renderer.render(&frame, 160, 120, 1)?;

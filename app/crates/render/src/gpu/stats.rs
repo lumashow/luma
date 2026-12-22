@@ -86,14 +86,12 @@ pub struct FrameTimings {
     /// overlaps the start of the render passes, so it is a component of
     /// [`Self::gpu_scene_ms`] rather than an addition to it.
     pub gpu_index_ms: f64,
-    /// First shared lighting and prefix-integration span, including dependency waits.
+    /// The shared lighting's span, including dependency waits.
     pub gpu_fog_grid_ms: f64,
     /// Conservative camera-column preparation; part of `gpu_fog_grid_ms`.
     pub gpu_fog_prepare_ms: f64,
     /// Shared volume lighting after column preparation.
     pub gpu_fog_light_ms: f64,
-    /// Density quadrature and prefix integration after shared lighting.
-    pub gpu_fog_integrate_ms: f64,
     /// CPU time for scene preparation, command encoding and queue submission.
     pub cpu_encode_submit_ms: f64,
     /// CPU time spent preparing the deterministic surface-light index.

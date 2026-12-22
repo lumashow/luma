@@ -390,17 +390,10 @@ pub struct Gpu {
     fog_prepare_layout: wgpu::BindGroupLayout,
     fog_classify_layout: wgpu::BindGroupLayout,
     fog_classify_pipeline: wgpu::ComputePipeline,
-    fog_integrate_pipeline: wgpu::ComputePipeline,
-    /// `integrate_grid` with `TRANSMITTANCE_ONLY`: the camera prefix the
-    /// surface pass reads, encoded right after `fog-prepare`.
-    fog_transmittance_pipeline: wgpu::ComputePipeline,
-    /// `fog-integrate` reading the per-slice τ that `fog-transmittance`
-    /// recorded, for frames where that prefix ran (grid-sourced surface
-    /// transmittance); otherwise `fog_integrate_pipeline` taps the density.
-    fog_integrate_reuse_pipeline: wgpu::ComputePipeline,
-    fog_integrate_layout: wgpu::BindGroupLayout,
-    fog_tau_write_layout: wgpu::BindGroupLayout,
-    fog_tau_read_layout: wgpu::BindGroupLayout,
+    /// The haze's camera volume (`haze_camera.wgsl`), which the surfaces read
+    /// too.
+    fog_camera_pipeline: wgpu::ComputePipeline,
+    fog_camera_layout: wgpu::BindGroupLayout,
     fog_grid_write_layout: wgpu::BindGroupLayout,
     fog_grid_read_layout: wgpu::BindGroupLayout,
     /// Indexed by [`Channels::index`]: the same pass, targeting each output
