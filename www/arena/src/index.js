@@ -5,7 +5,7 @@ import icon from "./icon.png";
 import dusk from "./dusk.png";
 import {
   home, methodology, openaiTrialBoard, mainPairedBoard, openaiVideoEval, publicBoard,
-  OPENAI_ABLATION_MODELS, OPENAI_ABLATION_ONLY, CSS, CSS_VERSION,
+  OPENAI_ABLATION_MODELS, MAIN_HIDDEN_V6, CSS, CSS_VERSION,
 } from "./pages.js";
 import { recomputeAll } from "./recompute.js";
 import { ogPng } from "./og.js";
@@ -297,10 +297,11 @@ async function board(env, requested = null) {
     out.facts = factsBySuite.get(displaySuite) || {};
     if (featured.results.length) {
       out.featured = featured.results;
-    } else if (req && evalSet.has(req)) {
-      // Build up to 4 blind preview pairs directly from uploaded eval clips (preferring section 1 drops).
+    } else if (evalClips.results.length) {
+      // Build up to 4 blind preview pairs directly from uploaded clips (preferring section 1 drops of headline models).
       const bySpot = new Map();
       for (const c of evalClips.results) {
+        if (featuredSuite === "v6" && req !== "v6-openai" && MAIN_HIDDEN_V6.has(c.author)) continue;
         const k = `${c.task}|${c.section}`;
         let list = bySpot.get(k);
         if (!list) { list = []; bySpot.set(k, list); }
@@ -532,7 +533,7 @@ async function pool(env, suite = activeSuite(env), votePool = "main") {
       if (hidden.has(c.author)) continue;
       if (suite === "v6") {
         if (votePool === "openai" && !OPENAI_ABLATION_MODELS.has(c.author)) continue;
-        if (votePool !== "openai" && OPENAI_ABLATION_ONLY.has(c.author)) continue;
+        if (votePool !== "openai" && MAIN_HIDDEN_V6.has(c.author)) continue;
       }
     }
     const at = c.task + "|" + c.section;

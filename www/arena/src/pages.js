@@ -686,6 +686,15 @@ export const OPENAI_ABLATION_ONLY = new Set([
   "gpt-6.3-astra · max · luma-tools",
 ]);
 
+export const MAIN_HIDDEN_V6 = new Set([
+  ...OPENAI_ABLATION_ONLY,
+  "gpt-6.3-astra · medium · video",
+  "gpt-6.3-astra · high · video",
+  "claude-opus-5-6 · medium",
+  "claude-sonnet-5-6 · medium",
+  "claude-sonnet-5-6 · high",
+]);
+
 const OPENAI_TRIALS = {
   "gpt-6.3-astra · max · native-av": {
     name: "Native audio + video",
@@ -724,9 +733,9 @@ export function mainPairedBoard(board) {
   if (!board) return board;
   const filterSuite = s => (!s || s.suite !== "v6") ? s : {
     ...s,
-    models: (s.models || []).filter(m => !OPENAI_ABLATION_ONLY.has(m.model)),
+    models: (s.models || []).filter(m => !MAIN_HIDDEN_V6.has(m.model)),
     pairings: (s.pairings || []).filter(
-      p => !OPENAI_ABLATION_ONLY.has(p.a) && !OPENAI_ABLATION_ONLY.has(p.b)
+      p => !MAIN_HIDDEN_V6.has(p.a) && !MAIN_HIDDEN_V6.has(p.b)
     ),
   };
   const next = filterSuite(board);
