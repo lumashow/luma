@@ -15,9 +15,9 @@
   "r2_buckets": [{ "binding": "CLIPS", "bucket_name": "luma-arena-clips" }],
   "triggers": { "crons": ["*/5 * * * *"] },
   "vars": {
-    "ACTIVE_SUITE": "v5",
-    "FALLBACK_SUITE": "v4",
-    "EVAL_SUITES": "v6",
+    "ACTIVE_SUITE": "v6",
+    "FALLBACK_SUITE": "v5",
+    "EVAL_SUITES": "",
     "MIN_SUITE_VOTES": "15",
     "SENTINEL": "0.05",
     "CHECK": "0.10",
