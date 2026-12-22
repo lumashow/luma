@@ -993,6 +993,54 @@ luma.views.arrange.open(tracks[0])
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_light_snaps_to_a_real_model_face() {
+    use luma_scene::mesh::{box_mesh, export::glb, Material};
+    let Some(f) = Fixture::new("venue surface").await else {
+        return;
+    };
+    let (venue, thread) = f.empty_venue().await;
+    let path = f._dir.path().join("riser.glb");
+    std::fs::write(
+        &path,
+        glb(&box_mesh(glam::vec3(4., 2., 1.)), &Material::default()),
+    )
+    .unwrap();
+    let code = format!(
+        r#"
+from math import dist
+v = luma.venue
+box = v.import_glb({}, at=(2, -3, 1), yaw=90)
+side = v.surface(box,near=(4,-3,1))
+assert dist(side.point,(2.5,-3,1)) < 1e-8 and dist(side.normal,(1,0,0)) < 1e-8, side
+head = v.fixture_library("rogue r2 spot")[0]
+v.place(head.path, mode=head.mode(18), at=(0,0))
+light = v.fixtures[-1]
+v.snap(light, on=box, near=(2,-3,4))
+standing, = v.nodes(ids=[light])
+assert standing.at == (2,-3) and standing.trim == 2 and standing.host != box.id, standing
+for near in [(4,-3,1), (2,-3,-1)]:
+    try:
+        v.snap(light, on=box, near=near)
+        raise AssertionError("stood on a side or the underside")
+    except luma.VenueRefused as e:
+        assert "top face" in str(e), e
+    same, = v.nodes(ids=[light])
+    assert (same.at,same.trim,same.host) == (standing.at,standing.trim,standing.host)
+v.snap(light, on=box, near=(4,-3,1), attach=True)
+mounted, = v.nodes(on=box)
+assert mounted.id == light.id and dist(mounted.face,side.normal) < 1e-8, mounted
+assert mounted.at[0] >= side.point[0]
+v.remove(box)
+assert not v.fixtures
+"#,
+        json!(path)
+    );
+    let out = f.run_in_venue(&thread, &venue, &code).await;
+    expect_ok(&out, "snap to a model");
+    f.service.shutdown_all();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_python_program_places_two_copies_of_one_glb() {
     use luma_scene::mesh::{box_mesh, export::glb, Material};
     let Some(f) = Fixture::new("venue GLB import").await else {

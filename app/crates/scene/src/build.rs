@@ -349,12 +349,17 @@ impl<'a, S: NodeSockets + ?Sized> Scene<'a, S> {
 
     /// For a light this is the beam it leaves at rest — beam is the mount
     /// normal — so it is the one field that answers "is this rig pointing where
-    /// I meant" without a second call. `None` for a node placed by a transform:
-    /// it sits on no face.
+    /// I meant" without a second call. A light held by a transform has
+    /// its own clamp normal even though there is no named host socket.
     #[must_use]
     pub fn mounted_face(&self, node: &str) -> Option<[f64; 3]> {
         let edge = self.graph.edge(node)?;
-        let mate = edge.mate()?;
+        let Some(mate) = edge.mate() else {
+            let pose = self.solved.pose(node)?;
+            return (pose.kind == NodeKind::Fixture).then(|| {
+                facade_from_three(pose.mount().transform_vector3(DVec3::NEG_Y)).to_array()
+            });
+        };
         let host = self
             .world_sockets(&edge.parent)
             .into_iter()

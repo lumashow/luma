@@ -518,6 +518,27 @@ impl VenueHost {
             .ok_or_else(|| HostCallError::new("forbidden", "this venue takes no imports from here"))
     }
 
+    async fn surface(&self, request: SurfaceRequest) -> Result<Value, HostCallError> {
+        // Free child transforms need the reader rollout in deploy/README.md.
+        const MOUNT_MODELS: bool = cfg!(test);
+        if request.light.is_some() && !MOUNT_MODELS {
+            return Err(HostCallError::new("refused", "Persistent model attachments are not enabled yet. Use snap with attach=False for an independent upright light."));
+        }
+        let (point, normal, report) = self
+            .stage()
+            .surface(
+                self.files()?,
+                &request.model,
+                request.near,
+                request.light.as_deref(),
+            )
+            .await?;
+        if let Some(placed) = report {
+            return self.placed(placed).await;
+        }
+        Ok(json!({"point":point,"normal":normal}))
+    }
+
     async fn import_glb(&self, request: ModelRequest) -> Result<Value, HostCallError> {
         let [u, v, trim] = request.at;
         let report = self
@@ -1488,6 +1509,7 @@ impl HostCallHandler for VenueHost {
                     "venue.groups" => self.groups().await,
                     "venue.group" => self.group(decode(payload)?).await,
                     "venue.fixtures" => self.fixtures().await,
+                    "venue.surface" => self.surface(decode(payload)?).await,
                     "venue.import_glb" => self.import_glb(decode(payload)?).await,
                     "venue.import_gdtf" => self.import_gdtf(decode(payload)?).await,
                     "venue.acquire_fixture" => self.acquire_fixture(decode(payload)?).await,
@@ -1838,6 +1860,14 @@ fn patched(value: Option<f64>, current: f32) -> f32 {
 /// A page, not the library: the answer is read by a model, and a thousand
 /// fixtures is a context window rather than an answer.
 const FIXTURE_PAGE_MAX: usize = 100;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SurfaceRequest {
+    model: String,
+    near: [f64; 3],
+    light: Option<String>,
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
