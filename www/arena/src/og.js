@@ -40,6 +40,11 @@ export function ogSvg(board, opts = {}) {
   }
   if (models.length && lo < 1500 && 1500 < hi) ticks.push(`<line x1="${x(1500)}" y1="${topY}" x2="${x(1500)}" y2="${bottom}" stroke="#3a3a3a" stroke-dasharray="4 4"/>`);
 
+  const nameCounts = new Map();
+  for (const m of models) {
+    const n = String(m.name || m.model);
+    nameCounts.set(n, (nameCounts.get(n) || 0) + 1);
+  }
   const rows = models.map((m, i) => {
     const cy = topY + rowH * i + rowH / 2, top = i === 0;
     const name = String(m.name || m.model);
@@ -48,9 +53,11 @@ export function ogSvg(board, opts = {}) {
       const sub = m.subtitle ? `<text x="${PAD + 40}" y="${cy + 18}" ${sans(15)} fill="#7a7a7a">${esc(m.subtitle)}</text>` : "";
       labelSvg = `<text x="${PAD + 40}" y="${m.subtitle ? cy - 4 : cy + 7}" ${sans(21, 500)} fill="${top ? "#fbfaf7" : "#e8e6e1"}">${esc(name)}</text>${sub}`;
     } else {
-      const maker = name.length + String(m.maker || "").length <= 28 && m.maker
+      const showEffort = (nameCounts.get(name) || 0) > 1 && m.effort;
+      const eff = showEffort ? `<tspan dx="8" ${SERIF} font-style="italic" font-size="17" fill="#a8a59e">${esc(String(m.effort).toLowerCase())}</tspan>` : "";
+      const maker = !showEffort && name.length + String(m.maker || "").length <= 28 && m.maker
         ? `<tspan dx="10" ${sans(15)} fill="#6f6f6f">${esc(m.maker)}</tspan>` : "";
-      labelSvg = `<text x="${PAD + 44}" y="${cy + 7}" ${sans(20, 500)} fill="${top ? "#fbfaf7" : "#e8e6e1"}">${esc(name)}${maker}</text>`;
+      labelSvg = `<text x="${PAD + 44}" y="${cy + 7}" ${sans(20, 500)} fill="${top ? "#fbfaf7" : "#e8e6e1"}">${esc(name)}${eff}${maker}</text>`;
     }
     return `<text x="${PAD}" y="${cy + 6}" ${MONO} font-size="17" fill="${top ? EMBER : "#5e5e5e"}">${i + 1}</text>
 ${labelSvg}
