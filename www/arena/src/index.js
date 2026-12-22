@@ -573,11 +573,26 @@ async function question(env, voter, suite = activeSuite(env), votePool = "main")
     "SELECT task, section, left_clip, right_clip, left_author, right_author, a, b, choice, kind FROM votes_v2 WHERE voter = ? AND undone = 0 AND suite = ? ORDER BY id"
   ).bind(voter.id, suite).all()).results;
 
+  const taskVenue = new Map();
+  const allTasks = new Set();
+  const allVenues = new Set();
+  for (const list of shared.values()) {
+    for (const s of list) {
+      allTasks.add(s.task);
+      if (s.venue) {
+        taskVenue.set(s.task, s.venue);
+        allVenues.add(s.venue);
+      }
+    }
+  }
+
   const judged = new Map();
   const seenSent = new Set();
   const voterTaskCount = new Map();
   const voterSpotCount = new Map();
   const lastSeenAt = new Map();
+  const lastSpotSeenAt = new Map();
+  const lastVenueAt = new Map();
   for (let i = 0; i < mine.length; i++) {
     const v = mine[i];
     const k = v.a + "|" + v.b;
@@ -588,24 +603,38 @@ async function question(env, voter, suite = activeSuite(env), votePool = "main")
     const sk = v.task + "|" + v.section;
     voterSpotCount.set(sk, (voterSpotCount.get(sk) || 0) + 1);
     lastSeenAt.set(v.task, i);
+    lastSpotSeenAt.set(sk, i);
+    const vn = taskVenue.get(v.task);
+    if (vn) lastVenueAt.set(vn, i);
   }
-  const allTasks = new Set();
-  for (const list of shared.values()) for (const s of list) allTasks.add(s.task);
-  const cooldown = Math.min(15, Math.max(8, Math.floor(allTasks.size / 3)));
+  const cooldown = Math.min(20, Math.max(8, Math.floor(allTasks.size / 3)));
+  const venueCooldown = Math.min(6, Math.max(2, Math.floor(allVenues.size / 4)));
   const isRecent = task => lastSeenAt.has(task) && (mine.length - lastSeenAt.get(task)) <= cooldown;
+  const isRecentVenue = venue => Boolean(venue) && lastVenueAt.has(venue) && (mine.length - lastVenueAt.get(venue)) <= venueCooldown;
   const fresh = k => shared.get(k).filter(s => !(judged.get(k) || new Set()).has(s.task + "|" + s.section));
   const freshCool = k => fresh(k).filter(s => !isRecent(s.task));
+  const freshCoolVenue = k => freshCool(k).filter(s => !isRecentVenue(s.venue));
   const freshUnseen = k => freshCool(k).filter(s => (voterTaskCount.get(s.task) || 0) === 0);
-  const open = [...shared.keys()].filter(k => fresh(k).length);
-  const openCool = [...shared.keys()].filter(k => freshCool(k).length);
-  const openUnseen = [...shared.keys()].filter(k => freshUnseen(k).length);
+  const freshUnseenVenue = k => freshUnseen(k).filter(s => !isRecentVenue(s.venue));
+  const allKeys = [...shared.keys()];
+  const open = allKeys.filter(k => fresh(k).length);
+  const openCool = allKeys.filter(k => freshCool(k).length);
+  const openCoolVenue = allKeys.filter(k => freshCoolVenue(k).length);
+  const openUnseen = allKeys.filter(k => freshUnseen(k).length);
+  const openUnseenVenue = allKeys.filter(k => freshUnseenVenue(k).length);
+  const recycleCool = allKeys.filter(k => shared.get(k).some(s => !isRecent(s.task)));
+  const recycleCoolVenue = allKeys.filter(k => shared.get(k).some(s => !isRecent(s.task) && !isRecentVenue(s.venue)));
   const roll = Math.random();
 
-  // 1) Sentinel probe: higher probability in a new voter's first 8 votes so trolls are calibrated fast!
-  const sentRate = (mine.length < 8 && voter.trust_label !== "trusted") ? 0.12 : Number(env.SENTINEL || 0.05);
+  // Trusted or well-calibrated voters get mostly fresh pairings instead of frequent anti-troll probes.
+  const established = voter.trust_label === "trusted" || mine.length >= 30;
+  const sentRate = (mine.length < 8 && !established)
+    ? 0.12
+    : (established ? 0.015 : Number(env.SENTINEL || 0.05));
   if (sentinelSpots.length && roll < sentRate) {
     const rankSent = s => [
       isRecent(s.task) ? 1 : 0,
+      isRecentVenue(s.venue) ? 1 : 0,
       seenSent.has(s.task + "|" + s.section) ? 1 : 0,
       voterTaskCount.get(s.task) || 0,
       voterSpotCount.get(s.task + "|" + s.section) || 0,
@@ -621,11 +650,12 @@ async function question(env, voter, suite = activeSuite(env), votePool = "main")
   }
 
   // 2) Flipped repeat consistency probe (same pair answered >= 12 votes ago, not recently heard, never repeated twice!)
-  const repRate = Number(env.REPEAT || 0.10);
+  const repRate = established ? 0.025 : Number(env.REPEAT || 0.10);
   if (roll < sentRate + repRate && mine.length >= 12) {
     const repeatedKeys = new Set(mine.filter(v => v.kind === "repeat").map(v => `${v.task}|${v.section}|${v.a}|${v.b}`));
     const old = mine.slice(0, -12).filter(v =>
       v.kind === "normal" && (v.choice === "left" || v.choice === "right") && !isRecent(v.task) &&
+      !isRecentVenue(taskVenue.get(v.task)) &&
       !repeatedKeys.has(`${v.task}|${v.section}|${v.a}|${v.b}`) &&
       (shared.get(v.a + "|" + v.b) || []).some(s => s.task === v.task && s.section === v.section)
     );
@@ -637,9 +667,9 @@ async function question(env, voter, suite = activeSuite(env), votePool = "main")
     }
   }
 
-  // 3) Settled check pair (prefer outside song cooldown so check pairs never repeat a recent song)
-  const chkRate = Number(env.CHECK || 0.10);
-  const checkBase = openCool.length ? openCool : open;
+  // 3) Settled check pair (prefer outside song & venue cooldown so check pairs never repeat a recent song)
+  const chkRate = established ? 0.04 : Number(env.CHECK || 0.10);
+  const checkBase = openCoolVenue.length ? openCoolVenue : (openCool.length ? openCool : open);
   const settled = checkBase.filter(k => weights.get(k) && weights.get(k).winner);
   let k;
   let kind = "normal";
@@ -649,17 +679,33 @@ async function question(env, voter, suite = activeSuite(env), votePool = "main")
   } else {
     const known = [...weights.values()].map(x => x.weight);
     const fallback = known.length ? Math.max(...known) : 1;
-    const poolKeys = openUnseen.length ? openUnseen : (openCool.length ? openCool : (open.length ? open : [...shared.keys()]));
-    k = drawWeighted(poolKeys, key => weights.has(key) ? weights.get(key).weight : fallback);
+    const recycling = !open.length;
+    const poolKeys = openUnseenVenue.length ? openUnseenVenue
+      : (openUnseen.length ? openUnseen
+      : (openCoolVenue.length ? openCoolVenue
+      : (openCool.length ? openCool
+      : (open.length ? open
+      : (recycleCoolVenue.length ? recycleCoolVenue
+      : (recycleCool.length ? recycleCool : allKeys))))));
+    // Temper Fisher weights so high-uncertainty pairs still get priority without hammering the same 1-2 matchups.
+    const gamma = recycling ? 0.35 : 0.7;
+    k = drawWeighted(poolKeys, key => {
+      const raw = weights.has(key) ? weights.get(key).weight : fallback;
+      return Math.pow(Math.max(raw, 1e-6), gamma);
+    });
   }
 
   const [a, b] = k.split("|");
+  const coolVenueOpts = freshCoolVenue(k);
   const coolOpts = freshCool(k);
-  let options = coolOpts.length ? coolOpts : fresh(k);
+  const freshOpts = fresh(k);
+  let options = coolVenueOpts.length ? coolVenueOpts
+    : (coolOpts.length ? coolOpts
+    : (freshOpts.length ? freshOpts
+    : shared.get(k).filter(s => !isRecent(s.task) && !isRecentVenue(s.venue))));
   if (!options.length) {
-    const first = s => mine.findIndex(v => v.a === a && v.b === b && v.task === s.task && v.section === s.section);
-    const spot = shared.get(k).reduce((x, y) => first(y) < first(x) ? y : x);
-    return askClips(env, voter, suite, spot.by[a], a, spot.by[b], b, spot, kind);
+    const recCool = shared.get(k).filter(s => !isRecent(s.task));
+    options = recCool.length ? recCool : shared.get(k);
   }
   const counts = (await env.DB.prepare(
     "SELECT task, section, count(*) AS n FROM votes_v2 WHERE a = ? AND b = ? AND undone = 0 AND suite = ? GROUP BY task, section"
@@ -667,16 +713,22 @@ async function question(env, voter, suite = activeSuite(env), votePool = "main")
   const perSpot = new Map(counts.map(c => [c.task + "|" + c.section, c.n]));
   const perTask = new Map();
   for (const c of counts) perTask.set(c.task, (perTask.get(c.task) || 0) + c.n);
-  // Rotate cleanly through all 16 songs and all 3 contrasting sections before repeating anything for this voter!
-  const rank = s => [
-    isRecent(s.task) ? 1 : 0,
-    voterTaskCount.get(s.task) || 0,
-    voterSpotCount.get(s.task + "|" + s.section) || 0,
-    lastSeenAt.has(s.task) ? lastSeenAt.get(s.task) : -1,
-    perTask.get(s.task) || 0,
-    perSpot.get(s.task + "|" + s.section) || 0,
-    Math.random(),
-  ];
+  // Rotate cleanly through least-recently-seen songs, venues, and sections (never sticking on one clip).
+  const rank = s => {
+    const sk = s.task + "|" + s.section;
+    return [
+      isRecent(s.task) ? 1 : 0,
+      isRecentVenue(s.venue) ? 1 : 0,
+      voterSpotCount.get(sk) || 0,
+      voterTaskCount.get(s.task) || 0,
+      lastSpotSeenAt.has(sk) ? lastSpotSeenAt.get(sk) : -1,
+      lastSeenAt.has(s.task) ? lastSeenAt.get(s.task) : -1,
+      lastVenueAt.has(s.venue) ? lastVenueAt.get(s.venue) : -1,
+      perTask.get(s.task) || 0,
+      perSpot.get(sk) || 0,
+      Math.random(),
+    ];
+  };
   options = options.map(s => ({ s, r: rank(s) })).sort((x, y) => compare(x.r, y.r));
   const spot = options[0].s;
   return askClips(env, voter, suite, spot.by[a], a, spot.by[b], b, spot, kind);
