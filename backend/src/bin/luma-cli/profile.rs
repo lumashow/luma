@@ -165,7 +165,7 @@ pub async fn run(args: super::Args) -> Result<(), String> {
             .profile_live_frame(&frame, width, height, luma_render::LIVE_SUBFRAMES)
             .map_err(|e| e.to_string())?;
         if i >= 60 {
-            rows.push(serde_json::json!({"time":time,"eval_ms":eval_ms,"build_ms":build_ms,"gpu_ms":timing.gpu_total_ms,"scene_ms":timing.gpu_scene_ms,"haze_ms":timing.gpu_volumetric_ms,"grid_ms":timing.gpu_fog_grid_ms,"prepare_ms":timing.gpu_fog_prepare_ms,"lighting_ms":timing.gpu_fog_light_ms,"integrate_ms":timing.gpu_fog_integrate_ms,"composite_ms":timing.gpu_composite_ms,"encode_ms":timing.cpu_encode_submit_ms,"cluster_ms":timing.cpu_cluster_ms,"detail":timing,"cones":frame.fixture_cones.len(),"shadow_redraws":renderer.shadow_stats().redrawn_maps}));
+            rows.push(serde_json::json!({"time":time,"eval_ms":eval_ms,"build_ms":build_ms,"gpu_ms":timing.gpu_total_ms,"scene_ms":timing.gpu_scene_ms,"haze_ms":timing.gpu_volumetric_ms,"grid_ms":timing.gpu_fog_grid_ms,"prepare_ms":timing.gpu_fog_prepare_ms,"lighting_ms":timing.gpu_fog_light_ms,"composite_ms":timing.gpu_composite_ms,"encode_ms":timing.cpu_encode_submit_ms,"cluster_ms":timing.cpu_cluster_ms,"detail":timing,"cones":frame.fixture_cones.len(),"shadow_redraws":renderer.shadow_stats().redrawn_maps}));
         }
     }
     let artifact = serde_json::json!({"score":score,"title":title,"venue":venue_name,"mode":mode,"size":[width,height],"camera":"fitted front; not the live orbit", "haze":scene.render.haze,"adapter":renderer.gpu().adapter_profile().name,"sample_rate":144,"note":"offscreen production score replay; excludes UI layout, picking and presentation; GPU timestamps every frame", "frames":rows});

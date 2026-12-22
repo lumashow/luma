@@ -797,7 +797,7 @@ fn live_async_presentation_matches_deterministic_capture_without_ui_polling() {
 
     let deadline = Instant::now() + Duration::from_secs(10);
     let presented = loop {
-        if let Some(frame) = live.take_latest() {
+        if let Some(frame) = live.take_next() {
             let frame = frame.unwrap();
             if frame.serial == 4 {
                 break frame;

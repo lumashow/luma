@@ -88,6 +88,8 @@ pub struct Panel {
     /// a chip opened, a verdict given, a figure loaded.
     pub(crate) ui_version: Cell<u64>,
     adrift: bool,
+    /// The transcript shows its end, so nothing of it runs under the composer.
+    at_end: bool,
     /// A panel that leaves the screen (a page without the chat shown) comes
     /// back where it was.
     scrolled_to: std::rc::Rc<Cell<Option<f32>>>,
@@ -131,6 +133,7 @@ impl Panel {
             cells: RefCell::default(),
             ui_version: Cell::new(0),
             adrift: false,
+            at_end: false,
             scrolled_to: std::rc::Rc::default(),
             theme: Theme::dark(),
         }
@@ -1138,7 +1141,7 @@ fn view(s: &Luma, p: &Panel, cx: &mut Cx<Luma>) -> El {
             .agent_node(NodeRole::Card, "Conversation"),
     );
     if has_transcript && !p.read_only {
-        plate = plate.child(tail_cover(footer + theme::CONTENT_GUTTER));
+        plate = plate.child(tail_cover(footer + theme::CONTENT_GUTTER, !p.at_end));
     }
     if has_transcript && p.adrift {
         plate = plate.child(jump_to_bottom(key, footer, theme).animated_changes());
@@ -1210,6 +1213,16 @@ fn transcript_list(p: &Panel, footer: f32) -> El {
                 if let Some(y) = scrolled_to.get() {
                     tx.scroll_to_instant(list.clone(), 0.0, y);
                 }
+            }
+        })
+        .on_at_bottom_if({
+            let key = p.key.clone();
+            move |s: &mut Luma, at_end| match panel_mut(s, &key) {
+                Some(p) if p.at_end != at_end => {
+                    p.at_end = at_end;
+                    true
+                }
+                _ => false,
             }
         })
         .on_scroll_tail_gap_if(theme::SCROLL_BUTTON_THRESHOLD_PX, {
@@ -1480,16 +1493,13 @@ fn jump_to_bottom(key: &PanelKey, footer: f32, theme: &Theme) -> El {
 }
 
 /// Stepped `backdrop_blur` bands with feathered `clip_fade` edges give a
-/// progressive blur toward the top of the transcript.
+/// progressive blur toward the top of the transcript. Two are enough to look
+/// smooth, and each is five to nine render passes every time the window
+/// redraws, which during playback is every refresh.
 fn progressive_blur_top(height: f32) -> El {
     let mut layer = el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0));
     if luma_ui::glass::BACKDROP_BLUR_SUPPORTED {
-        for (share, feather, sigma) in [
-            (1.00, 0.50, 1.5),
-            (0.76, 0.42, 3.5),
-            (0.54, 0.34, 7.0),
-            (0.34, 0.24, 12.0),
-        ] {
+        for (share, feather, sigma) in [(1.00, 0.60, 2.2), (0.66, 0.50, 9.0)] {
             layer = layer.child(
                 el().pin(Some(0.0), Some(0.0), Some(0.0), None)
                     .h(height * share)
@@ -1513,18 +1523,17 @@ fn progressive_blur_top(height: f32) -> El {
 }
 
 /// Progressive blur ramp above and behind the composer dock so scrolled
-/// transcript text dissolves into glass instead of cutting off hard.
-fn tail_cover(room: f32) -> El {
-    const BLUR_RAMP: f32 = 30.0;
-    let total = room + BLUR_RAMP;
+/// transcript text dissolves into glass instead of cutting off hard. The
+/// composer is laid straight on it. `covering` is whether there is any text
+/// behind it: the blur starts where the transcript's own room at its end
+/// does, so without it nothing shows the difference.
+fn tail_cover(room: f32, covering: bool) -> El {
+    const RAMP: f32 = 30.0;
+    const BLUR: f32 = theme::TRANSCRIPT_TAIL - theme::CONTENT_GUTTER;
+    let total = room + RAMP;
     let mut cover = el().pin(Some(0.0), None, Some(0.0), Some(0.0)).h(total);
-    if luma_ui::glass::BACKDROP_BLUR_SUPPORTED {
-        for (extra, feather, sigma) in [
-            (BLUR_RAMP, 24.0, 1.5),
-            (20.0, 20.0, 3.5),
-            (10.0, 18.0, 7.5),
-            (2.0, 16.0, 13.0),
-        ] {
+    if covering && luma_ui::glass::BACKDROP_BLUR_SUPPORTED {
+        for (extra, feather, sigma) in [(BLUR, 14.0, 3.0), (10.0, 18.0, 13.0)] {
             cover = cover.child(
                 el().pin(Some(0.0), None, Some(0.0), Some(0.0))
                     .h(room + extra)
@@ -1548,7 +1557,7 @@ fn tail_cover(room: f32) -> El {
                 .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
                 .child(
                     el().w_full()
-                        .h(BLUR_RAMP)
+                        .h(RAMP)
                         .linear_gradient(std::f32::consts::PI, smoothstep_stops(false, ramp_cap)),
                 )
                 .child(el().w_full().h(room).linear_gradient(

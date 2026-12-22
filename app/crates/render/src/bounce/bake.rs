@@ -937,8 +937,7 @@ mod tests {
         }
     }
 
-    /// Each frame sends on what the last one gathered, so a disc must send
-    /// on less than it gets, or the picture grows until it is white. A
+    /// A bounce makes no light: a disc sends on less than it gets, though a
     /// venue model may be pure white and hold the same surface twice, and
     /// each copy is seen.
     #[test]

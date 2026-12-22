@@ -33,15 +33,17 @@ pub(super) struct FrameSample {
     /// Wall time between this frame reaching the screen and the previous one —
     /// the only number here the operator actually experiences.
     pub(super) interval_ms: f32,
+    /// The frame `draw_ms`, `until_signalled_ms` and `until_noticed_ms`
+    /// describe: the last one the GPU had finished, for a shared frame is
+    /// delivered while it is drawn.
+    pub(super) drawn_serial: Option<u64>,
     pub(super) draw_ms: f32,
     pub(super) score_ms: f32,
     pub(super) build_ms: f32,
     pub(super) pick_ms: f32,
     /// `None`, not zero, until the first profiled frame lands. One frame in
-    /// sixteen is profiled and its timings are carried to the next frame
-    /// delivered, so consecutive rows do repeat a value — see
-    /// `AsyncPresentation::timings` for why that beats attributing it to a
-    /// frame that was never presented.
+    /// sixteen is profiled and its timings stay until the next is, so
+    /// consecutive rows do repeat a value; `profiled_serial` says whose it is.
     pub(super) cpu_encode_ms: Option<f32>,
     pub(super) gpu_total_ms: Option<f32>,
     /// Of `gpu_total_ms`, the part spent on the haze passes. The volumetric
@@ -80,12 +82,11 @@ pub(super) struct FrameSample {
     pub(super) submit_encode_ms: f32,
     /// The delta between consecutive rows is the question the census cannot
     /// answer: through a stall with the slots pinned `Rendering`, a flat count
-    /// means the GPU signalled nothing, and a climbing count means the worker
-    /// finished frames the UI discarded as stale. Counted on the retire path,
-    /// because a discarded frame's timings never reach a sample any other way.
+    /// means the GPU signalled nothing, and a climbing count means frames were
+    /// finished and the window did not show them.
     pub(super) worker_finished: u64,
     pub(super) worker_last_signalled_ms: f32,
-    /// A prepaint submits no frame while an earlier one is still in flight: the
+    /// A prepaint submits no frame that would only wait behind another: the
     /// row's camera and transport time were then never rendered, and
     /// `submitted_serial` is still the earlier frame's.
     pub(super) submitted: bool,
@@ -173,8 +174,8 @@ pub(super) struct FrameSample {
     /// look like one slow frame instead of forty silent ones. Everything measured before submission is still valid
     /// on a ghost row; everything measured on the way back is `None`.
     pub(super) delivered: bool,
-    /// Whether this submission displaced an older frame that never reached the
-    /// screen — the pipeline dropping work rather than falling behind.
+    /// Whether this submission displaced an older one the renderer had not
+    /// started. Nothing drawn is lost by it.
     pub(super) replaced_undelivered: bool,
     /// The presentation slots at the moment of submission.
     pub(super) slots_idle: u8,
@@ -294,7 +295,7 @@ mod hitch_tests {
         assert_eq!(
             report.iter().filter(|frame| !frame.delivered).count(),
             HITCH_RING - 1,
-            "the run-up should be the frames that were made and thrown away"
+            "the run-up should be the prepaints that got no frame"
         );
     }
 

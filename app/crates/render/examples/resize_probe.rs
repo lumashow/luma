@@ -114,7 +114,7 @@ fn sweep(label: &str, lights: usize, widths: impl Fn(u32) -> u32) {
     for serial in 0..SLIDE_FRAMES + 8 {
         viewport.submit(lit_frame(lights), widths(serial), height);
         let presented = loop {
-            if let Some(result) = viewport.take_latest() {
+            if let Some(result) = viewport.take_next() {
                 break result.expect("frame renders");
             }
             std::thread::sleep(Duration::from_micros(200));
@@ -122,7 +122,8 @@ fn sweep(label: &str, lights: usize, widths: impl Fn(u32) -> u32) {
         // The first eight are the warm-up the pipelined probes also discard:
         // first-touch allocation, pipeline compilation, atlas upload.
         if serial >= 8 {
-            draws.push(presented.draw_time.as_secs_f64() * 1000.0);
+            let drawn = presented.drawn.expect("a frame read back is finished");
+            draws.push(drawn.draw_time.as_secs_f64() * 1000.0);
             targets.push(presented.cpu.targets.as_secs_f64() * 1000.0);
             totals.push(presented.cpu.total.as_secs_f64() * 1000.0);
         }
@@ -170,12 +171,13 @@ fn drag(lights: usize) -> [MetricSummary; 2] {
     let mut draw = |width: u32| {
         viewport.submit(lit_frame(lights), width, height);
         let presented = loop {
-            if let Some(result) = viewport.take_latest() {
+            if let Some(result) = viewport.take_next() {
                 break result.expect("frame renders");
             }
             std::thread::sleep(Duration::from_micros(200));
         };
-        presented.draw_time.as_secs_f64() * 1000.0
+        let drawn = presented.drawn.expect("a frame read back is finished");
+        drawn.draw_time.as_secs_f64() * 1000.0
     };
     for _ in 0..8 {
         draw(width);

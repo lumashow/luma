@@ -652,17 +652,20 @@ pub(crate) fn surface_prelude() -> String {
 /// wide as the beam where it lands, a sheet's line a ridge as wide as the
 /// beam where it runs.
 pub(crate) struct Maps {
-    pub depth: wgpu::TextureView,
-    /// Each projector's depth layer, `[projector][0]`.
-    depth_layers: Vec<Vec<wgpu::TextureView>>,
+    pub depth: Map,
     keys: Vec<Option<ShadowCacheKey>>,
-    pub emission: wgpu::TextureView,
-    /// Each emission layer's levels, `[layer][level]`.
-    emission_layers: Vec<Vec<wgpu::TextureView>>,
-    pub place: wgpu::TextureView,
-    /// Each place layer's levels, `[layer][level]`.
-    place_layers: Vec<Vec<wgpu::TextureView>>,
+    emission: Map,
+    place: Map,
     sampler: wgpu::Sampler,
+}
+
+/// A square texture of many layers.
+pub(crate) struct Map {
+    pub all: wgpu::TextureView,
+    /// The finest level of each layer, which draws go to.
+    layers: Vec<wgpu::TextureView>,
+    /// Every layer at each level.
+    levels: Vec<wgpu::TextureView>,
 }
 
 impl Maps {
@@ -673,91 +676,73 @@ impl Maps {
     ) -> [wgpu::BindGroupEntry<'a>; 5] {
         use crate::gpu::binding;
         [
-            binding(first, wgpu::BindingResource::TextureView(&self.emission)),
-            binding(first + 1, wgpu::BindingResource::TextureView(&self.depth)),
+            binding(
+                first,
+                wgpu::BindingResource::TextureView(&self.emission.all),
+            ),
+            binding(
+                first + 1,
+                wgpu::BindingResource::TextureView(&self.depth.all),
+            ),
             binding(first + 2, projectors.as_entire_binding()),
             binding(first + 3, wgpu::BindingResource::Sampler(&self.sampler)),
-            binding(first + 4, wgpu::BindingResource::TextureView(&self.place)),
+            binding(
+                first + 4,
+                wgpu::BindingResource::TextureView(&self.place.all),
+            ),
         ]
     }
 
-    pub(crate) fn new(device: &wgpu::Device) -> Self {
-        let (depth, depth_layers) = layers(
-            device,
-            "laser-depth",
-            DEPTH_SIZE,
-            crate::gpu::DEPTH_FORMAT,
-            1,
-            1,
-        );
-        let (emission, emission_layers) = layers(
-            device,
-            "laser-emission",
-            EMISSION_SIZE,
-            EMISSION_FORMAT,
-            2,
-            EMISSION_LEVELS,
-        );
-        let (place, place_layers) = layers(
-            device,
-            "laser-place",
-            EMISSION_SIZE,
-            PLACE_FORMAT,
-            2,
-            EMISSION_LEVELS,
-        );
-        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("laser-emission"),
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            mipmap_filter: wgpu::MipmapFilterMode::Linear,
-            ..Default::default()
-        });
+    /// A layer of each map for every one of `count` projectors.
+    pub(crate) fn new(device: &wgpu::Device, count: usize) -> Self {
+        let n = count as u32;
+        let levelled = wgpu::TextureUsages::STORAGE_BINDING;
         Self {
-            depth,
-            depth_layers,
-            keys: vec![None],
-            emission,
-            emission_layers,
-            place,
-            place_layers,
-            sampler,
+            depth: Map::new(
+                device,
+                "laser-depth",
+                DEPTH_SIZE,
+                crate::gpu::DEPTH_FORMAT,
+                n,
+                1,
+                wgpu::TextureUsages::empty(),
+            ),
+            keys: vec![None; count],
+            emission: Map::new(
+                device,
+                "laser-emission",
+                EMISSION_SIZE,
+                EMISSION_FORMAT,
+                2 * n,
+                EMISSION_LEVELS,
+                levelled,
+            ),
+            place: Map::new(
+                device,
+                "laser-place",
+                EMISSION_SIZE,
+                PLACE_FORMAT,
+                2 * n,
+                EMISSION_LEVELS,
+                levelled,
+            ),
+            sampler: device.create_sampler(&wgpu::SamplerDescriptor {
+                label: Some("laser-emission"),
+                mag_filter: wgpu::FilterMode::Linear,
+                min_filter: wgpu::FilterMode::Linear,
+                mipmap_filter: wgpu::MipmapFilterMode::Linear,
+                ..Default::default()
+            }),
         }
     }
 
-    /// A layer of each map for every one of `count` projectors. Call before
-    /// anything binds the maps this frame: a new count makes new textures.
+    /// Makes the maps anew for another `count` of projectors. Call before
+    /// anything binds them this frame.
     pub(crate) fn resize(&mut self, device: &wgpu::Device, count: usize) {
         let count = count.max(1);
-        if self.depth_layers.len() == count {
-            return;
+        if self.keys.len() != count {
+            *self = Self::new(device, count);
         }
-        let n = count as u32;
-        (self.depth, self.depth_layers) = layers(
-            device,
-            "laser-depth",
-            DEPTH_SIZE,
-            crate::gpu::DEPTH_FORMAT,
-            n,
-            1,
-        );
-        (self.emission, self.emission_layers) = layers(
-            device,
-            "laser-emission",
-            EMISSION_SIZE,
-            EMISSION_FORMAT,
-            2 * n,
-            EMISSION_LEVELS,
-        );
-        (self.place, self.place_layers) = layers(
-            device,
-            "laser-place",
-            EMISSION_SIZE,
-            PLACE_FORMAT,
-            2 * n,
-            EMISSION_LEVELS,
-        );
-        self.keys = vec![None; count];
     }
 
     /// Which of `scans`' depth maps must be drawn: those whose projection or
@@ -781,53 +766,64 @@ impl Maps {
     }
 
     pub(crate) fn depth_layer(&self, i: usize) -> &wgpu::TextureView {
-        &self.depth_layers[i][0]
+        &self.depth.layers[i]
     }
 }
 
-fn layers(
-    device: &wgpu::Device,
-    label: &str,
-    size: u32,
-    format: wgpu::TextureFormat,
-    count: u32,
-    mips: u32,
-) -> (wgpu::TextureView, Vec<Vec<wgpu::TextureView>>) {
-    let texture = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some(label),
-        size: wgpu::Extent3d {
-            width: size,
-            height: size,
-            depth_or_array_layers: count,
-        },
-        mip_level_count: mips,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-        view_formats: &[],
-    });
-    let view = texture.create_view(&wgpu::TextureViewDescriptor {
-        dimension: Some(wgpu::TextureViewDimension::D2Array),
-        ..Default::default()
-    });
-    let layers = (0..count)
-        .map(|layer| {
-            (0..mips)
-                .map(|mip| {
+impl Map {
+    fn new(
+        device: &wgpu::Device,
+        label: &str,
+        size: u32,
+        format: wgpu::TextureFormat,
+        layers: u32,
+        levels: u32,
+        usage: wgpu::TextureUsages,
+    ) -> Self {
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some(label),
+            size: wgpu::Extent3d {
+                width: size,
+                height: size,
+                depth_or_array_layers: layers,
+            },
+            mip_level_count: levels,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: usage
+                | wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let array = wgpu::TextureViewDescriptor {
+            dimension: Some(wgpu::TextureViewDimension::D2Array),
+            ..Default::default()
+        };
+        Self {
+            all: texture.create_view(&array),
+            layers: (0..layers)
+                .map(|layer| {
                     texture.create_view(&wgpu::TextureViewDescriptor {
                         dimension: Some(wgpu::TextureViewDimension::D2),
                         base_array_layer: layer,
                         array_layer_count: Some(1),
-                        base_mip_level: mip,
                         mip_level_count: Some(1),
                         ..Default::default()
                     })
                 })
-                .collect()
-        })
-        .collect();
-    (view, layers)
+                .collect(),
+            levels: (0..levels)
+                .map(|level| {
+                    texture.create_view(&wgpu::TextureViewDescriptor {
+                        base_mip_level: level,
+                        mip_level_count: Some(1),
+                        ..array.clone()
+                    })
+                })
+                .collect(),
+        }
+    }
 }
 
 pub(crate) struct Pipelines {
@@ -838,7 +834,7 @@ pub(crate) struct Pipelines {
     emission_points: wgpu::RenderPipeline,
     emission_pieces: wgpu::RenderPipeline,
     emission_lines: wgpu::RenderPipeline,
-    emission_level: wgpu::RenderPipeline,
+    emission_level: wgpu::ComputePipeline,
     level_layout: wgpu::BindGroupLayout,
 }
 
@@ -903,33 +899,32 @@ fn fs_point(in: Out) -> Texel {
     return Texel(in.light, vec4<f32>(l * offset, l, 0.0));
 }
 
-@group(0) @binding(0) var finer: texture_2d<f32>;
-@group(0) @binding(1) var finer_place: texture_2d<f32>;
-
-@vertex
-fn vs_level(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
-    let corner = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
-    return vec4<f32>(corner * 2.0 - 1.0, 0.0, 1.0);
-}
+@group(0) @binding(0) var finer: texture_2d_array<f32>;
+@group(0) @binding(1) var finer_place: texture_2d_array<f32>;
+@group(0) @binding(2) var coarser: texture_storage_2d_array<rgba16float, write>;
+@group(0) @binding(3) var coarser_place: texture_storage_2d_array<rgba16float, write>;
 
 // The mean of the four texels of the finer level under this one, and where
 // in this texel their light passes: each one's place, moved from its own
 // middle to this one's, in this level's texels; directions averaged as
 // they are.
-@fragment
-fn fs_level(@builtin(position) at: vec4<f32>) -> Texel {
-    let p = vec2<u32>(at.xy) * 2u;
+@compute @workgroup_size(8, 8)
+fn cs_level(@builtin(global_invocation_id) at: vec3<u32>) {
+    if any(at.xy >= textureDimensions(coarser)) {
+        return;
+    }
     var light = vec4<f32>(0.0);
     var place = vec4<f32>(0.0);
     for (var k = 0u; k < 4u; k += 1u) {
         let step = vec2<u32>(k & 1u, k >> 1u);
-        let child = textureLoad(finer, p + step, 0);
-        let child_place = textureLoad(finer_place, p + step, 0);
+        let child = textureLoad(finer, at.xy * 2u + step, at.z, 0);
+        let child_place = textureLoad(finer_place, at.xy * 2u + step, at.z, 0);
         light += child;
         let middle = vec2<f32>(step) - 0.5;
         place += vec4<f32>(0.5 * (child_place.xy + luminance(child) * middle), child_place.zw);
     }
-    return Texel(0.25 * light, 0.25 * place);
+    textureStore(coarser, at.xy, at.z, 0.25 * light);
+    textureStore(coarser_place, at.xy, at.z, 0.25 * place);
 }
 ";
 
@@ -1106,44 +1101,43 @@ impl Pipelines {
                 cache: None,
             })
         };
+        let texture = |binding, ty| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty,
+            count: None,
+        };
+        let finer = wgpu::BindingType::Texture {
+            sample_type: wgpu::TextureSampleType::Float { filterable: false },
+            view_dimension: wgpu::TextureViewDimension::D2Array,
+            multisampled: false,
+        };
+        let coarser = |format| wgpu::BindingType::StorageTexture {
+            access: wgpu::StorageTextureAccess::WriteOnly,
+            format,
+            view_dimension: wgpu::TextureViewDimension::D2Array,
+        };
         let level_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("laser-emission-level"),
-            entries: &[0, 1].map(|binding| wgpu::BindGroupLayoutEntry {
-                binding,
-                visibility: fragment,
-                ty: wgpu::BindingType::Texture {
-                    sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                    view_dimension: wgpu::TextureViewDimension::D2,
-                    multisampled: false,
-                },
-                count: None,
-            }),
+            label: Some("laser-emission-levels"),
+            entries: &[
+                texture(0, finer),
+                texture(1, finer),
+                texture(2, coarser(EMISSION_FORMAT)),
+                texture(3, coarser(PLACE_FORMAT)),
+            ],
         });
-        let emission_level = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("laser-emission-level"),
+        let emission_level = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("laser-emission-levels"),
             layout: Some(
                 &device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                    label: Some("laser-emission-level"),
+                    label: Some("laser-emission-levels"),
                     bind_group_layouts: &[Some(&level_layout)],
                     immediate_size: 0,
                 }),
             ),
-            vertex: wgpu::VertexState {
-                module: &emission_module,
-                entry_point: Some("vs_level"),
-                buffers: &[],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &emission_module,
-                entry_point: Some("fs_level"),
-                targets: &[Some(EMISSION_FORMAT.into()), Some(PLACE_FORMAT.into())],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            }),
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
+            module: &emission_module,
+            entry_point: Some("cs_level"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
             cache: None,
         });
         Pipelines {
@@ -1180,8 +1174,11 @@ impl Pipelines {
         light: &[(Vec<Beam>, Vec<Sheet>)],
     ) {
         use wgpu::util::DeviceExt;
+        if scans.is_empty() {
+            return;
+        }
         // Beams' layers first, then sheets' ([`Maps`]).
-        let n = maps.emission_layers.len() / 2;
+        let n = maps.keys.len();
         for (i, (scan, (beams, sheets))) in scans.iter().zip(light).enumerate() {
             let drawn = emission(scan, beams, sheets);
             for (layer, draws) in [
@@ -1202,21 +1199,18 @@ impl Pipelines {
             ] {
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("laser-emission"),
-                    color_attachments: &[
-                        &maps.emission_layers[layer][0],
-                        &maps.place_layers[layer][0],
-                    ]
-                    .map(|view| {
-                        Some(wgpu::RenderPassColorAttachment {
-                            view,
-                            resolve_target: None,
-                            depth_slice: None,
-                            ops: wgpu::Operations {
-                                load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                                store: wgpu::StoreOp::Store,
-                            },
-                        })
-                    }),
+                    color_attachments: &[&maps.emission.layers[layer], &maps.place.layers[layer]]
+                        .map(|view| {
+                            Some(wgpu::RenderPassColorAttachment {
+                                view,
+                                resolve_target: None,
+                                depth_slice: None,
+                                ops: wgpu::Operations {
+                                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                                    store: wgpu::StoreOp::Store,
+                                },
+                            })
+                        }),
                     ..Default::default()
                 });
                 for (pipeline, vertices) in draws {
@@ -1233,56 +1227,40 @@ impl Pipelines {
                     pass.draw(0..vertices.len() as u32, 0..1);
                 }
             }
-            for layer in [i, n + i] {
-                self.encode_levels(
-                    device,
-                    encoder,
-                    &maps.emission_layers[layer],
-                    &maps.place_layers[layer],
-                );
-            }
         }
+        self.encode_levels(device, encoder, maps);
     }
 
-    /// Each level of an emission layer and its place layer after the first,
-    /// from the one before (`fs_level`).
+    /// Each level of the emission and place maps after the first, from the
+    /// one before (`cs_level`): every layer at once, and in one pass, since
+    /// on Metal starting a pass costs more than these do.
     fn encode_levels(
         &self,
         device: &wgpu::Device,
         encoder: &mut wgpu::CommandEncoder,
-        emission: &[wgpu::TextureView],
-        place: &[wgpu::TextureView],
+        maps: &Maps,
     ) {
+        let (emission, place) = (&maps.emission.levels, &maps.place.levels);
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("laser-emission-levels"),
+            timestamp_writes: None,
+        });
+        pass.set_pipeline(&self.emission_level);
         for level in 1..emission.len() {
+            let view = wgpu::BindingResource::TextureView;
             let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("laser-emission-level"),
+                label: Some("laser-emission-levels"),
                 layout: &self.level_layout,
                 entries: &[
-                    crate::gpu::binding(
-                        0,
-                        wgpu::BindingResource::TextureView(&emission[level - 1]),
-                    ),
-                    crate::gpu::binding(1, wgpu::BindingResource::TextureView(&place[level - 1])),
+                    crate::gpu::binding(0, view(&emission[level - 1])),
+                    crate::gpu::binding(1, view(&place[level - 1])),
+                    crate::gpu::binding(2, view(&emission[level])),
+                    crate::gpu::binding(3, view(&place[level])),
                 ],
             });
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("laser-emission-level"),
-                color_attachments: &[&emission[level], &place[level]].map(|view| {
-                    Some(wgpu::RenderPassColorAttachment {
-                        view,
-                        resolve_target: None,
-                        depth_slice: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                            store: wgpu::StoreOp::Store,
-                        },
-                    })
-                }),
-                ..Default::default()
-            });
-            pass.set_pipeline(&self.emission_level);
+            let groups = (EMISSION_SIZE >> level).div_ceil(8);
             pass.set_bind_group(0, &bind_group, &[]);
-            pass.draw(0..3, 0..1);
+            pass.dispatch_workgroups(groups, groups, 2 * maps.keys.len() as u32);
         }
     }
 

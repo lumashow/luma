@@ -1,83 +1,115 @@
 //! Building [`Gpu`] compiles every pipeline in the renderer. That work has to
-//! happen exactly once per process, and the only choice is *when*: inside the
+//! happen once for each device, and the only choice is *when*: inside the
 //! first frame somebody asked for, where it reads as the app hanging, or at
 //! launch, where it can be named. This module is the second option.
 //!
 //! # Why the status is process-wide and not a handle
 //!
-//! There is one device, so there is one warmup, so there is one answer to "is
-//! it ready". Handing out a handle would mean every screen that wants to show
-//! the answer has to be threaded one from wherever launch happens — and a
-//! screen that could not reach it would have to invent a second, weaker answer.
+//! There is one device at a time, so there is one warmup, so there is one
+//! answer to "is it ready". Handing out a handle would mean every screen that
+//! wants to show the answer has to be threaded one from wherever launch
+//! happens — and a screen that could not reach it would have to invent a
+//! second, weaker answer.
 //! [`warm`] is idempotent for the same reason: whoever gets there first starts
 //! it, everyone after that just asks.
 
-use std::sync::Mutex;
+use std::panic::AssertUnwindSafe;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use crate::gpu::Gpu;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Warming {
+    /// Nothing is built or being built: before the first device, and between
+    /// a lost one and the next.
     Cold,
     /// Pipelines are compiling. Nothing can render until this finishes.
     Compiling,
     /// Reported whoever triggered the build, including a renderer that asked
     /// for a device directly without going through [`warm`] — the indicator's
     /// question is whether the GPU is ready, not who woke it.
-    Ready {
-        took: Duration,
-    },
+    Ready { took: Duration },
     /// This machine has no usable GPU. The message is fit to show a user.
     Unavailable(String),
 }
 
-/// Only ever holds the two states the device itself cannot report: that a
-/// warmup thread is running, and that one failed. Readiness is read from the
-/// device, so the two can never disagree.
-static STARTED: Mutex<Option<Result<(), String>>> = Mutex::new(None);
+/// What the device itself cannot report. Readiness is read from the device,
+/// so the two can never disagree.
+enum Warmup {
+    Idle,
+    /// `again`: [`warm`] was called meanwhile, perhaps for a device lent since
+    /// the build began on one now lost.
+    Building {
+        again: bool,
+    },
+    Failed(String),
+}
+
+static WARMUP: Mutex<Warmup> = Mutex::new(Warmup::Idle);
+
+fn warmup() -> MutexGuard<'static, Warmup> {
+    WARMUP.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 /// Call it as early in launch as there is a process —
-/// the earlier this starts, the less of it is left when the first stage opens.
-/// Calling it more than once is harmless and starts nothing new.
+/// the earlier this starts, the less of it is left when the first stage opens
+/// — and once more for each device that replaces a lost one. Calling it more
+/// than once is harmless. While the window owes its next device it does
+/// nothing: lending that one is what calls it again.
 pub fn warm() {
-    let mut started = STARTED
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if started.is_some() {
+    let mut warmup = warmup();
+    if let Warmup::Building { again } = &mut *warmup {
+        *again = true;
         return;
     }
-    *started = Some(Ok(()));
-    drop(started);
+    if Gpu::built().is_some() || crate::device::awaits_window() {
+        return;
+    }
+    *warmup = Warmup::Building { again: false };
+    drop(warmup);
     std::thread::Builder::new()
         .name("luma-warm".into())
-        .spawn(|| {
-            if let Err(error) = Gpu::shared() {
-                *STARTED
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                    Some(Err(error.to_string()));
-            }
-        })
+        .spawn(build)
         .expect("warmup thread must start");
+}
+
+fn build() {
+    loop {
+        // wgpu panics when the device is lost under a build.
+        let built = std::panic::catch_unwind(AssertUnwindSafe(|| Gpu::shared().map(drop)))
+            .unwrap_or_else(|payload| {
+                Err(anyhow::anyhow!(
+                    "{}",
+                    crate::viewport::panic_reason(&payload)
+                ))
+            });
+        let mut warmup = warmup();
+        if matches!(*warmup, Warmup::Building { again: true }) {
+            *warmup = Warmup::Building { again: false };
+            continue;
+        }
+        *warmup = match built {
+            Err(error) if !crate::device::awaits_window() => Warmup::Failed(error.to_string()),
+            _ => Warmup::Idle,
+        };
+        return;
+    }
 }
 
 #[must_use]
 pub fn warming() -> Warming {
-    // The device first, always: it is the fact, and the flag below is only
+    // The device first, always: it is the fact, and the state below is only
     // ever a claim about work that may already have finished.
     if let Some(gpu) = Gpu::built() {
         return Warming::Ready {
             took: gpu.built_in(),
         };
     }
-    match &*STARTED
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-    {
-        None => Warming::Cold,
-        Some(Ok(())) => Warming::Compiling,
-        Some(Err(error)) => Warming::Unavailable(error.clone()),
+    match &*warmup() {
+        Warmup::Idle => Warming::Cold,
+        Warmup::Building { .. } => Warming::Compiling,
+        Warmup::Failed(error) => Warming::Unavailable(error.clone()),
     }
 }
 

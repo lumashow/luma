@@ -425,6 +425,16 @@ impl Bank {
         })
     }
 
+    /// [`Self::insert`] for a mesh that carries its key.
+    pub(crate) fn share(&mut self, mesh: &MeshData) -> usize {
+        if let Some(&i) = self.mesh_keys.get(mesh.key.as_str()) {
+            return i;
+        }
+        self.mesh_keys.insert(mesh.key.clone(), self.meshes.len());
+        self.meshes.push(mesh.clone());
+        self.meshes.len() - 1
+    }
+
     fn insert_image(&mut self, key: String, build: impl FnOnce() -> Image) -> usize {
         let identity = key.clone();
         intern(&mut self.images, &mut self.image_keys, key, || Texture {
@@ -1118,8 +1128,12 @@ pub fn build_at(
         let base = to_world * three_pose_from_data(fixture.pos, fixture.rot);
 
         if let Some(built) = &def.built {
-            let cells = built.cells.len().max(1);
-            let cell_state = |cell: usize| state(&fixture.id, cell.min(cells - 1)).unwrap_or(DARK);
+            // Each cell is asked for once: a fixture reads one again for its
+            // pan, its beam, its face and each of its emitters.
+            let states: Vec<PrimitiveState> = (0..built.cells.len().max(1))
+                .map(|cell| state(&fixture.id, cell).unwrap_or(DARK))
+                .collect();
+            let cell_state = |cell: usize| states[cell.min(states.len() - 1)];
             // Each head turns by its own pan and tilt, which its lowest
             // cell's primitive carries.
             let heads: Vec<[f32; 2]> = (0..built.head_count())
@@ -1606,7 +1620,7 @@ pub fn build_at(
                 // Measured off the draws rather than the catalog: an
                 // assembly's real extent is its parts at their layout
                 // transforms, which is exactly what was just built.
-                _ => bodies.add(&draws[placed..], bank.meshes()),
+                _ => bodies.add(&draws[placed..], bank.meshes(), lib),
             }
         }
     }

@@ -51,36 +51,60 @@ fn native_lights(frag: vec2<f32>) -> LightCursor {
     return cursor;
 }
 
-// The grid's light scattered toward the camera along this pixel's ray, up
-// to what it hits: the grid's slices front to back (`integrate_grid`'s), the
-// light of each read between the grid's columns at this pixel, the haze in
-// it integrated along the ray (`medium_integral`), each slice scattering
-// `1 - e^-τ` of its light and dimming what lies behind it.
-fn grid_scatter(frag: vec2<f32>, ray: SceneRay) -> vec3<f32> {
+// The grid's light scattered toward the camera along `ray` from `near` to
+// what it hits: the grid's slices front to back (`light_grid`'s), from
+// slice `first` on, every `step`th; the light of each read between the
+// grid's columns at `uv`, the haze in it integrated along the ray
+// (`medium_integral`), each slice scattering `1 - e^-τ` of its light, dimmed
+// by the camera prefix in front of it.
+fn grid_slices(uv_at: vec2<f32>, ray: SceneRay, near: f32, first: u32, step: u32) -> vec3<f32> {
     let size = vec3<f32>(textureDimensions(fog_grid));
-    let uv = clamp(frag / vec2<f32>(haze.transport.w, haze.transport.z), 0.5 / size.xy, 1.0 - 0.5 / size.xy);
+    let uv = clamp(uv_at, 0.5 / size.xy, 1.0 - 0.5 / size.xy);
     let span = ray.fog_span;
     let end = min(ray.hit_dist, span.y);
-    if span.y <= span.x || end <= span.x { return vec3<f32>(0.0); }
-    let slices = u32(size.z);
-    let last = min(u32(ceil(sqrt((end - span.x) / (span.y - span.x)) * size.z)), slices);
-    // What reaches the grid's front from the camera (outdoors the air
-    // before it), as `integrate_grid` stores in its first slice.
-    var through = textureSampleLevel(camera_fog, haze_noise_sampler, vec3<f32>(uv, 0.5 / f32(textureDimensions(camera_fog).z)), 0.0).a;
+    let near_t = max(span.x, near);
+    if span.y <= span.x || end <= near_t { return vec3<f32>(0.0); }
+    let depth = span.y - span.x;
+    let last = min(u32(ceil(sqrt((end - span.x) / depth) * size.z)), u32(size.z));
+    let begin = u32(sqrt((near_t - span.x) / depth) * size.z);
     var scattered = vec3<f32>(0.0);
-    for (var k = 0u; k < last; k += 1u) {
+    for (var k = begin + first; k < last; k += step) {
+        let light = textureSampleLevel(fog_grid, haze_noise_sampler, vec3<f32>(uv, (f32(k) + 0.5) / size.z), 0.0).rgb * 256.0;
+        // A slice no handed-over beam reaches scatters nothing, and what it
+        // dims behind it the camera prefix below already holds.
+        if all(light <= vec3<f32>(0.0)) { continue; }
         let a = f32(k) / size.z;
         let b = f32(k + 1u) / size.z;
-        let start = mix(span.x, span.y, a * a);
+        let start = max(mix(span.x, span.y, a * a), near_t);
         let stop = min(mix(span.x, span.y, b * b), end);
-        if stop <= start { break; }
+        if stop <= start { continue; }
         let tau = haze.depth.z * medium_integral(haze.medium, haze.camera_pos.xyz, ray.dir, start, stop);
-        let light = textureSampleLevel(fog_grid, haze_noise_sampler, vec3<f32>(uv, (f32(k) + 0.5) / size.z), 0.0).rgb * 256.0;
-        let kept = exp(-tau);
-        scattered += through * light * (1.0 - kept);
-        through *= kept;
+        // What the camera sees of the slice's front, by the volume the beams
+        // before their handover are dimmed by (`transport_transmittance`).
+        let through = camera_fog_at(uv_at, a);
+        scattered += through * light * (1.0 - exp(-tau));
     }
     return scattered;
+}
+
+// `grid_slices` for this pixel, and what its quad has shared before it
+// (`quad_light`). Sharing, as the beams do (`quad_scatter`), a 2x2 quad walks
+// the quad-centre ray up to its nearest hit once, each lane a quarter of the
+// slices, and each pixel adds its own ray behind that.
+// Neither what the grid holds nor the haze varies across a quad: the light
+// is in cells eight pixels wide and the haze's finest wisps (`haze_sim.rs`'s
+// cells) are tens of pixels across wherever a camera stands.
+fn grid_scatter(frag: vec2<f32>, ray: SceneRay) -> vec3<f32> {
+    let pixels = vec2<f32>(haze.transport.w, haze.transport.z);
+    if !quad_share { return grid_slices(frag / pixels, ray, 0.0, 0u, 1u); }
+    var quad_sum = quad_light + grid_slices(quad_ray.uv, quad_ray, 0.0, quad_j, 4u);
+    quad_sum += subgroupShuffleXor(quad_sum, 1u);
+    quad_sum += subgroupShuffleXor(quad_sum, 8u);
+    var result = quad_interpolate_rgb(quad_sum);
+    if quad_behind(ray) {
+        result += grid_slices(frag / pixels, ray, quad_hit_min, 0u, 1u);
+    }
+    return result;
 }
 
 // The compute kernels' output for one pixel: the per-light sum plus the

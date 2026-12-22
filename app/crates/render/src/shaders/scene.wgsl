@@ -20,7 +20,10 @@ const RECIPROCAL_PI: f32 = 0.31830988618;
 @group(1) @binding(5) var material_sampler: sampler;
 
 struct VsOut {
-    @builtin(position) clip: vec4<f32>,
+    // Invariant: the scene pass lays its depth down with this vertex stage
+    // before it shades (`fs_depth`), and every lit draw must then land on
+    // exactly that depth to pass the test.
+    @builtin(position) @invariant clip: vec4<f32>,
     @location(0) world: vec3<f32>,
     // Match on_surface. Extrapolating a curved normal to an uncovered
     // pixel centre can turn it into the light and draw a dotted rim.
@@ -203,8 +206,7 @@ fn led_coverage(uv: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>, inst: Instance) -> 
     return mix(sharp, share, max(average.x, average.y));
 }
 
-fn brdf_ggx(v: vec3<f32>, l: vec3<f32>, f0: vec3<f32>, surface: Surface) -> vec3<f32> {
-    let n = surface.n;
+fn brdf_ggx(v: vec3<f32>, l: vec3<f32>, f0: vec3<f32>, surface: Surface, n: vec3<f32>) -> vec3<f32> {
     let alpha = surface.roughness * surface.roughness;
     let half_vector = l + v;
     let h = half_vector * inverseSqrt(max(dot(half_vector, half_vector), 1e-8));
@@ -213,6 +215,29 @@ fn brdf_ggx(v: vec3<f32>, l: vec3<f32>, f0: vec3<f32>, surface: Surface) -> vec3
     let dot_nh = saturate(dot(n, h));
     let dot_vh = saturate(dot(v, h));
     return f_schlick(f0, 1.0, dot_vh) * (v_ggx_smith_correlated(alpha, dot_nl, dot_nv) * d_ggx(alpha, dot_nh, h, surface.stretch));
+}
+
+/// What a surface reflects of light from `l` toward `v`: the specular lobe
+/// times the light's cosine, and in alpha the cosine alone, for the diffuse.
+/// A tube's are the sums over its pixel's samples, each by its `share`; any
+/// other surface has the one normal, and the first share.
+fn lobes(v: vec3<f32>, l: vec3<f32>, f0: vec3<f32>, surface: Surface, share: vec4<f32>) -> vec4<f32> {
+    if !surface.tube {
+        let dot_nl = saturate(dot(surface.n, l)) * share.x;
+        if dot_nl <= 0.0 {
+            return vec4<f32>(0.0);
+        }
+        return vec4<f32>(brdf_ggx(v, l, f0, surface, surface.n) * dot_nl, dot_nl);
+    }
+    var sum = vec4<f32>(0.0);
+    for (var i = 0u; i < 4u; i++) {
+        let n = surface.normals[i];
+        let dot_nl = saturate(dot(n, l)) * share[i];
+        if dot_nl > 0.0 {
+            sum += vec4<f32>(brdf_ggx(v, l, f0, surface, n) * dot_nl, dot_nl);
+        }
+    }
+    return sum;
 }
 
 /// three's `getDistanceAttenuation` (punctual.glsl.js) with decay = 2.
@@ -515,6 +540,14 @@ struct Surface {
     // it the last row of ground before the horizon, where the view grazes
     // the plane, lit up as a sun-coloured line.
     unevenness: f32,
+    // A truss tube a pixel or two wide turns through half a circle within the
+    // pixel, and a whole highlight can fit between two pixels' centres. So
+    // lights reflect off its normal at each of the pixel's four samples, and
+    // `covered` is each sample's share of those the tube covers. The rest,
+    // the shadows and the bounce, is one answer for the pixel.
+    tube: bool,
+    normals: array<vec3<f32>, 4>,
+    covered: vec4<f32>,
 };
 
 /// Smith's masking for GGX, from one direction.
@@ -524,16 +557,25 @@ fn smith_g1(cos_theta: f32, alpha: f32) -> f32 {
     return 2.0 * c / max(c + sqrt(a2 + (1.0 - a2) * c * c), 1e-6);
 }
 
-// The truss mesh carries the tube axis as its tangent. Each covered
-// sample needs its own normal: a whole highlight can fit between centres.
+/// Where a pixel's four samples lie from its centre, by the standard pattern.
+const SAMPLES = array<vec2<f32>, 4>(
+    vec2<f32>(-0.125, -0.375),
+    vec2<f32>(0.375, -0.125),
+    vec2<f32>(-0.375, 0.125),
+    vec2<f32>(0.125, 0.375),
+);
+
+// The truss mesh carries the tube axis as its tangent. The normal is taken at
+// the pixel's centre, on the tube or off it, and carried to the samples from
+// there.
 struct TrussOut {
-    @builtin(position) clip: vec4<f32>,
+    @builtin(position) @invariant clip: vec4<f32>,
     @location(0) world: vec3<f32>,
-    @location(1) @interpolate(perspective, sample) normal: vec3<f32>,
+    @location(1) normal: vec3<f32>,
     @location(2) @interpolate(flat) instance: u32,
     @location(3) uv: vec2<f32>,
     @location(4) tangent: vec4<f32>,
-    @location(5) @interpolate(perspective, sample) on_surface: vec3<f32>,
+    @location(5) @interpolate(perspective, centroid) on_surface: vec3<f32>,
 };
 
 @vertex
@@ -543,19 +585,41 @@ fn vs_truss(vertex: MeshVertex) -> TrussOut {
 }
 
 @fragment
-fn fs_truss(v: TrussOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
-    return mesh_surface(VsOut(v.clip, v.world, v.normal, v.instance, v.uv, v.tangent, v.on_surface), front, true);
+fn fs_truss(
+    v: TrussOut,
+    @builtin(front_facing) front: bool,
+    @builtin(sample_mask) mask: u32,
+) -> @location(0) vec4<f32> {
+    let in = VsOut(v.clip, v.world, v.normal, v.instance, v.uv, v.tangent, v.on_surface);
+    return mesh_surface(in, front, true, mask);
 }
 
 @fragment
 fn fs_main(in: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
-    return mesh_surface(in, front, false);
+    return mesh_surface(in, front, false, 1u);
 }
 
-fn mesh_surface(in: VsOut, front: bool, truss: bool) -> vec4<f32> {
+fn mesh_surface(in: VsOut, front: bool, truss: bool, mask: u32) -> vec4<f32> {
     let inst = instances[in.instance];
 
+    var surface: Surface;
     var n = normalize(in.normal);
+    // How fast the normal turns is measured from pixel centre to centre.
+    let centre = n;
+    let turn_x = dpdx(in.normal);
+    let turn_y = dpdy(in.normal);
+    if truss {
+        surface.tube = true;
+        let share = 1.0 / f32(max(countOneBits(mask & 15u), 1u));
+        var middle = vec3<f32>(0.0);
+        for (var i = 0u; i < 4u; i++) {
+            let at = normalize(in.normal + turn_x * SAMPLES[i].x + turn_y * SAMPLES[i].y);
+            surface.normals[i] = select(-at, at, front);
+            surface.covered[i] = f32((mask >> i) & 1u) * share;
+            middle += at * surface.covered[i];
+        }
+        n = normalize(middle);
+    }
     if !front {
         n = -n;
     }
@@ -577,7 +641,6 @@ fn mesh_surface(in: VsOut, front: bool, truss: bool) -> vec4<f32> {
     if inst.flags.w > 0.5 {
         lit = led_coverage(in.uv, uv_dx, uv_dy, inst);
     }
-    var surface: Surface;
     surface.base_color = mix(
         inst.gap.rgb,
         inst.base_color.rgb * textureSample(base_color_map, material_sampler, in.uv).rgb,
@@ -588,7 +651,7 @@ fn mesh_surface(in: VsOut, front: bool, truss: bool) -> vec4<f32> {
     let roughness = max(mix(inst.led.w, inst.emissive.a * mr.g, lit), 0.0525);
     // Four samples divide the footprint into quarters of the area.
     let sample_width = select(1.0, 0.5, truss);
-    surface.roughness = specular_aa(n, roughness, sample_width);
+    surface.roughness = specular_aa(select(n, centre, truss), roughness, sample_width);
     if truss {
         // The normal turns across the tube but stays constant along it.
         // Keep the material's original width in that direction.
@@ -631,7 +694,15 @@ fn shade(fragment: VsOut, surface: Surface, dx: vec3<f32>, dy: vec3<f32>, sample
     // pixel. Fade its reflection over that pixel rather than lighting
     // the invisible side of the curve at full grazing strength.
     let facing = dot(n, v);
-    let visible = smoothstep(0.0, max(0.5 * sample_width * fwidth(facing), 1e-6), facing);
+    let edge = max(0.5 * sample_width * fwidth(facing), 1e-6);
+    var whole = vec4<f32>(1.0);
+    var visible = vec4<f32>(smoothstep(0.0, edge, facing));
+    if surface.tube {
+        whole = surface.covered;
+        for (var i = 0u; i < 4u; i++) {
+            visible[i] = whole[i] * smoothstep(0.0, edge, dot(surface.normals[i], v));
+        }
+    }
     let base_color = surface.base_color;
     let metallic = surface.metallic;
     let roughness = surface.roughness;
@@ -778,15 +849,14 @@ fn shade(fragment: VsOut, surface: Surface, dx: vec3<f32>, dy: vec3<f32>, sample
 
     if globals.dir_to_light.w > 0.5 {
         let l = globals.dir_to_light.xyz;
-        let dot_nl = saturate(dot(n, l));
-        if dot_nl > 0.0 {
-            let irradiance = dot_nl * globals.dir_color.rgb * shadow * glow;
+        let lobe = lobes(v, l, f0, surface, whole);
+        if lobe.a > 0.0 {
             var sheen = masking;
             if surface.unevenness > 0.0 {
-                sheen *= smith_g1(dot_nl, surface.unevenness);
+                sheen *= smith_g1(lobe.a, surface.unevenness);
             }
-            out += irradiance * diffuse_color * RECIPROCAL_PI;
-            out += irradiance * brdf_ggx(v, l, f0, surface) * sheen;
+            out += globals.dir_color.rgb * shadow * glow
+                * (lobe.a * diffuse_color * RECIPROCAL_PI + lobe.rgb * sheen);
         }
     }
 
@@ -826,19 +896,16 @@ fn shade(fragment: VsOut, surface: Surface, dx: vec3<f32>, dy: vec3<f32>, sample
                 if lit.light.a <= 0.0 { continue; }
                 let a = normalize(lit.first - q);
                 let b = normalize(lit.second - q);
-                let ca = saturate(dot(n, a));
-                let cb = saturate(dot(n, b));
-                if ca + cb <= 0.0 {
+                let lobe = lobes(v, a, f0, surface, visible) + lobes(v, b, f0, surface, visible);
+                if lobe.a <= 0.0 {
                     continue;
                 }
                 // The panel already includes distance falloff. Share its light
                 // equally between the two directions, with only the range taper.
                 let taper = distance_attenuation(distance, core.range) * max(distance * distance, 0.01);
-                let irradiance = visible * 0.5 * lit.light.rgb * rest.intensity * surface_clusters.shadow.z
+                let irradiance = 0.5 * lit.light.rgb * rest.intensity * surface_clusters.shadow.z
                     * taper * fixture_shadow_visibility(in.world, n, light_index);
-                out += irradiance * (ca + cb) * diffuse_color * RECIPROCAL_PI;
-                out += irradiance * (ca * brdf_ggx(v, a, f0, surface)
-                    + cb * brdf_ggx(v, b, f0, surface)) * masking;
+                out += irradiance * (lobe.a * diffuse_color * RECIPROCAL_PI + lobe.rgb * masking);
                 continue;
             }
             let from_light = q / distance;
@@ -860,8 +927,11 @@ fn shade(fragment: VsOut, surface: Surface, dx: vec3<f32>, dy: vec3<f32>, sample
                 rest.gobo_rotation,
             );
             let l = -from_light;
-            let dot_nl = saturate(dot(n, l));
-            if dot_nl <= 0.0 || aperture <= 0.0 {
+            if aperture <= 0.0 {
+                continue;
+            }
+            let lobe = lobes(v, l, f0, surface, whole);
+            if lobe.a <= 0.0 {
                 continue;
             }
             var attenuation = distance_attenuation(distance, core.range);
@@ -877,9 +947,8 @@ fn shade(fragment: VsOut, surface: Surface, dx: vec3<f32>, dy: vec3<f32>, sample
             // same one the haze march applies to the same cone.
             let beam_gain = surface_clusters.shadow.z;
             let irradiance =
-                dot_nl * rest.color * rest.intensity * beam_gain * profile * visibility;
-            out += irradiance * diffuse_color * RECIPROCAL_PI;
-            out += irradiance * brdf_ggx(v, l, f0, surface) * masking;
+                rest.color * rest.intensity * beam_gain * profile * visibility;
+            out += irradiance * (lobe.a * diffuse_color * RECIPROCAL_PI + lobe.rgb * masking);
         }
     }
 
@@ -1027,6 +1096,13 @@ fn ground_cloud_shadow(span: GroundSpan) -> f32 {
         sum += cloud_shadow_at(aerial_cloud_shadow, aerial_sampler, shadow, aerial_sky.sun.xyz, at);
     }
     return sum / f32(count);
+}
+
+/// The scene pass's depth, laid before anything shades
+/// (`ScenePipelines::depth`). Its colour is masked off.
+@fragment
+fn fs_depth() -> @location(0) vec4<f32> {
+    return vec4<f32>(0.0);
 }
 
 // Store the shading invocation's centre depth separately in every covered

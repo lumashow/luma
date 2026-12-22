@@ -27,7 +27,6 @@ mod uniforms;
 mod wgsl;
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -52,9 +51,9 @@ use uniforms::FixtureShadowMatrix;
 pub(crate) use buffers::local_bounding_sphere;
 pub(crate) use camera::{camera_matrices, cascade_fits, sun_casters};
 pub(crate) use descriptors::{binding, rw_storage_entry, uniform_entry};
-pub(crate) use readback::PendingFrame;
+pub(crate) use readback::{FrameFacts, PendingFrame};
 pub use stats::{CpuSpans, FrameTimings, RendererProfile, ShadowStats, UploadStats};
-pub(crate) use wgsl::{scene_max as scene_max_wgsl, shader, specialize_wgsl_overrides};
+pub(crate) use wgsl::{scene_max as scene_max_wgsl, shader, specialize_wgsl_overrides, UNCLEARED};
 
 /// Three bounded layers cover the part of a venue in which directional
 /// shadows remain useful. 2048² per layer costs 48 MiB in `Depth32Float`, versus
@@ -277,10 +276,18 @@ pub struct Renderer {
     reference: bool,
     fog_blocks_valid: bool,
     surface_depth_cull: bool,
+    /// Whether the scene pass lays its opaque depth down before it shades.
+    /// An immediate-mode GPU shades every fragment that passes the depth
+    /// test as it arrives, so without it a surface behind a later, nearer
+    /// one is lit and then overwritten. Apple's GPUs (Metal) remove hidden
+    /// surfaces in the tile before shading, and the extra geometry would
+    /// buy them nothing.
+    early_depth: bool,
     upload_stats: UploadStats,
     targets: Option<Targets>,
     target_memory: target_memory::TargetMemory,
     medium_cache: crate::medium::Cache,
+    panel_volume: crate::panel_volume::Atlas,
     shadow_hierarchy: crate::shadow_hierarchy::Targets,
     /// The previous live frame's eye, target and field of view, to tell a
     /// moving camera from a still one.
@@ -343,6 +350,10 @@ pub struct Gpu {
     haze_layout: wgpu::BindGroupLayout,
     medium_cache_layout: wgpu::BindGroupLayout,
     medium_cache_pipeline: wgpu::ComputePipeline,
+    /// The bake of each face's light in the haze (`panel_volume.rs`).
+    panel_volume_layout: wgpu::BindGroupLayout,
+    /// Without and with the march's shadows and cached extinction.
+    panel_volume_pipelines: [wgpu::ComputePipeline; 2],
     shadow_hierarchy_pipelines: crate::shadow_hierarchy::Pipelines,
     /// The baked volumetric density field. Belongs here rather than on the
     /// renderer because no frame mutates it — it is a function of the device
@@ -379,17 +390,10 @@ pub struct Gpu {
     fog_prepare_layout: wgpu::BindGroupLayout,
     fog_classify_layout: wgpu::BindGroupLayout,
     fog_classify_pipeline: wgpu::ComputePipeline,
-    fog_integrate_pipeline: wgpu::ComputePipeline,
-    /// `integrate_grid` with `TRANSMITTANCE_ONLY`: the camera prefix the
-    /// surface pass reads, encoded right after `fog-prepare`.
-    fog_transmittance_pipeline: wgpu::ComputePipeline,
-    /// `fog-integrate` reading the per-slice τ that `fog-transmittance`
-    /// recorded, for frames where that prefix ran (grid-sourced surface
-    /// transmittance); otherwise `fog_integrate_pipeline` taps the density.
-    fog_integrate_reuse_pipeline: wgpu::ComputePipeline,
-    fog_integrate_layout: wgpu::BindGroupLayout,
-    fog_tau_write_layout: wgpu::BindGroupLayout,
-    fog_tau_read_layout: wgpu::BindGroupLayout,
+    /// The haze's camera volume (`haze_camera.wgsl`), which the surfaces read
+    /// too.
+    fog_camera_pipeline: wgpu::ComputePipeline,
+    fog_camera_layout: wgpu::BindGroupLayout,
     fog_grid_write_layout: wgpu::BindGroupLayout,
     fog_grid_read_layout: wgpu::BindGroupLayout,
     /// Indexed by [`Channels::index`]: the same pass, targeting each output
@@ -413,8 +417,7 @@ pub struct Gpu {
     white_material: wgpu::BindGroup,
     material_defaults: MaterialDefaults,
     sky_visibility: crate::sky_visibility::Pipelines,
-    /// Set from the driver's device-lost callback; see [`Gpu::shared`].
-    lost: Arc<AtomicBool>,
+    lost: crate::device::Lost,
     /// Whether `device` is the window compositor's; see [`crate::device::DeviceContext::adopt`].
     adopted: bool,
     /// How long [`Gpu::build`] took. Kept because it is the number the launch
@@ -470,7 +473,7 @@ impl Gpu {
 
     #[must_use]
     pub fn is_lost(&self) -> bool {
-        self.lost.load(Ordering::Relaxed)
+        (self.lost)()
     }
 
     #[must_use]
@@ -484,12 +487,14 @@ impl Gpu {
     /// the answer yes.
     #[must_use]
     pub fn built() -> Option<Arc<Self>> {
-        SHARED
+        let mut shared = SHARED
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .as_ref()
-            .filter(|gpu| !gpu.is_lost())
-            .map(Arc::clone)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Let go of here: it keeps the lost device alive.
+        if shared.as_ref().is_some_and(|gpu| gpu.is_lost()) {
+            *shared = None;
+        }
+        shared.clone()
     }
 
     #[must_use]

@@ -164,10 +164,6 @@ pub(crate) enum Alpha {
 }
 
 impl Alpha {
-    fn sample(&self, progress: f64) -> f64 {
-        self.curve().sample(progress)
-    }
-
     fn curve(&self) -> p::Envelope {
         match self {
             Self::Fades(fades) => match fades.value() {
@@ -749,8 +745,8 @@ fn outline(frame: Frame, alpha: &Alpha) -> Vec<[f32; 2]> {
     xs.dedup_by(|a, b| (*a - *b).abs() <= EPSILON);
     let mut line = Vec::with_capacity(xs.len() * 2);
     for x in xs {
-        let before = alpha.sample((x - 1e-7).max(0.));
-        let after = alpha.sample(x);
+        let before = curve.sample((x - 1e-7).max(0.));
+        let after = curve.sample(x);
         line.push([frame.x(x), frame.y(before)]);
         if (after - before).abs() > EPSILON {
             line.push([frame.x(x), frame.y(after)]);
@@ -920,7 +916,7 @@ impl Editor {
 
 #[cfg(test)]
 mod tests {
-    use super::{Alpha, Fades, Level, Part, alpha_of, dragged, lift, write};
+    use super::{Alpha, Fades, Frame, Level, Part, alpha_of, dragged, lift, outline, write};
     use luma_patterns as p;
     use p::clip_graph::{ClipGraph, Kind, Node};
 
@@ -978,6 +974,30 @@ mod tests {
         assert!((curve.sample(0.85) - 0.5).abs() < 1e-9);
         let back = Fades::of_curve(&curve).unwrap();
         assert!(same(back, fades), "{back:?}");
+    }
+
+    #[test]
+    fn the_outline_draws_the_curve_with_its_corners() {
+        let fades = Fades::flat(0.8).with_fade_in(0.25);
+        let frame = Frame::of([10., 20., 400., 60.]);
+        let line = outline(frame, &Alpha::Fades(fades));
+        let at = |x: f64, value: f64| [frame.x(x), frame.y(value)];
+        assert_eq!(line.first(), Some(&at(0., 0.)));
+        let [cx, cy] = at(0.25, 0.8);
+        assert!(
+            line.iter()
+                .any(|[x, y]| (x - cx).abs() < 1e-3 && (y - cy).abs() < 1e-3),
+            "the fade's corner: {line:?}"
+        );
+        assert_eq!(line.last(), Some(&at(1., 0.8)));
+        let curve = curve(fades.value());
+        for [x, y] in line {
+            let progress = f64::from((x - frame.left) / frame.width);
+            assert!(
+                (y - frame.y(curve.sample(progress))).abs() < 1e-3,
+                "{x} {y}"
+            );
+        }
     }
 
     #[test]

@@ -272,9 +272,9 @@ pub(crate) fn view(
     }
     cluster = cluster.child(send(key, action, theme));
 
-    // On glass a drop shadow paints *behind* the translucent fill and shows
-    // through as an inner glow, so the pill takes one only where nothing
-    // blurs.
+    // Behind the pill is the transcript's tail (`panel::tail_cover`), blurred
+    // already, so it is a tint and an edge. A drop shadow would paint *behind*
+    // the translucent fill and show through as an inner glow.
     let mut pill = col()
         .key(format!("{}/pill", key.scope()))
         .w_full()
@@ -336,7 +336,7 @@ pub(crate) fn view(
             .motion(luma_ui::motion::QUICK),
     )
     .child(probe)
-    .child(luma_ui::dialog::frosted(theme::PILL_BLUR, pill));
+    .child(pill);
     if let Some(notice) = crate::attachments::notice(p) {
         entrance = entrance.child(
             text(notice.clone())

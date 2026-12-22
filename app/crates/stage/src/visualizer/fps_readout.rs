@@ -9,11 +9,9 @@ const FPS_WINDOW_MS: f32 = 1_000.0;
 /// Read from the hitch ring — the one place several seconds of frames already
 /// live, so the readout costs no second record.
 struct FpsReading {
+    /// The stage's frames a second. Every frame the renderer draws is shown,
+    /// so this is the rate it draws at and the rate the eye sees.
     fps: Option<f32>,
-    /// The rate the renderer worker finished frames at over the same second,
-    /// shown or dropped as stale. Above `fps`, the renderer makes frames the
-    /// screen never shows; level with it, the pace is set before the renderer.
-    rendered: Option<f32>,
     /// The worst delivered interval in the ring's whole window. The rate alone
     /// averages away exactly the frames the eye catches; this is the dip.
     low_ms: Option<f32>,
@@ -40,7 +38,6 @@ fn fps_reading(stage: &Stage) -> FpsReading {
     }
     FpsReading {
         fps: (sum > 0.0).then(|| frames as f32 * 1_000.0 / sum),
-        rendered: stage.rendered.rate(),
         low_ms,
         intervals,
     }
@@ -54,73 +51,76 @@ impl Visualizer {
     }
 }
 
-/// [`luma_render::AsyncViewport::finished`] counts every frame the worker
-/// finished, whether it reached the screen or was dropped as stale. The hitch
-/// ring records that count but no clock, so the rate needs this pairing of the
-/// two. A few dozen entries at most: one per prepaint for one second.
-#[derive(Default)]
-pub(super) struct RenderedRate {
-    samples: std::collections::VecDeque<(Instant, u64)>,
-}
-
-impl RenderedRate {
-    pub(super) fn record(&mut self, at: Instant, finished: u64) {
-        // A new viewport counts from zero again.
-        if self
-            .samples
-            .back()
-            .is_some_and(|&(_, last)| finished < last)
-        {
-            self.samples.clear();
-        }
-        self.samples.push_back((at, finished));
-        // Keep the newest sample at or before the window's start, so that once
-        // a window's worth has passed the span covers all of it.
-        let window = Duration::from_secs_f32(FPS_WINDOW_MS / 1_000.0);
-        while self
-            .samples
-            .get(1)
-            .is_some_and(|&(second, _)| at.duration_since(second) >= window)
-        {
-            self.samples.pop_front();
-        }
-    }
-
-    fn rate(&self) -> Option<f32> {
-        let (&(from, first), &(to, last)) = (self.samples.front()?, self.samples.back()?);
-        let span = to.duration_since(from).as_secs_f32();
-        (span > 0.0).then(|| (last - first) as f32 / span)
-    }
-}
-
 fn rate(value: Option<f32>) -> String {
     value.map_or_else(|| "—".to_string(), |v| format!("{v:.0}"))
 }
 
+/// The readout's number, bound to its text element so that a new reading
+/// reaches the screen without the view running again. Uncapped it changes on
+/// most frames, and a commit for each cost the UI thread more than the
+/// stage's own frame assembly. A bound text keeps the box it was laid out in,
+/// so the view runs again only when the chip's [`Shape`] changes.
+pub(super) struct Readout {
+    fps: rune::LiveText,
+    /// What the readout last published; `None` before it has.
+    shape: Option<Shape>,
+}
+
+impl Default for Readout {
+    fn default() -> Self {
+        Self {
+            fps: rune::LiveText::new(""),
+            shape: None,
+        }
+    }
+}
+
+/// What a bound text cannot change in place: whether there is a number at
+/// all, and how many characters, so how wide, it is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Shape {
+    Idle,
+    Rate { characters: usize },
+}
+
+impl Readout {
+    /// Binds the number to `fps`; true when the chip must be laid out again.
+    fn publish(&mut self, resting: bool, fps: String) -> bool {
+        let shape = if resting {
+            Shape::Idle
+        } else {
+            Shape::Rate {
+                characters: fps.chars().count(),
+            }
+        };
+        self.fps.set(fps);
+        self.shape.replace(shape) != Some(shape)
+    }
+}
+
 impl Visualizer {
     /// The stage's frames do not rebuild the view on their own, and the
-    /// readout's numbers move with them.
+    /// readout's number moves with them.
     pub(crate) fn readout_changed(&mut self) -> bool {
         if !matches!(self.status, Status::Live) || !self.render_controls.frame_rate_shown {
             return false;
         }
-        // The graph moves every frame.
-        if self.fps_panel.is_open() {
-            return true;
-        }
         let mut stage = self.stage.borrow_mut();
-        let shown = if stage.resting {
-            String::new()
-        } else {
-            let reading = fps_reading(&stage);
-            format!("{} {}", rate(reading.fps), rate(reading.rendered))
-        };
-        if stage.readout == shown {
-            return false;
-        }
-        stage.readout = shown;
-        true
+        let stage = &mut *stage;
+        let reading = fps_reading(stage);
+        let reshaped = stage.readout.publish(stage.resting, rate(reading.fps));
+        // The graph moves every frame.
+        reshaped || self.fps_panel.is_open()
     }
+}
+
+/// A rate bound to `live`, in tabular figures: a reading of as many
+/// characters is as wide, so it fills the box the last layout made for one.
+fn rate_value(live: &rune::LiveText) -> El {
+    text(&*live.get())
+        .font(luma_ui::fonts::sans(12., luma_ui::fonts::MEDIUM).features("'tnum' 1"))
+        .color(ladder::foreground())
+        .live_text(live)
 }
 
 fn stat_value(value: impl Into<String>, weight: f32) -> El {
@@ -136,33 +136,26 @@ pub(super) fn fps_overlay(state: &Visualizer) -> Option<El> {
     if !matches!(state.status, Status::Live) || !state.render_controls.frame_rate_shown {
         return None;
     }
-    let (resting, reading) = {
-        let stage = state.stage.borrow();
-        (stage.resting, fps_reading(&stage))
-    };
+    let stage = state.stage.borrow();
     // A resting stage is not rendering slowly, it is not rendering at all —
     // a number here, stale or zero, would read as one or the other.
-    let summary: Vec<El> = if resting {
+    let summary: Vec<El> = if stage.resting {
         vec![stat_value("Idle", luma_ui::fonts::MEDIUM).agent_node(Role::Text, "FPS IDLE")]
     } else {
-        let fps = rate(reading.fps);
+        let fps = &stage.readout.fps;
         vec![
-            stat_value(fps.clone(), luma_ui::fonts::MEDIUM)
-                .agent_node(Role::Text, format!("FPS {fps}")),
-            luma_ui::float::label("fps ·"),
-            stat_value(rate(reading.rendered), luma_ui::fonts::MEDIUM),
-            luma_ui::float::label("rendered"),
+            rate_value(fps).agent_node(Role::Text, format!("FPS {}", fps.get())),
+            luma_ui::float::label("fps"),
         ]
     };
     if state.fps_panel.is_open() {
-        let stage = state.stage.borrow();
         // The readout's own toggle closes it: a stats panel is watched while
         // the camera moves, so a press on the stage must not dismiss it.
         luma_ui::float::mount(luma_ui::float::anchored_below(
             "frame-stats",
             "fps-overlay",
             luma_ui::float::Dismiss::<Luma>::Never,
-            stats_panel(&stage, reading),
+            stats_panel(&stage, fps_reading(&stage)),
         ));
     }
     let trigger = luma_ui::button("", luma_ui::Enabled::Yes)
@@ -205,7 +198,6 @@ fn stats_panel(stage: &Stage, reading: FpsReading) -> El {
     let low = reading
         .low_ms
         .map(|ms| format!("{:.0} fps", 1_000.0 / ms.max(1.0)));
-    let rendered = reading.rendered.map(|fps| format!("{fps:.0} fps"));
     let present = stage
         .last_present
         .map(|present| format!("{:.1} / {:.1} ms", present.p50_ms, present.p95_ms));
@@ -233,17 +225,6 @@ fn stats_panel(stage: &Stage, reading: FpsReading) -> El {
             Role::Text,
             format!("Low {}", low.unwrap_or_else(|| "—".to_string())),
         ))
-        .child(
-            line(
-                "Rendered",
-                value(rendered.clone().unwrap_or_else(|| "—".to_string())),
-                None,
-            )
-            .agent_node(
-                Role::Text,
-                format!("Rendered {}", rendered.unwrap_or_else(|| "—".to_string())),
-            ),
-        )
         .child(
             line("Draw", value(ms(stage.last_draw_ms, 1)), None).agent_node(
                 Role::Text,
@@ -354,50 +335,21 @@ fn frame_graph(intervals: Vec<f32>) -> El {
 }
 
 #[cfg(test)]
-mod rendered_rate_tests {
-    use super::RenderedRate;
-    use std::time::{Duration, Instant};
+mod readout_tests {
+    use super::Readout;
 
-    fn run(rate: &mut RenderedRate, at: &mut Instant, count: &mut u64, frames: u64, every: u64) {
-        for _ in 0..frames {
-            *at += Duration::from_millis(every);
-            *count += 1;
-            rate.record(*at, *count);
-        }
-    }
-
-    /// The rate is the trailing window's, so a slowdown shows once it has
-    /// lasted a window, rather than being averaged into everything before it.
+    /// A reading that only changes digits reaches the chip through its bound
+    /// texts; one that changes the chip's shape lays it out again.
     #[test]
-    fn the_rate_follows_the_trailing_window() {
-        let (mut rate, mut at, mut count) = (RenderedRate::default(), Instant::now(), 0);
-        rate.record(at, count);
-        run(&mut rate, &mut at, &mut count, 200, 5);
-        let fast = rate.rate().unwrap();
-        run(&mut rate, &mut at, &mut count, 75, 20);
-        let slow = rate.rate().unwrap();
-        assert!(slow * 2.0 < fast, "fast {fast}, then slow {slow}");
-        let (first, last) = (
-            rate.samples.front().unwrap().0,
-            rate.samples.back().unwrap().0,
-        );
-        assert!(last.duration_since(first) < Duration::from_millis(1_100));
-    }
-
-    /// A new viewport is a restart, not a frame count going backwards.
-    #[test]
-    fn a_restarted_count_starts_a_new_window() {
-        let (mut rate, mut at, mut count) = (RenderedRate::default(), Instant::now(), 0);
-        run(&mut rate, &mut at, &mut count, 50, 10);
-        let before = rate.rate().unwrap();
-        count = 0;
-        rate.record(at, count);
-        assert_eq!(rate.rate(), None);
-        run(&mut rate, &mut at, &mut count, 50, 10);
-        let after = rate.rate().unwrap();
-        assert!(
-            (after - before).abs() < before * 0.05,
-            "{before} then {after}"
-        );
+    fn only_a_new_shape_lays_the_readout_out_again() {
+        let mut readout = Readout::default();
+        assert!(readout.publish(false, "61".into()), "first");
+        assert!(!readout.publish(false, "59".into()));
+        assert_eq!(&*readout.fps.get(), "59");
+        assert!(readout.publish(false, "101".into()), "a digit");
+        assert!(readout.publish(true, "101".into()), "idle");
+        assert!(!readout.publish(true, "99".into()));
+        assert!(readout.publish(false, "99".into()), "awake");
+        assert!(readout.publish(false, "—".into()), "no rate");
     }
 }

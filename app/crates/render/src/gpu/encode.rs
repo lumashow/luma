@@ -10,32 +10,34 @@ use crate::light_index::{LightCore, LightIndexInput, LightRest};
 use crate::pass_profile::Base;
 use crate::quality::QualityBudget;
 use crate::shadow::{
-    FIXTURE_SHADOW_SIZE, MAX_FIXTURE_SHADOWS, ShadowCacheKey, assign_shadow_slots,
-    fixture_shadow_caster_hash, fixture_shadow_matrix, fixture_shadow_planes,
-    fixture_shadow_texture_array, shadow_matrix_bits,
+    assign_shadow_slots, fixture_shadow_caster_hash, fixture_shadow_matrix, fixture_shadow_planes,
+    fixture_shadow_texture_array, shadow_matrix_bits, ShadowCacheKey, FIXTURE_SHADOW_SIZE,
+    MAX_FIXTURE_SHADOWS,
 };
 use crate::viewport::PRESENTATION_SLOTS;
 
-use super::buffers::{ResidentGeometry, local_bounding_sphere, pad_at_least_one};
+use super::buffers::{local_bounding_sphere, pad_at_least_one, ResidentGeometry};
 use super::camera::{
-    CameraMatrices, camera_matrices, cascade_cache_keys, cascade_matrices, opaque_depth_hash,
-    sun_casters, world_sphere,
+    camera_matrices, cascade_cache_keys, cascade_matrices, opaque_depth_hash, sun_casters,
+    world_sphere, CameraMatrices,
 };
 use super::descriptors::{
     binding, depth_attachment, depth_attachment_load, depth_attachment_transient,
 };
-use super::materials::{MaterialKey, TextureKey, material_bind_group, upload_texture_view};
+use super::materials::{material_bind_group, upload_texture_view, MaterialKey, TextureKey};
 use super::pipelines::overlay_pipeline_index;
-use super::readback::{Completion, Finish, PendingFrame, PendingProfile, claim_start_timestamp};
+use super::readback::{
+    claim_start_timestamp, Completion, Finish, FrameFacts, PendingFrame, PendingProfile,
+};
 use super::stats::{CpuSpans, FixtureShadowCpuSpans, ShadowStats, SubmissionCpuSpans};
 use super::targets::PresentationTarget;
 use super::uniforms::{
-    CompositeUniform, FixtureShadowMatrix, Globals, HazeUniform, Instance, OverlayInstance,
-    SurfaceClusterUniform, instance_of,
+    instance_of, CompositeUniform, FixtureShadowMatrix, Globals, HazeUniform, Instance,
+    OverlayInstance, SurfaceClusterUniform,
 };
 use super::{
-    CAMERA_NEAR, CASCADE_BLEND, CASCADE_COUNT, CASCADE_SPLITS, Destination, Gpu, QUERY_COUNT,
-    Renderer, SHADOW_SIZE, Transport,
+    Destination, Gpu, Renderer, Transport, CAMERA_NEAR, CASCADE_BLEND, CASCADE_COUNT,
+    CASCADE_SPLITS, QUERY_COUNT, SHADOW_SIZE,
 };
 
 /// Haze march samples per light for a light the software visibility
@@ -54,6 +56,7 @@ impl Renderer {
         slot: usize,
         temporal: bool,
         measure: bool,
+        turn: &dyn Fn(),
     ) -> PendingFrame {
         assert!(
             slot < PRESENTATION_SLOTS,
@@ -183,7 +186,7 @@ impl Renderer {
             .filter(|(_, cone)| cone.intensity * cone.color.max_element() > budget.dark_cone)
             .take(crate::frame::MAX_FIXTURE_CONES)
             .unzip();
-        let (panel_words, panel_of) = crate::panel::pack(&frame.panels, &kept);
+        let (mut panel_words, panel_of) = crate::panel::pack(&frame.panels, &kept);
         let camera_bits = [
             frame.camera.eye.x,
             frame.camera.eye.y,
@@ -296,7 +299,12 @@ impl Renderer {
                     color: light.color.to_array(),
                     intensity: light.intensity.clamp(0.0, 100.0),
                     cos_field: light.cos_field.clamp(-1.0, 1.0),
-                    handover: crate::fog_grid::handover(light),
+                    // Without the march there is no grid to take a beam over.
+                    handover: if budget.marched {
+                        crate::fog_grid::handover(light)
+                    } else {
+                        crate::fog_grid::NEVER
+                    },
                     gobo: light.gobo.min(2) as f32,
                     gobo_rotation: light.gobo_rotation.rem_euclid(std::f32::consts::TAU),
                     shadow_slot: slot_of[index],
@@ -442,6 +450,23 @@ impl Renderer {
         // The far-field grid chain runs under the compute kernels whenever
         // there is haze to march.
         let grid_fog = budget.marched && !per_ray && haze_density >= 0.001;
+        // Each face of cells the compute kernels can see gets a brick of
+        // its light in the haze, baked below from this frame alone.
+        let panel_bricks = if !per_ray && haze_density >= 0.001 {
+            crate::panel_volume::bricks(
+                &cores,
+                &rests,
+                &panel_words,
+                view_proj,
+                frame.camera.eye,
+                height,
+            )
+        } else {
+            Vec::new()
+        };
+        crate::panel_volume::mark(&mut panel_words, &rests, &panel_bricks);
+        self.panel_volume
+            .ensure(&self.gpu.device, panel_bricks.len());
         // The far-field grid's radial extent: the haze uniform's `shadow.w`,
         // and the surface pass's `surface_fog.x` when it reads that grid.
         let fog_far = fixture_cones
@@ -449,10 +474,6 @@ impl Renderer {
             .map(|c| frame.camera.eye.distance(c.position) + c.range)
             .fold(1.0_f32, f32::max)
             .min(camera_far);
-        // The surface takes outdoor camera transmittance from the far-field
-        // fog grid on frames that run the fog chain, so the scene pass is
-        // encoded after `fog-transmittance` then; otherwise it marches.
-        let scene_after_fog = grid_fog;
         // The bounced light (`bounce.rs`) takes this frame's stage. Where it
         // is live the house's flat fill, which stands in for the house
         // lamps' bounce off the floor, gives way to the bounce itself.
@@ -882,9 +903,7 @@ impl Renderer {
             depth_view,
             haze_view,
             fog_grid,
-            fog_integral,
-            fog_transmittance,
-            fog_tau,
+            fog_camera,
             fog_columns,
             fog_candidates,
             output_view,
@@ -918,9 +937,7 @@ impl Renderer {
                 t.depth.clone(),
                 t.haze.clone(),
                 t.fog.incident.clone(),
-                t.fog.integral.clone(),
-                t.fog.transmittance.clone(),
-                t.fog.tau.clone(),
+                t.fog.camera.clone(),
                 t.fog.columns.clone(),
                 t.fog.candidates.clone(),
                 presentation.view().clone(),
@@ -968,6 +985,14 @@ impl Renderer {
             wgpu::BufferUsages::STORAGE,
             "panels",
         );
+        let panel_brick_buf = (!panel_bricks.is_empty()).then(|| {
+            self.storage(
+                &mut encoder,
+                &panel_bricks,
+                wgpu::BufferUsages::STORAGE,
+                "panel-bricks",
+            )
+        });
         let cluster_group = |label: &str, core: &wgpu::Buffer, rest: &wgpu::Buffer| {
             self.gpu
                 .device
@@ -1000,7 +1025,7 @@ impl Renderer {
                             12,
                             wgpu::BindingResource::TextureView(&self.fixture_shadow_map_extra),
                         ),
-                        binding(13, wgpu::BindingResource::TextureView(&fog_transmittance)),
+                        binding(13, wgpu::BindingResource::TextureView(&fog_camera)),
                         binding(14, index_bindings.surface_splits.as_entire_binding()),
                         binding(15, wgpu::BindingResource::TextureView(&ambient_visibility)),
                         binding(16, wgpu::BindingResource::TextureView(&shaft_view)),
@@ -1019,7 +1044,7 @@ impl Renderer {
             .map(|(core, rest)| cluster_group("bounce-clusters", core, rest));
         // This block runs to the end of the function: `encode_scene` below
         // captures its draw closures and is called either here or, when the
-        // surface pass reads the fog grid, after `fog-integrate`.
+        // surface pass reads the camera volume, after `fog-camera`.
         {
             let mut pending_start = profile_resources.as_ref().map(|(queries, ..)| queries);
             let all_opaque: Vec<usize> = (0..opaque).collect();
@@ -1188,10 +1213,11 @@ impl Renderer {
             // The sun cascades leave the ground out (`with_ground` false): it
             // only receives, and its own depth in the map was what a grazing
             // sun needed a large receiver offset against.
+            let white_material = self.gpu.white_material.clone();
             let draw_depth = |pass: &mut wgpu::RenderPass, with_ground: bool| {
                 pass.set_vertex_buffer(0, vertex_buf.slice(..));
                 pass.set_index_buffer(index_buf.slice(..), wgpu::IndexFormat::Uint32);
-                pass.set_bind_group(1, &self.gpu.white_material, &[]);
+                pass.set_bind_group(1, &white_material, &[]);
                 let mut start = 0;
                 while start < opaque {
                     let mesh = frame.draws[start].mesh;
@@ -1519,9 +1545,9 @@ impl Renderer {
             }
 
             // The scene pass reads nothing the haze chain writes unless the
-            // surface transmittance comes from the fog grid; then it is
-            // encoded after `fog-transmittance` instead of here, still ahead
-            // of the haze pass, so the legacy timestamp slots keep their order.
+            // surface transmittance comes from the camera volume; then it is
+            // encoded after `fog-camera` instead of here, still ahead of the
+            // haze pass, so the legacy timestamp slots keep their order.
             // The haze's glow, from every cone's light past its shadow map
             // and the lasers', before the surfaces read it.
             self.haze_glow.encode(
@@ -1542,6 +1568,7 @@ impl Renderer {
                 },
             );
             let samples = budget.msaa;
+            let early_depth = self.early_depth;
             let encode_scene = scene_encoder(|encoder, pass_queries, gpu, queries| {
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("scene"),
@@ -1578,12 +1605,21 @@ impl Renderer {
                 pass.set_bind_group(0, &lit_bg, &[]);
                 pass.set_bind_group(2, &environment_bg, &[]);
                 pass.set_bind_group(3, &cluster_bg, &[]);
+                // Depth first (`Gpu::early_depth`): each sample then shades
+                // only the surface it shows. Every lit draw lands on the
+                // depth laid here (`VsOut::clip` is invariant) and passes
+                // the test at equality, so the picture is the same, coplanar
+                // draws included.
+                if early_depth {
+                    pass.set_pipeline(&pipelines.depth);
+                    draw_depth(&mut pass, true);
+                }
                 if !floor_draws.is_empty() {
                     pass.set_pipeline(&pipelines.ground);
                     draw_range(&mut pass, &floor_draws);
                 }
                 // Keep coplanar draws in depth-pass order. Only lattice tubes
-                // pay for shading at each MSAA sample.
+                // pay for a highlight at each MSAA sample.
                 if let Some(truss) = &pipelines.truss {
                     let lattice = |i: usize| {
                         luma_scene::truss::Truss::is_lattice(&frame.meshes[frame.draws[i].mesh].key)
@@ -1610,7 +1646,7 @@ impl Renderer {
                     draw_range(&mut pass, &transparent[slot..=slot]);
                 }
             });
-            if !scene_after_fog {
+            if !grid_fog {
                 encode_scene(
                     &mut encoder,
                     &mut pass_queries,
@@ -1650,49 +1686,16 @@ impl Renderer {
                 .create_bind_group(&wgpu::BindGroupDescriptor {
                     label: Some("fog-grid-read"),
                     layout: &self.gpu.fog_grid_read_layout,
-                    entries: &[binding(
-                        0,
-                        wgpu::BindingResource::TextureView(&fog_integral),
-                    )],
+                    entries: &[binding(0, wgpu::BindingResource::TextureView(&fog_camera))],
                 });
-            let grid_integrate = self
+            let camera_write = self
                 .gpu
                 .device
                 .create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("fog-integrate"),
-                    layout: &self.gpu.fog_integrate_layout,
-                    entries: &[
-                        binding(0, wgpu::BindingResource::TextureView(&fog_integral)),
-                        binding(1, wgpu::BindingResource::TextureView(&fog_grid)),
-                        binding(2, wgpu::BindingResource::TextureView(&fog_columns)),
-                    ],
+                    label: Some("fog-camera"),
+                    layout: &self.gpu.fog_camera_layout,
+                    entries: &[binding(0, wgpu::BindingResource::TextureView(&fog_camera))],
                 });
-            let grid_transmittance =
-                self.gpu
-                    .device
-                    .create_bind_group(&wgpu::BindGroupDescriptor {
-                        label: Some("fog-transmittance"),
-                        layout: &self.gpu.fog_tau_write_layout,
-                        entries: &[
-                            binding(0, wgpu::BindingResource::TextureView(&fog_transmittance)),
-                            binding(1, wgpu::BindingResource::TextureView(&fog_grid)),
-                            binding(2, wgpu::BindingResource::TextureView(&fog_columns)),
-                            binding(3, wgpu::BindingResource::TextureView(&fog_tau)),
-                        ],
-                    });
-            let grid_integrate_reuse =
-                self.gpu
-                    .device
-                    .create_bind_group(&wgpu::BindGroupDescriptor {
-                        label: Some("fog-integrate-reuse"),
-                        layout: &self.gpu.fog_tau_read_layout,
-                        entries: &[
-                            binding(0, wgpu::BindingResource::TextureView(&fog_integral)),
-                            binding(1, wgpu::BindingResource::TextureView(&fog_grid)),
-                            binding(2, wgpu::BindingResource::TextureView(&fog_columns)),
-                            binding(3, wgpu::BindingResource::TextureView(&fog_tau)),
-                        ],
-                    });
             let grid_write = self
                 .gpu
                 .device
@@ -1779,12 +1782,11 @@ impl Renderer {
             // Compute-lane order: on a grid-fed surface frame the medium cache
             // and the compaction classify are encoded after the scene pass.
             // Nothing ahead of the scene reads either — `fog-prepare` and
-            // `fog-transmittance` bind the cache slot but never sample it, and
+            // `fog-camera` bind the cache slot but never sample it, and
             // `fog-grid`, the residual and the hot kernel all follow the scene —
-            // while ahead of `fog-prepare` they only delay the transmittance
-            // prefix the scene's fragment stage waits on.
-            let medium_cache_late = scene_after_fog && grid_fog;
-            if !medium_cache_late {
+            // while ahead of `fog-prepare` they only delay the camera volume the
+            // scene's fragment stage waits on.
+            if !grid_fog {
                 encode_medium_cache(&mut encoder, &mut pass_queries, &self.gpu);
             }
 
@@ -1874,17 +1876,6 @@ impl Renderer {
                     hot,
                 )
             };
-            let grid_read_transmittance =
-                self.gpu
-                    .device
-                    .create_bind_group(&wgpu::BindGroupDescriptor {
-                        label: Some("fog-grid-read-transmittance"),
-                        layout: &self.gpu.fog_grid_read_layout,
-                        entries: &[binding(
-                            0,
-                            wgpu::BindingResource::TextureView(&fog_transmittance),
-                        )],
-                    });
             for k in 0..haze_passes {
                 let uniform = HazeUniform {
                     medium,
@@ -1948,63 +1939,109 @@ impl Renderer {
                     wgpu::BufferUsages::UNIFORM,
                     &format!("haze-{k}"),
                 );
-                let haze_bind_group = |buffer: &wgpu::Buffer| {
-                    self.gpu
+                let haze_bind_group =
+                    |label: &str, medium: &wgpu::TextureView, bricks: &wgpu::TextureView| {
+                        self.gpu
+                            .device
+                            .create_bind_group(&wgpu::BindGroupDescriptor {
+                                label: Some(label),
+                                layout: &self.gpu.haze_layout,
+                                entries: &[
+                                    binding(0, haze_buf.as_entire_binding()),
+                                    binding(10, wgpu::BindingResource::TextureView(medium)),
+                                    binding(
+                                        11,
+                                        wgpu::BindingResource::TextureView(
+                                            &self.shadow_hierarchy.views[0],
+                                        ),
+                                    ),
+                                    binding(
+                                        12,
+                                        wgpu::BindingResource::TextureView(
+                                            &self.shadow_hierarchy.views[1],
+                                        ),
+                                    ),
+                                    binding(1, index_bindings.core.as_entire_binding()),
+                                    binding(2, index_bindings.rest.as_entire_binding()),
+                                    binding(3, wgpu::BindingResource::TextureView(&depth_view)),
+                                    binding(
+                                        4,
+                                        wgpu::BindingResource::TextureView(
+                                            &self.gpu.haze_field.view,
+                                        ),
+                                    ),
+                                    binding(
+                                        5,
+                                        wgpu::BindingResource::Sampler(
+                                            &self.gpu.haze_field.sampler,
+                                        ),
+                                    ),
+                                    binding(
+                                        crate::haze_sim::BINDING,
+                                        wgpu::BindingResource::TextureView(&haze_sim_view),
+                                    ),
+                                    binding(6, fixture_shadow_matrix_buf.as_entire_binding()),
+                                    binding(13, panel_buf.as_entire_binding()),
+                                    binding(14, wgpu::BindingResource::TextureView(bricks)),
+                                    binding(
+                                        7,
+                                        wgpu::BindingResource::TextureView(
+                                            &self.fixture_shadow_map,
+                                        ),
+                                    ),
+                                    binding(8, self.visibility.buffer.as_entire_binding()),
+                                    binding(
+                                        9,
+                                        wgpu::BindingResource::TextureView(
+                                            &self.fixture_shadow_map_extra,
+                                        ),
+                                    ),
+                                ],
+                            })
+                    };
+                let static_field = &self.gpu.haze_field.view;
+                let bind_group =
+                    haze_bind_group("haze", &self.medium_cache.view, &self.panel_volume.view);
+                let encode_panel_volume = |encoder: &mut wgpu::CommandEncoder,
+                                           pass_queries: &mut crate::pass_profile::PassQueries<
+                    '_,
+                >| {
+                    let Some(brick_list) = &panel_brick_buf else {
+                        return;
+                    };
+                    // The bake writes the atlas, so its slot holds the
+                    // static field.
+                    let haze =
+                        haze_bind_group("panel-volume", &self.medium_cache.view, static_field);
+                    let output = self
+                        .gpu
                         .device
                         .create_bind_group(&wgpu::BindGroupDescriptor {
-                            label: Some("haze"),
-                            layout: &self.gpu.haze_layout,
+                            label: Some("panel-volume"),
+                            layout: &self.gpu.panel_volume_layout,
                             entries: &[
-                                binding(0, buffer.as_entire_binding()),
+                                binding(0, brick_list.as_entire_binding()),
                                 binding(
-                                    10,
-                                    wgpu::BindingResource::TextureView(&self.medium_cache.view),
-                                ),
-                                binding(
-                                    11,
-                                    wgpu::BindingResource::TextureView(
-                                        &self.shadow_hierarchy.views[0],
-                                    ),
-                                ),
-                                binding(
-                                    12,
-                                    wgpu::BindingResource::TextureView(
-                                        &self.shadow_hierarchy.views[1],
-                                    ),
-                                ),
-                                binding(1, index_bindings.core.as_entire_binding()),
-                                binding(2, index_bindings.rest.as_entire_binding()),
-                                binding(3, wgpu::BindingResource::TextureView(&depth_view)),
-                                binding(
-                                    4,
-                                    wgpu::BindingResource::TextureView(&self.gpu.haze_field.view),
-                                ),
-                                binding(
-                                    5,
-                                    wgpu::BindingResource::Sampler(&self.gpu.haze_field.sampler),
-                                ),
-                                binding(
-                                    crate::haze_sim::BINDING,
-                                    wgpu::BindingResource::TextureView(&haze_sim_view),
-                                ),
-                                binding(6, fixture_shadow_matrix_buf.as_entire_binding()),
-                                binding(13, panel_buf.as_entire_binding()),
-                                binding(
-                                    7,
-                                    wgpu::BindingResource::TextureView(&self.fixture_shadow_map),
-                                ),
-                                binding(8, self.visibility.buffer.as_entire_binding()),
-                                binding(
-                                    9,
-                                    wgpu::BindingResource::TextureView(
-                                        &self.fixture_shadow_map_extra,
-                                    ),
+                                    1,
+                                    wgpu::BindingResource::TextureView(&self.panel_volume.view),
                                 ),
                             ],
-                        })
+                        });
+                    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                        label: Some("panel-volume"),
+                        timestamp_writes: pass_queries.compute("panel-volume", None),
+                    });
+                    pass.set_pipeline(
+                        &self.gpu.panel_volume_pipelines[usize::from(budget.marched)],
+                    );
+                    pass.set_bind_group(0, &haze, &[]);
+                    pass.set_bind_group(1, &light_index_bg, &[]);
+                    pass.set_bind_group(2, &output, &[]);
+                    let [x, y, z] = crate::panel_volume::dispatch(panel_bricks.len());
+                    pass.dispatch_workgroups(x, y, z);
                 };
-                let bind_group = haze_bind_group(&haze_buf);
                 if !budget.marched {
+                    encode_panel_volume(&mut encoder, &mut pass_queries);
                     let output = self
                         .gpu
                         .device
@@ -2030,68 +2067,19 @@ impl Renderer {
                     pass.set_bind_group(0, &bind_group, &[]);
                     pass.set_bind_group(1, &light_index_bg, &[]);
                     pass.set_bind_group(2, &output, &[]);
-                    pass.dispatch_workgroups(haze_size.0.div_ceil(8), haze_size.1.div_ceil(8), 1);
+                    pass.dispatch_workgroups(
+                        haze_size.0.div_ceil(super::pipelines::ANALYTIC_TILE),
+                        haze_size.1.div_ceil(super::pipelines::ANALYTIC_TILE),
+                        1,
+                    );
                     continue;
                 }
-                // The fill and classify passes never sample the medium cache, but
-                // a bind group that carries it would make them wait for the
-                // medium-cache pass; this one binds the static density field in
-                // its place so they can start as soon as the shadow maps, the
-                // hierarchy and the light index are done.
-                let bind_group_early =
-                    self.gpu
-                        .device
-                        .create_bind_group(&wgpu::BindGroupDescriptor {
-                            label: Some("haze-early"),
-                            layout: &self.gpu.haze_layout,
-                            entries: &[
-                                binding(0, haze_buf.as_entire_binding()),
-                                binding(
-                                    10,
-                                    wgpu::BindingResource::TextureView(&self.gpu.haze_field.view),
-                                ),
-                                binding(
-                                    11,
-                                    wgpu::BindingResource::TextureView(
-                                        &self.shadow_hierarchy.views[0],
-                                    ),
-                                ),
-                                binding(
-                                    12,
-                                    wgpu::BindingResource::TextureView(
-                                        &self.shadow_hierarchy.views[1],
-                                    ),
-                                ),
-                                binding(1, index_bindings.core.as_entire_binding()),
-                                binding(2, index_bindings.rest.as_entire_binding()),
-                                binding(3, wgpu::BindingResource::TextureView(&depth_view)),
-                                binding(
-                                    4,
-                                    wgpu::BindingResource::TextureView(&self.gpu.haze_field.view),
-                                ),
-                                binding(
-                                    5,
-                                    wgpu::BindingResource::Sampler(&self.gpu.haze_field.sampler),
-                                ),
-                                binding(
-                                    crate::haze_sim::BINDING,
-                                    wgpu::BindingResource::TextureView(&haze_sim_view),
-                                ),
-                                binding(6, fixture_shadow_matrix_buf.as_entire_binding()),
-                                binding(13, panel_buf.as_entire_binding()),
-                                binding(
-                                    7,
-                                    wgpu::BindingResource::TextureView(&self.fixture_shadow_map),
-                                ),
-                                binding(8, self.visibility.buffer.as_entire_binding()),
-                                binding(
-                                    9,
-                                    wgpu::BindingResource::TextureView(
-                                        &self.fixture_shadow_map_extra,
-                                    ),
-                                ),
-                            ],
-                        });
+                // The fill and classify passes sample neither the medium cache nor
+                // the bricks, but a bind group that carried them would make them
+                // wait for the passes that fill those; this one binds the static
+                // density field in their places so they can start as soon as the
+                // shadow maps, the hierarchy and the light index are done.
+                let bind_group_early = haze_bind_group("haze-early", static_field, static_field);
                 if grid_fog && k == 0 {
                     // Classify needs shadow maps, depth and the light index. It
                     // samples neither the medium cache nor the grid, so it
@@ -2109,22 +2097,15 @@ impl Renderer {
                                 &crate::haze_compact::Groups {
                                     haze: &bind_group_early,
                                     light_index: &light_index_bg,
-                                    grid: &grid_read_transmittance,
+                                    grid: &grid_read,
                                 },
                                 &compact_bind_group(true, false),
                             );
                         }
                     };
-                    // Encoded after the scene on a grid-fed surface frame: the
-                    // classify writes only the interval cache and the residual
-                    // planes/list, whose first readers are the residual and hot
-                    // kernels behind `fog-integrate`.
-                    if !scene_after_fog {
-                        encode_classify(&mut encoder, &mut pass_queries);
-                    }
-                    // The prefix passes never sample the medium cache; the early
-                    // group binds the static field in its slot so they do not wait
-                    // for the medium-cache pass.
+                    // These two never sample the medium cache; the early group
+                    // binds the static field in its slot so they do not wait for
+                    // the medium-cache pass.
                     let prefix_group = &bind_group_early;
                     let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                         label: Some("fog-grid"),
@@ -2149,36 +2130,34 @@ impl Renderer {
                         1,
                     );
                     drop(pass);
-                    if scene_after_fog {
-                        // Grid-sourced surface transmittance: the camera prefix
-                        // needs only the columns, so the surface pass follows it
-                        // here and overlaps the lit grid as it used to overlap the
-                        // whole chain.
-                        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                            label: Some("fog-transmittance"),
-                            timestamp_writes: pass_queries.compute("fog-transmittance", None),
-                        });
-                        pass.set_pipeline(&self.gpu.fog_transmittance_pipeline);
-                        pass.set_bind_group(0, prefix_group, &[]);
-                        pass.set_bind_group(1, &light_index_bg, &[]);
-                        pass.set_bind_group(2, &grid_transmittance, &[]);
-                        pass.dispatch_workgroups(
-                            width.div_ceil(fog_tile),
-                            height.div_ceil(fog_tile),
-                            1,
-                        );
-                        drop(pass);
-                        encode_scene(
-                            &mut encoder,
-                            &mut pass_queries,
-                            &self.gpu,
-                            profile_resources.as_ref().map(|(queries, ..)| queries),
-                        );
-                        encode_classify(&mut encoder, &mut pass_queries);
-                    }
-                    if medium_cache_late {
-                        encode_medium_cache(&mut encoder, &mut pass_queries, &self.gpu);
-                    }
+                    // The surfaces' transmittance is the camera volume's, so
+                    // the scene pass follows it here and overlaps the lit grid.
+                    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                        label: Some("fog-camera"),
+                        timestamp_writes: pass_queries.compute("fog-camera", None),
+                    });
+                    pass.set_pipeline(&self.gpu.fog_camera_pipeline);
+                    pass.set_bind_group(0, prefix_group, &[]);
+                    pass.set_bind_group(1, &light_index_bg, &[]);
+                    pass.set_bind_group(2, &camera_write, &[]);
+                    pass.dispatch_workgroups(
+                        width.div_ceil(crate::fog_grid::CAMERA_TILE),
+                        height.div_ceil(crate::fog_grid::CAMERA_TILE),
+                        1,
+                    );
+                    drop(pass);
+                    encode_scene(
+                        &mut encoder,
+                        &mut pass_queries,
+                        &self.gpu,
+                        profile_resources.as_ref().map(|(queries, ..)| queries),
+                    );
+                    // The classify writes only the interval cache and the
+                    // residual planes and list, whose first readers are the
+                    // residual and hot kernels behind the grid.
+                    encode_classify(&mut encoder, &mut pass_queries);
+                    encode_medium_cache(&mut encoder, &mut pass_queries, &self.gpu);
+                    encode_panel_volume(&mut encoder, &mut pass_queries);
                     self.fog_blocks_valid = true;
                     let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                         label: Some("fog-classify"),
@@ -2206,7 +2185,7 @@ impl Renderer {
                                 wgpu::ComputePassTimestampWrites {
                                     query_set: queries,
                                     beginning_of_pass_write_index: None,
-                                    end_of_pass_write_index: Base::GridLit.index(),
+                                    end_of_pass_write_index: Base::GridEnd.index(),
                                 }
                             }),
                         ),
@@ -2223,43 +2202,6 @@ impl Renderer {
                             .div_ceil(fog_tile)
                             .div_ceil(crate::fog_grid::BLOCK_SIDE),
                         crate::fog_grid::SLICES.div_ceil(crate::fog_grid::BLOCK_SIDE),
-                    );
-                    drop(pass);
-                    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                        label: Some("fog-integrate"),
-                        timestamp_writes: pass_queries.compute(
-                            "fog-integrate",
-                            profile_resources.as_ref().and_then(|(queries, ..)| {
-                                (k == 0).then_some(wgpu::ComputePassTimestampWrites {
-                                    query_set: queries,
-                                    beginning_of_pass_write_index: None,
-                                    end_of_pass_write_index: Base::GridEnd.index(),
-                                })
-                            }),
-                        ),
-                    });
-                    // `fog-transmittance` ran this frame iff the surface reads
-                    // the grid; its per-slice τ then replaces the density taps.
-                    if scene_after_fog {
-                        pass.set_pipeline(&self.gpu.fog_integrate_reuse_pipeline);
-                    } else {
-                        pass.set_pipeline(&self.gpu.fog_integrate_pipeline);
-                    }
-                    pass.set_bind_group(0, &bind_group, &[]);
-                    pass.set_bind_group(1, &light_index_bg, &[]);
-                    pass.set_bind_group(
-                        2,
-                        if scene_after_fog {
-                            &grid_integrate_reuse
-                        } else {
-                            &grid_integrate
-                        },
-                        &[],
-                    );
-                    pass.dispatch_workgroups(
-                        width.div_ceil(fog_tile),
-                        height.div_ceil(fog_tile),
-                        1,
                     );
                     drop(pass);
                     if let Some(plan) = compact_plan.as_ref() {
@@ -2529,7 +2471,7 @@ impl Renderer {
                             haze_sim: &haze_sim_view,
                             width: t_width,
                             height: t_height,
-                            depth: &self.laser_maps.depth,
+                            depth: &self.laser_maps.depth.all,
                         },
                     );
                 }
@@ -2637,13 +2579,17 @@ impl Renderer {
                 .finish_and_recall_on_submit(&encoder);
             let finish_started = Instant::now();
             let commands = encoder.finish();
+            let finished = Instant::now();
+            turn();
             let submit_started = Instant::now();
+            // Whose turn it was before is no cost of this frame's.
+            let waited = submit_started - finished;
             self.gpu.queue.submit([commands]);
             if compact_plan.as_ref().is_some_and(|plan| plan.readback) {
                 self.compaction.start_readback();
             }
             let submitted = Instant::now();
-            let cpu_encode_submit = submitted - started;
+            let cpu_encode_submit = submitted - started - waited;
             let cpu = CpuSpans {
                 prepare: cluster_started - started,
                 clusters: clusters_done - cluster_started,
@@ -2654,7 +2600,7 @@ impl Renderer {
                 fixture_shadows: shadow_cpu,
                 submission: SubmissionCpuSpans {
                     staging: finish_started - staging_started,
-                    finish: submit_started - finish_started,
+                    finish: finished - finish_started,
                     submit: submitted - submit_started,
                 },
             };
@@ -2719,16 +2665,18 @@ impl Renderer {
                 });
             PendingFrame {
                 completion,
-                width: t_width,
-                height: t_height,
+                facts: FrameFacts {
+                    width: t_width,
+                    height: t_height,
+                    shadows: self.shadow_stats,
+                    clusters: self.light_index.stats(),
+                    // Overwritten by `submit_live`, which is the only caller that has
+                    // a queue to have waited in; the profiler submits directly.
+                    queued: Duration::ZERO,
+                    cpu,
+                },
                 started,
                 profile: pending_profile,
-                shadows: self.shadow_stats,
-                clusters: self.light_index.stats(),
-                // Overwritten by `submit_live`, which is the only caller that has
-                // a queue to have waited in; the profiler submits directly.
-                queued: Duration::ZERO,
-                cpu,
                 signalled: None,
             }
         }

@@ -1,5 +1,3 @@
-use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
 use crate::atmosphere::AtmospherePipelines;
@@ -13,12 +11,14 @@ use super::descriptors::{
     depth_array_entry, depth_state, rw_storage_entry, storage_entry, texture_entry, uniform_entry,
 };
 use super::materials::{
-    MaterialDefaults, TextureEncoding, material_bind_group, upload_texture_view,
+    material_bind_group, upload_texture_view, MaterialDefaults, TextureEncoding,
 };
-use super::scene_pipelines::{ScenePipelineSource, mesh_vertex_layout};
+use super::scene_pipelines::{mesh_vertex_layout, ScenePipelineSource};
 use super::stats::RendererProfile;
 use super::targets::shadow_texture_array;
-use super::wgsl::{beam_transport_wgsl, composite_wgsl, scene_bindings_wgsl, scene_wgsl, shader};
+use super::wgsl::{
+    beam_transport_wgsl, composite_wgsl, scene_bindings_wgsl, scene_wgsl, shader, UNCLEARED,
+};
 use super::{Channels, Gpu, MSAA_SAMPLES, SCENE_FORMAT};
 
 impl Gpu {
@@ -26,7 +26,7 @@ impl Gpu {
         device: wgpu::Device,
         queue: wgpu::Queue,
         adapter_profile: RendererProfile,
-        lost: Arc<AtomicBool>,
+        lost: crate::device::Lost,
         adopted: bool,
         started: Instant,
     ) -> Self {
@@ -275,6 +275,17 @@ impl Gpu {
                     13,
                     wgpu::ShaderStages::FRAGMENT | wgpu::ShaderStages::COMPUTE,
                 ),
+                // Each face's light in the haze (`panel_volume.rs`).
+                wgpu::BindGroupLayoutEntry {
+                    binding: 14,
+                    visibility: wgpu::ShaderStages::FRAGMENT | wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D3,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
                 crate::haze_sim::layout_entry(
                     wgpu::ShaderStages::FRAGMENT | wgpu::ShaderStages::COMPUTE,
                 ),
@@ -553,7 +564,7 @@ impl Gpu {
                 ),
                 module: &medium_cache_module,
                 entry_point: Some("build_cache"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                compilation_options: UNCLEARED,
                 cache: None,
             });
         let composite_module = shader(&device, "composite", &composite_wgsl());
@@ -763,7 +774,7 @@ impl Gpu {
                 ),
                 module: &fog_classify_module,
                 entry_point: Some("classify_blocks"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                compilation_options: UNCLEARED,
                 cache: None,
             });
         let fog_grid_write_entries = [
@@ -785,142 +796,37 @@ impl Gpu {
                 label: Some("fog-grid-write"),
                 entries: &fog_grid_write_entries,
             });
-        let fog_integrate_entries = |tau: Option<wgpu::BindingType>| {
-            let mut entries = vec![
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::StorageTexture {
-                        access: wgpu::StorageTextureAccess::WriteOnly,
-                        format: SCENE_FORMAT,
-                        view_dimension: wgpu::TextureViewDimension::D3,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D3,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                fog_column_entry(2),
-            ];
-            entries.extend(tau.map(|ty| wgpu::BindGroupLayoutEntry {
-                binding: 3,
-                visibility: wgpu::ShaderStages::COMPUTE,
-                ty,
-                count: None,
-            }));
-            entries
-        };
-        let fog_integrate_layout =
-            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("fog-integrate"),
-                entries: &fog_integrate_entries(None),
-            });
-        // `fog-transmittance` records per-slice τ; the reusing `fog-integrate`
-        // reads it back (see `FOG_TAU_MODE` in `haze_integrate.wgsl`).
-        let fog_tau_write_layout =
-            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("fog-transmittance"),
-                entries: &fog_integrate_entries(Some(wgpu::BindingType::StorageTexture {
-                    access: wgpu::StorageTextureAccess::WriteOnly,
-                    format: wgpu::TextureFormat::R32Float,
-                    view_dimension: wgpu::TextureViewDimension::D3,
-                })),
-            });
-        let fog_tau_read_layout =
-            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("fog-integrate-reuse"),
-                entries: &fog_integrate_entries(Some(wgpu::BindingType::Texture {
-                    sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                    view_dimension: wgpu::TextureViewDimension::D3,
-                    multisampled: false,
-                })),
-            });
-        let fog_integrate_module = |mode: u32| {
-            let tau = match mode {
-                0 => {
-                    "fn fog_tau_read(column: vec2<u32>, slice: u32) -> f32 { return 0.0; }\n\
-                      fn fog_tau_write(column: vec2<u32>, slice: u32, value: f32) {}\n"
-                }
-                1 => {
-                    "@group(2) @binding(3) var fog_tau: texture_storage_3d<r32float, write>;\n\
-                      fn fog_tau_read(column: vec2<u32>, slice: u32) -> f32 { return 0.0; }\n\
-                      fn fog_tau_write(column: vec2<u32>, slice: u32, value: f32) {\n\
-                          textureStore(fog_tau, vec3<i32>(vec3<u32>(column, slice)), vec4<f32>(value, 0.0, 0.0, 0.0));\n\
-                      }\n"
-                }
-                _ => {
-                    "@group(2) @binding(3) var fog_tau: texture_3d<f32>;\n\
-                      fn fog_tau_read(column: vec2<u32>, slice: u32) -> f32 {\n\
-                          return textureLoad(fog_tau, vec3<i32>(vec3<u32>(column, slice)), 0).r;\n\
-                      }\n\
-                      fn fog_tau_write(column: vec2<u32>, slice: u32, value: f32) {}\n"
-                }
-            };
-            shader(
-                &device,
-                "fog-integrate",
-                &format!(
-                    "{haze_field_prelude}{fixture_light}{light_index_prelude}{haze_visibility}{beam_transport}const FOG_TAU_MODE: u32 = {mode}u;\n{tau}{}",
-                    include_str!("../shaders/haze_integrate.wgsl")
+        let fog_camera_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("fog-camera"),
+            entries: &fog_grid_write_entries[..1],
+        });
+        let fog_camera_module = shader(
+            &device,
+            "fog-camera",
+            &format!(
+                "{haze_field_prelude}{fixture_light}{light_index_prelude}{haze_visibility}{beam_transport}{}",
+                include_str!("../shaders/haze_camera.wgsl")
+            ),
+        );
+        let fog_camera_pipeline =
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("fog-camera"),
+                layout: Some(
+                    &device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                        label: Some("fog-camera"),
+                        bind_group_layouts: &[
+                            Some(&haze_layout),
+                            Some(light_index_pipelines.layout()),
+                            Some(&fog_camera_layout),
+                        ],
+                        immediate_size: 0,
+                    }),
                 ),
-            )
-        };
-        let fog_integrate_pipeline_with =
-            |label: &str,
-             module: &wgpu::ShaderModule,
-             layout: &wgpu::BindGroupLayout,
-             transmittance_only: bool| {
-                device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                    label: Some(label),
-                    layout: Some(
-                        &device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                            label: Some(label),
-                            bind_group_layouts: &[
-                                Some(&haze_layout),
-                                Some(light_index_pipelines.layout()),
-                                Some(layout),
-                            ],
-                            immediate_size: 0,
-                        }),
-                    ),
-                    module,
-                    entry_point: Some("integrate_grid"),
-                    compilation_options: wgpu::PipelineCompilationOptions {
-                        constants: if transmittance_only {
-                            &[("TRANSMITTANCE_ONLY", 1.0)]
-                        } else {
-                            &[]
-                        },
-                        ..Default::default()
-                    },
-                    cache: None,
-                })
-            };
-        let fog_integrate_pipeline = fog_integrate_pipeline_with(
-            "fog-integrate",
-            &fog_integrate_module(0),
-            &fog_integrate_layout,
-            false,
-        );
-        let fog_transmittance_pipeline = fog_integrate_pipeline_with(
-            "fog-transmittance",
-            &fog_integrate_module(1),
-            &fog_tau_write_layout,
-            true,
-        );
-        let fog_integrate_reuse_pipeline = fog_integrate_pipeline_with(
-            "fog-integrate-reuse",
-            &fog_integrate_module(2),
-            &fog_tau_read_layout,
-            false,
-        );
+                module: &fog_camera_module,
+                entry_point: Some("camera_prefix"),
+                compilation_options: UNCLEARED,
+                cache: None,
+            });
         let fog_grid_module = shader(
             &device,
             "fog-grid",
@@ -946,6 +852,57 @@ impl Gpu {
             entry_point: Some("light_grid"),
             compilation_options: wgpu::PipelineCompilationOptions::default(),
             cache: None,
+        });
+
+        // Each face's light in the haze (`panel_volume.rs`), written where the
+        // haze reads it from.
+        let panel_volume_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("panel-volume"),
+                entries: &[
+                    storage_entry(0, wgpu::ShaderStages::COMPUTE),
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::StorageTexture {
+                            access: wgpu::StorageTextureAccess::WriteOnly,
+                            format: wgpu::TextureFormat::Rgba16Float,
+                            view_dimension: wgpu::TextureViewDimension::D3,
+                        },
+                        count: None,
+                    },
+                ],
+            });
+        let panel_volume_module = shader(
+            &device,
+            "panel-volume",
+            &format!(
+                "{haze_field_prelude}{fixture_light}{light_index_prelude}{haze_visibility}{beam_transport}{}",
+                include_str!("../shaders/panel_volume.wgsl")
+            ),
+        );
+        let panel_volume_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("panel-volume"),
+                bind_group_layouts: &[
+                    Some(&haze_layout),
+                    Some(light_index_pipelines.layout()),
+                    Some(&panel_volume_layout),
+                ],
+                immediate_size: 0,
+            });
+        let panel_volume_pipelines = [0.0, 1.0].map(|marched| {
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("panel-volume"),
+                layout: Some(&panel_volume_pipeline_layout),
+                module: &panel_volume_module,
+                entry_point: Some("bake_panels"),
+                compilation_options: wgpu::PipelineCompilationOptions {
+                    constants: &[("GRID_FOG", marched)],
+                    ..UNCLEARED
+                },
+                cache: None,
+            })
         });
 
         let haze_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -1016,12 +973,13 @@ impl Gpu {
                     &device,
                     "haze-analytic",
                     &format!(
-                        "{haze_field_prelude}{fixture_light}{light_index_prelude}{haze_visibility}{beam_transport}{}",
+                        "{haze_field_prelude}{fixture_light}{light_index_prelude}{haze_visibility}{beam_transport}\
+                         const ANALYTIC_TILE: u32 = {ANALYTIC_TILE}u;\n{}",
                         include_str!("../shaders/haze_analytic.wgsl")
                     ),
                 ),
                 entry_point: Some("analytic_haze"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                compilation_options: UNCLEARED,
                 cache: None,
             });
 
@@ -1292,6 +1250,8 @@ impl Gpu {
             haze_layout,
             medium_cache_layout,
             medium_cache_pipeline,
+            panel_volume_layout,
+            panel_volume_pipelines,
             shadow_hierarchy_pipelines,
             haze_sim,
             haze_field,
@@ -1317,12 +1277,8 @@ impl Gpu {
             fog_prepare_layout,
             fog_classify_layout,
             fog_classify_pipeline,
-            fog_integrate_pipeline,
-            fog_transmittance_pipeline,
-            fog_integrate_reuse_pipeline,
-            fog_integrate_layout,
-            fog_tau_write_layout,
-            fog_tau_read_layout,
+            fog_camera_pipeline,
+            fog_camera_layout,
             fog_grid_write_layout,
             fog_grid_read_layout,
             composite_pipelines,
@@ -1341,6 +1297,9 @@ impl Gpu {
         }
     }
 }
+
+/// Haze pixels along each side of one `haze_analytic.wgsl` workgroup.
+pub(super) const ANALYTIC_TILE: u32 = 4;
 
 const ADD: wgpu::BlendComponent = wgpu::BlendComponent {
     src_factor: wgpu::BlendFactor::One,

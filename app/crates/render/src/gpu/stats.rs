@@ -86,21 +86,19 @@ pub struct FrameTimings {
     /// overlaps the start of the render passes, so it is a component of
     /// [`Self::gpu_scene_ms`] rather than an addition to it.
     pub gpu_index_ms: f64,
-    /// First shared lighting and prefix-integration span, including dependency waits.
+    /// The shared lighting's span, including dependency waits.
     pub gpu_fog_grid_ms: f64,
     /// Conservative camera-column preparation; part of `gpu_fog_grid_ms`.
     pub gpu_fog_prepare_ms: f64,
     /// Shared volume lighting after column preparation.
     pub gpu_fog_light_ms: f64,
-    /// Density quadrature and prefix integration after shared lighting.
-    pub gpu_fog_integrate_ms: f64,
     /// CPU time for scene preparation, command encoding and queue submission.
     pub cpu_encode_submit_ms: f64,
     /// CPU time spent preparing the deterministic surface-light index.
     pub cpu_cluster_ms: f64,
 }
 
-/// A slot reads `Rendering` from the moment it is claimed, which is *before*
+/// A slot reads `Encoding` from the moment it is claimed, which is *before*
 /// this span runs — so a worker blocked anywhere in here shows two slots
 /// rendering, no work on the GPU, and a healthy UI thread. That is the
 /// signature every stall in this investigation has had, and it was invisible

@@ -82,6 +82,9 @@ pub enum Event {
     RememberVenue {
         venue: String,
     },
+    /// What was made on it draws nothing any more. The window makes a new one,
+    /// and the stage says when it is there ([`crate::stage_links::WaveformLink`]).
+    GpuLost,
     ShowStage(String),
     OpenStageChooser,
     /// Chat's two settings also go as `ChatSettings`.

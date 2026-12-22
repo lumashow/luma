@@ -68,6 +68,10 @@ const MAX_SIDE: u32 = 32;
 /// widths, past which a Gaussian has nothing left.
 const MARGIN: u32 = 3;
 
+/// Words in a packed panel's header before its parts (`PANEL_HEAD` in
+/// `shaders/panel.wgsl`).
+pub(crate) const HEAD: usize = 13;
+
 /// Parts along each side of the lit rectangle, for the haze's phase.
 const PARTS: usize = 3;
 /// The most cells of a face that is lit as its cells summed, with no
@@ -739,7 +743,9 @@ pub(crate) fn pack(panels: &[Panel], kept: &[usize]) -> (Vec<[f32; 4]>, Vec<f32>
             words.push(panel.lit.to_array());
             words.extend(panel.quarters.iter().map(|(lit, _)| lit.to_array()));
             words.extend(panel.quarters.iter().map(|(_, light)| light.to_array()));
-            words.push([panel.parts.len() as f32, 0.0, 0.0, 0.0]);
+            // The parts' count, then the face's brick in the haze's volume
+            // (`panel_volume.rs`): none until one is handed out.
+            words.push([panel.parts.len() as f32, -1.0, 0.0, 0.0]);
             for (bounds, light) in &panel.parts {
                 words.extend([bounds.to_array(), light.to_array()]);
             }

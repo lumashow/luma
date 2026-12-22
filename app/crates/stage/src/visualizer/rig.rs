@@ -439,6 +439,18 @@ impl Visualizer {
         tell
     }
 
+    /// Whatever the renderer made on its last device is gone, and so is what
+    /// it had to say of it. The next prepaint starts over.
+    pub(crate) fn gpu_lost(&mut self) {
+        let mut stage = self.stage.borrow_mut();
+        stage.gpu = None;
+        stage.previous = None;
+        stage.displayed_pick = None;
+        stage.idle = None;
+        stage.resting = false;
+        stage.error = None;
+    }
+
     /// GPU acquisition itself happens on that worker. A failure is returned as
     /// an asynchronous frame result, so opening the screen never blocks the UI.
     pub(super) fn gpu_ready(&mut self) -> bool {
@@ -460,9 +472,8 @@ impl Visualizer {
             assets,
             picks: PickTimeline::default(),
             pick_cache: PickCache::default(),
-            gpu_ms: None,
-            encode_ms: None,
-            frame_ms: None,
+            pace: super::gpu::Pace::default(),
+            counted: 0,
             exported: None,
             hdr: false,
         });

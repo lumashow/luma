@@ -69,22 +69,23 @@ bytemuck = { version = "1", features = ["derive"] }
 
 # A dependency's `[patch]` does not reach the workspace that depends on it, so
 # Rune's own patches and Luma's wgpu 30.0.1 fixes are declared here:
-# - julianallchin/wgpu (`v30-rune`): wgpu 30.0.1 plus Luma's three fixes
-#   (concurrent submits during `configure_surface`, swapchain teardown queue
+# - julianallchin/wgpu (`fix/keep-command-pools`): wgpu 30.0.1 plus Luma's three
+#   fixes (concurrent submits during `configure_surface`, swapchain teardown queue
 #   locking, Metal HDR colour-space lookup) and Rune's `wgpu-hal` + `naga`
-#   patches at the pinned Rune rev.
+#   patches at the pinned Rune rev, less its Vulkan patch that destroys command
+#   pools between submissions: NVIDIA loses the device under it.
 # - The rest come unchanged from Rune's repository at the pinned rev.
 [patch.crates-io]
-naga = { git = "https://github.com/julianallchin/wgpu", rev = "77d2373bc0c23ecf149f185e7d744e115fb58ed9" }
-wgpu = { git = "https://github.com/julianallchin/wgpu", rev = "77d2373bc0c23ecf149f185e7d744e115fb58ed9" }
-wgpu-core = { git = "https://github.com/julianallchin/wgpu", rev = "77d2373bc0c23ecf149f185e7d744e115fb58ed9" }
-wgpu-core-deps-apple = { git = "https://github.com/julianallchin/wgpu", rev = "77d2373bc0c23ecf149f185e7d744e115fb58ed9" }
-wgpu-core-deps-emscripten = { git = "https://github.com/julianallchin/wgpu", rev = "77d2373bc0c23ecf149f185e7d744e115fb58ed9" }
-wgpu-core-deps-wasm = { git = "https://github.com/julianallchin/wgpu", rev = "77d2373bc0c23ecf149f185e7d744e115fb58ed9" }
-wgpu-core-deps-windows-linux-android = { git = "https://github.com/julianallchin/wgpu", rev = "77d2373bc0c23ecf149f185e7d744e115fb58ed9" }
-wgpu-hal = { git = "https://github.com/julianallchin/wgpu", rev = "77d2373bc0c23ecf149f185e7d744e115fb58ed9" }
-wgpu-naga-bridge = { git = "https://github.com/julianallchin/wgpu", rev = "77d2373bc0c23ecf149f185e7d744e115fb58ed9" }
-wgpu-types = { git = "https://github.com/julianallchin/wgpu", rev = "77d2373bc0c23ecf149f185e7d744e115fb58ed9" }
+naga = { git = "https://github.com/julianallchin/wgpu", rev = "3884f22eb1abf87ba19172ffefc83ef669b33a9d" }
+wgpu = { git = "https://github.com/julianallchin/wgpu", rev = "3884f22eb1abf87ba19172ffefc83ef669b33a9d" }
+wgpu-core = { git = "https://github.com/julianallchin/wgpu", rev = "3884f22eb1abf87ba19172ffefc83ef669b33a9d" }
+wgpu-core-deps-apple = { git = "https://github.com/julianallchin/wgpu", rev = "3884f22eb1abf87ba19172ffefc83ef669b33a9d" }
+wgpu-core-deps-emscripten = { git = "https://github.com/julianallchin/wgpu", rev = "3884f22eb1abf87ba19172ffefc83ef669b33a9d" }
+wgpu-core-deps-wasm = { git = "https://github.com/julianallchin/wgpu", rev = "3884f22eb1abf87ba19172ffefc83ef669b33a9d" }
+wgpu-core-deps-windows-linux-android = { git = "https://github.com/julianallchin/wgpu", rev = "3884f22eb1abf87ba19172ffefc83ef669b33a9d" }
+wgpu-hal = { git = "https://github.com/julianallchin/wgpu", rev = "3884f22eb1abf87ba19172ffefc83ef669b33a9d" }
+wgpu-naga-bridge = { git = "https://github.com/julianallchin/wgpu", rev = "3884f22eb1abf87ba19172ffefc83ef669b33a9d" }
+wgpu-types = { git = "https://github.com/julianallchin/wgpu", rev = "3884f22eb1abf87ba19172ffefc83ef669b33a9d" }
 winit = { git = "https://github.com/anomalyco/rune", rev = "2a84313ec3bfa276f61920f66cacf3306b7e432e" }
 sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "2a84313ec3bfa276f61920f66cacf3306b7e432e" }
 parley_engine = { git = "https://github.com/anomalyco/rune", rev = "2a84313ec3bfa276f61920f66cacf3306b7e432e" }

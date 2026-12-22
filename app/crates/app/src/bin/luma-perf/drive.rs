@@ -78,9 +78,12 @@ impl Driver {
                 return Ok(found);
             }
             if started.elapsed() > PATIENCE {
+                // Controls, not the words around them: a chat's text would
+                // fill the list.
                 let seen: Vec<String> = nodes
                     .iter()
-                    .take(60)
+                    .filter(|node| node.role != "text" && node.role != "chip")
+                    .take(80)
                     .map(|node| format!("{}:{}", node.role, node.label))
                     .collect();
                 return Err(format!(
@@ -108,6 +111,25 @@ impl Driver {
     pub fn click(&self, (x, y): (f32, f32)) -> Result<(), String> {
         self.call("input", json!({ "type": "click", "x": x, "y": y }))
             .map(|_| ())
+    }
+
+    /// Type `text` into the focused control.
+    pub fn type_text(&self, text: &str) -> Result<(), String> {
+        self.call("input", json!({ "type": "type", "text": text }))
+            .map(|_| ())
+    }
+
+    /// Press the key named `name` in the focused control.
+    pub fn key(&self, name: &str) -> Result<(), String> {
+        self.call("input", json!({ "type": "key", "name": name }))
+            .map(|_| ())
+    }
+
+    /// Write a PNG of the frame the window presented to `path`.
+    pub fn snap(&self, path: &Path) -> Result<(), String> {
+        let path =
+            std::path::absolute(path).map_err(|error| format!("{}: {error}", path.display()))?;
+        self.call("snap", json!({ "path": path })).map(|_| ())
     }
 
     /// Run the action named `name`, as its key binding would.

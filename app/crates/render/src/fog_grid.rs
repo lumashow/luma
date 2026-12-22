@@ -5,6 +5,12 @@ pub(crate) const TILE_SIZE: u32 = 8;
 
 pub(crate) const LOW_TILE_SIZE: u32 = 16;
 pub(crate) const SLICES: u32 = 128;
+/// The camera volume's columns, in pixels a side, and its slices: how much of
+/// the light from each depth reaches the camera. It is a running sum over the
+/// whole way there, so it changes far more slowly than the light the grid
+/// holds, from column to column and from slice to slice.
+pub(crate) const CAMERA_TILE: u32 = 16;
+pub(crate) const CAMERA_SLICES: u32 = 64;
 pub(crate) const BLOCK_SIDE: u32 = 4;
 const BLOCK_LANES: u32 = BLOCK_SIDE * BLOCK_SIDE * BLOCK_SIDE;
 const BLOCK_WORDS: usize = 2 * crate::light_index::MASK_WORDS;
@@ -78,7 +84,7 @@ pub struct FogBlockStats {
 
 pub(crate) fn prelude() -> String {
     format!(
-        "const FOG_SLICES: u32 = {SLICES}u;\nconst FOG_BLOCK_SIDE: u32 = {BLOCK_SIDE}u;\nconst FOG_BLOCK_LANES: u32 = {BLOCK_LANES}u;\nconst FOG_BLOCK_WORDS: u32 = {BLOCK_WORDS}u;\nconst FOG_HANDOVER_BAND: f32 = {HANDOVER_BAND:?};\n"
+        "const FOG_SLICES: u32 = {SLICES}u;\nconst CAMERA_SLICES: u32 = {CAMERA_SLICES}u;\nconst FOG_BLOCK_SIDE: u32 = {BLOCK_SIDE}u;\nconst FOG_BLOCK_LANES: u32 = {BLOCK_LANES}u;\nconst FOG_BLOCK_WORDS: u32 = {BLOCK_WORDS}u;\nconst FOG_HANDOVER_BAND: f32 = {HANDOVER_BAND:?};\n"
     )
 }
 
@@ -92,13 +98,8 @@ pub(crate) struct Targets {
     pub(crate) incident: wgpu::TextureView,
     pub(crate) columns: wgpu::TextureView,
     pub(crate) candidates: wgpu::Buffer,
-    pub(crate) integral: wgpu::TextureView,
-    /// `integral`'s alpha channel alone, produced before the lit grid.
-    pub(crate) transmittance: wgpu::TextureView,
-    /// Per-slice optical depth (slice 0: the camera's entry transmittance),
-    /// written by `fog-transmittance` and reused by `fog-integrate` so the
-    /// lit prefix skips the density quadrature. R32Float keeps the f32 exact.
-    pub(crate) tau: wgpu::TextureView,
+    /// The camera volume (`haze_camera.wgsl`).
+    pub(crate) camera: wgpu::TextureView,
 }
 
 impl Targets {
@@ -113,18 +114,19 @@ impl Targets {
         tile: u32,
     ) -> Self {
         let size = viewport.unwrap_or([0, 0]);
-        let columns = size[0].div_ceil(tile).max(1);
-        let rows = size[1].div_ceil(tile).max(1);
-        let slices = if viewport.is_some() { SLICES } else { 1 };
-        let mut typed_texture = |label, (dimension, depth), format| {
+        let cells = |tile| size.map(|side: u32| side.div_ceil(tile).max(1));
+        let [columns, rows] = cells(tile);
+        let deep = |slices| if viewport.is_some() { slices } else { 1 };
+        let slices = deep(SLICES);
+        let mut typed_texture = |label, dimension, [width, height]: [u32; 2], depth, format| {
             memory
                 .written_texture(
                     device,
                     &wgpu::TextureDescriptor {
                         label: Some(label),
                         size: wgpu::Extent3d {
-                            width: columns,
-                            height: rows,
+                            width,
+                            height,
                             depth_or_array_layers: depth,
                         },
                         mip_level_count: 1,
@@ -138,14 +140,16 @@ impl Targets {
                 )
                 .create_view(&wgpu::TextureViewDescriptor::default())
         };
-        let volume = |depth| (wgpu::TextureDimension::D3, depth);
+        let volume = wgpu::TextureDimension::D3;
         let half = wgpu::TextureFormat::Rgba16Float;
         Self {
             size,
             tile,
             columns: typed_texture(
                 "fog-columns",
-                (wgpu::TextureDimension::D2, 1),
+                wgpu::TextureDimension::D2,
+                [columns, rows],
+                1,
                 wgpu::TextureFormat::Rgba32Float,
             ),
             candidates: device.create_buffer(&wgpu::BufferDescriptor {
@@ -159,10 +163,14 @@ impl Targets {
                 usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
                 mapped_at_creation: false,
             }),
-            incident: typed_texture("fog-segments", volume(slices), half),
-            integral: typed_texture("fog-integral", volume(slices + 1), half),
-            transmittance: typed_texture("fog-transmittance", volume(slices + 1), half),
-            tau: typed_texture("fog-tau", volume(slices + 1), wgpu::TextureFormat::R32Float),
+            incident: typed_texture("fog-segments", volume, [columns, rows], slices, half),
+            camera: typed_texture(
+                "fog-camera",
+                volume,
+                cells(CAMERA_TILE),
+                deep(CAMERA_SLICES + 1),
+                half,
+            ),
         }
     }
 

@@ -9,8 +9,9 @@
 //! It opens the window `Luma` opens, walks to the venue and the track's
 //! newest score by pressing what a person presses, moves the playhead to
 //! `--from`, plays, and records every frame for `--seconds`. The report is
-//! the frame rate the window drew, what the UI thread spent on each frame,
-//! and what the GPU spent on the stage.
+//! the stage's frame rate, shown and drawn, the rate the window redrew at,
+//! what the UI thread spent on each of its frames, and what the GPU spent on
+//! the stage.
 //!
 //! `--attach 'perf record -g -p {pid} -o perf.data'` runs a profiler over
 //! exactly the recorded seconds: the command starts when recording does, with
@@ -21,7 +22,7 @@
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::drive::{Driver, Node, center, find, read_nodes};
 use crate::{frames, gpu};
@@ -34,10 +35,19 @@ struct Args {
     from: f32,
     /// Seconds recorded.
     seconds: f32,
-    /// Where the JSON report goes.
-    out: Option<PathBuf>,
+    /// Where the JSON report goes. Not `--out`: Rune reads this process's
+    /// arguments too, and its `--out` dumps every frame at a fixed rate.
+    report: Option<PathBuf>,
     /// A command to run while recording: see the module docs.
     attach: Option<String>,
+    /// Whether presents wait for the display. Off, the frame rate is what the
+    /// frames cost rather than the display's refresh.
+    vsync: bool,
+    /// Controls pressed, in order, once the score is open: `(role, label)`.
+    presses: Vec<(String, String)>,
+    /// Where a PNG of the paused window at `--from` goes, before playing.
+    /// Not `--snap`, which Rune reads for itself.
+    still: Option<PathBuf>,
 }
 
 impl Args {
@@ -47,8 +57,11 @@ impl Args {
             track: String::new(),
             from: 0.0,
             seconds: 20.0,
-            out: None,
+            report: None,
             attach: None,
+            vsync: true,
+            presses: Vec::new(),
+            still: None,
         };
         let mut words = std::env::args().skip(1);
         while let Some(flag) = words.next() {
@@ -63,8 +76,22 @@ impl Args {
                 "--track" => args.track = value,
                 "--from" => args.from = number()?,
                 "--seconds" => args.seconds = number()?,
-                "--out" => args.out = Some(PathBuf::from(value)),
+                "--report" => args.report = Some(PathBuf::from(value)),
+                "--still" => args.still = Some(PathBuf::from(value)),
                 "--attach" => args.attach = Some(value),
+                "--vsync" => {
+                    args.vsync = match value.as_str() {
+                        "on" => true,
+                        "off" => false,
+                        _ => return Err(format!("--vsync takes on or off, not {value:?}")),
+                    }
+                }
+                "--press" => {
+                    let (role, label) = value
+                        .split_once(':')
+                        .ok_or(format!("--press takes ROLE:LABEL, not {value:?}"))?;
+                    args.presses.push((role.to_owned(), label.to_owned()));
+                }
                 _ => return Err(format!("unknown flag {flag}")),
             }
         }
@@ -79,8 +106,8 @@ pub fn main() {
     let args = Args::parse().unwrap_or_else(|error| {
         eprintln!(
             "luma-perf: {error}\n\
-             usage: luma-perf --venue NAME --track NAME [--from S] [--seconds S] [--out FILE] \
-             [--attach COMMAND]"
+             usage: luma-perf --venue NAME --track NAME [--from S] [--seconds S] [--report FILE] \
+             [--attach COMMAND] [--vsync on|off] [--press ROLE:LABEL]... [--still FILE]"
         );
         std::process::exit(2);
     });
@@ -105,14 +132,23 @@ pub fn main() {
     });
 
     let frames = frames::Recorder::default();
+    frames.watch_stage();
     let gpu = gpu::Watch::install();
     let nodes = Arc::new(Mutex::new(Vec::new()));
     let socket = std::env::temp_dir().join(format!("luma-perf-{}.sock", std::process::id()));
     let app = luma_app::app(library)
+        .vsync(args.vsync)
         .args(["--inspect-socket".to_owned(), socket.display().to_string()])
         .on_frame_drawn({
             let nodes = Arc::clone(&nodes);
-            move |rt| *nodes.lock().unwrap_or_else(|e| e.into_inner()) = read_nodes(rt)
+            let frames = frames.clone();
+            // Reading every element took a tenth of the UI thread's frame,
+            // and nothing reads them while recording.
+            move |rt| {
+                if !frames.recording() {
+                    *nodes.lock().unwrap_or_else(|e| e.into_inner()) = read_nodes(rt);
+                }
+            }
         })
         .on_frame_encoded({
             let frames = frames.clone();
@@ -159,7 +195,21 @@ fn run(
     open_score(driver, &args.venue, &args.track)?;
     // The clip previews and the waveform load after the timeline shows.
     driver.wait(Duration::from_secs(3));
+    // The first run of a build compiles them, and draws no stage until then.
+    driver.until("the shaders to compile", |nodes| {
+        (!nodes.iter().any(|node| node.label == "Compiling shaders…")).then_some(())
+    })?;
+    for (role, label) in &args.presses {
+        driver.press(role, label)?;
+        driver.wait(Duration::from_millis(300));
+    }
     seek(driver, args.from)?;
+    if let Some(still) = &args.still {
+        // A seek seeds the haze and runs a second of air over it; the bounce
+        // takes a few frames to settle.
+        driver.wait(Duration::from_secs(3));
+        driver.snap(still)?;
+    }
     driver.action("luma::PlayPause")?;
     driver.until(
         &format!("the transport to reach {} s", args.from),
@@ -182,7 +232,12 @@ fn run(
         unsafe { libc::kill(attached.id() as libc::pid_t, libc::SIGINT) };
         let _ = attached.wait();
     }
-    let ended = clock(&driver.nodes()).map(|(at, _)| at);
+    // Proof the transport ran: a paused show redraws nothing. The nodes
+    // read before recording are stale until the next frame draws.
+    let past = args.from + args.seconds * 0.5;
+    let ended = driver.until(&format!("the transport to pass {past} s"), |nodes| {
+        clock(nodes).map(|(at, _)| at).filter(|at| *at >= past)
+    });
     driver.action("luma::PlayPause")?;
 
     // Other work on the machine shows in every number below.
@@ -205,14 +260,8 @@ fn run(
         size("Waveform").unwrap_or_else(|| "hidden".into()),
     );
     println!("{}{}", report.table(), gpu.table());
-    // Proof the transport ran: a paused show redraws nothing.
-    if ended.is_none_or(|at| at < args.from + args.seconds * 0.5) {
-        return Err(format!(
-            "the transport read {ended:?} s after recording {} s from {} s",
-            args.seconds, args.from
-        ));
-    }
-    if let Some(out) = &args.out {
+    ended?;
+    if let Some(out) = &args.report {
         let body = json!({
             "frames": report.json(),
             "gpu": gpu.json(),
@@ -250,8 +299,8 @@ fn open_venue(driver: &Driver, venue: &str) -> Result<(), String> {
         };
         let bar = find(nodes, "card", "Title bar")?.bounds;
         let lights = find(nodes, "card", "Window controls").map(|node| node.bounds);
-        // The bar's first button of its own: not a window light, not the
-        // agent toggle. nav.js's `venueMenu` finds it the same way.
+        // The bar's last button of its own, after the track tabs: not a
+        // window light, not the agent toggle.
         nodes
             .iter()
             .filter(|node| {
@@ -261,7 +310,7 @@ fn open_venue(driver: &Driver, venue: &str) -> Result<(), String> {
                     && !lights.is_some_and(|lights| within(node.bounds, lights))
                     && !node.label.ends_with(" agent")
             })
-            .min_by(|a, b| a.bounds[0].total_cmp(&b.bounds[0]))
+            .max_by(|a, b| a.bounds[0].total_cmp(&b.bounds[0]))
             .cloned()
     };
     let shown = driver.until("the venue picker or a venue", |nodes| {
@@ -281,9 +330,13 @@ fn open_venue(driver: &Driver, venue: &str) -> Result<(), String> {
         Some(other) => {
             driver.click(center(other.bounds))?;
             driver.until("the venue menu", |nodes| {
-                find(nodes, "row", "New venue…").map(|_| ())
+                find(nodes, "row", "Switch venue…").map(|_| ())
             })?;
-            driver.press("row", venue)?;
+            driver.press("row", "Switch venue…")?;
+            driver.until("the venue picker", |nodes| {
+                find(nodes, "card", "Venue dialog").map(|_| ())
+            })?;
+            driver.press("card", venue)?;
             driver.until(&format!("{venue} to open"), |nodes| {
                 trigger(nodes)
                     .filter(|open| open.label == venue)
@@ -312,8 +365,16 @@ fn open_score(driver: &Driver, venue: &str, track: &str) -> Result<(), String> {
         driver.until("the track list", |nodes| {
             find(nodes, "card", "Track list").map(|_| ())
         })?;
+        driver.until("the tracks to load", |nodes| {
+            (!nodes.iter().any(|node| node.label == "Loading tracks…")).then_some(())
+        })?;
         let scores = format!("Scores of {track}");
         if find(&driver.nodes(), "card", &scores).is_none() {
+            if !search_track(driver, track, open)? {
+                return driver.until("the timeline", |nodes| {
+                    find(nodes, "card", "Waveform").map(|_| ())
+                });
+            }
             driver.press("row", track)?;
         }
         // The scores column lists the newest score first.
@@ -334,6 +395,66 @@ fn open_score(driver: &Driver, venue: &str, track: &str) -> Result<(), String> {
     driver.until("the timeline", |nodes| {
         find(nodes, "card", "Waveform").map(|_| ())
     })
+}
+
+/// Bring `track`'s row into the list, which mounts only the rows in view, by
+/// searching for it. A search typed before the field took focus is lost, so
+/// it is cleared and typed again until the row shows. The field is labelled
+/// with its text once it has some, so it is found once, while empty.
+///
+/// The venue may still bring back the score it was left on, which closes
+/// the list: false when that score is `open` instead.
+fn search_track(
+    driver: &Driver,
+    track: &str,
+    open: impl Fn(&[Node]) -> bool,
+) -> Result<bool, String> {
+    if find(&driver.nodes(), "row", track).is_some() {
+        return Ok(true);
+    }
+    let mut asked = Instant::now();
+    let field = driver.until("the input \"Search tracks\" or the score", |nodes| {
+        if open(nodes) {
+            return Some(None);
+        }
+        if let Some(node) = find(nodes, "input", "Search tracks") {
+            return Some(Some(center(node.bounds)));
+        }
+        // Something closed the list before it took the search: open it again.
+        let closed = find(nodes, "card", "Track list").is_none();
+        if closed && asked.elapsed() > Duration::from_secs(2) {
+            asked = Instant::now();
+            let _ = driver.action("luma::ShowTrackList");
+        }
+        None
+    })?;
+    let Some(field) = field else {
+        return Ok(false);
+    };
+    for _ in 0..3 {
+        driver.click(field)?;
+        driver.wait(Duration::from_millis(300));
+        for _ in 0..40 {
+            driver.key("Backspace")?;
+        }
+        driver.type_text(track)?;
+        for _ in 0..50 {
+            if find(&driver.nodes(), "row", track).is_some() {
+                return Ok(true);
+            }
+            driver.wait(Duration::from_millis(200));
+        }
+    }
+    let nodes = driver.nodes();
+    let said: Vec<&str> = nodes
+        .iter()
+        .filter(|node| matches!(node.role.as_str(), "input" | "row"))
+        .map(|node| node.label.as_str())
+        .collect();
+    Err(format!(
+        "searching for {track:?} never showed its row; inputs and rows: {}",
+        said.join(", ")
+    ))
 }
 
 /// The transport's readout, `M:SS / M:SS`: where it is, and the track's length.

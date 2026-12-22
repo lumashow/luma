@@ -47,12 +47,7 @@ impl Visualizer {
         // A new device: whatever the renderer made on the last one is gone.
         if self.device != Some(slot.device) {
             self.device = Some(slot.device);
-            let mut stage = self.stage.borrow_mut();
-            stage.gpu = None;
-            stage.previous = None;
-            stage.displayed_pick = None;
-            stage.idle = None;
-            stage.resting = false;
+            self.gpu_lost();
         }
         if self.exporting || !self.gpu_ready() {
             return crate::Shown {
@@ -87,11 +82,11 @@ impl Visualizer {
                     "input_ms": "input dispatch time during ui_frame_gap_ms (input_events events, input_moves of them mouse moves; input_longest_ms the longest)",
                     "shared_surface": "true = zero-copy (an IOSurface on Metal, a texture on the compositor's own device on wgpu); false = CPU readback, whose copy and map sit inside draw_ms and are invisible to gpu_total_ms",
                     "delivered": "false = a prepaint that got no frame back; interval/draw/queued/gpu are absent on those rows, everything measured before submission is valid",
-                    "submitted": "false = this prepaint built and submitted nothing because an earlier frame was still in flight (one frame is on the GPU at a time); its submitted_serial is that earlier frame's, and its camera and track time were never rendered",
-                    "replaced_undelivered": "this submission pushed an older frame out of the queue before it ever reached the screen",
-                    "slots_idle/rendering/ready/reserved": "presentation slots at this prepaint; reserved are held because their surface is still on screen",
+                    "submitted": "false = this prepaint built and submitted nothing, because a frame started now would only have waited behind the ones in flight; its submitted_serial is an earlier frame's, and its camera and track time were never rendered",
+                    "replaced_undelivered": "this submission replaced an older one the renderer had not started",
+                    "slots_idle/rendering/ready/reserved": "presentation slots at this prepaint; reserved are held because their surface is still on screen, and one of them may still be rendering: a shared frame is shown while the GPU draws it",
                     "slot_startable": "false = no slot could take this frame, which is what queued_ms then waits on",
-                    "draw_ms": "renderer submit to observed completion (latency, not cost); until_signalled_ms + until_noticed_ms is the same span, split",
+                    "draw_ms": "renderer submit to observed completion (latency, not cost) of frame drawn_serial, the last the GPU had finished; until_signalled_ms + until_noticed_ms is the same span, split",
                     "until_signalled_ms": "submit until the driver's completion callback fired — the GPU's share, including any wait to begin executing",
                     "until_noticed_ms": "completion callback until the worker observed it — nobody was looking, not anything slow",
                     "score_ms": "score evaluation, UI thread",
@@ -105,8 +100,8 @@ impl Visualizer {
                     "cluster_ms": "clustered-light rebuild; null when untimed, 0 on a cache hit",
                     "submit_total_ms": "renderer worker, slot claim to queue.submit. NEVER null — a wall bracket, not an adapter timestamp. A slot reads Rendering from the moment it is claimed, so this is the only field that can see a worker blocked BEFORE anything reaches the GPU, which is the stall signature (slots rendering, no GPU work, UI thread healthy)",
                     "submit_prepare/clusters/upload/targets/encode_ms": "of submit_total_ms, disjoint and summing to it. targets = acquiring the presentation target including the shared surface the compositor samples; encode = command encoding through queue.submit",
-                    "worker_finished": "frames the renderer worker had RETIRED at this submit, delivered or discarded. Read the delta between rows: through a stall with slots pinned Rendering, flat = the GPU signalled nothing, climbing = the worker finished frames the UI threw away as stale. The two need opposite fixes",
-                    "worker_last_signalled_ms": "the last retired frame's submit-to-completion span, including frames discarded as stale — whose timings reach no other field",
+                    "worker_finished": "frames the GPU had finished at this prepaint. Read the delta between rows: through a stall with slots pinned Rendering, flat = the GPU signalled nothing, climbing = frames were made and the window did not show them",
+                    "worker_last_signalled_ms": "the last finished frame's submit-to-completion span",
                     "redrawn_shadow_maps": "fixture shadow maps redrawn; 0 is healthy",
                     "track_time_s": "transport position in track seconds — hold this constant when comparing anything else",
                     "window_active": "false = the OS did not consider this window active (switched away); macOS deprioritises background GPU work, so check this against any stall. ALWAYS false in a headless run, which has no OS window — only meaningful in a real session",
@@ -118,7 +113,7 @@ impl Visualizer {
                     "width": "physical pixels rendered across",
                     "height": "physical pixels rendered down",
                 },
-                "reading": "All spans describe the same frame as interval_ms; they are paired by submission serial. Work the late frame in order: renders_in_gap 0 means nothing asked for a frame; ui_frame_gap_ms tracking interval_ms means the UI thread did not produce one, and request_to_prepaint_ms says how much of that belonged to another view before the walk reached the stage; if ui_frame_gap_ms stays at frame rate while interval_ms grows, the frames were made and something downstream held them. Then read the delivered=false rows between two deliveries: with submitted=false the stage was waiting for the frame in flight, which is the GPU taking longer than a refresh; with submitted=true a frame was made and thrown away, and on those rows slot_startable, the slot counts and replaced_undelivered say why.",
+                "reading": "All spans describe the same frame as interval_ms, paired by submission serial, except where a serial of their own is named. Work the late frame in order: renders_in_gap 0 means nothing asked for a frame; ui_frame_gap_ms tracking interval_ms means the UI thread did not produce one, and request_to_prepaint_ms says how much of that belonged to another view before the walk reached the stage; if ui_frame_gap_ms stays at frame rate while interval_ms grows, the frames were made and something downstream held them. Then read the delivered=false rows between two deliveries: with submitted=false the stage was waiting for the frames in flight, which is the GPU taking longer than a refresh; with submitted=true a frame was started, and queued_ms on the row that presents it says how long the renderer left it.",
             },
             "hitchMs": run_up.last().map_or(0.0, |frame| frame.interval_ms),
             "frames": run_up,
@@ -248,18 +243,6 @@ impl Visualizer {
             let stage = &mut *stage;
             match (stage.scene.as_mut(), stage.gpu.as_mut()) {
                 (Some(scene), Some(gpu)) => {
-                    let key = IdleKey {
-                        time_bits: time.to_bits(),
-                        camera,
-                        size: (width, height),
-                        controls: key_controls.clone(),
-                        selected: selected_fixture_ids.clone(),
-                        selected_pieces: selected_piece_ids.clone(),
-                        gizmo_mode,
-                        gizmo_hover,
-                        universe: universe.clone(),
-                        display,
-                    };
                     let moving_haze = key_controls.settings(camera.fov_y_deg).haze_moves();
                     // A strobe keeps flashing on a paused show, and the
                     // footage look's grain and sway never hold still.
@@ -277,6 +260,20 @@ impl Visualizer {
                         stage.idle = None;
                         false
                     } else {
+                        // Built only here: a stage that cannot rest has no
+                        // use for a copy of the whole universe.
+                        let key = IdleKey {
+                            time_bits: time.to_bits(),
+                            camera,
+                            size: (width, height),
+                            controls: key_controls.clone(),
+                            selected: selected_fixture_ids.clone(),
+                            selected_pieces: selected_piece_ids.clone(),
+                            gizmo_mode,
+                            gizmo_hover,
+                            universe: universe.clone(),
+                            display,
+                        };
                         match &mut stage.idle {
                             Some((held, settle)) if *held == key => *settle == 0,
                             slot => {
@@ -295,15 +292,14 @@ impl Visualizer {
                             }
                         }
                     };
-                    if rest {
+                    // A frame drawn is shown before the stage rests.
+                    if rest && !gpu.viewport.owes() {
                         // The pause is declared to the pacing seam so the
                         // first frame after it is not spaced against the
                         // whole rest.
                         if !stage.resting {
                             stage.resting = true;
                             gpu.viewport.rest();
-                            // A rate across the rest would count the rest.
-                            stage.rendered = RenderedRate::default();
                         }
                         stage.previous.clone().map(|frame| (frame, None))
                     } else {
@@ -323,20 +319,26 @@ impl Visualizer {
                         };
                         gpu.viewport.set_display_range(display);
                         gpu.hdr = matches!(display, luma_render::DisplayRange::Hdr { .. });
-                        // One frame in flight at a time, unless the
-                        // renderer keeps up with the window
-                        // (`Gpu::may_overlap`). On one that does not, a
-                        // second frame submitted behind the first does
-                        // not finish sooner: the two take turns, finish
-                        // together and one is thrown away. So a prepaint
-                        // that finds a frame it may not start behind
-                        // builds nothing, and the clock, the settle count
-                        // and a camera export wait for the prepaint that
-                        // does submit.
-                        gpu.paced(spans.frame_gap_ms);
-                        let arrived = gpu.latest().and_then(|completed| {
-                            let (busy, slots) = gpu.viewport.in_flight();
-                            if busy && !gpu.may_overlap(slots) {
+                        // Every window frame shows the next frame the
+                        // renderer has for it, and starts one when a frame
+                        // started now would not just wait its turn
+                        // (`AsyncViewport::wait`). A prepaint that starts
+                        // none builds nothing, and the clock, the settle
+                        // count and a camera export wait for the prepaint
+                        // that does.
+                        gpu.pace.drew(spans.frame_gap_ms);
+                        if !slot.still && !headless {
+                            gpu.viewport.window_draws();
+                        }
+                        let arrived = gpu.next().and_then(|completed| {
+                            let waits = if rest {
+                                Some(gpu.viewport.occupancy())
+                            } else if slot.still {
+                                None
+                            } else {
+                                gpu.waits()
+                            };
+                            if let Some(slots) = waits {
                                 gpu.held(slots);
                                 return Ok(completed);
                             }
@@ -365,9 +367,12 @@ impl Visualizer {
                             // (pipelines compile on the first).
                             if slot.still || (headless && completed.is_none()) {
                                 let until = Instant::now() + Duration::from_secs(120);
+                                let asked = gpu.submission.serial;
                                 while Instant::now() < until {
-                                    if let Some(completed) = gpu.latest()? {
-                                        return Ok(Some(completed));
+                                    if let Some(next) = gpu.next()?
+                                        && (!slot.still || next.serial == asked)
+                                    {
+                                        return Ok(Some(next));
                                     }
                                     std::thread::sleep(Duration::from_millis(2));
                                 }
@@ -461,25 +466,39 @@ impl Visualizer {
                                             &completed.frame,
                                             completed.size,
                                         );
-                                        stage.last_draw_ms = Some(completed.draw_ms);
-                                        // A window in the background is
-                                        // throttled by the system: its
-                                        // frames say nothing about what
-                                        // this level can hold.
-                                        if window_active {
-                                            stage.dynamic.observe(
-                                                stage.last_work.total_ms() + completed.draw_ms,
-                                                stage.last_gpu_ms,
-                                                key_controls.quality.frame_rate(),
-                                            );
-                                        }
-                                        if let Some(timings) = &completed.timings {
-                                            stage.last_cpu_ms =
-                                                Some(timings.cpu_encode_submit_ms as f32);
-                                            stage.last_gpu_ms = Some(timings.gpu_total_ms as f32);
-                                            stage.last_cluster_ms =
-                                                Some(timings.cpu_cluster_ms as f32);
-                                            stage.exposure_ev = timings.exposure_ev;
+                                        let ms = |span: std::time::Duration| {
+                                            span.as_secs_f32() * 1_000.0
+                                        };
+                                        if let Some(drawn) = completed
+                                            .drawn
+                                            .as_ref()
+                                            .filter(|drawn| drawn.serial != gpu.counted)
+                                        {
+                                            gpu.counted = drawn.serial;
+                                            stage.last_draw_ms = Some(ms(drawn.draw_time));
+                                            // A window in the background is
+                                            // throttled by the system: its
+                                            // frames say nothing about what
+                                            // this level can hold. A wait
+                                            // behind another frame is none of
+                                            // this one's time.
+                                            if window_active {
+                                                stage.dynamic.observe(
+                                                    stage.last_work.total_ms()
+                                                        + ms(drawn.encode + drawn.gpu),
+                                                    stage.last_gpu_ms,
+                                                    key_controls.quality.frame_rate(),
+                                                );
+                                            }
+                                            if let Some((_, timings)) = &drawn.profiled {
+                                                stage.last_cpu_ms =
+                                                    Some(timings.cpu_encode_submit_ms as f32);
+                                                stage.last_gpu_ms =
+                                                    Some(timings.gpu_total_ms as f32);
+                                                stage.last_cluster_ms =
+                                                    Some(timings.cpu_cluster_ms as f32);
+                                                stage.exposure_ev = timings.exposure_ev;
+                                            }
                                         }
                                         stage.last_shadow_maps =
                                             Some(completed.redrawn_shadow_maps);
@@ -491,12 +510,8 @@ impl Visualizer {
                                         stage.told.delivered =
                                             stage.told.delivered.saturating_add(1);
                                         sample.presented_serial = Some(completed.serial);
-                                        sample.profiled_serial = completed.timings_serial;
                                         sample.interval_ms = completed.interval_ms.unwrap_or(0.0);
-                                        sample.draw_ms = completed.draw_ms;
                                         sample.queued_ms = completed.queued_ms;
-                                        sample.until_signalled_ms = completed.until_signalled_ms;
-                                        sample.until_noticed_ms = completed.until_noticed_ms;
                                         sample.shared_surface = completed.shared_surface;
                                         sample.redrawn_shadow_maps = completed.redrawn_shadow_maps;
                                         sample.mean_lights_per_tile =
@@ -513,24 +528,32 @@ impl Visualizer {
                                         sample.input_moves = completed.spans.input_moves;
                                         sample.input_ms = completed.spans.input_ms;
                                         sample.input_longest_ms = completed.spans.input_longest_ms;
-                                        // The worker retains the latest profile
-                                        // even when its image was discarded.
-                                        // `profiled_serial` identifies its source;
-                                        // it is not necessarily this delivery.
-                                        if let Some(timings) = &completed.timings {
-                                            sample.cpu_encode_ms =
-                                                Some(timings.cpu_encode_submit_ms as f32);
-                                            sample.gpu_total_ms = Some(timings.gpu_total_ms as f32);
-                                            sample.gpu_volumetric_ms =
-                                                Some(timings.gpu_volumetric_ms as f32);
-                                            sample.gpu_scene_ms = Some(timings.gpu_scene_ms as f32);
-                                            sample.gpu_composite_ms =
-                                                Some(timings.gpu_composite_ms as f32);
-                                            sample.cluster_ms = Some(timings.cpu_cluster_ms as f32);
+                                        // Of an earlier frame than this one
+                                        // when this one is shown while it is
+                                        // drawn, and the profile of an earlier
+                                        // one still: each says whose it is.
+                                        if let Some(drawn) = completed.drawn {
+                                            sample.drawn_serial = Some(drawn.serial);
+                                            sample.draw_ms = ms(drawn.draw_time);
+                                            sample.until_signalled_ms =
+                                                drawn.until_signalled.map(ms);
+                                            sample.until_noticed_ms = drawn.until_noticed.map(ms);
+                                            if let Some((serial, timings)) = drawn.profiled {
+                                                sample.profiled_serial = Some(serial);
+                                                sample.cpu_encode_ms =
+                                                    Some(timings.cpu_encode_submit_ms as f32);
+                                                sample.gpu_total_ms =
+                                                    Some(timings.gpu_total_ms as f32);
+                                                sample.gpu_volumetric_ms =
+                                                    Some(timings.gpu_volumetric_ms as f32);
+                                                sample.gpu_scene_ms =
+                                                    Some(timings.gpu_scene_ms as f32);
+                                                sample.gpu_composite_ms =
+                                                    Some(timings.gpu_composite_ms as f32);
+                                                sample.cluster_ms =
+                                                    Some(timings.cpu_cluster_ms as f32);
+                                            }
                                         }
-                                        let ms = |span: std::time::Duration| {
-                                            span.as_secs_f32() * 1_000.0
-                                        };
                                         sample.submit_total_ms = ms(completed.cpu.total);
                                         sample.submit_prepare_ms = ms(completed.cpu.prepare);
                                         sample.submit_clusters_ms = ms(completed.cpu.clusters);
@@ -542,7 +565,6 @@ impl Visualizer {
                                     _ => stage.previous.clone().map(|frame| (frame, None)),
                                 };
                                 let now = Instant::now();
-                                stage.rendered.record(now, gpu.submission.finished);
                                 if let Some(run_up) = stage.hitches.record(sample, now) {
                                     stage.pending_hitch = Some(run_up);
                                 }
@@ -581,6 +603,23 @@ impl Visualizer {
         };
         if !gpu.viewport.close(Duration::from_secs(2)) {
             log::warn!("the stage renderer did not stop within two seconds");
+        }
+    }
+
+    /// Whether this window frame started a stage frame that waits for
+    /// [`Self::window_drew`].
+    pub(crate) fn starts_after_window(&self) -> bool {
+        let stage = self.stage.borrow();
+        !stage.resting
+            && stage
+                .gpu
+                .as_ref()
+                .is_some_and(|gpu| gpu.submission.submitted)
+    }
+
+    pub(crate) fn window_drew(&self) {
+        if let Some(gpu) = &self.stage.borrow().gpu {
+            gpu.viewport.window_drew();
         }
     }
 

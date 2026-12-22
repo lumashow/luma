@@ -108,7 +108,7 @@ fn adopt_a_compositor_device() -> bool {
         Arc::new(device),
         Arc::new(queue),
         adapter,
-        Arc::default(),
+        Arc::new(|| false),
     );
     true
 }
@@ -122,7 +122,7 @@ fn draw_one(range: DisplayRange) -> AsyncPresentation {
     viewport.submit(frame(), WIDTH, HEIGHT);
     let deadline = Instant::now() + Duration::from_secs(120);
     loop {
-        if let Some(result) = viewport.take_latest() {
+        if let Some(result) = viewport.take_next() {
             return result.expect("the frame rendered");
         }
         assert!(

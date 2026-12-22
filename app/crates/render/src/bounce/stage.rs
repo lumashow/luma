@@ -36,6 +36,10 @@ pub(crate) struct Budget {
     pub error: f32,
     /// Output pixels per texel of the low pictures, along each axis.
     pub step: u32,
+    /// Whether a pixel the low pictures miss (an edge, a thin face) looks
+    /// further, in the texels round it and then among its own discs, before
+    /// it takes the air's bounce. Without, it takes the air's at once.
+    pub search: bool,
 }
 
 pub(crate) struct Input {

@@ -93,6 +93,7 @@ impl Renderer {
         let visibility = crate::visibility::Visibility::new(device);
 
         let medium_cache = crate::medium::Cache::new(&gpu.device);
+        let panel_volume = crate::panel_volume::Atlas::new(&gpu.device);
         let shadow_hierarchy = crate::shadow_hierarchy::Targets::new(
             &gpu.device,
             FIXTURE_SHADOW_SIZE,
@@ -101,7 +102,8 @@ impl Renderer {
         let compaction = crate::haze_compact::Compaction::new(&gpu.device);
         let bounce = crate::bounce::Bounce::new(&gpu.device);
         let haze_glow = crate::haze_glow::Glow::new(&gpu.device, &gpu.queue);
-        let laser_maps = crate::laser::Maps::new(&gpu.device);
+        let laser_maps = crate::laser::Maps::new(&gpu.device, 1);
+        let early_depth = gpu.adapter_profile.backend != "Metal";
         Self {
             gpu,
             fog_blocks_valid: false,
@@ -131,6 +133,7 @@ impl Renderer {
             geometry_shadows: false,
             visibility_reference: false,
             surface_depth_cull: true,
+            early_depth,
             reference: false,
             upload_stats: UploadStats {
                 geometry: 0,
@@ -140,6 +143,7 @@ impl Renderer {
             targets: None,
             target_memory: super::target_memory::TargetMemory::new(),
             medium_cache,
+            panel_volume,
             shadow_hierarchy,
             last_live_camera: None,
             profiler,
@@ -250,6 +254,7 @@ impl Renderer {
             0,
             true,
             true,
+            &|| (),
         );
         pending
             .complete_blocking(&self.gpu.device)?
@@ -280,6 +285,7 @@ impl Renderer {
             0,
             true,
             true,
+            &|| (),
         );
         let completed = pending.complete_blocking(&self.gpu.device)?;
         let timing = completed
@@ -434,6 +440,7 @@ impl Renderer {
             0,
             false,
             false,
+            &|| (),
         );
         let completed = pending.complete_blocking(&self.gpu.device)?;
         *out = completed
@@ -482,9 +489,12 @@ impl Renderer {
             slot,
             true,
             false,
+            &|| (),
         )
     }
 
+    /// `turn` is called once the frame is encoded, and returns when its
+    /// commands may go on the queue.
     pub(crate) fn submit_live(
         &mut self,
         frame: &Frame,
@@ -495,6 +505,7 @@ impl Renderer {
         slot: usize,
         measure: bool,
         queued: Duration,
+        turn: &dyn Fn(),
     ) -> PendingFrame {
         let mut pending = self.submit_readback(
             frame,
@@ -505,6 +516,7 @@ impl Renderer {
             slot,
             true,
             measure,
+            turn,
         );
         // Profiling is diagnostic in the interactive viewport. A driver may
         // occasionally return an incomplete timestamp set while several GPU
@@ -513,7 +525,7 @@ impl Renderer {
         if let Some(profile) = &mut pending.profile {
             profile.strict_timestamps = false;
         }
-        pending.queued = queued;
+        pending.facts.queued = queued;
         pending
     }
 

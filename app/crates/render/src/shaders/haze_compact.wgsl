@@ -135,8 +135,9 @@ fn compact_dirty(slot: u32) -> bool {
 // returns are on light- and block-uniform conditions.
 fn classify_light(li: u32, pixel_index: u32) {
     // Shadows are on (compaction runs only on cached frames); a light without
-    // a map has no slot to classify and integrates in the hot pass.
-    if light_rest[li].haze_gain <= 0.0 || light_rest[li].shadow_slot < 0.0 { return; }
+    // a map has no slot to classify and integrates in the hot pass, as does a
+    // face whose brick holds its shadows.
+    if light_rest[li].haze_gain <= 0.0 || light_rest[li].shadow_slot < 0.0 || has_panel_brick(li) { return; }
     let slot = u32(light_rest[li].shadow_slot);
     if !compact_dirty(slot) { return; }
     let lookup = cache_slot(li);
@@ -178,7 +179,7 @@ fn classify_light(li: u32, pixel_index: u32) {
         }
     }
     if block_one_subgroup {
-        let whole = (direct || walked) && light_rest[li].gobo < 0.5 && light_rest[li].panel < 0.5 && quad_apex_clear(li, ray);
+        let whole = (direct || walked) && light_rest[li].gobo < 0.5 && light_rest[li].panel < 0.5 && quad_clear(li, ray, 0.0, QUAD_APEX_PX);
         if subgroupBallot(whole).x == 0xFFFFFFFFu {
             if cache_lane == 0u {
                 resid_planes[plane] = 0u;
@@ -407,6 +408,7 @@ fn compute_residual(@builtin(workgroup_id) group: vec3<u32>,
 // from the classify pass.
 fn beam_scatter_hot(li: u32, ray: SceneRay) -> vec3<f32> {
     if light_rest[li].haze_gain <= 0.0 { return vec3<f32>(0.0); }
+    if has_panel_brick(li) { return brick_scatter(li, ray); }
     if light_rest[li].shadow_slot < 0.0 { return beam_scatter_exact(li, ray, lane_span(li, ray)); }
     let lookup = cache_slot(li);
     let plane = (cache_block * compact.params.x + compact_dense(lookup.slot)) * 2u;

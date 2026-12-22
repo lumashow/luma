@@ -130,6 +130,37 @@ fn analytic_beams_fade_from_the_source() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Low's haze deals each pixel's lights out over several lanes. Nine lamps in
+/// one place at a ninth of the power each are one lamp's beam: no light is
+/// dropped or taken twice.
+#[test]
+fn analytic_haze_takes_every_light_of_a_pixel() -> anyhow::Result<()> {
+    let mut renderer = Renderer::new()?;
+    let one = beam_frame(Quality::Low, 0.6);
+    let mut nine = beam_frame(Quality::Low, 0.6);
+    let lamp = one.fixture_cones[0];
+    nine.fixture_cones = vec![
+        crate::frame::FixtureCone {
+            intensity: lamp.intensity / 9.0,
+            ..lamp
+        };
+        9
+    ];
+    let one = renderer.render(&one, WIDTH, HEIGHT, 1)?;
+    let nine = renderer.render(&nine, WIDTH, HEIGHT, 1)?;
+    let lit = brightness(&one, on_beam());
+    assert!(
+        lit > brightness(&one, off_beam()) + 10.0,
+        "no beam: {lit} on it"
+    );
+    let ninths = brightness(&nine, on_beam());
+    assert!(
+        (ninths - lit).abs() < 1.0,
+        "nine ninths {ninths} against the one lamp {lit}"
+    );
+    Ok(())
+}
+
 /// A lamp over the floor with a dark plate between them, seen from above
 /// and to the side, with no haze and no fill: every lit pixel is the lamp's.
 fn shadowed_floor_frame(quality: Quality) -> Frame {
@@ -159,47 +190,35 @@ fn shadowed_floor_frame(quality: Quality) -> Frame {
 }
 
 #[test]
-fn low_quality_draws_no_fixture_shadows() -> anyhow::Result<()> {
-    let mut renderer = Renderer::new()?;
+fn low_quality_draws_fixture_shadows() -> anyhow::Result<()> {
     let energy = |pixels: &[u8]| {
         pixels
             .chunks_exact(4)
             .map(|pixel| u64::from(pixel[0]) + u64::from(pixel[1]) + u64::from(pixel[2]))
             .sum::<u64>()
     };
+    let mut unshadowed = shadowed_floor_frame(Quality::Low);
+    unshadowed.fixture_shadows = false;
+    let open = Renderer::new()?.render(&unshadowed, WIDTH, HEIGHT, 1)?;
 
-    let shadowed = renderer.render(&shadowed_floor_frame(Quality::Medium), WIDTH, HEIGHT, 1)?;
+    let mut renderer = Renderer::new()?;
+    let shadowed = renderer.render(&shadowed_floor_frame(Quality::Low), WIDTH, HEIGHT, 1)?;
     assert!(
         renderer.shadowed_fixture_count() > 0 && renderer.shadow_stats().redrawn_maps > 0,
-        "Medium drew no fixture shadow map"
-    );
-
-    // The same renderer, switched down: no map is assigned, drawn or
-    // reduced, and the floor under the plate takes the lamp's light.
-    let open = renderer.render(&shadowed_floor_frame(Quality::Low), WIDTH, HEIGHT, 1)?;
-    let stats = renderer.shadow_stats();
-    assert_eq!(
-        renderer.shadowed_fixture_count(),
-        0,
-        "Low kept a fixture shadow map"
-    );
-    assert_eq!(
-        (stats.redrawn_maps, stats.hierarchy_layers),
-        (0, 0),
-        "Low drew or reduced a fixture shadow map"
+        "Low drew no fixture shadow map"
     );
     let changed = shadowed
         .chunks_exact(4)
         .zip(open.chunks_exact(4))
-        .filter(|(medium, low)| medium[..3] != low[..3])
+        .filter(|(shadowed, open)| shadowed[..3] != open[..3])
         .count();
     assert!(
         changed > 100,
-        "the plate shadows the floor at Low too: {changed} pixels differ"
+        "the plate casts no shadow at Low: {changed} pixels differ"
     );
     assert!(
         energy(&open) > energy(&shadowed),
-        "lighting the floor unshadowed made it darker"
+        "the plate's shadow made the floor brighter"
     );
     Ok(())
 }

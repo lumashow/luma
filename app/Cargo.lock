@@ -3913,7 +3913,7 @@ checksum = "743fb55ba31b18fb1ecef6bdc9aa2743314978ac084044301a7eee33fb99a20d"
 [[package]]
 name = "naga"
 version = "30.0.1"
-source = "git+https://github.com/julianallchin/wgpu?rev=77d2373bc0c23ecf149f185e7d744e115fb58ed9#77d2373bc0c23ecf149f185e7d744e115fb58ed9"
+source = "git+https://github.com/julianallchin/wgpu?rev=3884f22eb1abf87ba19172ffefc83ef669b33a9d#3884f22eb1abf87ba19172ffefc83ef669b33a9d"
 dependencies = [
  "arrayvec",
  "bit-set",
@@ -3938,7 +3938,7 @@ dependencies = [
 [[package]]
 name = "naga-types"
 version = "30.0.1"
-source = "git+https://github.com/julianallchin/wgpu?rev=77d2373bc0c23ecf149f185e7d744e115fb58ed9#77d2373bc0c23ecf149f185e7d744e115fb58ed9"
+source = "git+https://github.com/julianallchin/wgpu?rev=3884f22eb1abf87ba19172ffefc83ef669b33a9d#3884f22eb1abf87ba19172ffefc83ef669b33a9d"
 dependencies = [
  "hashbrown 0.17.2",
  "indexmap 2.14.2",
@@ -8312,7 +8312,7 @@ checksum = "a28ac98ddc8b9274cb41bb4d9d4d5c425b6020c50c46f25559911905610b4a88"
 [[package]]
 name = "wgpu"
 version = "30.0.1"
-source = "git+https://github.com/julianallchin/wgpu?rev=77d2373bc0c23ecf149f185e7d744e115fb58ed9#77d2373bc0c23ecf149f185e7d744e115fb58ed9"
+source = "git+https://github.com/julianallchin/wgpu?rev=3884f22eb1abf87ba19172ffefc83ef669b33a9d#3884f22eb1abf87ba19172ffefc83ef669b33a9d"
 dependencies = [
  "arrayvec",
  "bitflags 2.13.2",
@@ -8341,7 +8341,7 @@ dependencies = [
 [[package]]
 name = "wgpu-core"
 version = "30.0.1"
-source = "git+https://github.com/julianallchin/wgpu?rev=77d2373bc0c23ecf149f185e7d744e115fb58ed9#77d2373bc0c23ecf149f185e7d744e115fb58ed9"
+source = "git+https://github.com/julianallchin/wgpu?rev=3884f22eb1abf87ba19172ffefc83ef669b33a9d#3884f22eb1abf87ba19172ffefc83ef669b33a9d"
 dependencies = [
  "arrayvec",
  "bit-set",
@@ -8374,7 +8374,7 @@ dependencies = [
 [[package]]
 name = "wgpu-core-deps-apple"
 version = "30.0.1"
-source = "git+https://github.com/julianallchin/wgpu?rev=77d2373bc0c23ecf149f185e7d744e115fb58ed9#77d2373bc0c23ecf149f185e7d744e115fb58ed9"
+source = "git+https://github.com/julianallchin/wgpu?rev=3884f22eb1abf87ba19172ffefc83ef669b33a9d#3884f22eb1abf87ba19172ffefc83ef669b33a9d"
 dependencies = [
  "wgpu-hal",
 ]
@@ -8382,7 +8382,7 @@ dependencies = [
 [[package]]
 name = "wgpu-core-deps-emscripten"
 version = "30.0.1"
-source = "git+https://github.com/julianallchin/wgpu?rev=77d2373bc0c23ecf149f185e7d744e115fb58ed9#77d2373bc0c23ecf149f185e7d744e115fb58ed9"
+source = "git+https://github.com/julianallchin/wgpu?rev=3884f22eb1abf87ba19172ffefc83ef669b33a9d#3884f22eb1abf87ba19172ffefc83ef669b33a9d"
 dependencies = [
  "wgpu-hal",
 ]
@@ -8390,7 +8390,7 @@ dependencies = [
 [[package]]
 name = "wgpu-core-deps-windows-linux-android"
 version = "30.0.1"
-source = "git+https://github.com/julianallchin/wgpu?rev=77d2373bc0c23ecf149f185e7d744e115fb58ed9#77d2373bc0c23ecf149f185e7d744e115fb58ed9"
+source = "git+https://github.com/julianallchin/wgpu?rev=3884f22eb1abf87ba19172ffefc83ef669b33a9d#3884f22eb1abf87ba19172ffefc83ef669b33a9d"
 dependencies = [
  "wgpu-hal",
 ]
@@ -8398,7 +8398,7 @@ dependencies = [
 [[package]]
 name = "wgpu-hal"
 version = "30.0.1"
-source = "git+https://github.com/julianallchin/wgpu?rev=77d2373bc0c23ecf149f185e7d744e115fb58ed9#77d2373bc0c23ecf149f185e7d744e115fb58ed9"
+source = "git+https://github.com/julianallchin/wgpu?rev=3884f22eb1abf87ba19172ffefc83ef669b33a9d#3884f22eb1abf87ba19172ffefc83ef669b33a9d"
 dependencies = [
  "android_system_properties",
  "arrayvec",
@@ -8453,7 +8453,7 @@ dependencies = [
 [[package]]
 name = "wgpu-naga-bridge"
 version = "30.0.1"
-source = "git+https://github.com/julianallchin/wgpu?rev=77d2373bc0c23ecf149f185e7d744e115fb58ed9#77d2373bc0c23ecf149f185e7d744e115fb58ed9"
+source = "git+https://github.com/julianallchin/wgpu?rev=3884f22eb1abf87ba19172ffefc83ef669b33a9d#3884f22eb1abf87ba19172ffefc83ef669b33a9d"
 dependencies = [
  "naga",
  "wgpu-types",
@@ -8462,7 +8462,7 @@ dependencies = [
 [[package]]
 name = "wgpu-types"
 version = "30.0.1"
-source = "git+https://github.com/julianallchin/wgpu?rev=77d2373bc0c23ecf149f185e7d744e115fb58ed9#77d2373bc0c23ecf149f185e7d744e115fb58ed9"
+source = "git+https://github.com/julianallchin/wgpu?rev=3884f22eb1abf87ba19172ffefc83ef669b33a9d#3884f22eb1abf87ba19172ffefc83ef669b33a9d"
 dependencies = [
  "bitflags 2.13.2",
  "bytemuck",
@@ -9447,4 +9447,4 @@ dependencies = [
 [[patch.unused]]
 name = "wgpu-core-deps-wasm"
 version = "30.0.1"
-source = "git+https://github.com/julianallchin/wgpu?rev=77d2373bc0c23ecf149f185e7d744e115fb58ed9#77d2373bc0c23ecf149f185e7d744e115fb58ed9"
+source = "git+https://github.com/julianallchin/wgpu?rev=3884f22eb1abf87ba19172ffefc83ef669b33a9d#3884f22eb1abf87ba19172ffefc83ef669b33a9d"

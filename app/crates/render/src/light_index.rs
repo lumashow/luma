@@ -623,7 +623,7 @@ impl LightIndexPipelines {
                 ),
                 module,
                 entry_point: Some("surface_fill"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                compilation_options: crate::gpu::UNCLEARED,
                 cache: None,
             });
             (layout, fill)

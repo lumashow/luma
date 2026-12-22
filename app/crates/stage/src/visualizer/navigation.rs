@@ -182,7 +182,7 @@ impl Visualizer {
                     .raycast(ray, Default::default(), pick)
                     .into_iter()
                     .next()?;
-                let surface = match pick.geometry.objects.get(hit.node.0 as usize)? {
+                let surface = match pick.geometry.topology.objects.get(hit.node.0 as usize)? {
                     Some(EditorObject::StagePiece(id)) if is_floor(id) => Surface::Floor,
                     _ => Surface::Rig,
                 };

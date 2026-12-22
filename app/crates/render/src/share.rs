@@ -348,7 +348,7 @@ mod tests {
                 std::sync::Arc::new(device),
                 std::sync::Arc::new(queue),
                 adapter,
-                std::sync::Arc::default(),
+                std::sync::Arc::new(|| false),
             );
         }
         let Ok(gpu) = crate::Gpu::build() else {

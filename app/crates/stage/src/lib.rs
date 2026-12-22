@@ -54,9 +54,9 @@ pub struct StageArea {
     pub(crate) refocus: bool,
     pub(crate) builder: stage::Page,
     pub(crate) saves: visualizer::Saves,
-    /// The "Compiling shaders…" plate is the view's, and nothing else wakes it
-    /// when the renderer's pipelines finish.
-    warmed: bool,
+    /// What the "Compiling shaders…" plate was last drawn for: it is the
+    /// view's, and nothing else wakes it when the renderer's pipelines finish.
+    warming: luma_render::Warming,
 }
 
 /// The renderer's worker must not be touching the device while the process
@@ -80,7 +80,7 @@ pub const AREA: Area = Area::new("stage")
             fullscreen: None,
             window_full_screen: Default::default(),
             refocus: false,
-            warmed: false,
+            warming: luma_render::Warming::Cold,
             builder: stage::Page::default(),
             saves: Default::default(),
         });
@@ -202,23 +202,7 @@ fn on_frame(s: &mut Luma, _clock: f64, tx: &mut Tx) -> bool {
     saved_cameras::save_camera(s);
     changed |= visualizer::tour::sync_camera_tour(s);
     changed |= fullscreen::sync(s, tx);
-    if area(s)
-        .visualizer
-        .as_ref()
-        .is_some_and(Visualizer::gpu_enabled)
-        && !area(s).warmed
-    {
-        let warmed = matches!(
-            luma_render::warming(),
-            luma_render::Warming::Ready { .. } | luma_render::Warming::Unavailable(_)
-        );
-        area_mut(s).warmed = warmed;
-        if warmed {
-            changed = true;
-        } else {
-            tx.wake_after(std::time::Duration::from_millis(50));
-        }
-    }
+    changed |= sync_warming(s, tx);
     let presentation = fullscreen::presented(s);
     let camera = visualizer_mut(s).map(|state| {
         changed |= state.frame(presentation, tx);
@@ -230,6 +214,36 @@ fn on_frame(s: &mut Luma, _clock: f64, tx: &mut Tx) -> bool {
     changed |= s.stage.camera != camera;
     s.stage.camera = camera;
     changed
+}
+
+fn sync_warming(s: &mut Luma, tx: &mut Tx) -> bool {
+    use luma_render::Warming;
+    let now = luma_render::warming();
+    let waits = matches!(now, Warming::Cold | Warming::Compiling);
+    if waits
+        && area(s)
+            .visualizer
+            .as_ref()
+            .is_some_and(Visualizer::gpu_enabled)
+    {
+        tx.wake_after(std::time::Duration::from_millis(50));
+    }
+    if area(s).warming == now {
+        return false;
+    }
+    let before = std::mem::replace(&mut area_mut(s).warming, now);
+    // Ready is left only by losing the GPU, also for one ready again already.
+    if matches!(before, Warming::Ready { .. }) {
+        log::warn!("the GPU was lost: the stage starts again on the next one");
+        if let Some(state) = visualizer_mut(s) {
+            state.gpu_lost();
+        }
+        s.emit(Event::GpuLost, tx);
+        // The window lends its next device, which warms it. A renderer with a
+        // device of its own is nobody else's to start.
+        luma_render::warm();
+    }
+    true
 }
 
 /// A picker's still uses the open stage's render settings when one is up.
@@ -268,6 +282,15 @@ impl Host for Luma {
             };
         };
         let shown = state.prepaint(&self.library, slot);
+        if state.starts_after_window() {
+            // The next turn of the loop, when this frame is on the queue.
+            self.handle().update_if(|s, _| {
+                if let Some(state) = visualizer_mut(s) {
+                    state.window_drew();
+                }
+                false
+            });
+        }
         area_mut(self).visualizer = Some(state);
         shown
     }

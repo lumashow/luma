@@ -23,6 +23,9 @@ pub struct Library {
     floors: HashMap<(String, bool), crate::floor::Maps>,
     footprints: HashMap<[u32; 2], crate::panel::Footprint>,
     fixtures: HashMap<String, Option<std::sync::Arc<luma_fixture::Built>>>,
+    /// Model-space bounds by mesh key, `None` for a mesh with no vertices.
+    mesh_bounds: HashMap<String, Option<(Vec3, Vec3)>>,
+    housings: HashMap<String, Arc<[MeshData]>>,
 }
 
 impl Library {
@@ -36,7 +39,57 @@ impl Library {
             floors: HashMap::new(),
             footprints: HashMap::new(),
             fixtures: HashMap::new(),
+            mesh_bounds: HashMap::new(),
+            housings: HashMap::new(),
         }
+    }
+
+    /// The meshes of the library fixture `key`, in node order, each keyed
+    /// `<key>#<node>.<mesh>`. Every frame draws every fixture, and naming its
+    /// meshes again cost a string or two a mesh.
+    pub(crate) fn housing(&mut self, key: &str, built: &luma_fixture::Built) -> Arc<[MeshData]> {
+        let count = built
+            .nodes
+            .iter()
+            .map(|node| node.meshes.len())
+            .sum::<usize>();
+        if let Some(meshes) = self
+            .housings
+            .get(key)
+            .filter(|meshes| meshes.len() == count)
+        {
+            return Arc::clone(meshes);
+        }
+        let mut meshes = Vec::with_capacity(count);
+        for (n, node) in built.nodes.iter().enumerate() {
+            for (m, mesh) in node.meshes.iter().enumerate() {
+                let key = format!("{key}#{n}.{m}");
+                let data = self.procedural(&key, || crate::library_housing::mesh_data(mesh));
+                meshes.push(MeshData { key, ..data });
+            }
+        }
+        let meshes: Arc<[MeshData]> = meshes.into();
+        self.housings.insert(key.to_string(), Arc::clone(&meshes));
+        meshes
+    }
+
+    /// The bounds of `mesh`'s vertices, measured once per key: a key names
+    /// one geometry for the renderer's lifetime ([`MeshData::key`]), and the
+    /// cables' measure of a lattice rig walked every vertex of it each frame.
+    pub(crate) fn mesh_bounds(&mut self, mesh: &MeshData) -> Option<(Vec3, Vec3)> {
+        if let Some(known) = self.mesh_bounds.get(&mesh.key) {
+            return *known;
+        }
+        let (lo, hi) = mesh.vertices.iter().fold(
+            (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY)),
+            |(lo, hi), vertex| {
+                let p = Vec3::from(vertex.position);
+                (lo.min(p), hi.max(p))
+            },
+        );
+        let bounds = lo.x.is_finite().then_some((lo, hi));
+        self.mesh_bounds.insert(mesh.key.clone(), bounds);
+        bounds
     }
 
     /// A rig's faces
@@ -140,5 +193,41 @@ impl Library {
 impl MeshBounds for Library {
     fn bounds(&mut self, mesh: &str) -> anyhow::Result<(Vec3, Vec3)> {
         Ok(self.get(mesh)?.bounds())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use luma_scene::mesh::Vertex;
+
+    fn mesh(key: &str, points: &[[f32; 3]]) -> MeshData {
+        MeshData {
+            key: key.into(),
+            vertices: points
+                .iter()
+                .map(|&position| Vertex {
+                    position,
+                    normal: [0.0, 0.0, 1.0],
+                    uv: [0.0; 2],
+                    tangent: [1.0, 0.0, 0.0, 1.0],
+                })
+                .collect(),
+            indices: Arc::from([]),
+        }
+    }
+
+    #[test]
+    fn mesh_bounds_span_the_vertices_and_an_empty_mesh_has_none() {
+        let mut lib = Library::new("");
+        let tube = mesh(
+            "tube",
+            &[[-1.0, 0.0, 2.0], [3.0, -4.0, 0.5], [0.0, 5.0, 1.0]],
+        );
+        assert_eq!(
+            lib.mesh_bounds(&tube),
+            Some((Vec3::new(-1.0, -4.0, 0.5), Vec3::new(3.0, 5.0, 2.0)))
+        );
+        assert_eq!(lib.mesh_bounds(&mesh("nothing", &[])), None);
     }
 }

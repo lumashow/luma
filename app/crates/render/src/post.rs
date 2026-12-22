@@ -42,7 +42,7 @@
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3};
 
-use crate::gpu::SCENE_FORMAT;
+use crate::gpu::{SCENE_FORMAT, UNCLEARED};
 use crate::psf;
 use crate::scene_desc::{Lens, Look, Metering, Quality};
 
@@ -297,7 +297,7 @@ impl Pipelines {
                 ),
                 module,
                 entry_point: Some(entry_point),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                compilation_options: UNCLEARED,
                 cache: None,
             })
         };

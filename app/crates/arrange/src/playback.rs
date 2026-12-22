@@ -344,13 +344,36 @@ fn poll(s: &mut Luma, target: &Target, session: u64) {
 
 fn next(s: &mut Luma, target: Target, session: u64, generation: u64, after: Duration) {
     let pending = s.library.transport_after(after);
-    s.spawn(pending, move |s, snapshot, tx| {
+    s.spawn_if(pending, move |s, snapshot, tx| {
         let current =
             crate::editor(s, &target).is_some_and(|editor| editor.transport.polling == generation);
-        if current && apply(s, &target, session, snapshot, tx) {
+        if !current {
+            return false;
+        }
+        let Polled { playing, rebuild } = apply(s, &target, session, snapshot, tx);
+        if playing {
             next(s, target, session, generation, POLL);
         }
+        rebuild
     });
+}
+
+/// What one transport reading did.
+struct Polled {
+    /// The transport plays on, so it is read again.
+    playing: bool,
+    /// The view reads what changed. A playing transport whose second and
+    /// span did not change moves only live values, and an update that says
+    /// it changed state runs the view whatever its `Tx` asks.
+    rebuild: bool,
+}
+
+impl Polled {
+    /// A reading for a session or a track no longer open: nothing to show.
+    const UNHEARD: Self = Self {
+        playing: false,
+        rebuild: false,
+    };
 }
 
 fn apply(
@@ -359,18 +382,18 @@ fn apply(
     session: u64,
     snapshot: Result<HostAudioSnapshot, LibraryError>,
     tx: &mut Tx,
-) -> bool {
+) -> Polled {
     let Some(editor) = crate::editor_mut(s, target) else {
-        return false;
+        return Polled::UNHEARD;
     };
     let Ok(snapshot) = snapshot else {
-        return false;
+        return Polled::UNHEARD;
     };
     if editor.transport.session != Some(session)
         || snapshot.session != session
         || snapshot.track_id.as_deref() != Some(editor.track_id.as_str())
     {
-        return false;
+        return Polled::UNHEARD;
     }
     let status_second = snapshot.current_time.max(0.) as u64;
     let status = editor.transport.playing != snapshot.is_playing
@@ -396,13 +419,15 @@ fn apply(
     editor.follow_playhead();
     // The toolbar is built with the view; the timeline's subtree only when
     // the scroll left the span its elements were built for.
-    if editor.redraw() {
+    let redrawn = editor.redraw();
+    if redrawn {
         editor.rev += 1;
-    } else if !status && snapshot.is_playing {
-        tx.live_only();
     }
     if snapshot.is_playing {
         tx.wake_after(Duration::ZERO);
     }
-    snapshot.is_playing
+    Polled {
+        playing: snapshot.is_playing,
+        rebuild: redrawn || status || !snapshot.is_playing,
+    }
 }
