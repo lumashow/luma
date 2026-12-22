@@ -546,7 +546,7 @@ class NodeInfo:
         #: Centre height, facade metres.
         self.z = float(row["z"])
         #: The world position of the node's local origin, in (u, v, z) metres.
-        self.origin = tuple(float(c) for c in row.get("origin", (*self.at, self.z)))
+        self.origin = tuple(float(c) for c in row["origin"])
         #: The `trim=` parameter, metres. Not the centre height.
         self.trim = float(row["trim"])
         #: How far it reaches on `(u, v, z)`, facade metres. `(0, 0, 0)` for a
@@ -2279,7 +2279,7 @@ class Venue:
 
         `overlapping=piece` checks oriented boxes in the live venue. Touching
         faces are allowed. Open structures may have empty space inside the box.
-        Fixtures without a measurable box and missing models are skipped.
+        The target must be measurable. Other pieces without bounds are skipped.
         """
         if overlapping is not None and draft is not None:
             raise ValueError("overlapping requires the live venue")

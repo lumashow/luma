@@ -173,6 +173,10 @@ pub async fn provide(
         }
     }
 
+    views(b)?;
+    groups(b, ctx, &mut access).await?;
+    positions(b, ctx, store, &mut access).await?;
+
     // One solve, both records. `venue.fixtures` and `venue.pieces` are two
     // halves of the same walk, and solving twice would be two answers to a
     // question with one.
@@ -180,9 +184,20 @@ pub async fn provide(
         Ok(venue) => {
             fixtures(b, &mut access, &venue).await?;
             let graph = crate::venue_graph::graph(&mut access).await?;
-            let supply = crate::venue_graph::sockets(ctx.resources_root)?;
-            let nodes =
-                crate::services::stage_ops::views(&graph, &venue, supply, &Default::default());
+            drop(access);
+            // A binding snapshot may use local scenery, never initiate a download.
+            let files = crate::sync::venue_files::VenueFiles::local(ctx.pool.clone(), ctx.storage);
+            let filter = Default::default();
+            let supply = crate::services::stage_ops::Measured::load(
+                crate::venue_graph::sockets(ctx.resources_root)?,
+                &graph,
+                Some(&files),
+                venue_id,
+                &filter,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+            let nodes = crate::services::stage_ops::views(&graph, &venue, &supply, &filter);
             let pieces: Vec<_> = nodes
                 .iter()
                 .filter(|n| n.kind != "fixture")
@@ -211,9 +226,7 @@ pub async fn provide(
         }
     }
 
-    views(b)?;
-    groups(b, ctx, &mut access).await?;
-    positions(b, ctx, store, &mut access).await
+    Ok(())
 }
 
 /// `face` and `facing_word` are derived, never stored: a fixture's rest

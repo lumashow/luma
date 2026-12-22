@@ -1144,6 +1144,12 @@ impl VenueHost {
     /// Every node a filter names, in the facade frame.
     async fn query(&self, request: QueryRequest) -> Result<Value, HostCallError> {
         let filter = request.filter();
+        if request.draft_id.is_some() && request.overlapping.is_some() {
+            return Err(HostCallError::new(
+                "invalid_argument",
+                "overlapping requires the live venue",
+            ));
+        }
         let nodes = match request.draft_id.as_deref() {
             Some(id) => {
                 let supply = self.supply()?;

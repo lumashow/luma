@@ -284,27 +284,27 @@ impl<'a, S: NodeSockets + ?Sized> Scene<'a, S> {
     /// which reads as "nothing is there".
     #[must_use]
     pub fn extent<'n>(&self, nodes: impl IntoIterator<Item = &'n str>) -> Option<Extent> {
-        Extent::of(nodes.into_iter().flat_map(|id| {
-            let bounds = self
-                .bounds(id)
-                .unwrap_or_else(|| DAabb::new(DVec3::ZERO, DVec3::ZERO));
-            if self
-                .graph
-                .node(id)
-                .is_some_and(|n| n.kind == NodeKind::Array)
-            {
-                self.solved
-                    .poses()
-                    .filter(|pose| pose.parent.as_deref() == Some(id) && pose.array_index.is_some())
-                    .map(|pose| (pose.world, bounds))
-                    .collect::<Vec<_>>()
-            } else {
-                self.world(id)
-                    .map(|world| (world, bounds))
-                    .into_iter()
-                    .collect()
-            }
-        }))
+        Extent::of(nodes.into_iter().flat_map(|id| self.boxes(id)))
+    }
+
+    /// A body per physical member. An array's anchor is not itself a body.
+    #[must_use]
+    pub fn boxes(&self, id: &str) -> Vec<(DMat4, DAabb)> {
+        let bounds = self
+            .bounds(id)
+            .unwrap_or_else(|| DAabb::new(DVec3::ZERO, DVec3::ZERO));
+        if self.graph.node(id).is_some_and(|n| n.kind == NodeKind::Array) {
+            self.solved
+                .poses()
+                .filter(|pose| pose.parent.as_deref() == Some(id) && pose.array_index.is_some())
+                .map(|pose| (pose.world, bounds))
+                .collect()
+        } else {
+            self.world(id)
+                .map(|world| (world, bounds))
+                .into_iter()
+                .collect()
+        }
     }
 
     /// One node's sockets in world space, as `(socket, world position, world

@@ -226,23 +226,17 @@ impl<'a> Stage<'a> {
     /// not the metres — the sentence "the mover is on the downstage truss" that
     /// [`crate::venue_graph::tiles`] can only draw and a pose list cannot say at all.
     pub async fn describe(&self) -> Result<String> {
-        let mut access = self.read().await?;
-        let graph = venue_graph::graph(&mut access).await?;
-        let solved = venue_graph::resolved(&mut access, self.resources_root).await?;
-        let supply = venue_graph::sockets(self.resources_root)?;
+        let (graph, solved, supply) = self.survey(&Filter::default()).await?;
         Ok(describe(
             &graph,
             &ResolvedVenue::from(&solved),
-            &build::Scene::new(&graph, &solved, supply),
+            &build::Scene::new(&graph, &solved, &supply),
         ))
     }
 
     pub async fn summary(&self) -> Result<String> {
-        let mut access = self.read().await?;
-        let graph = venue_graph::graph(&mut access).await?;
-        let solved = venue_graph::resolved(&mut access, self.resources_root).await?;
-        let supply = venue_graph::sockets(self.resources_root)?;
-        Ok(summary(&graph, &solved, supply))
+        let (graph, solved, supply) = self.survey(&Filter::default()).await?;
+        Ok(summary(&graph, &solved, &supply))
     }
 
     /// A *socket* search, not a mesh raycast: what an extend wants to know is
@@ -1773,9 +1767,61 @@ pub enum AimTarget {
 }
 
 /// A read of one venue can measure meshes that the shared catalog cannot.
-struct Measured {
+pub(crate) struct Measured {
     catalog: &'static VenueSockets,
     models: BTreeMap<String, luma_scene::aabb::DAabb>,
+}
+
+impl Measured {
+    pub(crate) async fn load(
+        catalog: &'static VenueSockets,
+        graph: &VenueGraph,
+        files: Option<&VenueFiles>,
+        venue_id: &str,
+        filter: &Filter,
+    ) -> Result<Self> {
+        let mut supply = Measured {
+            catalog,
+            models: BTreeMap::new(),
+        };
+        if let Some(files) = files {
+            let refs: BTreeMap<_, _> = graph
+                .nodes()
+                .filter(|n| {
+                    filter.ids.as_ref().is_none_or(|ids| ids.contains(&n.id))
+                        && filter.kind.as_deref().is_none_or(|k| n.kind.as_str() == k)
+                        && filter.label.as_deref().is_none_or(|label| {
+                            label_matches(label, n.label.as_deref().unwrap_or_default())
+                        })
+                })
+                .filter_map(|node| {
+                    let AssetRef::Model(model) = node.asset()? else {
+                        return None;
+                    };
+                    Some((node.catalog_ref.clone()?, model))
+                })
+                .collect();
+            if !refs.is_empty() {
+                let wanted = refs.values().map(|m| m.file.clone()).collect();
+                let (models, _) = load_models(files, venue_id, wanted).await;
+                supply.models = tokio::task::spawn_blocking(move || {
+                    refs.into_iter()
+                        .filter_map(|(key, model)| {
+                            let glb = models.get(&model.file)?.clone();
+                            let b = Model::new(model, glb).bounds()?;
+                            Some((
+                                key,
+                                luma_scene::aabb::DAabb::new(b.min.as_dvec3(), b.max.as_dvec3()),
+                            ))
+                        })
+                        .collect()
+                })
+                .await
+                .map_err(|e| StageError::Internal(e.to_string()))?;
+            }
+        }
+        Ok(supply)
+    }
 }
 
 impl luma_scene::venue::NodeSockets for Measured {
@@ -2119,76 +2165,49 @@ impl<'a> Stage<'a> {
         })
     }
 
-    async fn survey(&self) -> Result<(VenueGraph, Solved, Measured)> {
+    async fn survey(&self, filter: &Filter) -> Result<(VenueGraph, Solved, Measured)> {
         let mut access = self.read().await?;
         let graph = venue_graph::graph(&mut access).await?;
         drop(access);
         let catalog = venue_graph::sockets(self.resources_root)?;
         let solved = luma_scene::venue::resolve(&graph, catalog);
-        let mut supply = Measured {
-            catalog,
-            models: BTreeMap::new(),
-        };
-        if let Some(files) = self.files {
-            let refs: BTreeMap<_, _> = graph
-                .nodes()
-                .filter_map(|node| {
-                    let AssetRef::Model(model) = node.asset()? else {
-                        return None;
-                    };
-                    Some((node.catalog_ref.clone()?, model))
-                })
-                .collect();
-            if !refs.is_empty() {
-                let wanted = refs.values().map(|m| m.file.clone()).collect();
-                let (models, _) = load_models(files, self.venue_id, wanted).await;
-                supply.models = tokio::task::spawn_blocking(move || {
-                    refs.into_iter()
-                        .filter_map(|(key, model)| {
-                            let glb = models.get(&model.file)?.clone();
-                            let b = Model::new(model, glb).bounds()?;
-                            Some((
-                                key,
-                                luma_scene::aabb::DAabb::new(b.min.as_dvec3(), b.max.as_dvec3()),
-                            ))
-                        })
-                        .collect()
-                })
-                .await
-                .map_err(|e| StageError::Internal(e.to_string()))?;
-            }
-        }
+        let supply = Measured::load(catalog, &graph, self.files, self.venue_id, filter).await?;
         Ok((graph, solved, supply))
     }
 
     pub async fn nodes(&self, filter: &Filter) -> Result<Vec<NodeView>> {
-        let (graph, solved, supply) = self.survey().await?;
+        let (graph, solved, supply) = self.survey(filter).await?;
         Ok(views(&graph, &solved, &supply, filter))
     }
 
     /// A conservative clearance check. Deliberate intersections are common
     /// in scenery, so report overlaps without vetoing an import.
     pub(crate) async fn overlapping(&self, id: &str, filter: &Filter) -> Result<Vec<NodeView>> {
-        let (graph, solved, supply) = self.survey().await?;
+        let (graph, solved, supply) = self.survey(&Filter::default()).await?;
         let scene = build::Scene::new(&graph, &solved, &supply);
-        let Some((world, bounds)) = scene.world(id).zip(scene.bounds(id)) else {
+        if graph.node(id).is_none() {
+            return Err(StageError::NotFound(format!("No node {id} in this venue")));
+        }
+        let target = scene.boxes(id);
+        if target.is_empty() || scene.bounds(id).is_none() {
             return Err(StageError::Refused(format!(
                 "Cannot measure {id} for collisions"
             )));
-        };
+        }
         let mut nodes = views(&graph, &solved, &supply, filter);
         nodes.retain(|n| {
             n.id != id
-                && scene
-                    .world(&n.id)
-                    .zip(scene.bounds(&n.id))
-                    .is_some_and(|(w, b)| luma_scene::aabb::collides(bounds, &world, b, &w))
+                && scene.boxes(&n.id).iter().any(|(world, bounds)| {
+                    target
+                        .iter()
+                        .any(|(w, b)| luma_scene::aabb::collides(*bounds, world, *b, w))
+                })
         });
         Ok(nodes)
     }
 
     pub async fn extent(&self, filter: &Filter) -> Result<Option<build::Extent>> {
-        let (graph, solved, supply) = self.survey().await?;
+        let (graph, solved, supply) = self.survey(filter).await?;
         let nodes = views(&graph, &solved, &supply, filter);
         Ok(build::Scene::new(&graph, &solved, &supply).extent(nodes.iter().map(|n| n.id.as_str())))
     }
@@ -2745,7 +2764,11 @@ fn describe<S: luma_scene::venue::NodeSockets + ?Sized>(
 
 /// Group identical kinds at the same depth/height rather than printing every
 /// UUID. Row order is spatial, independent of creation order and random ids.
-fn summary(graph: &VenueGraph, solved: &Solved, supply: &VenueSockets) -> String {
+fn summary(
+    graph: &VenueGraph,
+    solved: &Solved,
+    supply: &impl luma_scene::venue::NodeSockets,
+) -> String {
     let nodes = views(graph, solved, supply, &Filter::default());
     let scene = build::Scene::new(graph, solved, supply);
     let mut out = String::from(
