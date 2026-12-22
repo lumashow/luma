@@ -20,6 +20,9 @@ pub(crate) const MAX_FIXTURE_SHADOWS: usize = 16;
 pub(crate) struct ShadowCacheKey {
     pub(crate) matrix_bits: [u32; 16],
     pub(crate) caster_hash: u64,
+    /// The crowd that cast into it (`crowd::identity`); zero where the cone
+    /// reaches nobody.
+    pub(crate) crowd: u64,
 }
 
 /// Near/far planes of a cone's shadow projection, measured from the virtual
@@ -148,6 +151,7 @@ pub(crate) fn assign_cached_slots(
         .map(|cone| ShadowCacheKey {
             matrix_bits: shadow_matrix_bits(&fixture_shadow_matrix(cone).to_cols_array_2d()),
             caster_hash,
+            crowd: 0,
         })
         .collect();
     let mut slots = vec![None; cache.len()];
@@ -520,6 +524,7 @@ mod tests {
                         &fixture_shadow_matrix(&first[*index]).to_cols_array_2d(),
                     ),
                     caster_hash: 7,
+                    crowd: 0,
                 });
                 origins[slot] = Some(first[*index].position);
             }

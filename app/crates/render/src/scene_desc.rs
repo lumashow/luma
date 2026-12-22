@@ -1170,19 +1170,22 @@ impl Geometry {
     /// which is what tells the operator why. Guessing a mesh path from the ref
     /// instead would send the frame builder after a GLB that is not there, and one
     /// missing asset fails the whole frame rather than the one piece.
+    ///
+    /// `None` for an audience area, which is a place and not a thing.
     #[must_use]
-    pub fn of(asset: AssetRef, params: &luma_scene::venue::Params) -> Self {
+    pub fn of(asset: AssetRef, params: &luma_scene::venue::Params) -> Option<Self> {
         use luma_scene::catalog::{node_params, Geometry as Catalogued};
         let piece = match asset {
-            AssetRef::Model(model) => return Self::Model(Model::new(model, None)),
+            AssetRef::Model(model) => return Some(Self::Model(Model::new(model, None))),
             AssetRef::Catalog(piece) => piece,
+            AssetRef::Audience => return None,
         };
-        match piece.geometry {
+        Some(match piece.geometry {
             Catalogued::Mesh { path } => Self::mesh(path),
             Catalogued::Procedural(family) => Self::Procedural(node_params(family, params)),
             // An assembly is named, not pathed: its parts are looked up by id.
             Catalogued::Assembly(_) => Self::Assembly(piece.id.to_string()),
-        }
+        })
     }
 
     #[must_use]
@@ -1666,8 +1669,9 @@ mod tests {
         use luma_scene::catalog::pieces;
         use luma_scene::venue::Params;
         use Geometry as Drawn;
-        let drawn =
-            |stored: &str, params: &Params| Geometry::of(AssetRef::parse(stored).unwrap(), params);
+        let drawn = |stored: &str, params: &Params| {
+            Geometry::of(AssetRef::parse(stored).unwrap(), params).unwrap()
+        };
         let mut params = Params::default();
         params.set("span", 6.0);
         assert!(matches!(
@@ -1693,13 +1697,13 @@ mod tests {
         let hash = "a".repeat(64);
         let stored = format!("glb:{hash}");
         let asset = AssetRef::parse(&stored).unwrap();
-        let model = Geometry::of(asset, &luma_scene::venue::Params::default());
+        let model = Geometry::of(asset, &luma_scene::venue::Params::default()).unwrap();
         let written = serde_json::to_value(&model).unwrap();
         assert_eq!(written, serde_json::json!({ "model": { "hash": hash } }));
         let read: Geometry = serde_json::from_value(written).unwrap();
         assert_eq!(read, model);
         let placed = format!("{stored}@-1,0,0,0,2,0,0,0,1,0.5,0,3");
-        let placed = Geometry::of(AssetRef::parse(&placed).unwrap(), &Default::default());
+        let placed = Geometry::of(AssetRef::parse(&placed).unwrap(), &Default::default()).unwrap();
         let written = serde_json::to_value(&placed).unwrap();
         assert_eq!(serde_json::from_value::<Geometry>(written).unwrap(), placed);
         assert_ne!(placed, model);

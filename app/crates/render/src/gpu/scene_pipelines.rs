@@ -252,6 +252,25 @@ impl ScenePipelineSource {
 }
 
 impl Gpu {
+    /// What draws people, compiled when a venue first has some.
+    pub(crate) fn crowd(&self) -> &crate::crowd::Pipelines {
+        self.crowd.get_or_init(|| {
+            crate::crowd::Pipelines::new(
+                &self.device,
+                &self.queue,
+                [
+                    &self.scene_layout,
+                    self.environment.scene_layout(),
+                    &self.cluster_layout,
+                ],
+                &self.fixture_shadow_layout,
+                &super::wgsl::scene_wgsl(),
+                SCENE_FORMAT,
+                MSAA_SAMPLES,
+            )
+        })
+    }
+
     pub(super) fn scene_pipelines(&self, samples: u32) -> &ScenePipelines {
         if samples == MSAA_SAMPLES {
             &self.scene_pipelines

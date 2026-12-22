@@ -16,10 +16,11 @@
 //!   links bring it: one bounce of this frame's direct light. Nothing of
 //!   one frame's light is left in the next, so a blackout is black at once.
 //! - **Low pictures** (`bounce_low.wgsl`): at every few pixels of the depth
-//!   prepass, the bounce of the discs on the surface there.
+//!   prepass, the bounce of the discs on the surface there, and of the air
+//!   where they are thin.
 //! - **Sample** (`bounce_sample.wgsl`): the scene pass takes a big
 //!   surface's bounce from the low pictures, and anything else's (a truss,
-//!   a fixture) from the points in the air.
+//!   a fixture, a person) from the points in the air.
 //!
 //! Beams and haze stay out: discs are surfaces, and the air is drawn over
 //! the frame after them.
@@ -56,7 +57,11 @@ pub(crate) fn prelude() -> &'static str {
 }
 
 fn relight_wgsl(scene: &str) -> String {
-    format!("{scene}{}", include_str!("../shaders/bounce_relight.wgsl"))
+    format!(
+        "{scene}{}{}",
+        crate::crowd::ground_prelude(),
+        include_str!("../shaders/bounce_relight.wgsl")
+    )
 }
 
 /// `BounceField` in `bounce_common.wgsl`.
@@ -211,6 +216,8 @@ impl Pipelines {
                 layout_entry(17, storage(true)),
                 layout_entry(19, storage(false)),
                 layout_entry(20, uniform()),
+                layout_entry(21, storage(true)),
+                layout_entry(22, uniform()),
             ],
         );
         let relight = pipeline(
@@ -275,6 +282,14 @@ impl Pipelines {
                 layout_entry(5, storage(true)),
                 layout_entry(6, storage_texture(wgpu::TextureViewDimension::D2)),
                 layout_entry(7, storage_texture(wgpu::TextureViewDimension::D2)),
+                layout_entry(
+                    8,
+                    wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D3,
+                        multisampled: false,
+                    },
+                ),
             ],
         );
         let low = pipeline(
@@ -361,6 +376,10 @@ pub(crate) struct Bounce {
     cones: Option<(wgpu::Buffer, wgpu::Buffer, usize)>,
     /// `bounce_total` in `bounce_relight.wgsl`.
     total: wgpu::Buffer,
+    /// The light the crowd sends back out, and the ground it stands on
+    /// (`crowd_ground.wgsl`).
+    crowd: wgpu::Buffer,
+    crowd_ground: wgpu::Buffer,
     /// The frame's [`crate::scene_desc::BounceView`] and its level: off,
     /// surfaces take the house's flat fill.
     enabled: bool,
@@ -424,6 +443,13 @@ impl Bounce {
             written: None,
             cones: None,
             total: uniform("bounce-total", 16),
+            crowd: device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("bounce-crowd"),
+                size: crate::crowd::GROUND_BYTES,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }),
+            crowd_ground: uniform("bounce-crowd-ground", 16),
             enabled: false,
             key: None,
             held: (None, 0),
@@ -496,6 +522,12 @@ impl Bounce {
             0,
             bytemuck::cast_slice(&[count as u32, discs, 0, 0]),
         );
+    }
+
+    /// Where a crowd on `ground` leaves the light it sends back out.
+    pub(crate) fn crowd(&self, queue: &wgpu::Queue, ground: crate::crowd::Ground) -> wgpu::Buffer {
+        queue.write_buffer(&self.crowd_ground, 0, bytemuck::bytes_of(&ground));
+        self.crowd.clone()
     }
 
     pub(crate) fn cone_buffers(&self) -> Option<(&wgpu::Buffer, &wgpu::Buffer)> {
@@ -655,6 +687,8 @@ impl Bounce {
                 entry(17, balls.as_entire_binding()),
                 entry(19, radiosity.as_entire_binding()),
                 entry(20, self.total.as_entire_binding()),
+                entry(21, self.crowd.as_entire_binding()),
+                entry(22, self.crowd_ground.as_entire_binding()),
             ],
         });
         let spread = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -757,6 +791,7 @@ impl Bounce {
                 entry(5, stage.lookup.landed.as_entire_binding()),
                 entry(6, wgpu::BindingResource::TextureView(&self.matte)),
                 entry(7, wgpu::BindingResource::TextureView(&self.mirror)),
+                entry(8, wgpu::BindingResource::TextureView(&self.air)),
             ],
         });
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {

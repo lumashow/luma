@@ -43,12 +43,12 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     let sun = normalize(cfg.sun.xyz);
     let radius = sky_view_radius(cfg);
     let coords = skyview_coords(sun, dir);
-    let sky = textureSampleLevel(
+    let sky = table_load(textureSampleLevel(
         skyview_lut,
         lut_sampler,
         skyview_uv(radius, coords.y, coords.x),
         0.0,
-    ).rgb;
+    ).rgb);
     // The clouds are in the probe: under a deck, the ambient is the deck.
     // Below the horizon the ground is in front of them. The panorama clamps
     // there to its horizon row, which painted the ground cloud grey: a steel
@@ -57,7 +57,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     var clouded = sky;
     if dir.z >= 0.0 {
         let clouds = textureSampleLevel(clouds_tex, clouds_sampler, cloud_panorama_uv(dir), 0.0);
-        clouded = sky * clouds.a + clouds.rgb;
+        clouded = sky * clouds.a + table_load(clouds.rgb);
     }
     textureStore(output_tex, vec2<i32>(id.xy), i32(id.z), vec4<f32>(clouded * sky_unit(cfg), 1.0));
 }

@@ -85,7 +85,7 @@ fn shaded_air(origin: vec3<f32>, dir: vec3<f32>, distance: f32, jitter: f32) -> 
         let sun_mu = dot(up, sun);
         let sunlight = transmittance_to_top(transmittance_lut, lut_sampler, r, sun_mu);
         let ms_uv = vec2<f32>(sun_mu * 0.5 + 0.5, clamp(h / (TOP_RADIUS_KM - GROUND_RADIUS_KM), 0.0, 1.0));
-        let psi_ms = textureSampleLevel(multiscatter_lut, lut_sampler, ms_uv, 0.0).rgb;
+        let psi_ms = table_load(textureSampleLevel(multiscatter_lut, lut_sampler, ms_uv, 0.0).rgb);
         let cloud = cloud_shadow_in_air(view_cloud_shadow, lut_sampler, cfg.shadow, cfg.clouds.xw, sun, p * 1000.0);
         let under = 1.0 - smoothstep(cfg.clouds.x, max(cfg.clouds.w, cfg.clouds.x + 1e-3), h);
         let diffuse = (1.0 - cloud) * cfg.clouds.z * max(sun_mu, 0.0) * INV_PI * 0.5;
@@ -131,6 +131,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         history_ok = clip.w > 0.0 && all(previous >= vec2<f32>(0.0)) && all(previous <= vec2<f32>(1.0));
         if history_ok {
             history = textureSampleLevel(history_color, lut_sampler, previous, 0.0);
+            history = vec4<f32>(table_load(history.rgb), history.a);
         }
     }
 
@@ -138,7 +139,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     let slot = (id.x & 1u) + 2u * (id.y & 1u);
     let scheduled = view.frame.y > 0.5 || slot == order[frame % 4u];
     if !scheduled && history_ok {
-        textureStore(out_color, vec2<i32>(id.xy), history);
+        textureStore(out_color, vec2<i32>(id.xy), vec4<f32>(table_store(history.rgb), history.a));
         // The depth moves with the colour it belongs to.
         let depth = textureLoad(history_depth, vec2<i32>(id.xy), 0).r;
         textureStore(out_depth, vec2<i32>(id.xy), vec4<f32>(depth, 0.0, 0.0, 0.0));
@@ -161,6 +162,6 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     if history_ok {
         color = mix(history, clouds.light, view.frame.w);
     }
-    textureStore(out_color, vec2<i32>(id.xy), color);
+    textureStore(out_color, vec2<i32>(id.xy), vec4<f32>(table_store(color.rgb), color.a));
     textureStore(out_depth, vec2<i32>(id.xy), vec4<f32>(clouds.depth, 0.0, 0.0, 0.0));
 }

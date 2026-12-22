@@ -250,6 +250,59 @@ fn distance_attenuation(d: f32, cutoff: f32) -> f32 {
     return falloff;
 }
 
+/// The share of a cone's light that reaches `q`, metres from its lens and
+/// `distance` long: its beam's profile, its gobo and its falloff.
+fn cone_profile(core: FixtureLightCore, rest: FixtureLightRest, q: vec3<f32>, distance: f32) -> f32 {
+    // Seen from the virtual apex behind the lens, so the lit pool is
+    // the beam's own footprint; falloff below stays from the lens.
+    var cos_angle = dot(q / distance, rest.direction);
+    if rest.lens_distance > 0.0 {
+        cos_angle = lens_cos_angle(q, rest.direction, rest.lens_distance, distance, rest.cos_field);
+    }
+    let angular = angular_profile(cos_angle, rest.cos_beam, rest.cos_field);
+    if angular <= 0.0 {
+        return 0.0;
+    }
+    let aperture = gobo_transmission(
+        from_lens_apex(q, rest.direction, rest.lens_distance),
+        rest.direction,
+        rest.cos_field,
+        rest.gobo,
+        rest.gobo_rotation,
+    );
+    var attenuation = distance_attenuation(distance, core.range);
+    if rest.lens_distance > 0.0 {
+        // Inverse square from the virtual apex; the taper stays on the lens.
+        attenuation *= max(distance * distance, 0.01)
+            / max(lens_apex_distance2(q, rest.direction, rest.lens_distance), 0.01);
+    }
+    return angular * aperture * attenuation;
+}
+
+/// Whether a cone from `apex` along `axis`, `cos_field` wide and `range`
+/// long, reaches the ball of `radius` round `centre` (Wronski's cone test).
+fn cone_reaches(
+    apex: vec3<f32>,
+    axis: vec3<f32>,
+    cos_field: f32,
+    range: f32,
+    centre: vec3<f32>,
+    radius: f32,
+) -> bool {
+    let v = centre - apex;
+    let length_sq = dot(v, v);
+    let along = dot(v, axis);
+    if along > range + radius || along < -radius {
+        return false;
+    }
+    if cos_field <= 0.0 {
+        return length_sq < (range + radius) * (range + radius);
+    }
+    let sin_field = sqrt(max(1.0 - cos_field * cos_field, 0.0));
+    let closest = cos_field * sqrt(max(length_sq - along * along, 0.0)) - along * sin_field;
+    return closest <= radius;
+}
+
 fn occupancy_color(count: u32) -> vec3<f32> {
     if count == 0u { return vec3<f32>(0.015, 0.02, 0.03); }
     let t = saturate(log2(f32(count) + 1.0) / 6.0);
@@ -489,6 +542,11 @@ fn shadow_factor(world: vec3<f32>, n: vec3<f32>, ground: bool) -> f32 {
     return mix(current, cascade_shadow(world, n, cascade + 1u, ground), blend);
 }
 
+/// How much nearer a light its shadow map is asked than a person's skin is,
+/// metres: they cast by a coarser body than is lit, and they move while
+/// their map waits its turn.
+const PERSON_NEARER_M: f32 = 0.1;
+
 struct OccludedSky {
     irradiance: vec3<f32>,
     // Visibility of the lit ground this point's lower hemisphere sees.
@@ -540,6 +598,9 @@ struct Surface {
     // it the last row of ground before the horizon, where the view grazes
     // the plane, lit up as a sun-coloured line.
     unevenness: f32,
+    // One of the crowd: `emissive` has the fixtures' light in it already,
+    // and nothing baked of the venue speaks for them.
+    person: bool,
     // A truss tube a pixel or two wide turns through half a circle within the
     // pixel, and a whole highlight can fit between two pixels' centres. So
     // lights reflect off its normal at each of the pixel's four samples, and
@@ -674,18 +735,24 @@ fn mesh_surface(in: VsOut, front: bool, truss: bool, mask: u32) -> vec4<f32> {
     // A wall fading as it turns away (`Instance::shown`, 1 for everything
     // else) is blended over the room: premultiplied, so radiance and
     // coverage scale together.
-    return shade(in, surface, dpdx(in.world), dpdy(in.world), sample_width) * inst.shown;
+    return shade(in, surface, inst.flags.x > 0.5, dpdx(in.world), dpdy(in.world), sample_width) * inst.shown;
 }
 
 /// Light one surface point: the ambient, the sky probe, the sun and every
 /// fixture cone, then the air between it and the camera. `dx` and `dy` are
 /// the point's screen derivatives, taken by the caller in uniform control
 /// flow.
-fn shade(fragment: VsOut, surface: Surface, dx: vec3<f32>, dy: vec3<f32>, sample_width: f32) -> vec4<f32> {
-    let inst = instances[fragment.instance];
+fn shade(
+    fragment: VsOut,
+    surface: Surface,
+    ground: bool,
+    dx: vec3<f32>,
+    dy: vec3<f32>,
+    sample_width: f32,
+) -> vec4<f32> {
     var in = fragment;
     in.world = fragment.on_surface;
-    if inst.flags.x > 0.5 {
+    if ground {
         in.world = ground_fragment(fragment.world);
     }
     let v = normalize(globals.camera_pos.xyz - in.world);
@@ -722,7 +789,6 @@ fn shade(fragment: VsOut, surface: Surface, dx: vec3<f32>, dy: vec3<f32>, sample
     }
     // The stage's own shadow, and the cloud layer's: the sun reaches a
     // surface through both.
-    let ground = inst.flags.x > 0.5;
     let span = ground_span(in.world);
     var cloud_shadow: f32;
     if ground && span.valid {
@@ -730,7 +796,8 @@ fn shade(fragment: VsOut, surface: Surface, dx: vec3<f32>, dy: vec3<f32>, sample
     } else {
         cloud_shadow = surface_cloud_shadow(in.world, dx, dy);
     }
-    let shadow = shadow_factor(in.world, n, ground) * cloud_shadow;
+    let nearer = select(0.0, PERSON_NEARER_M, surface.person);
+    let shadow = shadow_factor(in.world + globals.dir_to_light.xyz * nearer, n, ground) * cloud_shadow;
     // View depth for the light index's Z-bin lookup — the same forward-axis
     // distance the index binned the lights with.
     let view_depth = dot(in.world - globals.camera_pos.xyz, globals.camera_forward.xyz);
@@ -778,7 +845,7 @@ fn shade(fragment: VsOut, surface: Surface, dx: vec3<f32>, dy: vec3<f32>, sample
     );
     let occlusion = ao * visibility.r;
     let reflected = reflect(-v, n);
-    let local = bounce_light(in.world, n, reflected, in.clip.xy, dx, dy);
+    let local = bounce_light(in.world, n, reflected, in.clip.xy, dx, dy, !surface.person);
     // The ambient is the house's bounce off the floor (`house.rs`), a flat
     // stand-in: nothing on a frame whose bounced light is live (`bounce.rs`).
     out += globals.ambient.rgb * glow * diffuse_color * RECIPROCAL_PI * occlusion;
@@ -860,7 +927,7 @@ fn shade(fragment: VsOut, surface: Surface, dx: vec3<f32>, dy: vec3<f32>, sample
         }
     }
 
-    if surface_clusters.flags.x > 0.5 {
+    if surface_clusters.flags.x > 0.5 && !surface.person {
         var cursor = lights_at(in.clip.xy, view_depth);
         if surface_clusters.flags.z > 0.5 {
             // Plane 2 is the tile's surface bucket A; plane 3 bucket B beyond
@@ -908,39 +975,14 @@ fn shade(fragment: VsOut, surface: Surface, dx: vec3<f32>, dy: vec3<f32>, sample
                 out += irradiance * (lobe.a * diffuse_color * RECIPROCAL_PI + lobe.rgb * masking);
                 continue;
             }
-            let from_light = q / distance;
-            // Seen from the virtual apex behind the lens, so the lit pool is
-            // the beam's own footprint; falloff below stays from the lens.
-            var cos_angle = dot(from_light, rest.direction);
-            if rest.lens_distance > 0.0 {
-                cos_angle = lens_cos_angle(q, rest.direction, rest.lens_distance, distance, rest.cos_field);
-            }
-            let angular = angular_profile(cos_angle, rest.cos_beam, rest.cos_field);
-            if angular <= 0.0 {
+            let profile = cone_profile(core, rest, q, distance);
+            if profile <= 0.0 {
                 continue;
             }
-            let aperture = gobo_transmission(
-                from_lens_apex(q, rest.direction, rest.lens_distance),
-                rest.direction,
-                rest.cos_field,
-                rest.gobo,
-                rest.gobo_rotation,
-            );
-            let l = -from_light;
-            if aperture <= 0.0 {
-                continue;
-            }
-            let lobe = lobes(v, l, f0, surface, whole);
+            let lobe = lobes(v, -q / distance, f0, surface, whole);
             if lobe.a <= 0.0 {
                 continue;
             }
-            var attenuation = distance_attenuation(distance, core.range);
-            if rest.lens_distance > 0.0 {
-                // Inverse square from the virtual apex; the taper stays on the lens.
-                attenuation *= max(distance * distance, 0.01)
-                    / max(lens_apex_distance2(q, rest.direction, rest.lens_distance), 0.01);
-            }
-            let profile = angular * aperture * attenuation;
             let visibility = fixture_shadow_visibility(in.world, n, light_index);
             // `rest.intensity` is a 0..1 dimmer times the optic's gain, not
             // radiance; the beam gain is the absolute scale, and it is the

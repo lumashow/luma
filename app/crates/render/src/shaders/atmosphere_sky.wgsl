@@ -120,12 +120,12 @@ fn sky_radiance(direction: vec3<f32>, uv: vec2<f32>, pixel: f32) -> vec3<f32> {
     let sun_dir = normalize(sky.sun.xyz);
     let radius = sky_view_radius(sky);
     let coords = skyview_coords(sun_dir, dir);
-    var radiance = textureSampleLevel(
+    var radiance = table_load(textureSampleLevel(
         sky_skyview_lut,
         sky_sampler,
         skyview_uv(radius, coords.y, coords.x),
         0.0,
-    ).rgb;
+    ).rgb);
 
     let cos_sun = dot(dir, sun_dir);
     let cos_edge = sky.params.w;
@@ -161,6 +161,6 @@ fn sky_radiance(direction: vec3<f32>, uv: vec2<f32>, pixel: f32) -> vec3<f32> {
     // behind the clouds.
     let above = transmittance_to_top(sky_transmittance_lut, sky_sampler, radius, dir.z);
     let night = (sky_stars(dir, pixel) + AIRGLOW) * above * clouds.a;
-    radiance = max(radiance * clouds.a + clouds.rgb, vec3<f32>(0.0)) + disc * sun_through + night;
+    radiance = max(radiance * clouds.a + table_load(clouds.rgb), vec3<f32>(0.0)) + disc * sun_through + night;
     return radiance * sky_unit(sky);
 }

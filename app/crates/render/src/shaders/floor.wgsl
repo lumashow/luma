@@ -410,5 +410,5 @@ fn fs_ground(in: VsOut) -> @location(0) vec4<f32> {
     surface.emissive = vec3<f32>(0.0);
     surface.n = normalize(vec3<f32>(-ground.slope, 1.0));
     surface.unevenness = a.z;
-    return shade(in, surface, dx, dy, 1.0);
+    return shade(in, surface, true, dx, dy, 1.0);
 }

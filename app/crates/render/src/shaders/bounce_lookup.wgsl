@@ -1,8 +1,8 @@
 // The bounced light at a point on a big surface: the discs round it that
 // lie on it, blended (`bounce.rs`). Shared by the low pictures
 // (`bounce_low.wgsl`) and the scene pass (`bounce_sample.wgsl`), each of
-// which binds `bounce_field`, `bounce_discs`, `bounce_cells` and
-// `bounce_landed` in its own group first.
+// which binds `bounce_field`, `bounce_discs`, `bounce_cells`,
+// `bounce_landed` and `bounce_air` in its own group first.
 //
 // `bounce_cells` is the grid that finds discs: each cell's start in the
 // list, one more than the cells, then the list. `bounce_landed` holds two
@@ -12,7 +12,10 @@
 struct BounceFound {
     matte: vec3<f32>,
     mirror: vec3<f32>,
-    // Nothing where no disc speaks for the surface: a thin thing, an edge.
+    // How sure the discs are of the surface, 0 to 1: nothing where none
+    // speaks for it (a thin thing, an edge). The rest of its light is the
+    // air's, so a surface the discs cover in part shows no line where they
+    // end.
     weight: f32,
 };
 
@@ -22,6 +25,32 @@ struct BounceFound {
 // table, takes the air's light. Lit by the deck's discs, which face the
 // sky, it drew as a black square as far as they reach.
 const BOUNCE_SAME_FACING: f32 = 0.9;
+
+/// The discs' say, over a whole disc's at its middle, that makes them sure.
+const BOUNCE_SURE: f32 = 0.5;
+
+/// The bounced light on a face turned along the unit direction `d`, at the
+/// air-grid position `g`, W/m2.
+fn bounce_air_light(g: vec3<f32>, d: vec3<f32>) -> vec3<f32> {
+    let dims = vec3<i32>(bounce_field.air_dims.xyz);
+    let c = clamp(g, vec3<f32>(0.0), vec3<f32>(dims - 1));
+    let low = min(vec3<i32>(floor(c)), max(dims - 2, vec3<i32>(0)));
+    let f = c - vec3<f32>(low);
+    let w = d * d;
+    let faces = vec3<i32>(select(1, 0, d.x >= 0.0), select(3, 2, d.y >= 0.0), select(5, 4, d.z >= 0.0));
+    var out = vec3<f32>(0.0);
+    for (var corner = 0; corner < 8; corner++) {
+        let o = vec3<i32>(corner & 1, (corner >> 1) & 1, (corner >> 2) & 1);
+        let at = min(low + o, dims - 1);
+        let share = mix(1.0 - f, f, vec3<f32>(o));
+        let weight = share.x * share.y * share.z;
+        if weight <= 0.0 { continue; }
+        out += weight * (w.x * textureLoad(bounce_air, vec3<i32>(at.xy, at.z + faces.x * dims.z), 0).rgb
+            + w.y * textureLoad(bounce_air, vec3<i32>(at.xy, at.z + faces.y * dims.z), 0).rgb
+            + w.z * textureLoad(bounce_air, vec3<i32>(at.xy, at.z + faces.z * dims.z), 0).rgb);
+    }
+    return out;
+}
 
 /// Whether `p` is on the disc's side of everything that stands by it.
 fn bounce_same_side(disc: BounceDisc, p: vec3<f32>) -> bool {
@@ -42,6 +71,7 @@ fn bounce_at(p: vec3<f32>, n: vec3<f32>) -> BounceFound {
     let index = u32(cell.x + dims.x * (cell.y + dims.y * cell.z));
     let list = u32(dims.x * dims.y * dims.z) + 1u;
     let lifted = p + n * 0.05;
+    var total = 0.0;
     for (var k = bounce_cells[index]; k < bounce_cells[index + 1u]; k++) {
         let j = bounce_cells[list + k];
         let disc = bounce_discs[j];
@@ -50,17 +80,24 @@ fn bounce_at(p: vec3<f32>, n: vec3<f32>) -> BounceFound {
         let facing = dot(n, disc.normal);
         if t <= 0.0 || facing < BOUNCE_SAME_FACING || !bounce_same_side(disc, lifted) { continue; }
         let plane = saturate(1.0 - abs(dot(d, disc.normal)) / max(0.35 * disc.reach, 0.05));
+        let say = t * t * facing * facing * facing * facing * plane;
         // Small discs speak louder where they are.
-        let w = t * t / (disc.reach * disc.reach) * facing * facing * facing * facing * plane;
+        let w = say / (disc.reach * disc.reach);
         found.matte += w * bounce_landed[j * 2u].rgb;
         found.mirror += w * bounce_landed[j * 2u + 1u].rgb;
-        found.weight += w;
+        total += w;
+        found.weight += say;
     }
     if found.weight > 1e-3 {
-        found.matte /= found.weight;
-        found.mirror /= found.weight;
+        found.matte /= total;
+        found.mirror /= total;
+        found.weight = smoothstep(0.0, BOUNCE_SURE, found.weight);
     } else {
         found.weight = 0.0;
     }
     return found;
+}
+
+fn bounce_air_place(p: vec3<f32>) -> vec3<f32> {
+    return (p - bounce_field.air_origin.xyz) / bounce_field.air_origin.w;
 }

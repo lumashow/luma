@@ -1,4 +1,5 @@
 mod bounce;
+mod crowd;
 mod haze;
 mod haze_sim;
 mod quality;
@@ -616,6 +617,7 @@ fn fixture_surface_frame(count: usize) -> Frame {
         fixture_cones,
         panels: Vec::new(),
         lasers: Vec::new(),
+        crowd: Vec::new(),
         hazers: Vec::new(),
         walls: None,
         fixture_shadow_capacity_hint: 0,
@@ -722,6 +724,7 @@ fn overlay_test_frame(
         fixture_cones: Vec::new(),
         panels: Vec::new(),
         lasers: Vec::new(),
+        crowd: Vec::new(),
         hazers: Vec::new(),
         walls: None,
         fixture_shadow_capacity_hint: 0,

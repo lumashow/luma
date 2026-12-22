@@ -16,5 +16,6 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     let dir = cloud_panorama_direction(uv);
     let origin = vec3<f32>(0.0, 0.0, cfg.params.z);
     let clouds = cloud_march(origin, dir, 0.5, u32(layer.march.x));
-    textureStore(output_tex, vec2<i32>(id.xy), clouds.light);
+    textureStore(output_tex, vec2<i32>(id.xy),
+        vec4<f32>(table_store(clouds.light.rgb), clouds.light.a));
 }

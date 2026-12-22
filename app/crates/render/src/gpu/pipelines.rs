@@ -1242,6 +1242,7 @@ impl Gpu {
             atmosphere,
             sun_shafts,
             laser,
+            crowd: std::sync::OnceLock::new(),
             haze_glow,
             bounce,
             scene_layout,

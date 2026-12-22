@@ -14,7 +14,7 @@
 //! it, everyone after that just asks.
 
 use std::panic::AssertUnwindSafe;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Mutex, MutexGuard, Once, OnceLock, PoisonError};
 use std::time::Duration;
 
 use crate::gpu::Gpu;
@@ -72,6 +72,30 @@ pub fn warm() {
         .name("luma-warm".into())
         .spawn(build)
         .expect("warmup thread must start");
+}
+
+/// Whether what draws a [`crate::Frame::crowd`] is built. [`warm`] leaves it
+/// out, for most stages have nobody on the floor: the first to ask starts it
+/// on a thread of its own. A frame with people in it before then builds it
+/// itself, and waits.
+#[must_use]
+pub fn crowd_ready() -> bool {
+    static READY: OnceLock<()> = OnceLock::new();
+    static ASKED: Once = Once::new();
+    ASKED.call_once(|| {
+        std::thread::Builder::new()
+            .name("crowd-warmup".into())
+            .spawn(|| {
+                // Without a device there is no frame to draw anybody in.
+                if let Ok(gpu) = Gpu::shared() {
+                    gpu.crowd();
+                    luma_crowd::library::Library::shipped();
+                    let _ = READY.set(());
+                }
+            })
+            .expect("warmup thread must start");
+    });
+    READY.get().is_some()
 }
 
 fn build() {

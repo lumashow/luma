@@ -374,6 +374,7 @@ mod tests {
             shadow: ShadowCacheKey {
                 matrix_bits: [id; 16],
                 caster_hash: 1,
+                crowd: 0,
             },
             range: 1,
             cos_field: 2,

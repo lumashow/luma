@@ -36,6 +36,10 @@ struct SkyUniform {
     ground: vec4<f32>,
 };
 
+/// Light as the tables hold it, and back (`atmosphere.rs`'s `TABLE_GAIN`).
+fn table_store(light: vec3<f32>) -> vec3<f32> { return light * TABLE_GAIN; }
+fn table_load(held: vec3<f32>) -> vec3<f32> { return held / TABLE_GAIN; }
+
 fn sky_unit(cfg: SkyUniform) -> f32 { return cfg.params.x; }
 fn sky_ground_albedo(cfg: SkyUniform) -> vec3<f32> { return cfg.ground.rgb; }
 fn sky_view_radius(cfg: SkyUniform) -> f32 { return GROUND_RADIUS_KM + cfg.params.z; }

@@ -756,6 +756,7 @@ impl Maps {
                 let key = ShadowCacheKey {
                     matrix_bits: shadow_matrix_bits(&matrix.to_cols_array_2d()),
                     caster_hash: casters,
+                    crowd: 0,
                 };
                 (self.keys[i] != Some(key)).then(|| {
                     self.keys[i] = Some(key);
