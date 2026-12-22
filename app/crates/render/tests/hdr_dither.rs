@@ -106,7 +106,7 @@ fn adopt_a_compositor_device() -> bool {
         Arc::new(device),
         Arc::new(queue),
         adapter,
-        Arc::default(),
+        Arc::new(|| false),
     );
     true
 }

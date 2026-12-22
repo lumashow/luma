@@ -1,17 +1,49 @@
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    Arc, Mutex,
+    Arc, Mutex, MutexGuard, PoisonError,
 };
 
 pub struct DeviceContext {
     pub(crate) device: wgpu::Device,
     pub(crate) queue: wgpu::Queue,
     pub(crate) adapter: wgpu::Adapter,
-    pub(crate) lost: Arc<AtomicBool>,
+    pub(crate) lost: Lost,
     pub(crate) adopted: bool,
 }
 
-static SHARED: Mutex<Option<Arc<DeviceContext>>> = Mutex::new(None);
+/// Whether a device is gone. Asked, not told: a renderer that goes on with a
+/// lost device panics in wgpu, so the answer cannot wait for a frame.
+pub type Lost = Arc<dyn Fn() -> bool + Send + Sync>;
+
+/// The one device of the process.
+enum Shared {
+    /// Whoever needs one makes it.
+    Unmade,
+    Live(Arc<DeviceContext>),
+    /// The window's was lost, and the window makes the next. One made here
+    /// meanwhile would be a device the window cannot sample.
+    AwaitsWindow,
+}
+
+static SHARED: Mutex<Shared> = Mutex::new(Shared::Unmade);
+
+impl Shared {
+    /// A lost device is let go as soon as anyone asks: on D3D12 there is no
+    /// new one while anything holds the old.
+    fn now() -> MutexGuard<'static, Self> {
+        let mut shared = SHARED.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Self::Live(context) = &*shared {
+            if context.is_lost() {
+                *shared = if context.adopted {
+                    Self::AwaitsWindow
+                } else {
+                    Self::Unmade
+                };
+            }
+        }
+        shared
+    }
+}
 
 /// The haze kernels exchange ballots and quad values through subgroup
 /// operations (`haze_cache.wgsl`); a device without them cannot render.
@@ -33,19 +65,33 @@ pub(crate) fn require_subgroups(
 /// The adapter of the device in use, if there is one. Never makes a device
 /// and never waits for one being made, so a frame can ask.
 pub fn adapter_in_use() -> Option<wgpu::AdapterInfo> {
-    let slot = SHARED.try_lock().ok()?;
-    slot.as_ref()
-        .filter(|context| !context.is_lost())
-        .map(|context| context.adapter_info())
+    match &*SHARED.try_lock().ok()? {
+        Shared::Live(context) if !context.is_lost() => Some(context.adapter_info()),
+        _ => None,
+    }
+}
+
+/// Whether the device in use is the window's, so that what is made on it can
+/// be drawn there.
+#[must_use]
+pub fn is_the_windows() -> bool {
+    matches!(&*Shared::now(), Shared::Live(context) if context.adopted)
+}
+
+pub(crate) fn awaits_window() -> bool {
+    matches!(*Shared::now(), Shared::AwaitsWindow)
 }
 
 impl DeviceContext {
+    /// Fails while the window owes its next device: see [`Self::adopt`].
     pub fn shared() -> anyhow::Result<Arc<Self>> {
-        let mut slot = SHARED
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(context) = slot.as_ref().filter(|context| !context.is_lost()) {
-            return Ok(context.clone());
+        let mut shared = Shared::now();
+        match &*shared {
+            Shared::Live(context) => return Ok(Arc::clone(context)),
+            Shared::AwaitsWindow => {
+                anyhow::bail!("the GPU was lost, and the window has no new one yet")
+            }
+            Shared::Unmade => {}
         }
         // `WGPU_BACKEND=vulkan` keeps a software Vulkan driver such as
         // lavapipe (eight-lane subgroups) from losing to a GL adapter.
@@ -94,27 +140,26 @@ impl DeviceContext {
             device,
             queue,
             adapter,
-            lost,
+            lost: Arc::new(move || lost.load(Ordering::Relaxed)),
             adopted: false,
         });
-        *slot = Some(context.clone());
+        *shared = Shared::Live(Arc::clone(&context));
         Ok(context)
     }
 
-    /// Adopt the window's live device before any renderer is constructed.
+    /// Adopt the window's live device before any renderer is constructed, and
+    /// each one the window makes after it lost the last.
     pub fn adopt(
         device: Arc<wgpu::Device>,
         queue: Arc<wgpu::Queue>,
         adapter: wgpu::Adapter,
-        lost: Arc<AtomicBool>,
+        lost: Lost,
     ) {
-        let mut slot = SHARED
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if slot.as_ref().is_some_and(|c| c.adopted && !c.is_lost()) {
+        let mut shared = Shared::now();
+        if matches!(&*shared, Shared::Live(context) if context.adopted) {
             return;
         }
-        *slot = Some(Arc::new(Self {
+        *shared = Shared::Live(Arc::new(Self {
             device: (*device).clone(),
             queue: (*queue).clone(),
             adapter,
@@ -123,11 +168,20 @@ impl DeviceContext {
         }));
     }
 
+    /// The window has a device the renderer cannot use, so none is coming
+    /// from there.
+    pub fn go_without_the_window() {
+        let mut shared = Shared::now();
+        if matches!(*shared, Shared::AwaitsWindow) {
+            *shared = Shared::Unmade;
+        }
+    }
+
     pub fn adapter_info(&self) -> wgpu::AdapterInfo {
         self.adapter.get_info()
     }
 
     pub fn is_lost(&self) -> bool {
-        self.lost.load(Ordering::Relaxed)
+        (self.lost)()
     }
 }

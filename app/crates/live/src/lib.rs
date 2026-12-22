@@ -148,6 +148,7 @@ fn on_event(s: &mut Luma, event: &Event, tx: &mut Tx) {
             reload_stale(s);
         }
         Event::VenueFocused(Some(_)) => reload_stale(s),
+        Event::GpuLost => backend::gpu_lost(s),
         _ => {}
     }
 }

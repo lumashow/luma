@@ -2,7 +2,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use luma_core::stage_links::{GpuWaveform, WaveformLayout, WaveformLink};
 use luma_lib::audio::SAMPLE_RATE;
@@ -19,12 +19,10 @@ pub const MARK: u32 = 0x5748;
 /// [`View::smoothing`].
 pub const SMOOTHING: f32 = 1.;
 
-pub(crate) static ADOPTED: AtomicBool = AtomicBool::new(false);
-
 /// A waveform built before the window's GPU device is the renderer's would be on
 /// a device of its own that the window cannot sample.
 pub fn device_ready() -> bool {
-    ADOPTED.load(Ordering::Acquire)
+    luma_render::device::is_the_windows()
 }
 
 /// Call on a worker.

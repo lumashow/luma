@@ -621,6 +621,24 @@ fn load_gpu_wave(s: &Luma, target: &Target, key: WaveKey, tries: u32) {
     });
 }
 
+/// The CPU draws until the next GPU has the waveforms.
+pub fn gpu_lost(s: &mut Luma) {
+    let mut lost = Vec::new();
+    for (target, state) in &mut live_mut(s).bodies {
+        for (key, wave) in &mut state.waves {
+            if let WaveState::Ready(wave) = wave
+                && wave.gpu.is_some()
+            {
+                Rc::make_mut(wave).gpu = None;
+                lost.push((target.clone(), key.clone()));
+            }
+        }
+    }
+    for (target, key) in lost {
+        load_gpu_wave(s, &target, key, 0);
+    }
+}
+
 fn load_clips(s: &Luma, target: &Target, track: String) {
     let read = s.library.deck_scores(&track, target.venue());
     let laid = async move {

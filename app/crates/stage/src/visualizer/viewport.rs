@@ -47,12 +47,7 @@ impl Visualizer {
         // A new device: whatever the renderer made on the last one is gone.
         if self.device != Some(slot.device) {
             self.device = Some(slot.device);
-            let mut stage = self.stage.borrow_mut();
-            stage.gpu = None;
-            stage.previous = None;
-            stage.displayed_pick = None;
-            stage.idle = None;
-            stage.resting = false;
+            self.gpu_lost();
         }
         if self.exporting || !self.gpu_ready() {
             return crate::Shown {

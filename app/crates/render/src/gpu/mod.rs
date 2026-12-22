@@ -27,7 +27,6 @@ mod uniforms;
 mod wgsl;
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -424,8 +423,7 @@ pub struct Gpu {
     white_material: wgpu::BindGroup,
     material_defaults: MaterialDefaults,
     sky_visibility: crate::sky_visibility::Pipelines,
-    /// Set from the driver's device-lost callback; see [`Gpu::shared`].
-    lost: Arc<AtomicBool>,
+    lost: crate::device::Lost,
     /// Whether `device` is the window compositor's; see [`crate::device::DeviceContext::adopt`].
     adopted: bool,
     /// How long [`Gpu::build`] took. Kept because it is the number the launch
@@ -481,7 +479,7 @@ impl Gpu {
 
     #[must_use]
     pub fn is_lost(&self) -> bool {
-        self.lost.load(Ordering::Relaxed)
+        (self.lost)()
     }
 
     #[must_use]
@@ -495,12 +493,14 @@ impl Gpu {
     /// the answer yes.
     #[must_use]
     pub fn built() -> Option<Arc<Self>> {
-        SHARED
+        let mut shared = SHARED
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .as_ref()
-            .filter(|gpu| !gpu.is_lost())
-            .map(Arc::clone)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Let go of here: it keeps the lost device alive.
+        if shared.as_ref().is_some_and(|gpu| gpu.is_lost()) {
+            *shared = None;
+        }
+        shared.clone()
     }
 
     #[must_use]

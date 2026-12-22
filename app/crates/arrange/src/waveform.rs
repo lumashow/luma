@@ -125,6 +125,20 @@ pub(crate) fn load_gpu(s: &Luma, target: &Target, track: String, tries: u32) {
     });
 }
 
+/// The CPU draws until the next GPU has the waveforms.
+pub(crate) fn gpu_lost(s: &mut Luma) {
+    let mut lost = Vec::new();
+    for (target, editor) in &mut crate::arrange(s).editors {
+        editor.gpu = None;
+        if let Target::Score { track, .. } = target {
+            lost.push((target.clone(), track.clone()));
+        }
+    }
+    for (target, track) in lost {
+        load_gpu(s, &target, track, 0);
+    }
+}
+
 pub(crate) struct Peaks {
     bands: [Vec<f32>; 3],
     duration: f64,

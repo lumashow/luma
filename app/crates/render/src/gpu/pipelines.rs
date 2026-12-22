@@ -1,5 +1,3 @@
-use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
 use crate::atmosphere::AtmospherePipelines;
@@ -28,7 +26,7 @@ impl Gpu {
         device: wgpu::Device,
         queue: wgpu::Queue,
         adapter_profile: RendererProfile,
-        lost: Arc<AtomicBool>,
+        lost: crate::device::Lost,
         adopted: bool,
         started: Instant,
     ) -> Self {

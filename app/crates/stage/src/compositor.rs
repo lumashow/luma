@@ -2,7 +2,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use luma_render::DisplayRange;
-use rune::compose::{DeviceKey, Frame};
+use rune::compose::{DeviceKey, Frame, GpuHandle};
 
 pub const SLOT: u32 = 0x5747;
 
@@ -62,9 +62,8 @@ pub struct Compositor {
 
 struct Device {
     key: DeviceKey,
-    /// Set when this device was lent to `luma_render`: the flag it reads to
-    /// know the device is gone, after which it builds its renderer again on
-    /// the next device lent.
+    /// Set when this device was lent to `luma_render`: the flag that takes it
+    /// back, after which it builds its renderer again on the next one lent.
     lent: Option<Arc<AtomicBool>>,
     paint: Paint,
 }
@@ -112,16 +111,25 @@ impl Compositor {
                     && f.device.features().contains(wgpu::Features::SUBGROUP)
             })
             .map(|adapter| {
-                let lost = Arc::new(AtomicBool::new(false));
+                let taken_back = Arc::new(AtomicBool::new(false));
+                let taken = taken_back.clone();
+                // Rune knows of a loss at once, and releases the device only
+                // frames later.
+                let handle = f.gpu_handle();
                 luma_render::device::DeviceContext::adopt(
                     Arc::new(f.device.clone()),
                     Arc::new(f.queue.clone()),
                     adapter.clone(),
-                    lost.clone(),
+                    Arc::new(move || {
+                        taken.load(Ordering::Acquire)
+                            || handle.as_ref().is_some_and(GpuHandle::is_lost)
+                    }),
                 );
-                crate::waveform::ADOPTED.store(true, Ordering::Release);
-                lost
+                taken_back
             });
+        if lent.is_none() {
+            luma_render::device::DeviceContext::go_without_the_window();
+        }
         if lend.is_some() {
             luma_render::warm();
         }
@@ -133,9 +141,8 @@ impl Compositor {
     }
 
     fn release(&mut self) {
-        if let Some(lost) = self.device.take().and_then(|device| device.lent) {
-            lost.store(true, Ordering::Release);
-            crate::waveform::ADOPTED.store(false, Ordering::Release);
+        if let Some(taken_back) = self.device.take().and_then(|device| device.lent) {
+            taken_back.store(true, Ordering::Release);
         }
     }
 }

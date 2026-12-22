@@ -1292,7 +1292,7 @@ fn supervise<J, P>(
     }
 }
 
-fn panic_reason(payload: &Box<dyn std::any::Any + Send>) -> String {
+pub(crate) fn panic_reason(payload: &Box<dyn std::any::Any + Send>) -> String {
     payload
         .downcast_ref::<&str>()
         .map(|reason| (*reason).to_string())

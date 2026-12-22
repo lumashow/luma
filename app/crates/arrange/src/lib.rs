@@ -221,6 +221,7 @@ fn on_event(s: &mut Luma, event: &Event, tx: &mut Tx) {
             }
         }
         Event::VenueWritten { venue } => invalidate_composites(s, Some(venue)),
+        Event::GpuLost => waveform::gpu_lost(s),
         Event::ScoreRenamed { score, name } => {
             for editor in arrange(s).editors.values_mut() {
                 if editor.score.id == *score {

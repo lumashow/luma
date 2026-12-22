@@ -121,7 +121,7 @@ fn context() -> std::sync::Arc<DeviceContext> {
                 std::sync::Arc::new(device),
                 std::sync::Arc::new(queue),
                 adapter,
-                std::sync::Arc::default(),
+                std::sync::Arc::new(|| false),
             );
             DeviceContext::shared().unwrap()
         })
