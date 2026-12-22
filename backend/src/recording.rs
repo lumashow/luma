@@ -9,13 +9,18 @@ use std::time::{Duration, Instant};
 
 use sqlx::SqlitePool;
 
+use crate::crowd_music::Song;
+use crate::database::local::tracks::Grid;
 use crate::dispatch::AppServices;
 use crate::eval::{Arena, Scope};
 use crate::host_audio::TrackAudio;
+use crate::models::beat_grid::BeatGrid;
 use crate::motors::Motors;
 use crate::stage_render::{self, Aim, VenueGeometry};
+use luma_crowd::night::{Night, VENUE_SEED};
 use luma_render::frame::Moment;
 use luma_render::{assets, build_frame_at, footage, Recorder};
+use luma_scene::audience::{Audience, MOST_PEOPLE};
 use luma_scene::coords;
 
 /// The renderer's temporal resolve keeps 82% of the haze history and mixes in
@@ -30,6 +35,29 @@ const WARMUP_FRAMES: u64 = 24;
 /// very bright regions, so this sits above the usual 0.1 rule of thumb.
 const BITS_PER_PIXEL: f64 = 0.15;
 
+/// How many people dance in the recording.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum People {
+    /// Follow the library's Crowd dial (`stage_crowd`).
+    #[default]
+    Setting,
+    /// Exact headcount (`0` draws no crowd).
+    Count(u32),
+    /// Size the crowd to the venue's drawn audience areas (`0` when none are drawn).
+    Auto,
+}
+
+impl People {
+    #[must_use]
+    pub fn resolve(self, stage_crowd: u32, audience: &Audience) -> u32 {
+        match self {
+            Self::Setting => stage_crowd.min(MOST_PEOPLE),
+            Self::Count(count) => count.min(MOST_PEOPLE),
+            Self::Auto => audience.capacity(),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Recording {
     pub score_id: String,
@@ -41,6 +69,7 @@ pub struct Recording {
     pub span: Option<(f32, f32)>,
     pub size: (u32, u32),
     pub fps: u32,
+    pub people: People,
     pub output: PathBuf,
 }
 
@@ -510,6 +539,9 @@ struct Session {
     size: (u32, u32),
     audio: PathBuf,
     bass: TrackAudio,
+    beat_grid: Option<BeatGrid>,
+    audience: Audience,
+    people: u32,
     output: PathBuf,
 }
 
@@ -563,6 +595,17 @@ impl Session {
             return Err(RecordError::EmptyVenue);
         }
         let settings = crate::settings::load_settings(pool).await?;
+        let audience = Audience::of(&geometry.venue);
+        let people = spec.people.resolve(settings.stage_crowd, &audience);
+        let beat_grid = if people > 0 {
+            crate::database::local::tracks::get_track_beats(
+                pool,
+                Grid::of_score(&track_id, &spec.score_id),
+            )
+            .await?
+        } else {
+            None
+        };
 
         Ok(Self {
             axis,
@@ -574,6 +617,9 @@ impl Session {
             size: (spec.size.0.max(1), spec.size.1.max(1)),
             audio,
             bass: TrackAudio::whole(samples),
+            beat_grid,
+            audience,
+            people,
             output: spec.output,
         })
     }
@@ -585,12 +631,29 @@ impl Session {
     ) -> Result<Recorded, RecordError> {
         let (width, height) = self.size;
         let (mut scene, definitions) = self.geometry.show_scene(&self.settings);
-        let camera = self
-            .aim
-            .camera(&scene, &definitions, self.geometry.booth(), None, self.size);
+        let framed_people = (self.people > 0).then(|| stage_render::People {
+            audience: self.audience.clone(),
+            count: self.people,
+        });
+        let camera = self.aim.camera(
+            &scene,
+            &definitions,
+            self.geometry.booth(),
+            framed_people.as_ref(),
+            self.size,
+        );
         scene.camera.position = coords::three_from_world(camera.position()).to_array();
         scene.camera.target = coords::three_from_world(camera.target).to_array();
         scene.render.fov = camera.fov_y_deg;
+
+        let song = if self.people > 0 {
+            self.beat_grid
+                .as_ref()
+                .and_then(|grid| Song::new(grid, |t| self.bass.bass_at(t)))
+        } else {
+            None
+        };
+        let mut crowd: Option<Night> = None;
 
         let mut encoder = Encoder::start(&Encode {
             size: self.size,
@@ -630,7 +693,7 @@ impl Session {
                 Ok(())
             };
         let lights = self.geometry.lights();
-        for (time, kept) in self.axis.ticks() {
+        for (tick, (time, kept)) in self.axis.ticks().enumerate() {
             if cancel.load(Ordering::Relaxed) {
                 cancelled = true;
                 break;
@@ -658,6 +721,17 @@ impl Session {
             .map_err(|error| {
                 RecordError::Library(format!("could not assemble the frame: {error}"))
             })?;
+            if self.people > 0 {
+                let night = crowd.get_or_insert_with(|| {
+                    let decks = frame.decks(&scene.pieces);
+                    let floors = frame.floors(&self.audience, &decks, self.people as usize);
+                    Night::new(&floors, &decks, self.people as usize, VENUE_SEED)
+                });
+                let crowd_clock = tick as f64 / f64::from(self.axis.fps);
+                let music = song.as_ref().map(|s| s.at(time));
+                night.advance(crowd_clock, music);
+                frame.crowd = night.people().collect();
+            }
             if let Some(state) = &universe {
                 frame.lasers = stage_render::laser_scans(&self.geometry.lasers, state, None, time);
             }

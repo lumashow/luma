@@ -9,6 +9,7 @@ pub mod controls;
 pub use compositor::build_score_scene;
 pub mod completeness;
 pub mod config;
+pub mod crowd_music;
 pub mod database;
 pub mod dispatch;
 mod engine_dj;

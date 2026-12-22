@@ -236,6 +236,7 @@ fn start(s: &mut Luma, _: &mut Tx) {
         span: None,
         size: dialog.resolution.frame(),
         fps: FPS,
+        people: luma_lib::recording::People::Setting,
         output: dialog.output.clone(),
     };
     let (report, updates) = watch::channel((0, 0));
