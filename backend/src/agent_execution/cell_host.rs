@@ -233,6 +233,7 @@ fn edit(method: &str, payload: &Value) -> Option<(&'static str, &'static str)> {
     Some(match method {
         "library.import" => ("library", "import"),
         "track.score_apply" => ("score", "score_apply"),
+        "venue.surface" if !payload["light"].is_null() => ("stage", "snap"),
         "venue.import_glb" => ("stage", "import_glb"),
         "venue.place" => ("stage", "place"),
         "venue.attach" => ("stage", "attach"),

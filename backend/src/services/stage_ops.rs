@@ -24,6 +24,8 @@
 //! the operation's diagnostic so the same refusal has the same remedy in
 //! Python and the native editor.
 
+mod surface;
+
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 
@@ -987,8 +989,16 @@ impl<'a> Stage<'a> {
     /// lands flush. A light keeps its rest aim, which is off its own mount.
     ///
     /// A change of attachment on the same host keeps its sibling position.
-    pub async fn rehang(&self, node_id: &str, mut edge: Edge) -> Result<PlacementReport> {
-        let mut access = self.write().await?;
+    pub async fn rehang(&self, node_id: &str, edge: Edge) -> Result<PlacementReport> {
+        self.rehang_in(self.write().await?, node_id, edge).await
+    }
+
+    async fn rehang_in(
+        &self,
+        mut access: VenueAccess<'_, Write>,
+        node_id: &str,
+        mut edge: Edge,
+    ) -> Result<PlacementReport> {
         require_in_venue(&mut access, &[node_id, &edge.parent]).await?;
         let graph = venue_graph::graph(&mut access).await?;
         if let Some(old) = graph.edge(node_id).filter(|old| old.parent == edge.parent) {

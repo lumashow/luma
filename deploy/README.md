@@ -340,6 +340,9 @@ after it. A new migration adds its line here.
   import off until a later release after older clients have disconnected.
   The agent's `venue.import_glb` uses a plain `glb:<sha256>` and the floor
   socket with `u`, `v`, `trim` and `roll`, which format 7 already accepts.
+  Upright snaps use the same floor. Keep `MOUNT_MODELS` off until the
+  post-cutover release that enables free placements. A persistent snap
+  hangs the fixture from the model by a local transform.
 - `20261220050100_dmx_blocks.sql` — after
   `20261220042000_multipatch.sql` and before deploying the client that uploads
   `dmx_blocks` with every patch, which is refused without it. The sync rules

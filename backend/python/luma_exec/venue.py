@@ -176,7 +176,7 @@ from __future__ import annotations
 
 import math
 from pathlib import Path
-from typing import Any, Callable, Iterator, Mapping, Sequence
+from typing import Any, Callable, Iterator, Mapping, NamedTuple, Sequence
 
 from .host_errors import LumaHostCallError, VenueRefused
 
@@ -735,6 +735,12 @@ class DistributedFixture:
     def __repr__(self) -> str:
         patched = "" if self.address is None else f"u{self.universe}/{self.address} "
         return f"<{self.label} {self.id} {patched}at {self.along_m:+.2f} m>"
+
+
+class Surface(NamedTuple):
+    """Nearest point in (u, v, z) metres and its unit face normal."""
+    point: tuple[float, float, float]
+    normal: tuple[float, float, float]
 
 
 class Placement:
@@ -2581,6 +2587,33 @@ class Venue:
         if not all(given):
             return "the room is open floor" if shade is None else "the walls are repainted"
         return "the room is %g x %g x %g m" % size
+
+    def surface(self, model: Any, *, near: Any) -> Surface:
+        """Find the nearest triangle on a GLB to a world point, in metres.
+
+            hit = v.surface(tree, near=(1, 2, 4))
+            print(hit.point, hit.normal)
+
+        The normal follows the mesh winding. Choose a point near the face
+        you want. An edge shared by two faces can give either normal.
+        """
+        hit = self._verb("venue.surface", {"model": _node(model), "near": _point3("near", near)})
+        return Surface(tuple(hit["point"]), tuple(hit["normal"]))
+
+    def snap(self, light: Any, *, on: Any, near: Any, attach: bool = False) -> Placement:
+        """Move a fixture to the nearest surface of an imported model.
+
+        By default it stands upright at the hit, independently of the model.
+        Use this for top faces. For instance, v.snap(par, on=tree, near=(0, 1, 3)).
+        Persistent attachment along the face normal (attach=True) requires a
+        build with model attachments enabled and is refused otherwise.
+        """
+        if not attach:
+            u, v, z = self.surface(on, near=near).point
+            return self.move(light, at=(u, v), trim=z)
+        return Placement(self._verb("venue.surface", {
+            "model": _node(on), "near": _point3("near", near), "light": _node(light)
+        }))
 
     def move(
         self,
