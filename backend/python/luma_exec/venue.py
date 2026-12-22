@@ -1521,8 +1521,8 @@ class Venue:
         The room stays indoor or outdoor. `house=0` previews darkness and
         `house=1` full light. Outdoors this moves the sun from midnight to
         noon, keeping the weather and sun direction. Use `sun=30` outdoors
-        for exactly 30 degrees of elevation. Indoors the same range adjusts
-        the house lights. Pass one or the other. Use `environment()` to
+        for exactly 30 degrees of elevation. Indoors, −90 to 90 maps to
+        house levels 0 to 1. Pass one or the other. Use `environment()` to
         change the venue itself.
 
         `highlight` is a selection (`"moving_spots"`, `"spots | washes"`,
@@ -1801,7 +1801,7 @@ class Venue:
 
             booth = v.import_glb("booth.glb", at=(0, -2), label="DJ booth")
             print(booth.id, booth.warnings)
-            v.render(view="quarter_left", sun=30)
+            v.render(view="quarter_left", house=1)
 
         In Blender, work in metres with Z up and the foot at world zero.
         At zero yaw, Blender +Y faces the audience. Export glTF Binary with
@@ -1826,13 +1826,13 @@ class Venue:
         venue. To place the exact revision, use the fixture returned here.
 
         Compare a model you made with the user's pictures from two sides,
-        in daylight and with no truss in the way.
+        at full light with no truss in the way.
 
             head = v.import_gdtf("par.gdtf")[0]
             par = v.distribute(head, at=(0, 0), trim=2, face=(0, 0, -1)).fixtures
-            close = v.render(focus=par, sun=30).camera.zoom(0.3)
+            close = v.render(focus=par, house=1).camera.zoom(0.3)
             for turn in (0, 90):
-                v.render(highlight=par, camera=close.orbit(right=turn), sun=30)
+                v.render(highlight=par, camera=close.orbit(right=turn), house=1)
             v.remove(par)  # remove the preview before trying the next revision
 
         To make one from a manual or photo, use the compiler in the user's

@@ -1585,9 +1585,8 @@ impl Mode {
     }
 }
 
-/// The dial *is* the mode — a room is lit by its house rig or by the sky, so
-/// naming a level names a room, and naming both names two rooms. A value that
-/// is not finite or is outside its range is refused.
+/// A saved environment takes its mode from the dial. For a temporary
+/// preview, `preview_light` maps the dial onto the venue's existing mode.
 fn dialed(house: Option<f64>, sun: Option<f64>) -> Result<Option<VenueEnvironment>, HostCallError> {
     match (house, sun) {
         (Some(_), Some(_)) => Err(HostCallError::new(
@@ -2444,14 +2443,23 @@ mod tests {
             .with_floor(Floor::Grass)
             .with_clouds(CloudCover::Scattered)
             .with_sun_azimuth(110.0);
-        let hall = VenueEnvironment::indoor(0.5);
+        let hall = VenueEnvironment::indoor(0.5).with_floor(Floor::Concrete);
         let full = VenueEnvironment::indoor(1.0);
-        assert_eq!(preview_light(field, full), field.lit_at(1.0));
+        assert_eq!(
+            preview_light(field, full),
+            VenueEnvironment::outdoor(90.0)
+                .with_floor(Floor::Grass)
+                .with_clouds(CloudCover::Scattered)
+                .with_sun_azimuth(110.0)
+        );
         assert_eq!(
             preview_light(field, VenueEnvironment::outdoor(-16.0)),
             field
         );
-        assert_eq!(preview_light(hall, VenueEnvironment::outdoor(90.0)), full);
+        assert_eq!(
+            preview_light(hall, VenueEnvironment::outdoor(90.0)),
+            full.with_floor(Floor::Concrete)
+        );
         assert_eq!(preview_light(hall, hall), hall);
     }
 }
