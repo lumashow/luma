@@ -396,7 +396,11 @@ fn laying_depth_first_draws_the_same_picture() -> anyhow::Result<()> {
         renderer.early_depth = true;
         let laid = renderer.render(&frame, 127, 97, 1)?;
         assert!(reference.iter().any(|&v| v > 0), "{quality:?} drew nothing");
-        assert_eq!(reference, laid, "{quality:?}");
+        // A driver may take the point a pixel is lit at (`centroid`) from the
+        // samples that still show, which moves an edge's light by a level.
+        let apart = reference.iter().zip(&laid).map(|(a, b)| a.abs_diff(*b));
+        let most = apart.max().unwrap();
+        assert!(most <= 2, "{quality:?}: {most} levels apart");
     }
     Ok(())
 }
