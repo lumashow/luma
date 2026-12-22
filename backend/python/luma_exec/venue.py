@@ -1805,7 +1805,8 @@ class Venue:
         In Blender, work in metres with Z up and the foot at world zero.
         At zero yaw, Blender +Y faces the audience. Export glTF Binary with
         the default +Y up conversion and embed textures. Each import makes a
-        new piece. Removing a piece leaves its file in the venue.
+        new piece. When the last copy is removed, its uploaded file stays
+        available for undo. The local cache releases it after a grace period.
         Use `import_gdtf` for a light with controls. The agent's `nodes()` reports
         the origin and zero size for a GLB. Use the source mesh for measurements.
         """
