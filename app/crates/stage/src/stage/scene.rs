@@ -34,8 +34,9 @@ impl Build {
                 params,
                 ..
             } => AssetRef::parse(catalog_ref)
-                .map(|asset| GhostBody {
-                    geometry: Geometry::of(asset, &params_of(params)),
+                .and_then(|asset| Geometry::of(asset, &params_of(params)))
+                .map(|geometry| GhostBody {
+                    geometry,
                     fixture: None,
                     world: landed.world,
                     scale: 1.0,
@@ -104,13 +105,16 @@ impl Build {
             .values()
             .filter_map(|id| {
                 let pose = solved.pose(id)?;
-                let geometry = match pose.asset() {
-                    Some(asset @ AssetRef::Catalog(_)) => Geometry::of(asset, &pose.params),
+                let drawn = match pose.asset() {
                     // Nothing here has loaded a model to draw.
-                    Some(AssetRef::Model(_)) | None => Geometry::Procedural(
-                        luma_scene::catalog::default_params(luma_scene::catalog::Family::Corner),
-                    ),
+                    Some(AssetRef::Model(_)) => None,
+                    asset => asset.and_then(|asset| Geometry::of(asset, &pose.params)),
                 };
+                let geometry = drawn.unwrap_or_else(|| {
+                    Geometry::Procedural(luma_scene::catalog::default_params(
+                        luma_scene::catalog::Family::Corner,
+                    ))
+                });
                 Some(GhostBody {
                     geometry,
                     fixture: None,

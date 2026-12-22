@@ -154,7 +154,7 @@ impl VenueGeometry {
             .filter(|pose| pose.is_drawn_as_piece())
             .filter_map(|pose| match pose.asset()? {
                 AssetRef::Model(model) => Some(model.file),
-                AssetRef::Catalog(_) => None,
+                AssetRef::Catalog(_) | AssetRef::Audience => None,
             })
             .collect();
         self.models = load_models(files, &self.venue_id, wanted).await.0;
@@ -365,7 +365,7 @@ pub fn piece_of(node: &ResolvedNode) -> Option<scene_desc::Piece> {
                 .iter()
                 .map(|(key, value)| (key.clone(), *value))
                 .collect();
-            scene_desc::Geometry::of(asset, &params)
+            scene_desc::Geometry::of(asset, &params)?
         }
         None if node.catalog_ref.is_none() => scene_desc::Geometry::MissingFixture {},
         None => return None,

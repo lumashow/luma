@@ -327,6 +327,11 @@ commands! {
     ) -> PlacementReport;
     stage::get_venue_graph(venue_id: String) -> VenueGraphRows;
     stage::set_room(venue_id: String, size: Option<[f64; 3]>) -> ResolvedVenue;
+    stage::set_audience(
+        venue_id: String,
+        node_id: Option<String>,
+        outline: Vec<[f64; 2]>,
+    ) -> PlacementReport;
     stage::restore_graph(
         venue_id: String,
         rows: VenueGraphRows,

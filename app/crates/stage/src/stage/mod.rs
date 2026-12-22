@@ -24,6 +24,7 @@
 //! transitions. The picture carries the *shape* (`luma_render::overlay`); the
 //! element layer carries the *claim*.
 
+mod audience;
 mod build;
 mod chooser;
 mod contribute;
@@ -39,6 +40,7 @@ pub(crate) mod preview;
 mod row;
 mod scene;
 
+pub(crate) use audience::dress;
 pub(crate) use build::Build;
 pub(crate) use edit::{commit_pose, set_param, set_room};
 pub use hierarchy::elements;

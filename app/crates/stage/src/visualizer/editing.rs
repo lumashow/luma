@@ -275,6 +275,7 @@ impl Visualizer {
             return None;
         }
         let mut clicked_fixture: Option<String> = None;
+        let mut area: Option<String> = None;
         // A run's controls are its own card, so a click on the room mid-extend
         // aims nothing.
         let placing = self
@@ -307,6 +308,12 @@ impl Visualizer {
                     self.selection.click(target, shift);
                 } else if !shift {
                     self.selection.clear();
+                    // An area lies under everything there is to pick.
+                    area = self
+                        .build
+                        .as_ref()
+                        .filter(|_| self.rigging)
+                        .and_then(|build| build.area_at(&pick.ray(at, viewport)));
                 }
             }
             EditorDrag::Marquee(marquee) => self.selection.replace(pick.marquee(marquee, viewport)),
@@ -370,7 +377,7 @@ impl Visualizer {
             let primary = self.selection.primary().map(|object| match object {
                 EditorObject::Fixture(id) | EditorObject::StagePiece(id) => id.clone(),
             });
-            build.select(primary);
+            build.select(primary.or(area));
             build.distribution = expanded;
             return build.selected.clone().map(ReleaseAct::Reveal);
         }

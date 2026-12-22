@@ -45,6 +45,7 @@ pub mod key {
     pub const STAGE_FRAME_RATE: &str = "stage_frame_rate";
     pub const STAGE_LOOK: &str = "stage_look";
     pub const STAGE_QUALITY: &str = "stage_quality";
+    pub const STAGE_CROWD: &str = "stage_crowd";
     /// The two-level setting [`STAGE_QUALITY`] replaced. Read only, so a
     /// machine that chose low keeps the budget it chose, now called medium.
     pub const STAGE_LOW_QUALITY: &str = "stage_low_quality";
@@ -135,6 +136,9 @@ pub struct AppSettings {
     /// of this machine, like `render_scale`.
     #[serde(default = "high_quality")]
     pub stage_quality: String,
+    /// How many people the stage shows dancing to an open score; 0 for none.
+    #[serde(default)]
+    pub stage_crowd: u32,
     #[serde(default)]
     pub agent_engine: crate::agent::engine::Engine,
     /// Whether this device has chosen what new threads run on, as a default
@@ -293,6 +297,7 @@ impl Default for AppSettings {
             stage_frame_rate: true,
             stage_look: String::new(),
             stage_quality: high_quality(),
+            stage_crowd: 0,
             agent_engine: crate::agent::engine::Engine::default(),
             agent_picked: false,
             agent_provider: DEFAULT_AGENT_PROVIDER.to_string(),
@@ -353,6 +358,10 @@ pub async fn load_settings(pool: &SqlitePool) -> Result<AppSettings, String> {
             .cloned()
             .unwrap_or(defaults.stage_look),
         stage_quality: stage_quality(&map),
+        stage_crowd: map
+            .get(key::STAGE_CROWD)
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(defaults.stage_crowd),
         agent_engine: crate::agent::engine::Engine::configured(&map).map_err(|e| e.to_string())?,
         agent_picked: agent_picked(&map),
         agent_provider: one_of(

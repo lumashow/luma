@@ -32,6 +32,7 @@ use std::path::Path;
 use glam::{DMat4, DVec3};
 use luma_render::scene_desc::Model;
 use luma_scene::asset::{AssetRef, Dimension, ModelRef};
+use luma_scene::audience::{self, DressCode};
 use luma_scene::build;
 use luma_scene::catalog::VenueSockets;
 use luma_scene::sockets::{ResolvedSocket, SocketType};
@@ -615,6 +616,135 @@ impl<'a> Stage<'a> {
         venue_graph_db::set_params(&mut access, &root, &params).await?;
         venue_graph::commit_graph(access).await?;
         Ok(())
+    }
+
+    /// How people dress wherever an area has no code of its own. `None` leaves
+    /// it to where the venue is.
+    pub async fn set_dress(&self, dress: Option<DressCode>) -> Result<()> {
+        let mut access = self.write().await?;
+        let root = venue_graph::graph(&mut access).await?.root().to_string();
+        let params = BTreeMap::from([(
+            audience::DRESS_PARAM.to_string(),
+            dress.map(DressCode::param),
+        )]);
+        venue_graph_db::set_params(&mut access, &root, &params).await?;
+        venue_graph::commit_graph(access).await?;
+        Ok(())
+    }
+
+    /// Draw an area of the floor the audience stands in, or change the one
+    /// `area` names. `outline` is its corners in plan, as `place` takes a
+    /// point, and what is not given stays as it is. A `dress` of `Some(None)`
+    /// is the venue's own.
+    pub async fn set_audience(
+        &self,
+        area: Option<&str>,
+        outline: Option<&[[f64; 2]]>,
+        height: Option<f64>,
+        density: Option<f64>,
+        dress: Option<Option<DressCode>>,
+        label: Option<&str>,
+    ) -> Result<PlacementReport> {
+        let refused = |why: String| StageError::Refused(why);
+        let mut access = self.write().await?;
+        let graph = venue_graph::graph(&mut access).await?;
+        let solved = luma_scene::venue::resolve(&graph, venue_graph::sockets(self.resources_root)?);
+        let areas = audience::placed(&graph, |id| solved.pose(id).map(|pose| pose.world));
+        let was = area
+            .map(|id| {
+                areas
+                    .iter()
+                    .find(|area| area.node == id)
+                    .ok_or_else(|| refused(format!("`{id}` is not an audience area of this venue")))
+            })
+            .transpose()?;
+        let outline = match (outline, was) {
+            (Some(outline), _) => outline.iter().map(|&at| glam::DVec2::from(at)).collect(),
+            (None, Some(was)) => was.area.outline.clone(),
+            (None, None) => {
+                return Err(refused(
+                    "a new audience area needs an outline: its corners as (u, v)".into(),
+                ))
+            }
+        };
+        audience::check(&outline).map_err(|error| refused(error.to_string()))?;
+        let density = density.unwrap_or_else(|| was.map_or(1.0, |was| was.area.density));
+        if !(0.0..=1.0).contains(&density) {
+            return Err(refused(format!("a density is 0 to 1, not {density}")));
+        }
+        let height = height.unwrap_or_else(|| was.map_or(0.0, |was| was.height));
+        if !(0.0..=100.0).contains(&height) {
+            return Err(refused(format!(
+                "an audience area is 0 to 100 metres above the floor, not {height}"
+            )));
+        }
+        let middle = audience::middle(&outline);
+        let mut params = audience::Area {
+            outline: outline.into_iter().map(|corner| corner - middle).collect(),
+            density,
+            dress: dress.unwrap_or_else(|| was.and_then(|was| was.area.dress)),
+        }
+        .params();
+        params.extend([
+            ("u".to_string(), Some(middle.x)),
+            ("v".to_string(), Some(middle.y)),
+            ("trim".to_string(), Some(height)),
+        ]);
+        let edge = Edge::mated(
+            graph.root(),
+            luma_scene::catalog::ORIGIN_SOCKET,
+            FLOOR_SOCKET,
+            0.0,
+        );
+        let node_id = if let Some(was) = was {
+            venue_graph_db::set_placement(&mut access, &was.node, &edge).await?;
+            venue_graph_db::set_params(&mut access, &was.node, &params).await?;
+            if label.is_some() {
+                venue_graph_db::set_label(&mut access, &was.node, label).await?;
+            }
+            was.node.clone()
+        } else {
+            let name = match areas.len() {
+                0 => "Audience".to_string(),
+                others => format!("Audience {}", others + 1),
+            };
+            let params = params
+                .into_iter()
+                .filter_map(|(key, value)| Some((key, value?)))
+                .collect();
+            self.insert(
+                &mut access,
+                NodeKind::Piece.as_str(),
+                Some(audience::AREA_REF),
+                Some(label.unwrap_or(&name)),
+                params,
+                edge,
+            )
+            .await?
+        };
+        self.report(access, &node_id).await
+    }
+
+    /// The venue's dress code, every area the audience stands in, and what
+    /// each is called.
+    pub async fn audience(
+        &self,
+    ) -> Result<(Option<DressCode>, Vec<(audience::Placed, Option<String>)>)> {
+        let mut access = self.read().await?;
+        let graph = venue_graph::graph(&mut access).await?;
+        let solved = luma_scene::venue::resolve(&graph, venue_graph::sockets(self.resources_root)?);
+        let areas = audience::placed(&graph, |id| solved.pose(id).map(|pose| pose.world));
+        let dress = graph
+            .node(graph.root())
+            .and_then(|root| DressCode::of(&root.params));
+        let areas = areas
+            .into_iter()
+            .map(|area| {
+                let label = graph.node(&area.node).and_then(|node| node.label.clone());
+                (area, label)
+            })
+            .collect();
+        Ok((dress, areas))
     }
 
     /// Delete a selection of nodes and everything under them as one write: one
@@ -1961,10 +2091,13 @@ pub(crate) fn views(
             let at = scene.footprint(&node.id).or_else(|| {
                 // A node with no measurable box still has a place; reporting it
                 // with a zero size beats leaving a light out of `nodes()`.
-                Some(build::Footprint::of(
-                    &scene.world(&node.id)?,
-                    luma_scene::aabb::DAabb::new(glam::DVec3::ZERO, glam::DVec3::ZERO),
-                ))
+                let corners = audience::Area::of(node).map_or(vec![], |area| area.outline);
+                let zero = luma_scene::aabb::DAabb::new(glam::DVec3::ZERO, glam::DVec3::ZERO);
+                let bounds = corners.into_iter().fold(zero, |bounds, corner| {
+                    let at = build::three_from_facade(corner.extend(0.0));
+                    luma_scene::aabb::DAabb::new(bounds.min.min(at), bounds.max.max(at))
+                });
+                Some(build::Footprint::of(&scene.world(&node.id)?, bounds))
             })?;
             Some(NodeView {
                 id: node.id.clone(),
@@ -2984,7 +3117,19 @@ fn write_branch(
                 None => line.push_str("  by a transform"),
             }
         }
-        for (key, value) in node.params.iter() {
+        let area = audience::Area::of(node);
+        if let Some(area) = &area {
+            line.push_str(&format!(
+                "  {} corners round {:.0} m2  density={:.2}",
+                area.outline.len(),
+                audience::size_m2(&area.outline),
+                area.density
+            ));
+            if let Some(dress) = area.dress {
+                line.push_str(&format!("  dress={}", dress.label().to_lowercase()));
+            }
+        }
+        for (key, value) in node.params.iter().filter(|_| area.is_none()) {
             // Angles are radians in the graph and degrees at every surface —
             // this is one of those surfaces. See `venue::ANGLE_PARAMS`.
             if luma_scene::venue::ANGLE_PARAMS.contains(&key) {

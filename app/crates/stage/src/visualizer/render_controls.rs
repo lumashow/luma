@@ -63,6 +63,8 @@ pub(super) struct RenderControls {
     /// pixel budget in [`render_size`], and the rest inside the
     /// renderer.
     pub(super) quality: scene_desc::Quality,
+    /// How many people stand on the floor, the `stage_crowd` device setting.
+    pub(super) crowd: u32,
     /// A session view choice, never saved.
     pub(super) bounce: scene_desc::BounceView,
     /// A session view choice, never saved.
@@ -176,6 +178,7 @@ impl RenderControls {
             grid_enabled: false,
             frame_rate_shown: true,
             gizmos_enabled: false,
+            crowd: 0,
             render_scale_percent: 0,
             look: scene_desc::Look::STAGE,
             quality: scene_desc::Quality::High,
@@ -193,6 +196,7 @@ impl RenderControls {
         self.render_scale_percent = settings.render_scale;
         self.look = scene_desc::Look::stored(&settings.stage_look);
         self.quality = scene_desc::Quality::parse(&settings.stage_quality).unwrap_or_default();
+        self.crowd = settings.stage_crowd.min(super::crowd::MOST);
     }
 
     /// Exactly the fields [`house::fill`] answers, and no others: everything
@@ -251,6 +255,7 @@ pub(super) enum ViewValue {
     HazeLife,
     /// Not a haze dial: the fraction of the element's pixels the stage renders.
     RenderScale,
+    Crowd,
     Compensation,
     Ev100,
     Noise,
@@ -294,6 +299,10 @@ impl RenderControls {
             self.render_scale_percent = clamp_render_scale(value.round() as i64);
             return;
         }
+        if matches!(control, ViewValue::Crowd) {
+            self.crowd = (value.round() as u32).min(super::crowd::MOST);
+            return;
+        }
         if control.is_look() {
             let look = &mut self.look;
             match control {
@@ -325,6 +334,7 @@ impl RenderControls {
             ViewValue::HazeLife => self.haze.appearance.haze_life = value,
             // They are not part of the room's atmosphere.
             ViewValue::RenderScale
+            | ViewValue::Crowd
             | ViewValue::Compensation
             | ViewValue::Ev100
             | ViewValue::Noise

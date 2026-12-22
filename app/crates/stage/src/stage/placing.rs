@@ -105,6 +105,10 @@ pub(crate) fn set_held_param(s: &mut Luma, key: &str, value: f64) {
 }
 
 pub(crate) fn aim_from_pointer(s: &mut Luma, at: Vec2, _tx: &mut Tx) {
+    if build_state(s).is_some_and(|build| matches!(build.hand, Hand::Drawing(_))) {
+        super::audience::aim(s, at);
+        return;
+    }
     let Some((world, hit)) = crate::area(s)
         .visualizer
         .as_ref()
@@ -120,6 +124,10 @@ pub(crate) fn aim_from_pointer(s: &mut Luma, at: Vec2, _tx: &mut Tx) {
 /// air.
 pub(crate) fn click_room(s: &mut Luma, at: Vec2, tx: &mut Tx) {
     if !build_state(s).is_some_and(|build| build.hand.aims_with_pointer()) {
+        return;
+    }
+    if build_state(s).is_some_and(|build| matches!(build.hand, Hand::Drawing(_))) {
+        super::audience::click(s, at);
         return;
     }
     aim_from_pointer(s, at, tx);

@@ -141,7 +141,14 @@ pub(super) fn view_page(state: &Visualizer) -> El {
             controls.gizmos_enabled,
             ViewToggle::Gizmos,
         ));
-    page([cost, chrome])
+    let crowd = col().gap(8.).child(view_value(
+        "Crowd",
+        controls.crowd as f32,
+        0.,
+        super::crowd::MOST as f32,
+        ViewValue::Crowd,
+    ));
+    page([cost, crowd, chrome])
 }
 
 pub(super) fn camera_page(state: &Visualizer) -> El {
@@ -330,6 +337,8 @@ fn view_value(label: &'static str, value: f32, min: f32, max: f32, control: View
         // power curve would only make the number under the hand lie about where
         // the hand is.
         ViewValue::RenderScale => (1.0, 1.0),
+        // Tens of people matter in a club and not at a festival.
+        ViewValue::Crowd => (10.0, 2.0),
         // A tenth of a stop: finer than anyone can see, coarse enough that a
         // drag does not stop on 0.37.
         ViewValue::Compensation | ViewValue::Ev100 => (0.1, 1.0),

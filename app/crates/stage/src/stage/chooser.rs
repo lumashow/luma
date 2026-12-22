@@ -417,6 +417,8 @@ pub(crate) struct ChooserRow {
 #[derive(Clone)]
 pub(crate) enum Pick {
     Take(Holding),
+    /// Drawn on the floor instead of held.
+    DrawAudience,
     /// Not a fixture of this venue until its file is downloaded.
     Download(Package),
 }
@@ -424,6 +426,7 @@ pub(crate) enum Pick {
 fn pick(s: &mut Luma, picked: Pick, tx: &mut Tx) {
     match picked {
         Pick::Take(what) => take(s, what, tx),
+        Pick::DrawAudience => super::audience::start(s, tx),
         Pick::Download(package) => download(s, &package),
     }
 }
@@ -490,6 +493,12 @@ pub(crate) fn chooser_rows(library: &FixtureLibrary, offer: Offer) -> Vec<Choose
                         params: BTreeMap::new(),
                     }),
                 })
+                .chain(matches("Audience area", "Audience").then(|| ChooserRow {
+                    label: "Audience area".to_string(),
+                    section: "Audience".to_string(),
+                    detail: Some("Click its corners on the floor".to_string()),
+                    pick: Pick::DrawAudience,
+                }))
                 .collect()
         }
     }
@@ -663,7 +672,7 @@ fn chooser_preview(page: &Page, row: Option<&ChooserRow>, turn: i32) -> El {
         ),
         // The dialog never offers one — a duplicate comes off a selection.
         Pick::Take(Holding::Duplicate { .. }) => "A copy of what is selected".to_string(),
-        Pick::Take(Holding::Fixture { .. }) | Pick::Download(_) => row
+        Pick::Take(Holding::Fixture { .. }) | Pick::Download(_) | Pick::DrawAudience => row
             .detail
             .clone()
             .unwrap_or_else(|| "Placed as a row along a face".to_string()),
@@ -673,7 +682,7 @@ fn chooser_preview(page: &Page, row: Option<&ChooserRow>, turn: i32) -> El {
             Some(preview::Subject::Piece(catalog_ref.clone()))
         }
         Pick::Take(Holding::Fixture { path, .. }) => Some(preview::Subject::Fixture(path.clone())),
-        Pick::Take(Holding::Duplicate { .. }) | Pick::Download(_) => None,
+        Pick::Take(Holding::Duplicate { .. }) | Pick::Download(_) | Pick::DrawAudience => None,
     };
     let image = subject.and_then(|subject| page.previews.borrow_mut().shown(subject, turn));
     // A box of the picture's own shape whether or not the picture has
@@ -859,6 +868,7 @@ pub(super) fn chooser(
     });
     let enter = match rows.get(cursor).map(|row| &row.pick) {
         Some(Pick::Download(_)) => "Download",
+        Some(Pick::DrawAudience) => "Draw",
         _ => "Take",
     };
     let body = col()

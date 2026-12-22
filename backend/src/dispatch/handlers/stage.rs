@@ -215,6 +215,19 @@ pub async fn set_room(
     Ok(stage(services, &venue_id).set_room(size).await?)
 }
 
+/// Draw an area of the floor the audience stands in, its corners `[u, v]` in
+/// plan metres, or redraw the one `node_id` names.
+pub async fn set_audience(
+    services: &AppServices,
+    venue_id: String,
+    node_id: Option<String>,
+    outline: Vec<[f64; 2]>,
+) -> Result<PlacementReport, CommandError> {
+    Ok(stage(services, &venue_id)
+        .set_audience(node_id.as_deref(), Some(&outline), None, None, None, None)
+        .await?)
+}
+
 /// Run a stick out of an open socket, along its outward normal.
 ///
 /// `length_m` of `None` means "to whatever the ray found". A length equal to
@@ -281,6 +294,7 @@ impl From<StageError> for CommandError {
 
 #[cfg(test)]
 mod tests {
+    use luma_scene::audience::DressCode;
     use std::path::{Path, PathBuf};
 
     use serde_json::{json, Value};
@@ -1202,11 +1216,87 @@ mod tests {
             .len()
     }
 
+    #[tokio::test]
+    async fn an_audience_area_is_drawn_reshaped_and_taken_back() {
+        let (_dir, services, venue) = room().await;
+        let corners = [(-4.0, 2.0), (4.0, 2.0), (6.0, 9.0), (-6.0, 9.0)].map(glam::DVec2::from);
+        let draw = |node: Option<&str>, corners: &[glam::DVec2]| {
+            let outline: Vec<[f64; 2]> = corners.iter().map(|at| at.to_array()).collect();
+            json!({ "venueId": venue, "nodeId": node, "outline": outline })
+        };
+        let areas = || async { super::stage(&services, &venue).audience().await.unwrap().1 };
+        let near = |was: &[glam::DVec2], wanted: &[glam::DVec2]| {
+            was.len() == wanted.len()
+                && was.iter().zip(wanted).all(|(a, b)| a.abs_diff_eq(*b, 1e-6))
+        };
+
+        let placed = dispatch(&services, "set_audience", &draw(None, &corners))
+            .await
+            .unwrap();
+        let id = placed["nodeId"].as_str().unwrap().to_owned();
+        assert!(near(&areas().await[0].0.area.outline, &corners));
+
+        // One corner fewer, somewhere else: the same area, and no corner of
+        // the old outline in it.
+        let moved = [(10.0, 0.0), (14.0, 0.0), (12.0, 5.0)].map(glam::DVec2::from);
+        dispatch(&services, "set_audience", &draw(Some(&id), &moved))
+            .await
+            .unwrap();
+        let now = areas().await;
+        assert_eq!((now.len(), &now[0].0.node), (1, &id));
+        assert!(near(&now[0].0.area.outline, &moved));
+
+        // An area dresses as the venue does until it is told otherwise, and
+        // moving it leaves its code alone.
+        let stage = super::stage(&services, &venue);
+        stage.set_dress(Some(DressCode::Rave)).await.unwrap();
+        assert_eq!(areas().await[0].0.area.dress, None);
+        stage
+            .set_audience(
+                Some(&id),
+                None,
+                None,
+                None,
+                Some(Some(DressCode::Club)),
+                None,
+            )
+            .await
+            .unwrap();
+        dispatch(&services, "set_audience", &draw(Some(&id), &moved))
+            .await
+            .unwrap();
+        let (dress, now) = stage.audience().await.unwrap();
+        assert_eq!(
+            (dress, now[0].0.area.dress),
+            (Some(DressCode::Rave), Some(DressCode::Club))
+        );
+        // Nought, as the inspector writes it, is no code.
+        let undressed =
+            super::BTreeMap::from([(luma_scene::audience::DRESS_PARAM.to_string(), 0.0)]);
+        stage
+            .set_params(&id, undressed, None, super::Frame::Plan)
+            .await
+            .unwrap();
+        assert_eq!(areas().await[0].0.area.dress, None);
+
+        let error = dispatch(&services, "set_audience", &draw(None, &corners[..2]))
+            .await
+            .unwrap_err();
+        assert_invalid(&error, "corners");
+        dispatch(
+            &services,
+            "delete_subtrees",
+            &json!({ "venueId": venue, "nodeIds": [id] }),
+        )
+        .await
+        .unwrap();
+        assert!(areas().await.is_empty());
+    }
+
     /// A headless host over a temporary database. `resources_root` is the temp
     /// directory: the socket supply resolves against the repo's shipped meshes
     /// either way (`resources::meshes_root`), and the catalog is what these
     /// tests are about.
-
     async fn seed(directory: &Path) -> AppServices {
         crate::test_support::signed_in(directory, PathBuf::from(directory)).await
     }

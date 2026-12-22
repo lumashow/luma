@@ -437,6 +437,20 @@ impl Library {
         })
     }
 
+    /// Draw an area the audience stands in, its corners `[u, v]` in plan
+    /// metres, or redraw the one `node` names.
+    pub fn set_audience(
+        &self,
+        venue_id: &str,
+        node: Option<&str>,
+        outline: Vec<[f64; 2]>,
+    ) -> impl Future<Output = Result<PlacementReport, LibraryError>> + use<> {
+        let (venue_id, node) = (venue_id.to_owned(), node.map(str::to_owned));
+        self.call("set_audience", move |services| async move {
+            handlers::stage::set_audience(&services, venue_id, node, outline).await
+        })
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn distribute(
         &self,

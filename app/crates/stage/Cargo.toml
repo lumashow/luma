@@ -13,6 +13,8 @@ glam.workspace = true
 bytemuck.workspace = true
 log = "0.4"
 luma-core.workspace = true
+luma-crowd.workspace = true
+luma-patterns = { path = "../../../backend/crates/patterns" }
 luma-ui.workspace = true
 luma_lib.workspace = true
 # Span markers; nothing unless a build turns a profiler on.

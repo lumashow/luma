@@ -9,6 +9,8 @@ struct StageSubject {
     venue_id: String,
     lit: Option<Lit>,
     bass: Option<Bass>,
+    /// The open score's track.
+    track: Option<String>,
     rigging: bool,
 }
 
@@ -63,6 +65,7 @@ fn stage_subject(s: &Luma) -> Option<StageSubject> {
         venue_id,
         lit,
         bass,
+        track: score.map(|(track, _)| track.clone()),
         rigging: matches!(s.workspace.active(), Some(Target::Venue { .. })),
     })
 }
@@ -77,6 +80,7 @@ pub(crate) fn sync_visualizer(s: &mut Luma) -> bool {
         venue_id,
         lit: subject,
         bass,
+        track,
         rigging,
     }) = stage_subject(s)
     else {
@@ -102,6 +106,7 @@ pub(crate) fn sync_visualizer(s: &mut Luma) -> bool {
         }
     }
     let exporting = s.shell.exporting_show;
+    crowd::follow_song(s, track, &bass);
     if let Some(state) = crate::visualizer_mut(s) {
         state.bass = bass;
         if state.exporting != exporting {

@@ -53,6 +53,7 @@ pub(crate) struct Build {
     /// queued.
     pub(crate) committing: bool,
     pub(super) param_scrub: Option<ParamScrub>,
+    pub(super) reshaping: Option<super::audience::Reshaping>,
     /// Which of pan and tilt each fixture drives itself, by fixture id.
     pub(super) moves: HashMap<String, [bool; 2]>,
 }
@@ -77,6 +78,8 @@ fn moves(rig: &Rig) -> HashMap<String, [bool; 2]> {
 /// and the control jumped between old values.
 pub(super) struct ParamScrub {
     pub(super) node: String,
+    /// Nodes that lose their own `key` with the next write.
+    pub(super) under: Vec<String>,
     pub(super) key: String,
     pub(super) value: f64,
     pub(super) queued: bool,
@@ -115,8 +118,20 @@ impl Build {
             redo: Vec::new(),
             committing: false,
             param_scrub: None,
+            reshaping: None,
             moves: moves(rig),
         })
+    }
+
+    /// A node's parameter as it is about to be: a scrub in flight shows the
+    /// value asked for, not the graph's.
+    pub(super) fn param(&self, node: &str, key: &str, default: f64) -> f64 {
+        self.param_scrub
+            .as_ref()
+            .filter(|scrub| scrub.node == node && scrub.key == key)
+            .map(|scrub| scrub.value)
+            .or_else(|| self.graph.node(node)?.params.lookup(key))
+            .unwrap_or(default)
     }
 
     /// A verb's report carries the whole solved venue for exactly this: an
@@ -134,6 +149,7 @@ impl Build {
         self.rows = rig.rows.clone();
         self.patch = rig.fixtures.clone();
         self.moves = moves(rig);
+        self.reshaping = None;
         if self
             .selected
             .as_ref()
@@ -163,7 +179,7 @@ impl Build {
         let what = match &mut self.hand {
             Hand::Placing(held) => &mut held.what,
             Hand::Configuring(row) => &mut row.what,
-            Hand::Idle | Hand::Choosing(_) | Hand::Extending(_) => return,
+            Hand::Idle | Hand::Choosing(_) | Hand::Extending(_) | Hand::Drawing(_) => return,
         };
         if let Holding::Fixture {
             mode: slot,
@@ -214,9 +230,10 @@ impl Build {
         }
     }
 
-    /// Duplicate lands the copy by its existing socket on a new host.
+    /// Duplicate lands the copy by its existing socket on a new host, which
+    /// an audience area has no use for.
     pub(super) fn can_duplicate(&self, id: &str) -> bool {
-        self.graph.edge(id).and_then(|edge| edge.mate()).is_some()
+        !self.is_audience(id) && self.graph.edge(id).and_then(|edge| edge.mate()).is_some()
     }
 
     /// What a person reads for a node. A group nobody named, or a model, is
@@ -645,6 +662,10 @@ impl Build {
     }
 
     pub(crate) fn gizmo_space(&self, node: &str) -> Option<luma_scene::gizmo::GizmoSpace> {
+        // An audience area has handles of its own.
+        if self.is_audience(node) {
+            return None;
+        }
         let edge = self.graph.edge(node)?;
         let parent = self.held_by(edge)?;
         // The widget's axes: `normal` up, `tangent` across, both in the
@@ -697,7 +718,7 @@ impl Build {
     pub(crate) fn socket_shown(&self, node: &str) -> bool {
         match &self.hand {
             Hand::Placing(_) | Hand::Extending(_) => true,
-            Hand::Choosing(_) | Hand::Configuring(_) => false,
+            Hand::Choosing(_) | Hand::Configuring(_) | Hand::Drawing(_) => false,
             Hand::Idle => self.selected.as_deref() == Some(node),
         }
     }
@@ -860,6 +881,7 @@ pub(super) mod tests {
             distribution_layout: luma_scene::distribute::Layout::Even,
             committing: false,
             param_scrub: None,
+            reshaping: None,
             moves: HashMap::new(),
             patch: Vec::new(),
         }
