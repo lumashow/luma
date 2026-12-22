@@ -3,13 +3,15 @@
 //! Low's closed form (`haze_analytic.wgsl`).
 //!
 //! What a ray picks up from a face of cells at a point is the face's light
-//! there (`panel.wgsl`) times the haze's phase toward the camera, and on one
-//! frame every ray leaves the same camera: the light the haze at a point
-//! sends the camera, per unit of haze, depends on the point alone. So it is
-//! taken once per voxel of a brick laid along the face (`panel_volume.wgsl`)
-//! and the march reads it back between voxels, times the haze it walks
-//! through at its own nodes. The haze's wisps stay as fine as the march
-//! samples them; only the face's light is the brick's.
+//! that arrives there (`panel.wgsl`, through the stage's shadows and the haze
+//! before it) times the haze's phase toward the camera, and on one frame every
+//! ray leaves the same camera: the light the haze at a point sends the
+//! camera, per unit of haze, depends on the point alone. So it is taken once
+//! per voxel of a brick laid along the face (`panel_volume.wgsl`) and the
+//! march reads it back between voxels, times the haze it walks through at its
+//! own nodes. The haze's wisps stay as fine as the march samples them; only
+//! the face's light is the brick's, and its shadows are as soft as a voxel is
+//! wide, well under the penumbra of a source as long as the face.
 //!
 //! A brick is a frustum in front of the face: across it, the face's half
 //! extent widened by the field's spread at each distance, so the cells near
@@ -23,7 +25,6 @@
 //! and a face given no brick, one so near that its voxels would show or one
 //! past the budget, is read through `panel_scatter` as before.
 
-use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3};
 
 use crate::light_index::{LightCore, LightRest};
@@ -50,35 +51,6 @@ const WIDEN: f32 = 1.25;
 /// past it each slice is as many times deeper than the last.
 const NEAR_SHARE: f32 = 0.02;
 
-/// One face's brick for the bake: where its cone is and how far its light
-/// reaches, the cone's beam, and where the face's cells are in `panel_data`.
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Pod, Zeroable, PartialEq)]
-pub(crate) struct Brick {
-    pub position: [f32; 3],
-    /// How far in front of the face the brick reaches, metres.
-    pub depth: f32,
-    pub direction: [f32; 3],
-    /// Where the face starts in `panel_data`.
-    pub panel: f32,
-    pub cos_beam: f32,
-    pub cos_field: f32,
-    pub range: f32,
-    pub handover: f32,
-    /// The tangent of the field's half angle.
-    pub tangent: f32,
-    /// Its index in the atlas.
-    pub slot: f32,
-    pub pad: [f32; 2],
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Pod, Zeroable)]
-pub(crate) struct Uniform {
-    /// xyz: the camera, w: the white leak (`panel_tint`).
-    pub camera: [f32; 4],
-}
-
 /// How far in front of its face the march carries a cone's light: its range,
 /// or where the shared grid has taken all of it (`beam_span`).
 fn depth(core: &LightCore, rest: &LightRest) -> f32 {
@@ -87,11 +59,12 @@ fn depth(core: &LightCore, rest: &LightRest) -> f32 {
         .max(1e-3)
 }
 
-/// The bricks for this frame's cones: one for each face whose light can be
-/// seen and whose voxels are no wider than [`VOXEL_PX`] in a picture `height`
-/// pixels tall, nearest the eye first, at most [`MAX_BRICKS`]. `cores` and
-/// `rests` are the cones as the haze reads them; a face's start in `words`,
-/// the packed panels, is its rest's `panel`. Each brick's `slot` is its place in the list.
+/// The cones whose faces get a brick this frame, by their place in `cores`:
+/// each face whose light can be seen and whose voxels are no wider than
+/// [`VOXEL_PX`] in a picture `height` pixels tall, nearest the eye first, at
+/// most [`MAX_BRICKS`]. `cores` and `rests` are the cones as the haze reads
+/// them; a face's start in `words`, the packed panels, is its rest's `panel`.
+/// A brick's place in the list is its place in the atlas.
 pub(crate) fn bricks(
     cores: &[LightCore],
     rests: &[LightRest],
@@ -99,7 +72,7 @@ pub(crate) fn bricks(
     view_proj: Mat4,
     eye: Vec3,
     height: u32,
-) -> Vec<Brick> {
+) -> Vec<u32> {
     // The four sides of the view: together they keep only what is in front
     // of the eye, and a light's reach is a ball about its lens.
     let rows = [view_proj.row(0), view_proj.row(1), view_proj.row(3)];
@@ -112,11 +85,12 @@ pub(crate) fn bricks(
     .map(|plane| plane / plane.truncate().length().max(1e-12));
     // Pixels to a metre, a metre from the eye.
     let scale = view_proj.row(1).truncate().length() * height as f32 / 2.0;
-    let mut seen: Vec<(f32, Brick)> = cores
+    let mut seen: Vec<(f32, u32)> = cores
         .iter()
         .zip(rests)
-        .filter(|(_, rest)| rest.panel > 0.5 && rest.haze_gain > 0.0)
-        .filter_map(|(core, rest)| {
+        .zip(0..)
+        .filter(|((_, rest), _)| rest.panel > 0.5 && rest.haze_gain > 0.0)
+        .filter_map(|((core, rest), light)| {
             let centre = Vec3::from(core.position);
             let depth = depth(core, rest);
             let inside = sides
@@ -126,43 +100,23 @@ pub(crate) fn bricks(
             let voxel = (2.0 * right / (BRICK[0] - 1) as f32).max(2.0 * up / (BRICK[1] - 1) as f32);
             let nearest = centre.distance(eye) - right.hypot(up);
             let fine = voxel * scale <= VOXEL_PX * nearest;
-            (inside && fine).then(|| {
-                (
-                    centre.distance_squared(eye),
-                    Brick {
-                        position: core.position,
-                        depth,
-                        direction: rest.direction,
-                        panel: rest.panel,
-                        cos_beam: rest.cos_beam,
-                        cos_field: rest.cos_field,
-                        range: core.range,
-                        handover: rest.handover,
-                        tangent: rest.field_tangent,
-                        slot: 0.0,
-                        pad: [0.0; 2],
-                    },
-                )
-            })
+            (inside && fine).then(|| (centre.distance_squared(eye), light))
         })
         .collect();
     seen.sort_by(|a, b| a.0.total_cmp(&b.0));
     seen.into_iter()
         .take(MAX_BRICKS)
-        .enumerate()
-        .map(|(slot, (_, brick))| Brick {
-            slot: slot as f32,
-            ..brick
-        })
+        .map(|(_, light)| light)
         .collect()
 }
 
 /// Tells each face that has a brick where it is: the second word of the
 /// face's parts count (`panel.wgsl`'s `PANEL_HEAD - 1`), which
 /// [`crate::panel::pack`] leaves at minus one.
-pub(crate) fn mark(words: &mut [[f32; 4]], bricks: &[Brick]) {
-    for brick in bricks {
-        words[brick.panel as usize + crate::panel::HEAD - 1][1] = brick.slot;
+pub(crate) fn mark(words: &mut [[f32; 4]], rests: &[LightRest], bricks: &[u32]) {
+    for (slot, &light) in bricks.iter().enumerate() {
+        let start = rests[light as usize].panel as usize;
+        words[start + crate::panel::HEAD - 1][1] = slot as f32;
     }
 }
 
@@ -294,10 +248,17 @@ mod tests {
             cone(Vec3::new(6.0, 3.0, 0.0), 160.0),
         ];
         let (cores, rests): (Vec<_>, Vec<_>) = lights.into_iter().unzip();
-        let seen = bricks(&cores, &rests, &faces_of(0.1), view(), Vec3::ZERO, 100);
-        let faces: Vec<_> = seen.iter().map(|brick| brick.panel).collect();
-        assert_eq!(faces, [160.0, 40.0]);
-        assert_eq!(seen.iter().map(|b| b.slot).collect::<Vec<_>>(), [0.0, 1.0]);
+        let mut words = faces_of(0.1);
+        let seen = bricks(&cores, &rests, &words, view(), Vec3::ZERO, 100);
+        assert_eq!(seen, [4, 0]);
+        // Each is told its place in the atlas, and no other face is.
+        let before = words.clone();
+        mark(&mut words, &rests, &seen);
+        let told: Vec<_> = (0..words.len())
+            .filter(|&word| words[word] != before[word])
+            .map(|word| (word + 1 - crate::panel::HEAD, words[word][1]))
+            .collect();
+        assert_eq!(told, [(40, 1.0), (160, 0.0)]);
         // A crowd of faces in view fills the bricks there are, nearest first.
         let crowd: Vec<_> = (0..MAX_BRICKS + 9)
             .map(|i| cone(Vec3::new(0.0, 3.0 + i as f32, 0.0), 40.0 + i as f32))
@@ -305,7 +266,7 @@ mod tests {
         let (cores, rests): (Vec<_>, Vec<_>) = crowd.into_iter().unzip();
         let seen = bricks(&cores, &rests, &faces_of(0.1), view(), Vec3::ZERO, 100);
         assert_eq!(seen.len(), MAX_BRICKS);
-        assert!(seen.windows(2).all(|pair| pair[0].panel < pair[1].panel));
+        assert!(seen.is_sorted());
     }
 
     #[test]

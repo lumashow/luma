@@ -111,14 +111,24 @@ struct IntervalCacheParams {
 //
 // Pairs whose ray passes within QUAD_APEX_PX pixels of the source on screen
 // are not shared: the 1/d² apex is too sharp for a quad-centre ray. Nor are
-// gobos, whose pattern the quad-centre ray would blur.
+// gobos, whose pattern the quad-centre ray would blur. A face of cells is not
+// shared within QUAD_FACE_PX pixels of the face itself, where its light falls
+// off over a pixel or two.
 const QUAD_APEX_PX: f32 = 32.0;
+const QUAD_FACE_PX: f32 = 8.0;
 const QUAD_GATE_M: f32 = 0.25;
 const QUAD_GATE_FRAC: f32 = 0.01;
 var<private> quad_j: u32;
 var<private> quad_hit_min: f32;
-var<private> quad_apex: f32;
+// Radians a pixel.
+var<private> quad_angle: f32;
 var<private> quad_ray: SceneRay;
+// Whether this block's quads share what varies less than a quad is wide: the
+// faces' bricks and the grid's walk. Block-uniform.
+var<private> quad_share: bool;
+// This lane's quarter of what its quad has shared so far; `grid_scatter` adds
+// the quarters up once, whatever the number of lights.
+var<private> quad_light: vec3<f32>;
 
 // One-subgroup blocks only.
 fn quad_prepare(frag: vec2<f32>, ray: SceneRay) {
@@ -127,9 +137,8 @@ fn quad_prepare(frag: vec2<f32>, ray: SceneRay) {
     // ballot never lets it share.
     let near = min(ray.hit_dist, subgroupShuffleXor(ray.hit_dist, 1u));
     quad_hit_min = min(near, subgroupShuffleXor(near, 8u));
-    // Radians per pixel at this ray, squared and scaled by the apex radius.
-    let angle = length(ray.dir - subgroupShuffleXor(ray.dir, 1u));
-    quad_apex = QUAD_APEX_PX * QUAD_APEX_PX * angle * angle;
+    quad_angle = length(ray.dir - subgroupShuffleXor(ray.dir, 1u));
+    quad_share = cache_params.params.z != 0u && subgroupBallot(cache_in_bounds).x == 0xFFFFFFFFu;
     quad_ray = ray;
     quad_ray.hit_dist = quad_hit_min;
     // The ray through the corner the four pixels share, built exactly as
@@ -144,13 +153,15 @@ fn quad_prepare(frag: vec2<f32>, ray: SceneRay) {
     quad_ray.fog_span = medium_lighting_span(haze.medium, haze.camera_pos.xyz, quad_ray.dir, haze.shadow.w);
 }
 
-// Whether this pixel's ray passes far enough from light `li`'s source on
-// screen to share its quad's quadrature.
-fn quad_apex_clear(li: u32, ray: SceneRay) -> bool {
+// Whether this pixel's ray passes light `li`'s source, a ball `radius` metres
+// wide either side, by `pixels` on screen: far enough to share its quad's
+// quadrature.
+fn quad_clear(li: u32, ray: SceneRay, radius: f32, pixels: f32) -> bool {
     let oc = haze.camera_pos.xyz - light_core[li].position;
     let b = dot(oc, ray.dir);
     let oo = dot(oc, oc);
-    return oo - b * b >= quad_apex * oo;
+    let near = radius + pixels * quad_angle * sqrt(oo);
+    return oo - b * b >= near * near;
 }
 
 // `lit_interval` restricted to Gauss node `j` of every piece, returning the
@@ -264,11 +275,10 @@ fn quad_interpolate_rgb(sum: vec3<f32>) -> vec3<f32> {
         + w.w * subgroupShuffleXor(sum, 18u);
 }
 
-// Whether this block shares the grid's walk by quads (`grid_scatter`):
-// block-uniform, decided while every lane is still in the kernel.
-fn grid_quad_share() -> bool {
-    return block_one_subgroup && cache_params.params.z != 0u
-        && subgroupBallot(cache_in_bounds).x == 0xFFFFFFFFu;
+// Whether this pixel sees on past what its quad shares, which ends at the
+// quad's nearest hit.
+fn quad_behind(ray: SceneRay) -> bool {
+    return ray.hit_dist - quad_hit_min > max(QUAD_GATE_M, quad_hit_min * QUAD_GATE_FRAC);
 }
 
 fn quad_scale_shared(li: u32, ray: SceneRay, span: vec2<f32>, sum: f32) -> vec3<f32> {
@@ -281,10 +291,58 @@ fn quad_scale_shared(li: u32, ray: SceneRay, span: vec2<f32>, sum: f32) -> vec3<
 // nearest hit.
 fn quad_scatter(li: u32, ray: SceneRay, span: vec2<f32>) -> vec3<f32> {
     var result = quad_scale_shared(li, ray, span, quad_interpolate_scalar(quad_shared_scalar(li, span)));
-    if ray.hit_dist - quad_hit_min > max(QUAD_GATE_M, quad_hit_min * QUAD_GATE_FRAC) && span.y > quad_hit_min {
+    if quad_behind(ray) && span.y > quad_hit_min {
         result += lit_interval(li, ray, max(span.x, quad_hit_min), span.y);
     }
     return result;
+}
+
+// The light of a face of cells along `[span.x, span.y]`, from its brick
+// (`panel_volume.rs`): `interval_integral`'s rule over the whole span at once,
+// since the brick holds the light as it arrives, shadows and all. Of the four
+// Gauss nodes of each piece, node `first` and every `step`th after it.
+fn brick_light(li: u32, ray: SceneRay, span: vec2<f32>, first: u32, step: u32) -> vec3<f32> {
+    if span.y <= span.x { return vec3<f32>(0.0); }
+    let rest = light_rest[li];
+    let oc = haze.camera_pos.xyz - light_core[li].position;
+    let delta = -dot(oc, ray.dir);
+    let h = sqrt(max(dot(oc, oc) - delta * delta, haze.tuning.z));
+    let th0 = atan((span.x - delta) / h);
+    let th1 = atan((span.y - delta) / h);
+    let pieces = max(
+        quadrature_pieces(span.x, span.y, th0, th1),
+        panel_pieces(rest.panel, rest.direction, oc + ray.dir * span.x, oc + ray.dir * span.y),
+    );
+    let width = (th1 - th0) / f32(pieces);
+    let brick = panel_brick_view(li);
+    var nodes = array<f32, 4>(-0.8611363116, -0.3399810436, 0.3399810436, 0.8611363116);
+    var weights = array<f32, 4>(0.3478548451, 0.6521451549, 0.6521451549, 0.3478548451);
+    var sum = vec3<f32>(0.0);
+    for (var piece = 0u; piece < pieces; piece += 1u) {
+        for (var j = first; j < 4u; j += step) {
+            let tangent = tan(th0 + (f32(piece) + 0.5 + 0.5 * nodes[j]) * width);
+            let t = delta + h * tangent;
+            let light = panel_brick_light(brick, rest.direction, oc + ray.dir * t, ray.dir);
+            if all(light <= vec3<f32>(0.0)) { continue; }
+            sum += light * (haze_density_at(haze.camera_pos.xyz + ray.dir * t) * camera_transmittance(ray, t)
+                * (1.0 + tangent * tangent) * weights[j]);
+        }
+    }
+    return sum * (0.5 * width * h * rest.intensity * rest.haze_gain * haze.tuning.w * haze.depth.z);
+}
+
+// A face of cells with a brick. Where the block shares it, the quad-centre
+// ray carries it up to the quad's nearest hit, a node of each piece to a
+// lane, and this returns only what the pixel sees behind that.
+fn brick_scatter(li: u32, ray: SceneRay) -> vec3<f32> {
+    let reach = length(panel_data[u32(light_rest[li].panel) + 2u].zw);
+    if !quad_share || !subgroupAll(quad_clear(li, ray, reach, QUAD_FACE_PX)) {
+        return brick_light(li, ray, lane_span(li, ray), 0u, 1u);
+    }
+    quad_light += brick_light(li, quad_ray, beam_span(li, quad_ray), quad_j, 4u);
+    if !quad_behind(ray) { return vec3<f32>(0.0); }
+    let span = beam_span(li, ray);
+    return brick_light(li, ray, vec2<f32>(max(span.x, quad_hit_min), span.y), 0u, 1u);
 }
 
 const CACHE_ENTRY_WORDS: u32 = 2u + 2u * CACHE_K;
@@ -481,6 +539,7 @@ fn whole_lit(li: u32, ray: SceneRay, span: vec2<f32>, direct: bool) -> vec3<f32>
 // shadow traversal. Every lane of the block calls it for the same light.
 fn beam_scatter_cached(li: u32, ray: SceneRay) -> vec3<f32> {
     if light_rest[li].haze_gain <= 0.0 { return vec3<f32>(0.0); }
+    if has_panel_brick(li) { return brick_scatter(li, ray); }
     let span = lane_span(li, ray);
     let lookup = cache_slot(li);
     let share = block_one_subgroup && cache_params.params.z != 0u;
@@ -526,7 +585,7 @@ fn beam_scatter_cached(li: u32, ray: SceneRay) -> vec3<f32> {
             if live && !direct && !walked && cache_count <= CACHE_K { _ = cache_store(cache_block, lookup.key, lookup.gen); }
         }
         if share {
-            let whole = (direct || walked) && light_rest[li].gobo < 0.5 && light_rest[li].panel < 0.5 && quad_apex_clear(li, ray);
+            let whole = (direct || walked) && light_rest[li].gobo < 0.5 && light_rest[li].panel < 0.5 && quad_clear(li, ray, 0.0, QUAD_APEX_PX);
             if subgroupBallot(whole).x == 0xFFFFFFFFu { return quad_scatter(li, ray, span); }
         }
         if !live { return vec3<f32>(0.0); }

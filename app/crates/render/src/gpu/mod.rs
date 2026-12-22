@@ -53,9 +53,7 @@ pub(crate) use camera::{camera_matrices, cascade_fits, sun_casters};
 pub(crate) use descriptors::{binding, rw_storage_entry, uniform_entry};
 pub(crate) use readback::{FrameFacts, PendingFrame};
 pub use stats::{CpuSpans, FrameTimings, RendererProfile, ShadowStats, UploadStats};
-pub(crate) use wgsl::{
-    UNCLEARED, scene_max as scene_max_wgsl, shader, specialize_wgsl_overrides,
-};
+pub(crate) use wgsl::{scene_max as scene_max_wgsl, shader, specialize_wgsl_overrides, UNCLEARED};
 
 /// Three bounded layers cover the part of a venue in which directional
 /// shadows remain useful. 2048² per layer costs 48 MiB in `Depth32Float`, versus
@@ -354,7 +352,8 @@ pub struct Gpu {
     medium_cache_pipeline: wgpu::ComputePipeline,
     /// The bake of each face's light in the haze (`panel_volume.rs`).
     panel_volume_layout: wgpu::BindGroupLayout,
-    panel_volume_pipeline: wgpu::ComputePipeline,
+    /// Without and with the march's shadows and cached extinction.
+    panel_volume_pipelines: [wgpu::ComputePipeline; 2],
     shadow_hierarchy_pipelines: crate::shadow_hierarchy::Pipelines,
     /// The baked volumetric density field. Belongs here rather than on the
     /// renderer because no frame mutates it — it is a function of the device

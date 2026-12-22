@@ -1,61 +1,63 @@
 // The haze's light from each face of cells, baked for this frame's camera
 // (`panel_volume.rs`): at each voxel of a face's brick, what the haze there
-// scatters toward the camera per unit of haze, `panel_scatter` along the
-// ray from the camera, tinted as the march tints it (`panel_tint`) and
-// tapered by the range and by the shared grid's share as the march tapers
-// it. Appended to `fixture_light.wgsl`, the haze's phase, the fog grid's and
-// `panel_volume.rs`'s preludes and `panel.wgsl`.
+// scatters toward the camera per unit of haze, `panel_scatter` along the ray
+// from the camera, tapered by the range and by the shared grid's share, as it
+// arrives: shadowed by the stage, where the march draws shadows, and dimmed
+// by the haze it came through. Appended to `beam_transport.wgsl`.
 
-struct PanelVolumeUniform {
-    // xyz: the camera, w: the white leak.
-    camera: vec4<f32>,
-};
+// The light each brick is for, by the brick's place in the atlas.
+@group(2) @binding(0) var<storage, read> bricks: array<u32>;
+@group(2) @binding(1) var panel_volume_out: texture_storage_3d<rgba16float, write>;
 
-// `panel_volume::Brick`.
-struct PanelBrick {
-    position: vec3<f32>,
-    depth: f32,
-    direction: vec3<f32>,
-    panel: f32,
-    cos_beam: f32,
-    cos_field: f32,
-    range: f32,
-    handover: f32,
-    tangent: f32,
-    slot: f32,
-    pad: vec2<f32>,
-};
+// Where in front of the face `voxel` lies, from the cone's position; it may
+// lie between voxels.
+fn brick_point(view: PanelBrickView, direction: vec3<f32>, voxel: vec3<f32>) -> vec3<f32> {
+    // The face itself sends nothing in front of it (`panel_lit`): the first
+    // slice takes the light just off it.
+    let h = max(panel_brick_height(voxel.z / (PANEL_BRICK.z - 1.0), view.depth), 1e-4 * view.depth);
+    let across = voxel.xy / (PANEL_BRICK.xy - 1.0) * 2.0 - 1.0;
+    let at = across * panel_brick_extent(view.reach, view.widen, view.depth, h);
+    return view.right * at.x + view.up * at.y + direction * h;
+}
 
-@group(0) @binding(0) var<uniform> volume: PanelVolumeUniform;
-@group(0) @binding(1) var<storage, read> bricks: array<PanelBrick>;
-@group(0) @binding(2) var<storage, read> panel_data: array<vec4<f32>>;
-@group(0) @binding(3) var panel_volume_out: texture_storage_3d<rgba16float, write>;
+// How much of a voxel the stage leaves lit: four points spread over it, two
+// deep along each of its axes.
+fn brick_visibility(li: u32, view: PanelBrickView, voxel: vec3<f32>) -> f32 {
+    if haze.shadow.x <= 0.0 || (light_rest[li].shadow_slot < 0.0 && haze.shadow.z <= 0.0) { return 1.0; }
+    let spread = array<vec3<f32>, 4>(
+        vec3<f32>(0.25, 0.25, 0.25), vec3<f32>(0.25, -0.25, -0.25),
+        vec3<f32>(-0.25, 0.25, -0.25), vec3<f32>(-0.25, -0.25, 0.25),
+    );
+    var lit = 0.0;
+    for (var i = 0u; i < 4u; i += 1u) {
+        let q = brick_point(view, light_rest[li].direction, voxel + spread[i]);
+        lit += 0.25 * fixture_shadow_visibility(light_core[li].position + q, li);
+    }
+    return lit;
+}
 
 @compute @workgroup_size(4, 4, 4)
 fn bake_panels(@builtin(global_invocation_id) id: vec3<u32>) {
     let layers = u32(PANEL_BRICK.z);
-    let brick = bricks[id.z / layers];
+    let li = bricks[id.z / layers];
     let voxel = vec3<u32>(id.xy, id.z % layers);
-    let start = u32(brick.panel);
-    let right = panel_data[start].xyz;
-    let up = cross(brick.direction, right);
-    let reach = panel_data[start + 2u].zw;
-    // The face itself sends nothing in front of it (`panel_lit`): the first
-    // slice takes the light just off it.
-    let h = max(panel_brick_height(f32(voxel.z) / (PANEL_BRICK.z - 1.0), brick.depth), 1e-4 * brick.depth);
-    let across = vec2<f32>(voxel.xy) / (PANEL_BRICK.xy - 1.0) * 2.0 - 1.0;
-    let at = across * panel_brick_extent(reach, brick.tangent * PANEL_WIDEN, brick.depth, h);
-    let q = right * at.x + up * at.y + brick.direction * h;
-    let toward = brick.position + q - volume.camera.xyz;
-    let ray = toward / max(length(toward), 1e-6);
-    let light = panel_scatter(brick.panel, brick.direction, brick.cos_beam, brick.cos_field, q, ray);
+    let core = light_core[li];
+    let rest = light_rest[li];
+    let view = panel_brick_view(li);
+    let q = brick_point(view, rest.direction, vec3<f32>(voxel));
+    let world = core.position + q;
+    let ray = normalize(world - haze.camera_pos.xyz);
     let distance = length(q);
-    let taper = beam_range_falloff(distance, brick.range)
-        * (1.0 - smoothstep(brick.handover, brick.handover * FOG_HANDOVER_BAND, distance));
-    let tint = mix(light.rgb, vec3<f32>(light.a), volume.camera.w);
+    var arrives = beam_range_falloff(distance, core.range) * (1.0 - grid_share(rest.handover, distance));
+    if GRID_FOG {
+        arrives *= exp(-light_optical_depth(li, world)) * brick_visibility(li, view, vec3<f32>(voxel));
+    } else {
+        arrives *= exp(-haze.depth.z * distance);
+    }
+    let light = panel_tint(panel_scatter(rest.panel, rest.direction, rest.cos_beam, rest.cos_field, q, ray));
     textureStore(
         panel_volume_out,
-        vec3<i32>(panel_brick_corner(u32(brick.slot))) + vec3<i32>(voxel),
-        vec4<f32>(tint * (taper / panel_brick_shape(reach, brick.direction, q, ray)), 0.0),
+        vec3<i32>(view.corner) + vec3<i32>(voxel),
+        vec4<f32>(light * (arrives / panel_brick_shape(view.reach, rest.direction, q, ray)), 0.0),
     );
 }

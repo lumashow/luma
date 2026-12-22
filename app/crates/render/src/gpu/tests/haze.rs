@@ -719,15 +719,63 @@ fn panel_haze_from_its_brick_keeps_the_reference_energy() -> anyhow::Result<()> 
     Ok(())
 }
 
+/// A picture's size, and its mean light in each square of `BLOCK` pixels.
+const BLOCKED: [u32; 2] = [160, 120];
+const BLOCK: usize = 20;
+fn blocks(picture: &[u8]) -> Vec<f64> {
+    const ROW: usize = BLOCKED[0] as usize / BLOCK;
+    let mut light = vec![0.0; ROW * (BLOCKED[1] as usize / BLOCK)];
+    for (i, pixel) in picture.chunks_exact(4).enumerate() {
+        let (x, y) = (i % BLOCKED[0] as usize, i / BLOCKED[0] as usize);
+        light[y / BLOCK * ROW + x / BLOCK] +=
+            pixel[..3].iter().map(|&c| f64::from(c)).sum::<f64>() / (3 * BLOCK * BLOCK) as f64;
+    }
+    light
+}
+
+/// A face's brick holds its light as it arrives, the stage's shadows and all:
+/// with a board across half of one bar's light, the haze is as dark behind
+/// the board, and as bright beside it, as the per-ray reference's.
+#[test]
+fn a_board_shades_the_haze_lit_from_a_brick() -> anyhow::Result<()> {
+    let mut renderer = Renderer::new()?;
+    for quality in [
+        crate::scene_desc::Quality::High,
+        crate::scene_desc::Quality::Medium,
+    ] {
+        let clear = bars_frame(quality);
+        let mut shaded = bars_frame(quality);
+        // The floor's square again, small and just below the bar.
+        let mut board = fixture_surface_frame(0).draws.remove(0);
+        board.model = Mat4::from_translation(Vec3::new(-1.0, 0.0, 2.7))
+            * Mat4::from_scale(Vec3::new(0.06, 0.06, 1.0));
+        shaded.draws.push(board);
+        let mut draw = |frame| renderer.render(frame, BLOCKED[0], BLOCKED[1], 1);
+        let clear = blocks(&draw(&clear)?);
+        let picture = blocks(&draw(&shaded)?);
+        let reference = blocks(&renderer.render_reference(&shaded, BLOCKED[0], BLOCKED[1], 32)?);
+        let shade = clear
+            .iter()
+            .zip(&reference)
+            .map(|(clear, shaded)| clear - shaded)
+            .fold(0.0, f64::max);
+        assert!(shade > 10.0, "the board must shade the haze: {shade}");
+        for (light, reference) in picture.iter().zip(&reference) {
+            assert!(
+                (light - reference).abs() < 0.1 * shade,
+                "{light} against {reference}, shaded by {shade}"
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Without the shared grid a face's brick holds its light over its whole
 /// throw, in voxels far apart. Bars that face the camera send the haze's
 /// forward peak through them: the haze keeps the per-ray reference's light
 /// in every part of the picture, near the bars and far to their sides.
 #[test]
 fn a_brick_as_deep_as_the_throw_keeps_the_haze_even() -> anyhow::Result<()> {
-    const SIZE: [u32; 2] = [160, 120];
-    const BLOCK: usize = 20;
-    const ROW: usize = SIZE[0] as usize / BLOCK;
     let mut renderer = Renderer::new()?;
     let mut frame = bars(
         crate::scene_desc::Quality::Low,
@@ -738,17 +786,8 @@ fn a_brick_as_deep_as_the_throw_keeps_the_haze_even() -> anyhow::Result<()> {
     for cone in &mut frame.fixture_cones {
         cone.intensity *= 0.03;
     }
-    let blocks = |picture: &[u8]| {
-        let mut light = vec![0.0; ROW * (SIZE[1] as usize / BLOCK)];
-        for (i, pixel) in picture.chunks_exact(4).enumerate() {
-            let (x, y) = (i % SIZE[0] as usize, i / SIZE[0] as usize);
-            light[y / BLOCK * ROW + x / BLOCK] +=
-                pixel[..3].iter().map(|&c| f64::from(c)).sum::<f64>() / (3 * BLOCK * BLOCK) as f64;
-        }
-        light
-    };
-    let reference = blocks(&renderer.render_reference(&frame, SIZE[0], SIZE[1], 32)?);
-    let low = blocks(&renderer.render(&frame, SIZE[0], SIZE[1], 1)?);
+    let reference = blocks(&renderer.render_reference(&frame, BLOCKED[0], BLOCKED[1], 32)?);
+    let low = blocks(&renderer.render(&frame, BLOCKED[0], BLOCKED[1], 1)?);
     assert!(
         reference.iter().all(|light| (20.0..240.0).contains(light)),
         "lit all over, and nowhere clipped: {reference:?}"

@@ -464,7 +464,7 @@ impl Renderer {
         } else {
             Vec::new()
         };
-        crate::panel_volume::mark(&mut panel_words, &panel_bricks);
+        crate::panel_volume::mark(&mut panel_words, &rests, &panel_bricks);
         self.panel_volume
             .ensure(&self.gpu.device, panel_bricks.len());
         // The far-field grid's radial extent: the haze uniform's `shadow.w`,
@@ -993,46 +993,14 @@ impl Renderer {
             wgpu::BufferUsages::STORAGE,
             "panels",
         );
-        if !panel_bricks.is_empty() {
-            let uniform = self.storage(
-                &mut encoder,
-                &[crate::panel_volume::Uniform {
-                    camera: frame.camera.eye.extend(Transport::WHITE_LEAK).to_array(),
-                }],
-                wgpu::BufferUsages::UNIFORM,
-                "panel-volume",
-            );
-            let bricks = self.storage(
+        let panel_brick_buf = (!panel_bricks.is_empty()).then(|| {
+            self.storage(
                 &mut encoder,
                 &panel_bricks,
                 wgpu::BufferUsages::STORAGE,
                 "panel-bricks",
-            );
-            let group = self
-                .gpu
-                .device
-                .create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("panel-volume"),
-                    layout: &self.gpu.panel_volume_layout,
-                    entries: &[
-                        binding(0, uniform.as_entire_binding()),
-                        binding(1, bricks.as_entire_binding()),
-                        binding(2, panel_buf.as_entire_binding()),
-                        binding(
-                            3,
-                            wgpu::BindingResource::TextureView(&self.panel_volume.view),
-                        ),
-                    ],
-                });
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("panel-volume"),
-                timestamp_writes: pass_queries.compute("panel-volume", None),
-            });
-            pass.set_pipeline(&self.gpu.panel_volume_pipeline);
-            pass.set_bind_group(0, &group, &[]);
-            let [x, y, z] = crate::panel_volume::dispatch(panel_bricks.len());
-            pass.dispatch_workgroups(x, y, z);
-        }
+            )
+        });
         let cluster_group = |label: &str, core: &wgpu::Buffer, rest: &wgpu::Buffer| {
             self.gpu
                 .device
@@ -2024,67 +1992,109 @@ impl Renderer {
                     wgpu::BufferUsages::UNIFORM,
                     &format!("haze-{k}"),
                 );
-                let haze_bind_group = |buffer: &wgpu::Buffer| {
-                    self.gpu
+                let haze_bind_group =
+                    |label: &str, medium: &wgpu::TextureView, bricks: &wgpu::TextureView| {
+                        self.gpu
+                            .device
+                            .create_bind_group(&wgpu::BindGroupDescriptor {
+                                label: Some(label),
+                                layout: &self.gpu.haze_layout,
+                                entries: &[
+                                    binding(0, haze_buf.as_entire_binding()),
+                                    binding(10, wgpu::BindingResource::TextureView(medium)),
+                                    binding(
+                                        11,
+                                        wgpu::BindingResource::TextureView(
+                                            &self.shadow_hierarchy.views[0],
+                                        ),
+                                    ),
+                                    binding(
+                                        12,
+                                        wgpu::BindingResource::TextureView(
+                                            &self.shadow_hierarchy.views[1],
+                                        ),
+                                    ),
+                                    binding(1, index_bindings.core.as_entire_binding()),
+                                    binding(2, index_bindings.rest.as_entire_binding()),
+                                    binding(3, wgpu::BindingResource::TextureView(&depth_view)),
+                                    binding(
+                                        4,
+                                        wgpu::BindingResource::TextureView(
+                                            &self.gpu.haze_field.view,
+                                        ),
+                                    ),
+                                    binding(
+                                        5,
+                                        wgpu::BindingResource::Sampler(
+                                            &self.gpu.haze_field.sampler,
+                                        ),
+                                    ),
+                                    binding(
+                                        crate::haze_sim::BINDING,
+                                        wgpu::BindingResource::TextureView(&haze_sim_view),
+                                    ),
+                                    binding(6, fixture_shadow_matrix_buf.as_entire_binding()),
+                                    binding(13, panel_buf.as_entire_binding()),
+                                    binding(14, wgpu::BindingResource::TextureView(bricks)),
+                                    binding(
+                                        7,
+                                        wgpu::BindingResource::TextureView(
+                                            &self.fixture_shadow_map,
+                                        ),
+                                    ),
+                                    binding(8, self.visibility.buffer.as_entire_binding()),
+                                    binding(
+                                        9,
+                                        wgpu::BindingResource::TextureView(
+                                            &self.fixture_shadow_map_extra,
+                                        ),
+                                    ),
+                                ],
+                            })
+                    };
+                let static_field = &self.gpu.haze_field.view;
+                let bind_group =
+                    haze_bind_group("haze", &self.medium_cache.view, &self.panel_volume.view);
+                let encode_panel_volume = |encoder: &mut wgpu::CommandEncoder,
+                                           pass_queries: &mut crate::pass_profile::PassQueries<
+                    '_,
+                >| {
+                    let Some(brick_list) = &panel_brick_buf else {
+                        return;
+                    };
+                    // The bake writes the atlas, so its slot holds the
+                    // static field.
+                    let haze =
+                        haze_bind_group("panel-volume", &self.medium_cache.view, static_field);
+                    let output = self
+                        .gpu
                         .device
                         .create_bind_group(&wgpu::BindGroupDescriptor {
-                            label: Some("haze"),
-                            layout: &self.gpu.haze_layout,
+                            label: Some("panel-volume"),
+                            layout: &self.gpu.panel_volume_layout,
                             entries: &[
-                                binding(0, buffer.as_entire_binding()),
+                                binding(0, brick_list.as_entire_binding()),
                                 binding(
-                                    10,
-                                    wgpu::BindingResource::TextureView(&self.medium_cache.view),
-                                ),
-                                binding(
-                                    11,
-                                    wgpu::BindingResource::TextureView(
-                                        &self.shadow_hierarchy.views[0],
-                                    ),
-                                ),
-                                binding(
-                                    12,
-                                    wgpu::BindingResource::TextureView(
-                                        &self.shadow_hierarchy.views[1],
-                                    ),
-                                ),
-                                binding(1, index_bindings.core.as_entire_binding()),
-                                binding(2, index_bindings.rest.as_entire_binding()),
-                                binding(3, wgpu::BindingResource::TextureView(&depth_view)),
-                                binding(
-                                    4,
-                                    wgpu::BindingResource::TextureView(&self.gpu.haze_field.view),
-                                ),
-                                binding(
-                                    5,
-                                    wgpu::BindingResource::Sampler(&self.gpu.haze_field.sampler),
-                                ),
-                                binding(
-                                    crate::haze_sim::BINDING,
-                                    wgpu::BindingResource::TextureView(&haze_sim_view),
-                                ),
-                                binding(6, fixture_shadow_matrix_buf.as_entire_binding()),
-                                binding(13, panel_buf.as_entire_binding()),
-                                binding(
-                                    14,
+                                    1,
                                     wgpu::BindingResource::TextureView(&self.panel_volume.view),
                                 ),
-                                binding(
-                                    7,
-                                    wgpu::BindingResource::TextureView(&self.fixture_shadow_map),
-                                ),
-                                binding(8, self.visibility.buffer.as_entire_binding()),
-                                binding(
-                                    9,
-                                    wgpu::BindingResource::TextureView(
-                                        &self.fixture_shadow_map_extra,
-                                    ),
-                                ),
                             ],
-                        })
+                        });
+                    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                        label: Some("panel-volume"),
+                        timestamp_writes: pass_queries.compute("panel-volume", None),
+                    });
+                    pass.set_pipeline(
+                        &self.gpu.panel_volume_pipelines[usize::from(budget.marched)],
+                    );
+                    pass.set_bind_group(0, &haze, &[]);
+                    pass.set_bind_group(1, &light_index_bg, &[]);
+                    pass.set_bind_group(2, &output, &[]);
+                    let [x, y, z] = crate::panel_volume::dispatch(panel_bricks.len());
+                    pass.dispatch_workgroups(x, y, z);
                 };
-                let bind_group = haze_bind_group(&haze_buf);
                 if !budget.marched {
+                    encode_panel_volume(&mut encoder, &mut pass_queries);
                     let output = self
                         .gpu
                         .device
@@ -2117,69 +2127,12 @@ impl Renderer {
                     );
                     continue;
                 }
-                // The fill and classify passes never sample the medium cache, but
-                // a bind group that carries it would make them wait for the
-                // medium-cache pass; this one binds the static density field in
-                // its place so they can start as soon as the shadow maps, the
-                // hierarchy and the light index are done.
-                let bind_group_early =
-                    self.gpu
-                        .device
-                        .create_bind_group(&wgpu::BindGroupDescriptor {
-                            label: Some("haze-early"),
-                            layout: &self.gpu.haze_layout,
-                            entries: &[
-                                binding(0, haze_buf.as_entire_binding()),
-                                binding(
-                                    10,
-                                    wgpu::BindingResource::TextureView(&self.gpu.haze_field.view),
-                                ),
-                                binding(
-                                    11,
-                                    wgpu::BindingResource::TextureView(
-                                        &self.shadow_hierarchy.views[0],
-                                    ),
-                                ),
-                                binding(
-                                    12,
-                                    wgpu::BindingResource::TextureView(
-                                        &self.shadow_hierarchy.views[1],
-                                    ),
-                                ),
-                                binding(1, index_bindings.core.as_entire_binding()),
-                                binding(2, index_bindings.rest.as_entire_binding()),
-                                binding(3, wgpu::BindingResource::TextureView(&depth_view)),
-                                binding(
-                                    4,
-                                    wgpu::BindingResource::TextureView(&self.gpu.haze_field.view),
-                                ),
-                                binding(
-                                    5,
-                                    wgpu::BindingResource::Sampler(&self.gpu.haze_field.sampler),
-                                ),
-                                binding(
-                                    crate::haze_sim::BINDING,
-                                    wgpu::BindingResource::TextureView(&haze_sim_view),
-                                ),
-                                binding(6, fixture_shadow_matrix_buf.as_entire_binding()),
-                                binding(13, panel_buf.as_entire_binding()),
-                                binding(
-                                    14,
-                                    wgpu::BindingResource::TextureView(&self.panel_volume.view),
-                                ),
-                                binding(
-                                    7,
-                                    wgpu::BindingResource::TextureView(&self.fixture_shadow_map),
-                                ),
-                                binding(8, self.visibility.buffer.as_entire_binding()),
-                                binding(
-                                    9,
-                                    wgpu::BindingResource::TextureView(
-                                        &self.fixture_shadow_map_extra,
-                                    ),
-                                ),
-                            ],
-                        });
+                // The fill and classify passes sample neither the medium cache nor
+                // the bricks, but a bind group that carried them would make them
+                // wait for the passes that fill those; this one binds the static
+                // density field in their places so they can start as soon as the
+                // shadow maps, the hierarchy and the light index are done.
+                let bind_group_early = haze_bind_group("haze-early", static_field, static_field);
                 if grid_fog && k == 0 {
                     // Classify needs shadow maps, depth and the light index. It
                     // samples neither the medium cache nor the grid, so it
@@ -2372,6 +2325,7 @@ impl Renderer {
                 // direct stores; the fragment pass below accumulates the MIS
                 // estimator's subframes.
                 if !per_ray {
+                    encode_panel_volume(&mut encoder, &mut pass_queries);
                     let output_entries = [
                         binding(0, wgpu::BindingResource::TextureView(&fog_grid)),
                         binding(1, wgpu::BindingResource::TextureView(&haze_view)),

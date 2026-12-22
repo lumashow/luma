@@ -55,9 +55,13 @@ fn analytic_panel(li: u32, ray: SceneRay, span: vec2<f32>, clear: f32) -> vec3<f
             let q = oc + ray.dir * t;
             let distance = length(q);
             let density = medium_envelope(haze.medium, haze.camera_pos.xyz + ray.dir * t);
-            let transmittance = exp(-sigma * (t - clear + distance));
-            sum += panel_haze_light(brick, li, q, distance, ray.dir)
-                * (weights[j] * density * transmittance * (1.0 + tangent * tangent));
+            var light: vec3<f32>;
+            if brick.slot >= 0.0 {
+                light = panel_brick_light(brick, rest.direction, q, ray.dir);
+            } else {
+                light = panel_cell_light(li, q, distance, ray.dir) * exp(-sigma * distance);
+            }
+            sum += light * (weights[j] * density * exp(-sigma * (t - clear)) * (1.0 + tangent * tangent));
         }
     }
     return sum * (half * h * rest.intensity * rest.haze_gain * haze.tuning.w * sigma);

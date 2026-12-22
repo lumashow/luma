@@ -90,33 +90,33 @@ fn grid_slices(uv_at: vec2<f32>, ray: SceneRay, near: f32, first: u32, step: u32
     return scattered;
 }
 
-// `grid_slices` for this pixel. Sharing, as the beams do (`quad_scatter`),
-// a 2x2 quad walks the quad-centre ray up to its nearest hit once, each lane
-// a quarter of the slices, and each pixel adds its own ray behind that.
+// `grid_slices` for this pixel, and what its quad has shared before it
+// (`quad_light`). Sharing, as the beams do (`quad_scatter`), a 2x2 quad walks
+// the quad-centre ray up to its nearest hit once, each lane a quarter of the
+// slices, and each pixel adds its own ray behind that.
 // Neither what the grid holds nor the haze varies across a quad: the light
 // is in cells eight pixels wide and the haze's finest wisps (`haze_sim.rs`'s
 // cells) are tens of pixels across wherever a camera stands.
-fn grid_scatter(frag: vec2<f32>, ray: SceneRay, share: bool) -> vec3<f32> {
+fn grid_scatter(frag: vec2<f32>, ray: SceneRay) -> vec3<f32> {
     let pixels = vec2<f32>(haze.transport.w, haze.transport.z);
-    if !share { return grid_slices(frag / pixels, ray, 0.0, 0u, 1u); }
-    var quad_sum = grid_slices(quad_ray.uv, quad_ray, 0.0, quad_j, 4u);
+    if !quad_share { return grid_slices(frag / pixels, ray, 0.0, 0u, 1u); }
+    var quad_sum = quad_light + grid_slices(quad_ray.uv, quad_ray, 0.0, quad_j, 4u);
     quad_sum += subgroupShuffleXor(quad_sum, 1u);
     quad_sum += subgroupShuffleXor(quad_sum, 8u);
     var result = quad_interpolate_rgb(quad_sum);
-    if ray.hit_dist - quad_hit_min > max(QUAD_GATE_M, quad_hit_min * QUAD_GATE_FRAC) {
+    if quad_behind(ray) {
         result += grid_slices(frag / pixels, ray, quad_hit_min, 0u, 1u);
     }
     return result;
 }
 
 // The compute kernels' output for one pixel: the per-light sum plus the
-// far-field grid's share, with linear view depth in alpha. `share` must be
-// block-uniform: whether the block shares the grid's walk by quads.
-fn native_output(frag: vec2<f32>, ray: SceneRay, lights: vec3<f32>, share: bool) -> vec4<f32> {
+// far-field grid's share, with linear view depth in alpha.
+fn native_output(frag: vec2<f32>, ray: SceneRay, lights: vec3<f32>) -> vec4<f32> {
     if haze.params.y < 0.001 {
         return vec4<f32>(0.0, 0.0, 0.0, ray.view_depth);
     }
-    return vec4<f32>(lights + grid_scatter(frag, ray, share), ray.view_depth);
+    return vec4<f32>(lights + grid_scatter(frag, ray), ray.view_depth);
 }
 
 @group(2) @binding(1) var haze_out: texture_storage_2d<rgba16float, write>;
@@ -141,7 +141,6 @@ fn compute_haze(@builtin(workgroup_id) group: vec3<u32>,
             deterministic += beam_scatter_cached(li, ray);
         }
     }
-    let share = grid_quad_share();
     if !cache_in_bounds { return; }
-    textureStore(haze_out, vec2<i32>(pixel), native_output(frag, ray, deterministic, share));
+    textureStore(haze_out, vec2<i32>(pixel), native_output(frag, ray, deterministic));
 }

@@ -50,19 +50,6 @@ pub(super) fn beam_transport_wgsl() -> String {
     )
 }
 
-/// The bake of each face's light in the haze (`panel_volume.rs`).
-pub(super) fn panel_volume_wgsl() -> String {
-    format!(
-        "{}{}{}{}{}{}",
-        include_str!("../shaders/fixture_light.wgsl"),
-        crate::haze_phase::prelude(),
-        crate::fog_grid::prelude(),
-        crate::panel_volume::prelude(),
-        include_str!("../shaders/panel_volume.wgsl"),
-        include_str!("../shaders/panel.wgsl")
-    )
-}
-
 pub(super) fn composite_wgsl() -> String {
     format!(
         "{}{}{}{}{}{}{}{}{}{}",
