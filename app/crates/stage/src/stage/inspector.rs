@@ -354,7 +354,7 @@ fn area_fields(s: &Luma, build: &Build, node: &str, area: &Area, card: El) -> El
                 "audience-crowd",
                 f64::from(view.crowd()),
                 0.0,
-                f64::from(crate::visualizer::MOST_PEOPLE),
+                f64::from(audience::MOST_PEOPLE),
                 10.0,
                 SELECTED_CARD_CONTROL_W,
                 |s: &mut Luma, value: f64, _tx: &mut Tx| crate::visualizer::set_crowd(s, value),

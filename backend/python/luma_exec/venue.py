@@ -1250,6 +1250,20 @@ class LaserWindow:
         return f"LaserWindow(turn={self.turn}, tilt={self.tilt}, set={self.set})"
 
 
+def _people(value: Any) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise LumaHostCallError("invalid_argument", "people is a whole number of people")
+    return value
+
+
+def _say_when_nobody_comes(response: Mapping[str, Any]) -> None:
+    if response["areas"] and not response["people"]:
+        print(
+            "audience: the person's Crowd dial is at 0, so their stage shows nobody until they "
+            "turn it up: it is in the stage's view menu and on an audience area's card"
+        )
+
+
 class AudienceArea:
     """One area of the floor the venue's audience stands in.
 
@@ -1538,6 +1552,7 @@ class Venue:
         grid: bool = False,
         camera: Any = None,
         focus: Any = None,
+        people: int | None = None,
     ) -> StageImage:
         """Render the stage at `t` seconds and return the resulting figure.
 
@@ -1580,6 +1595,11 @@ class Venue:
         `{"eye": (u, v, z), "target": (u, v, z), "fov": 50}`. Each render
         prints where it looked from and which way the picture is turned.
 
+        `people=400` stands that many people, up to 4000, where the audience
+        does (see `audience()`), waiting for the music: to check an area you
+        drew, or how a show reads over heads. Without it the floor is empty,
+        and nobody is in the way of the rig.
+
         Raises `LumaHostCallError` for a value that is not finite or is out of
         range: `t`, `house`, `sun`, or a frame side outside 1 to 2000 pixels.
         """
@@ -1609,6 +1629,7 @@ class Venue:
             "grid": bool(grid),
             "camera": None if camera is None else _camera(camera),
             "focus": None if focus is None else _targets("focus", focus),
+            "people": None if people is None else _people(people),
         }
         if edit is not None:
             from .score import Edit
@@ -2674,7 +2695,9 @@ class Venue:
             payload["venueDress"] = str(dress)
         if phones is not None:
             payload["venuePhones"] = _finite("phones", phones)
-        return tuple(AudienceArea(row) for row in self._verb("venue.audience", payload)["areas"])
+        response = self._verb("venue.audience", payload)
+        _say_when_nobody_comes(response)
+        return tuple(AudienceArea(row) for row in response["areas"])
 
     def audience_area(
         self,
@@ -2704,7 +2727,8 @@ class Venue:
         code of its own, by the names `audience` has: `dress="club"` for a VIP
         deck, `"auto"` for the venue's. `phones` is its own share of people
         with their phones out, as `audience` has it. How many people come is
-        the person's own Crowd dial, not the venue's.
+        the person's own Crowd dial, not the venue's; `render(people=400)` shows
+        you the area with people in it.
         """
         payload: dict[str, Any] = {}
         if area is not None:
@@ -2727,6 +2751,7 @@ class Venue:
         if not payload:
             raise LumaHostCallError("invalid_argument", "audience_area needs an outline")
         response = self._verb("venue.audience", payload)
+        _say_when_nobody_comes(response)
         return next(
             AudienceArea(row) for row in response["areas"] if row["id"] == response["changed"]
         )

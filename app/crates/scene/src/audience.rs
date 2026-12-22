@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use glam::{DMat4, DVec2, DVec3};
 
 use crate::build::{facade_from_three, three_from_facade};
-use crate::venue::{MAX_OFFSET_M, Node, Params, VenueGraph};
+use crate::venue::{MAX_OFFSET_M, Node, NodeKind, Params, ResolvedVenue, VenueGraph};
 
 /// What an area's node has for a `catalog_ref`.
 pub const AREA_REF: &str = "audience/area";
@@ -254,13 +254,32 @@ impl Area {
     }
 }
 
+/// The most people a venue is filled with.
+pub const MOST_PEOPLE: u32 = 4000;
+
 /// An area where it stands in the venue.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Placed {
     pub node: String,
+    pub label: Option<String>,
     pub area: Area,
     /// Above the venue's floor, metres.
     pub height: f64,
+}
+
+impl Placed {
+    fn at(node: &str, label: Option<&str>, mut area: Area, world: DMat4) -> Self {
+        for corner in &mut area.outline {
+            let at = world.transform_point3(three_from_facade(corner.extend(0.0)));
+            *corner = facade_from_three(at).truncate();
+        }
+        Self {
+            node: node.to_owned(),
+            label: label.map(str::to_owned),
+            area,
+            height: facade_from_three(world.transform_point3(DVec3::ZERO)).z,
+        }
+    }
 }
 
 /// Every area of a venue, by node id. `pose` is each node's in the solved
@@ -269,27 +288,65 @@ pub fn placed(graph: &VenueGraph, pose: impl Fn(&str) -> Option<DMat4>) -> Vec<P
     let mut areas: Vec<Placed> = graph
         .nodes()
         .filter_map(|node| {
-            let mut area = Area::of(node)?;
-            let pose = pose(&node.id)?;
-            for corner in &mut area.outline {
-                let at = pose.transform_point3(three_from_facade(corner.extend(0.0)));
-                *corner = facade_from_three(at).truncate();
-            }
-            Some(Placed {
-                node: node.id.clone(),
-                area,
-                height: facade_from_three(pose.transform_point3(DVec3::ZERO)).z,
-            })
+            let (area, world) = (Area::of(node)?, pose(&node.id)?);
+            Some(Placed::at(&node.id, node.label.as_deref(), area, world))
         })
         .collect();
     areas.sort_by(|a, b| a.node.cmp(&b.node));
     areas
 }
 
+/// A venue's audience: where it stands, and what it is like where an area does
+/// not say.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Audience {
+    /// By node id. With none, people stand on the open floor before the stage.
+    pub areas: Vec<Placed>,
+    pub dress: Option<DressCode>,
+    /// How many ever take their phones out, 0 to 1.
+    pub phones: f64,
+}
+
+impl Default for Audience {
+    fn default() -> Self {
+        Self {
+            areas: Vec::new(),
+            dress: None,
+            phones: USUAL_PHONES,
+        }
+    }
+}
+
+impl Audience {
+    #[must_use]
+    pub fn of(venue: &ResolvedVenue) -> Self {
+        let root = venue.poses().find(|pose| pose.kind == NodeKind::Venue);
+        let root = root.map(|pose| &pose.params);
+        let mut areas: Vec<Placed> = venue
+            .poses()
+            .filter(|pose| pose.catalog_ref.as_deref() == Some(AREA_REF))
+            .filter_map(|pose| {
+                let area = Area::read(&pose.params)?;
+                Some(Placed::at(
+                    &pose.node,
+                    pose.label.as_deref(),
+                    area,
+                    pose.world,
+                ))
+            })
+            .collect();
+        areas.sort_by(|a, b| a.node.cmp(&b.node));
+        Self {
+            areas,
+            dress: root.and_then(DressCode::of),
+            phones: root.and_then(phones).unwrap_or(USUAL_PHONES),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::venue::NodeKind;
 
     fn corners(points: &[(f64, f64)]) -> Vec<DVec2> {
         points.iter().map(|p| DVec2::new(p.0, p.1)).collect()

@@ -20,7 +20,6 @@ mod view_panel;
 mod viewport;
 
 pub(crate) use chrome::{Chrome, visualizer};
-pub(crate) use crowd::MOST as MOST_PEOPLE;
 pub(crate) use navigation::{ZOOM_IN, ZOOM_OUT};
 pub(crate) use rig::load_models;
 pub use rig::scene;

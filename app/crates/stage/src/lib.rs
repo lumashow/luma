@@ -268,6 +268,7 @@ fn preview(s: &Luma) -> luma_core::preview::Build {
             luma_lib::stage_render::Aim::View(luma_scene::View::Front),
             None,
             size,
+            None,
         )
     })
 }

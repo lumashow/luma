@@ -24,6 +24,7 @@ use luma_render::frame::Moment;
 use luma_render::scene_desc::{self, RenderSettings};
 use luma_render::{assets, build_frame_at, footage, Renderer, DEFAULT_SUBFRAMES};
 use luma_scene::asset::AssetRef;
+use luma_scene::audience::Audience;
 use luma_scene::coords;
 use luma_scene::environment::{VenueEnvironment, VenueHaze};
 use luma_scene::mesh::import::Budget;
@@ -279,6 +280,15 @@ impl VenueGeometry {
                 pos[2] as f32,
             )))
         })
+    }
+
+    /// `count` people where this venue's audience stands.
+    #[must_use]
+    pub fn people(&self, count: u32) -> People {
+        People {
+            audience: Audience::of(&self.venue),
+            count,
+        }
     }
 
     #[must_use]
@@ -586,6 +596,13 @@ pub struct Shot {
     pub size: (u32, u32),
     pub lasers: crate::laser::LaserRig,
     pub lights: StageLights,
+    pub people: Option<People>,
+}
+
+/// Who stands in a picture, as they do before there is any music.
+pub struct People {
+    pub audience: Audience,
+    pub count: u32,
 }
 
 /// Installs the camera: the view is fitted against the scene's own
@@ -611,6 +628,7 @@ pub fn render_rgba(
             shot.size.0.clamp(1, MAX_DIMENSION),
             shot.size.1.clamp(1, MAX_DIMENSION),
         ),
+        shot.people,
     )?;
     let (width, height) = sequence.size();
     // A still is one moment; nothing before it is its predecessor.
@@ -707,6 +725,7 @@ impl Sequence {
         aim: Aim,
         booth: Option<Vec3>,
         size: (u32, u32),
+        people: Option<People>,
     ) -> Result<Self, String> {
         let size = (size.0.max(1), size.1.max(1));
         let camera = aim.camera(&scene, &definitions, booth, size);
@@ -722,6 +741,7 @@ impl Sequence {
                 camera,
                 size,
                 meshes_root,
+                people,
             })))
             .map_err(|_| "the offscreen renderer stopped".to_string())?;
         Ok(Self { id, size })
@@ -820,6 +840,7 @@ struct Installed {
     lights: StageLights,
     size: (u32, u32),
     meshes_root: PathBuf,
+    people: Option<People>,
 }
 
 /// wgpu's Metal surface types are neither `Send` nor `Sync`, so a [`Renderer`]
@@ -950,6 +971,9 @@ fn one_frame(
     .map_err(|error| format!("could not assemble the frame: {error}"))?;
     if let Some(state) = state {
         frame.lasers = laser_scans(&scene.lasers, state, None, moment.time);
+    }
+    if let Some(People { audience, count }) = &scene.people {
+        frame.crowd = frame.waiting(audience, &scene.scene.pieces, *count as usize);
     }
     frame.camera = footage::turned(
         camera,

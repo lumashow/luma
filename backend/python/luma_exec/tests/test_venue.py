@@ -253,12 +253,13 @@ class VenueGroupTests(unittest.TestCase):
 
     def test_an_audience_area_is_drawn_and_changed_by_its_handle(self) -> None:
         calls = []
+        people = 0
         row = {"id": "a1", "label": "Pit", "outline": [[0, 1], [4, 1], [2, 5]],
                "height": 0, "density": 1, "dress": "auto", "phones": 0.2, "size": 8}
 
         def host_call(method, payload):
             calls.append((method, payload))
-            return {"areas": [row], "changed": "a1" if payload else None}
+            return {"areas": [row], "changed": "a1" if payload else None, "people": people}
 
         venue = Venue({}, host_call=host_call, workspace=Path(tempfile.mkdtemp()))
         pit = venue.audience_area([(0, 1), (4, 1), (2, 5)], label="Pit")
@@ -277,6 +278,11 @@ class VenueGroupTests(unittest.TestCase):
         self.assertEqual(calls[-1], ("venue.audience", {}))
         with self.assertRaises(LumaHostCallError):
             venue.audience_area()
+        # Whoever draws an area nobody will be seen in hears of it.
+        for people, said in ((0, True), (300, False)):
+            with redirect_stdout(io.StringIO()) as out:
+                venue.audience()
+            self.assertEqual("Crowd" in out.getvalue(), said)
 
     def test_the_laser_window_reads_and_sets(self) -> None:
         calls = []
@@ -340,6 +346,7 @@ class VenueRenderTests(unittest.TestCase):
                         "grid": False,
                         "camera": None,
                         "focus": None,
+                        "people": None,
                     },
                 )
             ],
@@ -349,6 +356,13 @@ class VenueRenderTests(unittest.TestCase):
         self.assertEqual(repr(shot), "<StageImage dj t=12.5s 320x200>")
         self.assertTrue(shot.path.is_absolute())
         self.assertEqual(shot.read_bytes()[:8], b"\x89PNG\r\n\x1a\n")
+
+    def test_a_render_holds_people_only_when_asked(self) -> None:
+        self.venue.render(people=400)
+        self.assertEqual(self.host.calls[-1][1]["people"], 400)
+        for wrong in (-1, 2.5, True):
+            with self.assertRaises(LumaHostCallError):
+                self.venue.render(people=wrong)
 
     def test_render_with_edit_sends_a_bare_score_document(self) -> None:
         """`RenderRequest.edit` deserializes as a bare `luma_patterns::Score`

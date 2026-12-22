@@ -381,13 +381,9 @@ impl Visualizer {
         stage.lasers = rig.lasers.clone();
         stage.scene = Some(scene);
         let build = self.build.as_ref();
-        stage.crowd.moved(
-            build.map(crate::stage::Build::areas).unwrap_or_default(),
-            build.and_then(|build| build.dress(build.room().0)),
-            build.map_or(luma_scene::audience::USUAL_PHONES, |build| {
-                build.phones(build.room().0)
-            }),
-        );
+        stage
+            .crowd
+            .moved(build.map(crate::stage::Build::audience).unwrap_or_default());
         // A new scene is a frame owed. The idle gate's key deliberately does
         // not carry scene contents, so a resting viewport handed a reloaded
         // rig would keep re-presenting the room it had — a deleted piece

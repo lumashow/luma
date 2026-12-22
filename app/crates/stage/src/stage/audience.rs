@@ -4,7 +4,7 @@
 use glam::{DVec2, Vec2, Vec4};
 use luma_core::Luma;
 use luma_scene::audience::{
-    self, Area, DRESS_PARAM, DressCode, PHONES_PARAM, Placed, USUAL_PHONES,
+    self, Area, Audience, DRESS_PARAM, DressCode, PHONES_PARAM, Placed, USUAL_PHONES,
 };
 use luma_scene::build::three_from_facade;
 use luma_scene::{Camera, Ray};
@@ -87,6 +87,15 @@ fn pulled(was: &[DVec2], grip: Grip, from: DVec2, to: DVec2) -> Vec<DVec2> {
 impl Build {
     pub(crate) fn areas(&self) -> Vec<Placed> {
         audience::placed(&self.graph, |node| self.room.pose(node))
+    }
+
+    pub(crate) fn audience(&self) -> Audience {
+        let root = self.room().0;
+        Audience {
+            areas: self.areas(),
+            dress: self.dress(root),
+            phones: self.phones(root),
+        }
     }
 
     /// The dress code a node names, the one being chosen included.

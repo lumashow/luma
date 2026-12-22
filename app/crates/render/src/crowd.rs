@@ -22,9 +22,10 @@ use std::ops::Range;
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec2, Vec3};
 use luma_crowd::library::{FRAMES_PER_BEAT, Library, Sheet, Vertex};
+use luma_crowd::night::{Night, VENUE_SEED};
 use luma_crowd::place::{Blocked, Decks, Floor};
 use luma_crowd::{COLORS, Limbs, Motion, Person, Prop};
-use luma_scene::audience::DressCode;
+use luma_scene::audience::{Audience, DressCode};
 
 use luma_scene::coords::{three_pose_from_data, three_to_world_basis};
 
@@ -206,21 +207,14 @@ impl Frame {
             .fold(0.0, f32::max)
     }
 
-    /// The floors an audience of `count` stands on: the areas somebody drew,
-    /// or the open floor before the stage. `dress` is the venue's code and
-    /// `phones` its share of them, for whoever stands where there is no
-    /// other. Each came to see who plays
-    /// nearest to it.
+    /// The floors `count` of `audience` stand on: the areas somebody drew, or
+    /// the open floor before the stage. Each came to see who plays nearest to
+    /// it.
     #[must_use]
-    pub fn floors(
-        &self,
-        areas: &[luma_scene::audience::Placed],
-        dress: Option<DressCode>,
-        phones: f64,
-        decks: &[Decks],
-        count: usize,
-    ) -> Vec<Floor> {
-        let dress = dress.unwrap_or(DressCode::usual(self.sky.is_some()));
+    pub fn floors(&self, audience: &Audience, decks: &[Decks], count: usize) -> Vec<Floor> {
+        let usual = DressCode::usual(self.sky.is_some());
+        let (dress, phones) = (audience.dress.unwrap_or(usual), audience.phones);
+        let areas = &audience.areas;
         let mut open = self.floor_before_stage(dress, phones as f32, count);
         let nearest = |outline: &[Vec2], or: Vec2| {
             let middle = outline.iter().sum::<Vec2>() / outline.len().max(1) as f32;
@@ -254,6 +248,16 @@ impl Frame {
                 front,
                 room: open.room,
             })
+            .collect()
+    }
+
+    /// `count` of `audience` as they stand about before there is any music.
+    #[must_use]
+    pub fn waiting(&self, audience: &Audience, pieces: &[Piece], count: usize) -> Vec<Person> {
+        let decks = self.decks(pieces);
+        let floors = self.floors(audience, &decks, count);
+        Night::new(&floors, &decks, count, VENUE_SEED)
+            .people()
             .collect()
     }
 

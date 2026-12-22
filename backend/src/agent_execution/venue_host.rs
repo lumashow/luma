@@ -43,7 +43,7 @@ use crate::services::stage_ops::{AimTarget, AreaChange, Draft, Filter, Stage, St
 use crate::stage_render::{self, Shot, VenueGeometry, MAX_DIMENSION};
 use crate::sync::triggers::TurnAttribution;
 use crate::sync::venue_files::VenueFiles;
-use luma_scene::audience::DressCode;
+use luma_scene::audience::{DressCode, MOST_PEOPLE};
 use luma_scene::environment::{HazeAppearance, SkyParams, VenueEnvironment, VenueHaze};
 use luma_scene::venue_tiles::TileMap;
 use luma_scene::View;
@@ -117,6 +117,12 @@ impl VenueHost {
         let height = checked_dimension("height", request.height)?;
         let time = self.checked_time(request.t).await?;
         let lighting = dialed(request.house, request.sun)?;
+        if let Some(count) = request.people.filter(|count| *count > MOST_PEOPLE) {
+            return Err(HostCallError::new(
+                "invalid_people",
+                format!("a render holds up to {MOST_PEOPLE} people, not {count}"),
+            ));
+        }
 
         // One venue snapshot for the geometry *and* the selection: a mark on a
         // fixture that is not in the frame is worse than no mark at all.
@@ -184,6 +190,7 @@ impl VenueHost {
                 } else {
                     Floor::Plain
                 },
+                people: request.people,
             },
         )
         .await
@@ -199,6 +206,7 @@ impl VenueHost {
             state,
             size: (width, height),
             floor,
+            people,
         } = shot;
         let (mut scene, definitions) = geometry.scene();
         // The look the operator's stage uses, so a still is what they see:
@@ -215,6 +223,7 @@ impl VenueHost {
         let (camera, visible) = lens.camera(&scene, &definitions, booth, (width, height));
         let lasers = geometry.lasers.clone();
         let lights = geometry.lights();
+        let people = people.map(|count| geometry.people(count));
         let meshes_root = crate::resources::meshes_root(Some(&self.resources_root));
 
         // The GPU render is a blocking submit-and-map. Running it on a blocking
@@ -231,6 +240,7 @@ impl VenueHost {
                     size: (width, height),
                     lasers,
                     lights,
+                    people,
                 },
                 meshes_root,
             )
@@ -1062,13 +1072,16 @@ impl VenueHost {
             None
         };
         let audience = self.stage().audience().await?;
+        let settings = crate::settings::load_settings(&self.pool)
+            .await
+            .map_err(|error| HostCallError::new("internal", error))?;
         let areas: Vec<Value> = audience
             .areas
             .into_iter()
-            .map(|(placed, label)| {
+            .map(|placed| {
                 json!({
                     "id": placed.node,
-                    "label": label,
+                    "label": placed.label,
                     "outline": placed.area.outline.iter().map(|at| at.to_array()).collect::<Vec<_>>(),
                     "height": placed.height,
                     "density": placed.area.density,
@@ -1083,6 +1096,7 @@ impl VenueHost {
             "areas": areas,
             "dress": dress_name(audience.dress),
             "phones": audience.phones,
+            "people": settings.stage_crowd,
         }))
     }
 
@@ -1443,6 +1457,7 @@ impl VenueHost {
                 state: None,
                 size: (width, height),
                 floor: Floor::None,
+                people: None,
             },
         )
         .await
@@ -2185,6 +2200,7 @@ struct Shoot {
     state: Option<UniverseState>,
     size: (u32, u32),
     floor: Floor,
+    people: Option<u32>,
 }
 
 /// What the picture stands on.
@@ -2606,6 +2622,8 @@ struct RenderRequest {
     /// and otherwise only draws lines over the light.
     #[serde(default)]
     grid: bool,
+    /// How many people stand where the audience does; nobody unless asked for.
+    people: Option<u32>,
 }
 
 #[cfg(test)]

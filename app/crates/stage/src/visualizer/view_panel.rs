@@ -145,7 +145,7 @@ pub(super) fn view_page(state: &Visualizer) -> El {
         "Crowd",
         controls.crowd as f32,
         0.,
-        super::crowd::MOST as f32,
+        luma_scene::audience::MOST_PEOPLE as f32,
         ViewValue::Crowd,
     ));
     page([cost, crowd, chrome])

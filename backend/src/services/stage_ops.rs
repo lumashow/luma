@@ -217,15 +217,6 @@ pub struct AreaChange<'a> {
     pub label: Option<&'a str>,
 }
 
-/// A venue's audience.
-pub struct Audience {
-    pub dress: Option<DressCode>,
-    /// How many ever take their phones out, 0 to 1.
-    pub phones: f64,
-    /// Each with what it is called.
-    pub areas: Vec<(audience::Placed, Option<String>)>,
-}
-
 fn check_phones(share: f64) -> Result<()> {
     if (0.0..=1.0).contains(&share) {
         Ok(())
@@ -793,26 +784,11 @@ impl<'a> Stage<'a> {
     }
 
     /// Everywhere the audience stands, and what it is like.
-    pub async fn audience(&self) -> Result<Audience> {
+    pub async fn audience(&self) -> Result<audience::Audience> {
         let mut access = self.read().await?;
         let graph = venue_graph::graph(&mut access).await?;
         let solved = luma_scene::venue::resolve(&graph, venue_graph::sockets(self.resources_root)?);
-        let areas = audience::placed(&graph, |id| solved.pose(id).map(|pose| pose.world));
-        let root = graph.node(graph.root()).map(|root| &root.params);
-        let dress = root.and_then(DressCode::of);
-        let phones = root.and_then(audience::phones);
-        let areas = areas
-            .into_iter()
-            .map(|area| {
-                let label = graph.node(&area.node).and_then(|node| node.label.clone());
-                (area, label)
-            })
-            .collect();
-        Ok(Audience {
-            dress,
-            phones: phones.unwrap_or(audience::USUAL_PHONES),
-            areas,
-        })
+        Ok(audience::Audience::of(&solved))
     }
 
     /// Delete a selection of nodes and everything under them as one write: one

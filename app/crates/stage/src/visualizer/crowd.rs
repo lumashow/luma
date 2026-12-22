@@ -2,15 +2,12 @@
 
 use luma_crowd::Person;
 use luma_crowd::library::Style;
-use luma_crowd::night::{Music, Night};
+use luma_crowd::night::{Music, Night, VENUE_SEED};
 use luma_lib::models::beat_grid::BeatGrid;
 use luma_patterns::BeatTimeline;
-use luma_scene::audience::{DressCode, Placed};
+use luma_scene::audience::Audience;
 
 use super::*;
-
-/// The largest crowd the stage takes.
-pub(crate) const MOST: u32 = 4000;
 
 /// How often a song's energy is measured, a second.
 const LEVELS_PER_S: f64 = 2.0;
@@ -210,12 +207,7 @@ pub(super) fn follow_song(s: &mut Luma, track: Option<String>, audio: &Option<Ba
 /// Everyone on the floor of one scene.
 #[derive(Default)]
 pub(super) struct Crowd {
-    /// Where the venue has them stand; nowhere in particular when empty.
-    areas: Vec<Placed>,
-    /// The venue's dress code, when it has one.
-    dress: Option<DressCode>,
-    /// How many of the venue's people take their phones out.
-    phones: f64,
+    audience: Audience,
     night: Option<(u32, Night)>,
     /// The scene is not the one `night` stands in.
     moved: bool,
@@ -224,10 +216,8 @@ pub(super) struct Crowd {
 impl Crowd {
     /// What stands on the floor may have changed, or where people do or what
     /// they are like.
-    pub(super) fn moved(&mut self, areas: Vec<Placed>, dress: Option<DressCode>, phones: f64) {
-        self.areas = areas;
-        self.dress = dress;
-        self.phones = phones;
+    pub(super) fn moved(&mut self, audience: Audience) {
+        self.audience = audience;
         self.moved = true;
     }
 
@@ -246,10 +236,12 @@ impl Crowd {
         let same = self.night.as_mut().filter(|(of, _)| *of == count);
         if self.moved || same.is_none() {
             let decks = frame.decks(pieces);
-            let (dress, phones) = (self.dress, self.phones);
-            let floors = frame.floors(&self.areas, dress, phones, &decks, count as usize);
+            let floors = frame.floors(&self.audience, &decks, count as usize);
             if !same.is_some_and(|(_, night)| night.refit(&floors, &decks)) {
-                self.night = Some((count, Night::new(&floors, &decks, count as usize, 1)));
+                self.night = Some((
+                    count,
+                    Night::new(&floors, &decks, count as usize, VENUE_SEED),
+                ));
             }
             self.moved = false;
         }

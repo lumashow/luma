@@ -196,7 +196,7 @@ impl RenderControls {
         self.render_scale_percent = settings.render_scale;
         self.look = scene_desc::Look::stored(&settings.stage_look);
         self.quality = scene_desc::Quality::parse(&settings.stage_quality).unwrap_or_default();
-        self.crowd = settings.stage_crowd.min(super::crowd::MOST);
+        self.crowd = settings.stage_crowd.min(luma_scene::audience::MOST_PEOPLE);
     }
 
     /// Exactly the fields [`house::fill`] answers, and no others: everything
@@ -300,7 +300,7 @@ impl RenderControls {
             return;
         }
         if matches!(control, ViewValue::Crowd) {
-            self.crowd = (value.round() as u32).min(super::crowd::MOST);
+            self.crowd = (value.round() as u32).min(luma_scene::audience::MOST_PEOPLE);
             return;
         }
         if control.is_look() {

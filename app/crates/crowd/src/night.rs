@@ -97,6 +97,10 @@ fn fits(clip: &Clip, now: Option<Moment>) -> f32 {
     }
 }
 
+/// What a venue's own crowd is made from: every picture of it has the same
+/// people in it.
+pub const VENUE_SEED: u64 = 1;
+
 /// Someone, for as long as they are here.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Persona {

@@ -8,7 +8,7 @@ use sha2::{Digest, Sha256};
 
 use super::*;
 use crate::dispatch::{handlers::venues::create_venue, AppServices};
-use crate::services::stage_ops::{Stage, StageError};
+use crate::services::stage_ops::{AreaChange, Stage, StageError};
 use crate::test_support::signed_in;
 
 /// A one-metre red box standing on its origin, and as its child a green one
@@ -427,6 +427,7 @@ async fn a_placed_model_is_in_the_picture() {
             size: (640, 480),
             lasers: Default::default(),
             lights: geometry.lights(),
+            people: None,
         };
         let meshes = crate::resources::meshes_root(Some(&resources()));
         render_rgba(scene, definitions, shot, meshes).unwrap().0
@@ -451,4 +452,53 @@ async fn a_placed_model_is_in_the_picture() {
     assert!(red > leaning(&before, 0).0 + 500, "{red}");
     assert!(green > leaning(&before, 1).0 + 500, "{green}");
     assert!(green_row < red_row, "{green_row} {red_row}");
+}
+
+#[tokio::test]
+#[ignore = "draws on a GPU, which CI's backend job does not have"]
+async fn people_stand_in_the_picture_where_their_area_is() {
+    let directory = tempfile::tempdir().unwrap();
+    let services = signed_in(directory.path(), resources()).await;
+    let venue = create_venue(&services, "Room".into(), None).await.unwrap();
+    // On the left of the picture only.
+    let outline = [[-6.0, 2.0], [-1.0, 2.0], [-1.0, 7.0], [-6.0, 7.0]];
+    Stage::new(&services.db.0, &resources(), &venue.id)
+        .set_audience(
+            None,
+            AreaChange {
+                outline: Some(&outline),
+                ..AreaChange::default()
+            },
+        )
+        .await
+        .unwrap();
+    let geometry = geometry(&services, &venue.id).await;
+    let shot = |count: u32| {
+        let (scene, definitions) = geometry.scene();
+        let shot = Shot {
+            aim: Aim::Camera(Camera::looking_from(
+                Vec3::new(0.0, -14.0, 7.0),
+                Vec3::new(0.0, -3.0, 0.0),
+                FOV_Y_DEG,
+            )),
+            booth: None,
+            state: None,
+            time: 0.0,
+            size: (640, 480),
+            lasers: Default::default(),
+            lights: geometry.lights(),
+            people: Some(geometry.people(count)),
+        };
+        let meshes = crate::resources::meshes_root(Some(&resources()));
+        render_rgba(scene, definitions, shot, meshes).unwrap().0
+    };
+    let (empty, full) = (shot(0), shot(40));
+    let changed = |x: std::ops::Range<usize>| {
+        let pixels = empty.chunks_exact(4).zip(full.chunks_exact(4)).enumerate();
+        let here = pixels.filter(|(i, _)| x.contains(&(i % 640)));
+        here.filter(|(_, (a, b))| a.iter().zip(*b).any(|(a, b)| a.abs_diff(*b) > 30))
+            .count()
+    };
+    let (left, right) = (changed(0..320), changed(320..640));
+    assert!(left > 200 && left > 4 * right, "{left} {right}");
 }
