@@ -237,6 +237,7 @@ fn edit(method: &str, payload: &Value) -> Option<(&'static str, &'static str)> {
         "venue.place" => ("stage", "place"),
         "venue.attach" => ("stage", "attach"),
         "venue.extend" => ("stage", "extend"),
+        "venue.assembly" => ("stage", "assembly"),
         "venue.duplicate" => ("stage", "duplicate"),
         "venue.remove" => ("stage", "remove"),
         "venue.params" => ("stage", "params"),
