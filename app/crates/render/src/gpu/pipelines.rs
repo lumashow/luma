@@ -17,7 +17,8 @@ use super::scene_pipelines::{ScenePipelineSource, mesh_vertex_layout};
 use super::stats::RendererProfile;
 use super::targets::shadow_texture_array;
 use super::wgsl::{
-    beam_transport_wgsl, composite_wgsl, panel_volume_wgsl, scene_bindings_wgsl, scene_wgsl, shader,
+    UNCLEARED, beam_transport_wgsl, composite_wgsl, panel_volume_wgsl, scene_bindings_wgsl,
+    scene_wgsl, shader,
 };
 use super::{Channels, Gpu, MSAA_SAMPLES, SCENE_FORMAT};
 
@@ -564,7 +565,7 @@ impl Gpu {
                 ),
                 module: &medium_cache_module,
                 entry_point: Some("build_cache"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                compilation_options: UNCLEARED,
                 cache: None,
             });
         let panel_volume_layout =
@@ -808,7 +809,7 @@ impl Gpu {
                 ),
                 module: &fog_classify_module,
                 entry_point: Some("classify_blocks"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                compilation_options: UNCLEARED,
                 cache: None,
             });
         let fog_grid_write_entries = [
@@ -943,7 +944,7 @@ impl Gpu {
                         } else {
                             &[]
                         },
-                        ..Default::default()
+                        ..UNCLEARED
                     },
                     cache: None,
                 })
@@ -1067,7 +1068,7 @@ impl Gpu {
                     ),
                 ),
                 entry_point: Some("analytic_haze"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                compilation_options: UNCLEARED,
                 cache: None,
             });
 

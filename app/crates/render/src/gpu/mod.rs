@@ -53,7 +53,9 @@ pub(crate) use camera::{camera_matrices, cascade_fits, sun_casters};
 pub(crate) use descriptors::{binding, rw_storage_entry, uniform_entry};
 pub(crate) use readback::{FrameFacts, PendingFrame};
 pub use stats::{CpuSpans, FrameTimings, RendererProfile, ShadowStats, UploadStats};
-pub(crate) use wgsl::{scene_max as scene_max_wgsl, shader, specialize_wgsl_overrides};
+pub(crate) use wgsl::{
+    UNCLEARED, scene_max as scene_max_wgsl, shader, specialize_wgsl_overrides,
+};
 
 /// Three bounded layers cover the part of a venue in which directional
 /// shadows remain useful. 2048² per layer costs 48 MiB in `Depth32Float`, versus

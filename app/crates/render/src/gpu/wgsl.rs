@@ -1,5 +1,15 @@
 use std::borrow::Cow;
 
+/// For a compute shader that writes all the workgroup memory it reads. By
+/// default that memory is zeroed before every workgroup runs, which on Metal
+/// one thread does alone while the rest of its group waits: most of the
+/// glare's time.
+pub(crate) const UNCLEARED: wgpu::PipelineCompilationOptions<'static> =
+    wgpu::PipelineCompilationOptions {
+        constants: &[],
+        zero_initialize_workgroup_memory: false,
+    };
+
 /// The shared bind-group declarations every scene-geometry shader opens with;
 /// see `scene_bindings.wgsl`.
 pub(super) fn scene_bindings_wgsl() -> String {
