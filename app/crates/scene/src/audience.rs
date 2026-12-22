@@ -318,6 +318,19 @@ impl Default for Audience {
 }
 
 impl Audience {
+    /// How many people fit comfortably across the venue's drawn audience areas,
+    /// weighted by each area's density (~1 person per square metre). Zero when
+    /// no audience areas are drawn.
+    #[must_use]
+    pub fn capacity(&self) -> u32 {
+        let people: f64 = self
+            .areas
+            .iter()
+            .map(|placed| size_m2(&placed.area.outline) * placed.area.density)
+            .sum();
+        (people.round().max(0.0) as u32).min(MOST_PEOPLE)
+    }
+
     /// What a picture of everybody has to hold, in the renderer's world: every
     /// area's corners, on its floor and over its people's heads.
     pub fn corners(&self) -> impl Iterator<Item = Vec3> + '_ {
@@ -423,5 +436,56 @@ mod tests {
         assert_eq!(check(&bow), Err(OutlineError::Crossed));
         let line = corners(&[(0.0, 0.0), (2.0, 0.0), (4.0, 0.0)]);
         assert_eq!(check(&line), Err(OutlineError::Small));
+    }
+
+    #[test]
+    fn capacity_scales_with_drawn_area_and_density_and_caps_at_most_people() {
+        let empty = Audience::default();
+        assert_eq!(empty.capacity(), 0);
+
+        let room = Audience {
+            areas: vec![
+                Placed {
+                    node: "pit".into(),
+                    label: None,
+                    area: Area {
+                        outline: corners(&[(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)]),
+                        density: 1.0,
+                        dress: None,
+                        phones: None,
+                    },
+                    height: 0.0,
+                },
+                Placed {
+                    node: "balcony".into(),
+                    label: None,
+                    area: Area {
+                        outline: corners(&[(0.0, 0.0), (10.0, 0.0), (10.0, 8.0), (0.0, 8.0)]),
+                        density: 0.5,
+                        dress: None,
+                        phones: None,
+                    },
+                    height: 4.0,
+                },
+            ],
+            ..Audience::default()
+        };
+        assert_eq!(room.capacity(), 140);
+
+        let field = Audience {
+            areas: vec![Placed {
+                node: "field".into(),
+                label: None,
+                area: Area {
+                    outline: corners(&[(0.0, 0.0), (100.0, 0.0), (100.0, 100.0), (0.0, 100.0)]),
+                    density: 1.0,
+                    dress: None,
+                    phones: None,
+                },
+                height: 0.0,
+            }],
+            ..Audience::default()
+        };
+        assert_eq!(field.capacity(), MOST_PEOPLE);
     }
 }

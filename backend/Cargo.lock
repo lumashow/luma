@@ -2476,6 +2476,7 @@ dependencies = [
  "libsqlite3-sys",
  "lofty",
  "log",
+ "luma-crowd",
  "luma-fixture",
  "luma-gdtf",
  "luma-mvr",

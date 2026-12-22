@@ -10,14 +10,15 @@ use std::time::Instant;
 
 use indicatif::{ProgressBar, ProgressDrawTarget, ProgressStyle};
 use luma_lib::headless_host::{boot, HostConfig};
-use luma_lib::recording::{record, Recording};
+use luma_lib::recording::{record, People, Recording};
 use luma_lib::stage_render::Aim;
 use luma_render::camera_export::CameraExport;
+use luma_scene::audience::MOST_PEOPLE;
 use luma_scene::{Camera, View};
 
 const USAGE: &str = "usage: luma-cli record <score-id> <output.mp4> \
 [--view front | --camera EXPORT.json] [--width 1280] [--height 720] [--fps 30] [--span start:end] \
-[--config-dir DIR] [--resources-root DIR] [--cache-dir DIR]";
+[--people N|auto] [--config-dir DIR] [--resources-root DIR] [--cache-dir DIR]";
 
 pub async fn run(args: super::Args) -> Result<(), String> {
     let (spec, host) = parse(args)?;
@@ -106,6 +107,7 @@ fn parse(args: impl Iterator<Item = String>) -> Result<(Recording, HostConfig), 
     let mut size = (1280u32, 720u32);
     let mut fps = 30u32;
     let mut span = None;
+    let mut people = People::Setting;
 
     let mut args = args;
     while let Some(arg) = args.next() {
@@ -122,6 +124,7 @@ fn parse(args: impl Iterator<Item = String>) -> Result<(Recording, HostConfig), 
             "--height" => size.1 = number(args.next(), "--height")?,
             "--fps" => fps = number(args.next(), "--fps")?,
             "--span" => span = Some(parse_span(&args.next().ok_or("--span needs a value")?)?),
+            "--people" => people = parse_people(args.next())?,
             other if other.starts_with("--") => {
                 let value = args
                     .next()
@@ -142,10 +145,25 @@ fn parse(args: impl Iterator<Item = String>) -> Result<(Recording, HostConfig), 
             span,
             size,
             fps,
+            people,
             output: PathBuf::from(output),
         },
         HostConfig::parse_args(shared.into_iter())?,
     ))
+}
+
+fn parse_people(value: Option<String>) -> Result<People, String> {
+    let raw = value.ok_or("--people needs a value")?;
+    if raw.eq_ignore_ascii_case("auto") {
+        return Ok(People::Auto);
+    }
+    let count: u32 = raw
+        .parse()
+        .map_err(|_| "--people takes a whole number or \"auto\"".to_string())?;
+    if count > MOST_PEOPLE {
+        return Err(format!("--people must be at most {MOST_PEOPLE}"));
+    }
+    Ok(People::Count(count))
 }
 
 fn number(value: Option<String>, flag: &str) -> Result<u32, String> {
@@ -222,5 +240,28 @@ mod tests {
     #[test]
     fn a_missing_output_is_a_usage_error() {
         assert!(parse(["only-a-score".to_string()].into_iter()).is_err());
+    }
+
+    #[test]
+    fn people_accepts_counts_auto_and_rejects_over_cap() {
+        assert_eq!(spec(&["s", "o.mp4"]).people, People::Setting);
+        assert_eq!(
+            spec(&["s", "o.mp4", "--people", "400"]).people,
+            People::Count(400)
+        );
+        assert_eq!(
+            spec(&["s", "o.mp4", "--people", "0"]).people,
+            People::Count(0)
+        );
+        assert_eq!(
+            spec(&["s", "o.mp4", "--people", "auto"]).people,
+            People::Auto
+        );
+        assert!(parse(
+            ["s", "o.mp4", "--people", &(MOST_PEOPLE + 1).to_string()]
+                .into_iter()
+                .map(str::to_string)
+        )
+        .is_err());
     }
 }

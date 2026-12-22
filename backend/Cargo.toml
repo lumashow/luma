@@ -101,6 +101,9 @@ prodjlink = { path = "crates/prodjlink" }
 # workspace; that direction is safe because `luma-render` and `luma-scene`
 # depend on nothing here but `fixture-kinematics` and `luma-fixture`.
 luma-render = { path = "../app/crates/render" }
+# The dancing crowd simulation, GPU-free, shared by the desktop viewport and
+# headless video recordings.
+luma-crowd = { path = "../app/crates/crowd" }
 # Where a fixture's light comes from and where it points — the single
 # implementation the renderer, the eval engine and the agent bindings share.
 fixture-kinematics = { path = "crates/fixture-kinematics" }
