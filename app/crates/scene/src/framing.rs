@@ -111,6 +111,14 @@ impl Framing {
     /// them do not frame the sky.
     pub const BEAM_REACH: f32 = 5.0;
 
+    /// This and `points` too.
+    #[must_use]
+    pub fn and(mut self, points: impl IntoIterator<Item = Vec3>) -> Self {
+        self.points.extend(points);
+        self.bounds = Aabb::from_points(self.points.iter().copied());
+        self
+    }
+
     /// Pieces come as boxes rather than points because a truss twelve metres
     /// wide is not where its origin is, and every authored piece belongs
     /// here — see the type's own note.
@@ -677,9 +685,10 @@ mod tests {
     fn an_empty_rig_still_has_a_scale() {
         let f = Framing::of([], []);
         assert!(f.radius() >= 1.0);
-        assert!(f
-            .required_distance(Vec3::ZERO, Vec3::NEG_Y, &Viewfinder::new(50.0, 1.0))
-            .is_finite());
+        assert!(
+            f.required_distance(Vec3::ZERO, Vec3::NEG_Y, &Viewfinder::new(50.0, 1.0))
+                .is_finite()
+        );
     }
 
     /// A zoom can get inside any rig, and its smallest step keeps pace with

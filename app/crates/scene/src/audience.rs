@@ -7,7 +7,7 @@
 
 use std::collections::BTreeMap;
 
-use glam::{DMat4, DVec2, DVec3};
+use glam::{DMat4, DVec2, DVec3, Vec3};
 
 use crate::build::{facade_from_three, three_from_facade};
 use crate::venue::{MAX_OFFSET_M, Node, NodeKind, Params, ResolvedVenue, VenueGraph};
@@ -318,6 +318,17 @@ impl Default for Audience {
 }
 
 impl Audience {
+    /// What a picture of everybody has to hold, in the renderer's world: every
+    /// area's corners, on its floor and over its people's heads.
+    pub fn corners(&self) -> impl Iterator<Item = Vec3> + '_ {
+        const HEADS_M: f64 = 1.9;
+        self.areas.iter().flat_map(|placed| {
+            let corners = placed.area.outline.iter();
+            corners
+                .flat_map(|at| [0.0, HEADS_M].map(|over| at.extend(placed.height + over).as_vec3()))
+        })
+    }
+
     #[must_use]
     pub fn of(venue: &ResolvedVenue) -> Self {
         let root = venue.poses().find(|pose| pose.kind == NodeKind::Venue);

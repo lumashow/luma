@@ -455,6 +455,45 @@ async fn a_placed_model_is_in_the_picture() {
 }
 
 #[tokio::test]
+async fn a_view_of_people_holds_all_of_their_areas() {
+    let directory = tempfile::tempdir().unwrap();
+    let services = signed_in(directory.path(), resources()).await;
+    let venue = create_venue(&services, "Field".into(), None).await.unwrap();
+    let outline = [[-20.0, 5.0], [20.0, 5.0], [30.0, 60.0], [-30.0, 60.0]];
+    Stage::new(&services.db.0, &resources(), &venue.id)
+        .set_audience(
+            None,
+            AreaChange {
+                outline: Some(&outline),
+                ..AreaChange::default()
+            },
+        )
+        .await
+        .unwrap();
+    let geometry = geometry(&services, &venue.id).await;
+    let (scene, definitions) = geometry.scene();
+    let people = geometry.people(100);
+    let size = (960, 600);
+    let holds = |view, seen: Option<&People>| {
+        let camera = Aim::View(view).camera(&scene, &definitions, None, seen, size);
+        people.audience.corners().all(|corner| {
+            let at = camera.project(corner, 960.0 / 600.0);
+            at.x.abs() <= 1.0 && at.y.abs() <= 1.0
+        })
+    };
+    use luma_scene::View;
+    for view in [
+        View::Front,
+        View::Overhead,
+        View::QuarterLeft,
+        View::QuarterRight,
+    ] {
+        assert!(holds(view, Some(&people)), "{}", view.name());
+        assert!(!holds(view, None), "{} held them anyway", view.name());
+    }
+}
+
+#[tokio::test]
 #[ignore = "draws on a GPU, which CI's backend job does not have"]
 async fn people_stand_in_the_picture_where_their_area_is() {
     let directory = tempfile::tempdir().unwrap();

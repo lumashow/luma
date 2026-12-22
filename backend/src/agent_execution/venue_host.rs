@@ -220,10 +220,16 @@ impl VenueHost {
         // frame must not show its luminous outline in a blackout.
         scene.render.show_gizmos = scene.render.show_grid;
         let booth = geometry.booth();
-        let (camera, visible) = lens.camera(&scene, &definitions, booth, (width, height));
+        let people = people.map(|count| geometry.people(count));
+        let (camera, visible) = lens.camera(
+            &scene,
+            &definitions,
+            booth,
+            people.as_ref(),
+            (width, height),
+        );
         let lasers = geometry.lasers.clone();
         let lights = geometry.lights();
-        let people = people.map(|count| geometry.people(count));
         let meshes_root = crate::resources::meshes_root(Some(&self.resources_root));
 
         // The GPU render is a blocking submit-and-map. Running it on a blocking
@@ -2230,16 +2236,18 @@ impl Lens {
         scene: &luma_render::scene_desc::Scene,
         definitions: &std::collections::BTreeMap<String, luma_scene::definition::Definition>,
         booth: Option<glam::Vec3>,
+        people: Option<&stage_render::People>,
         size: (u32, u32),
     ) -> (luma_scene::camera::Camera, Option<f32>) {
         match self {
             Self::View(view) => (
-                stage_render::Aim::View(*view).camera(scene, definitions, booth, size),
+                stage_render::Aim::View(*view).camera(scene, definitions, booth, people, size),
                 None,
             ),
             Self::Exact(camera) => (*camera, None),
             Self::Focus(view, marked) => {
-                let from = stage_render::Aim::View(*view).camera(scene, definitions, booth, size);
+                let from =
+                    stage_render::Aim::View(*view).camera(scene, definitions, booth, people, size);
                 let head = glam::Vec3::splat(luma_scene::Framing::HEAD_RADIUS);
                 let targets: Vec<luma_scene::Aabb> = scene
                     .fixtures

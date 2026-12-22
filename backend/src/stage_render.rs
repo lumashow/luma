@@ -688,22 +688,26 @@ pub fn viewfinder(scene: &scene_desc::Scene, size: (u32, u32)) -> Viewfinder {
 
 impl Aim {
     /// `booth` is
-    /// where the DJ stands; only [`View::Dj`] reads it.
+    /// where the DJ stands; only [`View::Dj`] reads it. A view from outside
+    /// takes in the areas of the `people` in it as well as the rig.
     #[must_use]
     pub fn camera(
         self,
         scene: &scene_desc::Scene,
         definitions: &BTreeMap<String, luma_scene::definition::Definition>,
         booth: Option<Vec3>,
+        people: Option<&People>,
         size: (u32, u32),
     ) -> Camera {
         match self {
-            Self::View(view) => Camera::for_view(
-                view,
-                &scene.framing(definitions),
-                booth,
-                &viewfinder(scene, size),
-            ),
+            Self::View(view) => {
+                let rig = scene.framing(definitions);
+                let framing = match (view, people) {
+                    (View::Audience | View::Dj, _) | (_, None) => rig,
+                    (_, Some(people)) => rig.and(people.audience.corners()),
+                };
+                Camera::for_view(view, &framing, booth, &viewfinder(scene, size))
+            }
             Self::Camera(camera) => camera,
         }
     }
@@ -728,7 +732,7 @@ impl Sequence {
         people: Option<People>,
     ) -> Result<Self, String> {
         let size = (size.0.max(1), size.1.max(1));
-        let camera = aim.camera(&scene, &definitions, booth, size);
+        let camera = aim.camera(&scene, &definitions, booth, people.as_ref(), size);
 
         let id = NEXT_SEQUENCE.fetch_add(1, Ordering::Relaxed);
         jobs()
