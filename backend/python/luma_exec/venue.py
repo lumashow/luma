@@ -529,7 +529,7 @@ class NodeInfo:
 
     __slots__ = (
         "id", "kind", "piece", "catalog_ref", "label", "host", "at", "z", "trim",
-        "size", "face", "tips", "member_count",
+        "size", "face", "tips", "member_count", "origin",
     )
 
     def __init__(self, row: Mapping[str, Any]) -> None:
@@ -545,6 +545,8 @@ class NodeInfo:
         self.at = tuple(float(c) for c in row["at"])
         #: Centre height, facade metres.
         self.z = float(row["z"])
+        #: The world position of the node's local origin, in (u, v, z) metres.
+        self.origin = tuple(float(c) for c in row["origin"])
         #: The `trim=` parameter, metres. Not the centre height.
         self.trim = float(row["trim"])
         #: How far it reaches on `(u, v, z)`, facade metres. `(0, 0, 0)` for a
@@ -1813,8 +1815,9 @@ class Venue:
         the default +Y up conversion and embed textures. Each import makes a
         new piece. When the last copy is removed, its uploaded file stays
         available for undo. The local cache releases it after a grace period.
-        Use `import_gdtf` for a light with controls. The agent's `nodes()` reports
-        the origin and zero size for a GLB. Use the source mesh for measurements.
+        Use `import_gdtf` for a light with controls. Read `nodes(ids=[booth])`
+        for its origin, centre and size, `extent(booth)` for its limits and
+        `nodes(overlapping=booth)` for possible collisions.
         """
         payload = {
             "path": str(Path(path).expanduser().resolve()),
@@ -2260,6 +2263,7 @@ class Venue:
         on: Any = None,
         region: Sequence[float] | None = None,
         ids: Sequence[Any] | None = None,
+        overlapping: Any = None,
         draft: str | None = None,
     ) -> tuple[NodeInfo, ...]:
         """Every placed node a filter names, in the frame you build in.
@@ -2279,10 +2283,17 @@ class Venue:
         Every field comes back in facade metres — `+u` stage right, `+v`
         toward the crowd, `+z` up — and is legal input to a write verb, so
         read → edit → verify round-trips without arithmetic in between.
+
+        `overlapping=piece` checks oriented boxes in the live venue. Touching
+        faces are allowed. Open structures may have empty space inside the box.
+        The target must be measurable. Other pieces without bounds are skipped.
         """
+        if overlapping is not None and draft is not None:
+            raise ValueError("overlapping requires the live venue")
         response = self._verb(
             "venue.query",
             {
+                **({"overlapping": _node(overlapping)} if overlapping is not None else {}),
                 "draftId": draft,
                 "ids": None if ids is None else _node_ids(ids),
                 "kind": None if kind is None else str(kind),

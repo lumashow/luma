@@ -1071,6 +1071,15 @@ assert (left.id, right.id) == (a.id, b.id) and a.id != b.id
 assert left.at == (2, -3) and left.z == 1
 assert right.at == (-2, 3) and right.z == 0
 assert left.catalog_ref == right.catalog_ref
+assert left.origin == (2, -3, 1) and left.size == (1, 1, 1)
+from math import dist
+assert dist(v.extent(a).min, (1.5, -3.5, 0.5)) < 1e-9, v.extent(a).min
+assert not v.nodes(overlapping=a)
+touch = v.import_glb(src, at=(3, -3, 1))
+assert not v.nodes(overlapping=a)
+inside = v.import_glb(src, at=(2.4, -3, 1))
+assert [n.id for n in v.nodes(overlapping=a)] == [inside.id]
+v.remove([touch, inside])
 v.remove(b)
 assert [n.id for n in v.nodes(kind="piece")] == [a.id]
 "#,
@@ -2320,4 +2329,49 @@ async fn what_the_agent_changes_and_is_refused_is_counted_as_the_agents() {
     assert_ne!(out.status, "ok", "{out:?}");
     let names: Vec<_> = taken().iter().map(Event::name).collect();
     assert_eq!(names, ["command_failed", "cell_finished"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_model_standing_on_its_origin_is_measured_from_its_foot() {
+    use luma_scene::mesh::{box_mesh, export::glb, Material};
+    let Some(f) = Fixture::new("GLB dimensions").await else {
+        return;
+    };
+    let (venue, thread) = f.empty_venue().await;
+    let mut mesh = box_mesh(glam::vec3(4., 2., 1.));
+    for v in std::sync::Arc::make_mut(&mut mesh.vertices) {
+        v.position[1] += 1.;
+    }
+    let path = f._dir.path().join("booth.glb");
+    std::fs::write(&path, glb(&mesh, &Material::default())).unwrap();
+    let out = f
+        .run_in_venue(
+            &thread,
+            &venue,
+            &format!(
+                "luma.venue.import_glb({}, at=(2,3,1), yaw=90, label='Booth')",
+                json!(path)
+            ),
+        )
+        .await;
+    expect_ok(&out, "import a booth");
+    let out = f
+        .run_in_venue(
+            &thread,
+            &venue,
+            r#"
+from math import dist
+v = luma.venue
+saved, = [p for p in v.pieces if p.label == 'Booth']
+live, = v.nodes(label='Booth')
+for p in (saved,live):
+    assert dist(p.origin,(2,3,1)) < 1e-8
+    assert dist(p.at,(2,3)) < 1e-8 and abs(p.z-2) < 1e-8, p
+    assert dist(p.size,(1,4,2)) < 1e-8
+assert dist(v.extent(live).max,(2.5,5,3)) < 1e-8
+"#,
+        )
+        .await;
+    expect_ok(&out, "measure the booth on the next cell");
+    f.service.shutdown_all();
 }

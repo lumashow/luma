@@ -552,6 +552,7 @@ def node_row(node_id: str, **overrides: Any) -> dict[str, Any]:
         "label": None,
         "host": "root",
         "at": [1.0, 2.0],
+        "origin": [1.0, 2.0, 0.0],
         "z": 0.17,
         "trim": 0.0,
         "size": [3.0, 0.34, 0.34],
