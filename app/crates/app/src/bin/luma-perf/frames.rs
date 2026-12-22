@@ -224,6 +224,8 @@ pub struct Report {
     stage_interval: Option<Stats>,
     /// A stage frame's inputs read to the frame on the display.
     stage_age: Option<Stats>,
+    /// Stage frames shown in each whole second of the recording.
+    stage_seconds: Vec<usize>,
 }
 
 fn ms_between(from: Instant, to: Instant) -> f32 {
@@ -258,8 +260,16 @@ impl Report {
             .map(|(at, frame)| ms_between(frame.asked, *at))
             .collect();
         let presented = intervals(state.presented.iter().copied());
+        let seconds = state.started.map_or(0.0, |at| at.elapsed().as_secs_f64());
+        let mut stage_seconds = vec![0; seconds as usize];
+        for (at, _) in shown {
+            let second = state.started.map_or(0, |from| (*at - from).as_secs());
+            if let Some(frames) = stage_seconds.get_mut(second as usize) {
+                *frames += 1;
+            }
+        }
         Self {
-            seconds: state.started.map_or(0.0, |at| at.elapsed().as_secs_f64()),
+            seconds,
             drawn: state.drawn.len(),
             unchanged: state.unchanged,
             skipped: state.skipped,
@@ -277,6 +287,7 @@ impl Report {
                 .sum(),
             stage_interval: some(&intervals(shown.iter().map(|(at, _)| *at))),
             stage_age: some(&stage_age),
+            stage_seconds,
         }
     }
 
@@ -295,6 +306,15 @@ impl Report {
             self.unchanged,
             self.skipped
         );
+        // A song's mean hides the look that halves its rate.
+        if let Some((second, frames)) = self
+            .stage_seconds
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, frames)| **frames)
+        {
+            out += &format!("slowest second: {frames} stage frames shown, {second} s in\n");
+        }
         out += &format!(
             "\n{:<58} {:>7} {:>7} {:>7} {:>7} {:>7}\n",
             "Stage frames on the display  (ms)", "mean", "p50", "p95", "p99", "max"
@@ -341,6 +361,7 @@ impl Report {
                 "never_shown": self.stage_dropped,
                 "interval": self.stage_interval.map(Stats::json),
                 "age": self.stage_age.map(Stats::json),
+                "each_second": self.stage_seconds,
             },
             "presented": self.presented.map(|(frames, ms)| json!({ "frames": frames, "interval": ms.json() })),
         })
