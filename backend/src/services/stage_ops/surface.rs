@@ -138,14 +138,18 @@ impl Stage<'_> {
             let clamp = supply
                 .sockets(node)
                 .into_iter()
-                .next()
+                .find(|s| s.name == luma_scene::catalog::FIXTURE_CLAMP_SOCKET)
                 .ok_or_else(|| StageError::Refused("No fixture clamp".into()))?;
             let mount = ResolvedSocket::from_frame(
                 "surface",
                 SocketType::TrussFace,
                 hit.point,
                 hit.normal,
-                hit.normal.any_orthonormal_vector(),
+                if hit.normal.y.abs() < 0.99 {
+                    DVec3::Y.cross(hit.normal)
+                } else {
+                    DVec3::X
+                },
             );
             let pose = place_on(
                 DMat4::IDENTITY,

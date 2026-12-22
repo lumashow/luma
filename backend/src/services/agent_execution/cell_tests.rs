@@ -1018,6 +1018,14 @@ light = v.fixtures[-1]
 v.snap(light, on=box, near=(2,-3,4))
 standing, = v.nodes(ids=[light])
 assert standing.at == (2,-3) and standing.trim == 2 and standing.host != box.id, standing
+for near in [(4,-3,1), (2,-3,-1)]:
+    try:
+        v.snap(light, on=box, near=near)
+        raise AssertionError("stood on a side or the underside")
+    except luma.VenueRefused as e:
+        assert "top face" in str(e), e
+    same, = v.nodes(ids=[light])
+    assert (same.at,same.trim,same.host) == (standing.at,standing.trim,standing.host)
 v.snap(light, on=box, near=(4,-3,1), attach=True)
 mounted, = v.nodes(on=box)
 assert mounted.id == light.id and dist(mounted.face,side.normal) < 1e-8, mounted

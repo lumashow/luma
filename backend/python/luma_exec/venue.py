@@ -2603,13 +2603,18 @@ class Venue:
     def snap(self, light: Any, *, on: Any, near: Any, attach: bool = False) -> Placement:
         """Move a fixture to the nearest surface of an imported model.
 
-        By default it stands upright at the hit, independently of the model.
-        Use this for top faces. For instance, v.snap(par, on=tree, near=(0, 1, 3)).
-        Persistent attachment along the face normal (attach=True) requires a
-        build with model attachments enabled and is refused otherwise.
+        The fixture stands upright at the hit, independently of the model.
+        Choose a top face within 45 degrees of horizontal, for example
+        v.snap(par, on=tree, near=(0, 1, 3)).
         """
         if not attach:
-            u, v, z = self.surface(on, near=near).point
+            hit = self.surface(on, near=near)
+            if hit.normal[2] < 2 ** -0.5:
+                raise VenueRefused(
+                    f"An upright light needs a top face. The nearest face points {hit.normal}. "
+                    "Choose a point nearer the top of the model."
+                )
+            u, v, z = hit.point
             return self.move(light, at=(u, v), trim=z)
         return Placement(self._verb("venue.surface", {
             "model": _node(on), "near": _point3("near", near), "light": _node(light)
