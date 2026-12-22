@@ -100,7 +100,11 @@ struct RunCard {
 
 /// The projection [`beads`] does, shared so a station and a socket cannot
 /// disagree about where the same metre is.
-fn project(camera: &luma_scene::Camera, size: (f32, f32), at: glam::DVec3) -> Option<Vec2> {
+pub(super) fn project(
+    camera: &luma_scene::Camera,
+    size: (f32, f32),
+    at: glam::DVec3,
+) -> Option<Vec2> {
     let (width, height) = size;
     if width <= 1.0 || height <= 1.0 {
         return None;
@@ -261,10 +265,10 @@ fn window_point(p: &PointerEvent) -> Vec2 {
 /// facts about the room and not about the picture, and a builder whose only
 /// evidence was pixels would have none at all with no picture drawn.
 pub(crate) fn build_layer(
-    _s: &Luma,
+    s: &Luma,
     build: &Build,
     camera: &luma_scene::Camera,
-    _origin: Vec2,
+    origin: Vec2,
     size: (f32, f32),
     wired: bool,
 ) -> El {
@@ -308,6 +312,14 @@ pub(crate) fn build_layer(
                 })
                 .agent_node(Role::Card, "Stage room"),
         );
+    }
+    // Lines on the floor belong to building the room, not to watching a show.
+    if crate::area(s)
+        .visualizer
+        .as_ref()
+        .is_some_and(|view| view.rigging)
+    {
+        layer = layer.children(super::audience::layer(build, camera, origin, size));
     }
     // Socket marks first, then everything that sits over them: a control
     // drawn before a mark is a control the mark swallows — which is exactly

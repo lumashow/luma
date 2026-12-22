@@ -223,10 +223,12 @@ pub(super) fn opaque_depth_hash(frame: &Frame, opaque: usize) -> u64 {
 pub(super) fn cascade_cache_keys(
     light_view_proj: &[Mat4; CASCADE_COUNT],
     depth_hash: u64,
+    crowd: u64,
 ) -> [ShadowCacheKey; CASCADE_COUNT] {
     light_view_proj.map(|matrix| ShadowCacheKey {
         matrix_bits: shadow_matrix_bits(&matrix.to_cols_array_2d()),
         caster_hash: depth_hash,
+        crowd,
     })
 }
 

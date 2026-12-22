@@ -15,6 +15,7 @@ publish = false
 profiling = "1"
 log = "0.4"
 luma-scene = { path = "../scene" }
+luma-crowd = { path = "../crowd" }
 # The build a library fixture's `Definition` carries: its meshes, joints and
 # cells, which the frame builder draws. Serde and glam only.
 luma-fixture = { path = "../../../backend/crates/luma-fixture" }

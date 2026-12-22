@@ -37,7 +37,7 @@ use super::uniforms::{
 };
 use super::{
     Destination, Gpu, Renderer, Transport, CAMERA_NEAR, CASCADE_BLEND, CASCADE_COUNT,
-    CASCADE_SPLITS, QUERY_COUNT, SHADOW_SIZE,
+    CASCADE_SPLITS, QUERY_COUNT, SCENE_FORMAT, SHADOW_SIZE,
 };
 
 /// Haze march samples per light for a light the software visibility
@@ -141,6 +141,8 @@ impl Renderer {
 
         let camera_forward = (frame.camera.target - frame.camera.eye).normalize_or(Vec3::Y);
         let opaque = frame.draws.len() - frame.transparent.len();
+        let huddles = crate::crowd::huddles(&frame.crowd);
+        let crowd_identity = crate::crowd::identity(&frame.crowd);
         let light_view_proj = frame
             .directional
             .map_or([Mat4::IDENTITY; CASCADE_COUNT], |light| {
@@ -151,6 +153,7 @@ impl Renderer {
                     .bounds;
                 let casters: Vec<_> = sun_casters(frame, bounds)
                     .map(|(_, sphere)| sphere)
+                    .chain(huddles.iter().map(|huddle| (huddle.middle, huddle.reach)))
                     .collect();
                 cascade_matrices(
                     frame.camera.eye,
@@ -244,6 +247,7 @@ impl Renderer {
             self.fixture_shadow_slots = vec![None; shadow_capacity];
             self.fixture_shadow_drawn = vec![None; shadow_capacity];
             self.fixture_shadow_age = vec![0; shadow_capacity];
+            self.fixture_shadow_crowd_age = vec![0; shadow_capacity];
         }
         // Full mode retains every projection; the legacy comparison keeps
         // its priority-based 16-map selection.
@@ -338,18 +342,30 @@ impl Renderer {
         // sampling the map it has, with the projection that map was drawn
         // with, until its turn comes.
         let mut fixture_shadow_matrices = fixture_shadow_matrices;
+        // The crowd each map should hold, or does while it waits its turn.
+        let mut crowd_in: Vec<u64> = shadow_slots
+            .iter()
+            .map(|resident| match resident {
+                Some(index) if reached(&fixture_cones[*index], &huddles).next().is_some() => {
+                    crowd_identity
+                }
+                _ => 0,
+            })
+            .collect();
         if cached_shadows && fixture_shadows {
+            let key = |matrix: &FixtureShadowMatrix, crowd: u64| ShadowCacheKey {
+                matrix_bits: shadow_matrix_bits(&matrix.view_proj),
+                caster_hash,
+                crowd,
+            };
+            // Whether each map is stale apart from the people in it.
             let dirty: Vec<bool> = fixture_shadow_matrices
                 .iter()
-                .zip(&shadow_slots)
-                .zip(&self.fixture_shadow_cache)
-                .map(|((matrix, resident), cached)| {
-                    resident.is_some()
-                        && *cached
-                            != Some(ShadowCacheKey {
-                                matrix_bits: shadow_matrix_bits(&matrix.view_proj),
-                                caster_hash,
-                            })
+                .enumerate()
+                .map(|(slot, matrix)| {
+                    let held = self.fixture_shadow_cache[slot];
+                    shadow_slots[slot].is_some()
+                        && held != Some(key(matrix, held.map_or(0, |held| held.crowd)))
                 })
                 .collect();
             let moved: Vec<bool> = shadow_slots
@@ -379,7 +395,36 @@ impl Renderer {
                 &self.fixture_shadow_age,
                 budget.shadow_redraws,
             );
+            // A map whose people alone moved shows them where they were a few
+            // frames ago until its own turn comes. A still has no later turn.
+            let peopled: Vec<bool> = (0..dirty.len())
+                .map(|slot| {
+                    !dirty[slot]
+                        && self.fixture_shadow_cache[slot]
+                            .is_some_and(|held| held.crowd != crowd_in[slot])
+                })
+                .collect();
+            let repeopled = crate::shadow::budget_redraws(
+                &peopled,
+                &peopled,
+                &priority,
+                &self.fixture_shadow_crowd_age,
+                if temporal {
+                    budget.crowd_shadow_redraws
+                } else {
+                    usize::MAX
+                },
+            );
             for slot in 0..dirty.len() {
+                let waits = !redraw[slot] && !repeopled[slot];
+                self.fixture_shadow_crowd_age[slot] = if waits && peopled[slot] {
+                    self.fixture_shadow_crowd_age[slot] + 1
+                } else {
+                    0
+                };
+                if let (true, Some(held)) = (waits, self.fixture_shadow_cache[slot]) {
+                    crowd_in[slot] = held.crowd;
+                }
                 if dirty[slot] && !redraw[slot] {
                     let (_, drawn) =
                         self.fixture_shadow_drawn[slot].expect("a moved map was drawn");
@@ -841,9 +886,11 @@ impl Renderer {
         let shadow_globals_started = Instant::now();
         let fixture_shadow_keys: Vec<_> = fixture_shadow_matrices
             .iter()
-            .map(|matrix| ShadowCacheKey {
+            .zip(&crowd_in)
+            .map(|(matrix, &crowd)| ShadowCacheKey {
                 matrix_bits: shadow_matrix_bits(&matrix.view_proj),
                 caster_hash,
+                crowd,
             })
             .collect();
         let fixture_shadow_dirty: Vec<_> = fixture_shadow_keys
@@ -948,6 +995,14 @@ impl Renderer {
         };
         self.target_memory.clear(&mut encoder);
         let targets_done = Instant::now();
+        let crowd = self.prepare_crowd(
+            &mut encoder,
+            frame,
+            view_proj,
+            height,
+            cores.len(),
+            &mut pass_queries,
+        );
         let ambient_visibility =
             self.sky_visibility
                 .output(&self.gpu.device, width, height, budget.ambient_divisor);
@@ -1167,29 +1222,66 @@ impl Renderer {
             self.shadow_stats.mesh_draws = mesh_draws;
             shadow_cpu.buckets = shadow_buckets_started.elapsed();
             let shadow_resources_started = Instant::now();
+            // The people each redrawn map's cone reaches, after the draws in
+            // the same list.
+            let peopled: Vec<crate::crowd::Casters> = shadow_slots
+                .iter()
+                .zip(&fixture_shadow_bgs)
+                .map(|(resident, prepared)| match (&crowd, resident, prepared) {
+                    (Some(crowd), Some(index), Some(_)) => crowd.cast_by(
+                        reached(&fixture_cones[*index], &huddles),
+                        &mut caster_instance_data,
+                    ),
+                    _ => Vec::new(),
+                })
+                .collect();
+            // A cascade's depth map only changes when its projection or its
+            // casters do, exactly as for a fixture map. Redrawing all three
+            // every frame was the sun path missing the check the fixture path
+            // already had. People move every frame; a cascade twice as coarse
+            // shows where they were half as often. A still has no later turn.
+            let mut cascade_keys = cascade_cache_keys(&light_view_proj, depth_hash, crowd_identity);
+            for (cascade, key) in cascade_keys.iter_mut().enumerate() {
+                let held = self.cascade_shadow_cache[cascade];
+                let waits = temporal && self.crowd_turn % (1 << cascade) != 0;
+                if let Some(held) = held.filter(|held| waits && held.crowd != 0) {
+                    key.crowd = held.crowd;
+                }
+            }
+            self.crowd_turn = self.crowd_turn.wrapping_add(1);
+            let sunlit = frame.directional.is_some_and(|light| light.shadows);
+            let cascade_dirty: [bool; CASCADE_COUNT] = std::array::from_fn(|cascade| {
+                sunlit && self.cascade_shadow_cache[cascade] != Some(cascade_keys[cascade])
+            });
+            let cascade_people: [crate::crowd::Casters; CASCADE_COUNT] =
+                std::array::from_fn(|cascade| match &crowd {
+                    Some(crowd) if cascade_dirty[cascade] => crowd.cast_by(
+                        shadowing(&light_view_proj[cascade], &huddles),
+                        &mut caster_instance_data,
+                    ),
+                    _ => Vec::new(),
+                });
             let caster_instance_buf = self.storage(
                 &mut encoder,
                 &pad_at_least_one(caster_instance_data),
                 wgpu::BufferUsages::STORAGE,
                 "caster-instances",
             );
+            let gpu = &self.gpu;
+            let shadow_list = |globals_buf: &wgpu::Buffer| {
+                gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("fixture-shadow"),
+                    layout: &gpu.fixture_shadow_layout,
+                    entries: &[
+                        binding(0, globals_buf.as_entire_binding()),
+                        binding(1, instance_buf.as_entire_binding()),
+                        binding(5, caster_instance_buf.as_entire_binding()),
+                    ],
+                })
+            };
             let fixture_shadow_pass_bgs: Vec<Option<wgpu::BindGroup>> = fixture_shadow_bgs
                 .iter()
-                .map(|prepared| {
-                    prepared.as_ref().map(|globals_buf| {
-                        self.gpu
-                            .device
-                            .create_bind_group(&wgpu::BindGroupDescriptor {
-                                label: Some("fixture-shadow"),
-                                layout: &self.gpu.fixture_shadow_layout,
-                                entries: &[
-                                    binding(0, globals_buf.as_entire_binding()),
-                                    binding(1, instance_buf.as_entire_binding()),
-                                    binding(5, caster_instance_buf.as_entire_binding()),
-                                ],
-                            })
-                    })
-                })
+                .map(|prepared| prepared.as_ref().map(&shadow_list))
                 .collect();
             shadow_cpu.resources = shadow_resources_started.elapsed();
             let draw_range = |pass: &mut wgpu::RenderPass, range: &[usize]| {
@@ -1235,11 +1327,12 @@ impl Renderer {
 
             if has_fixture_shadow_pass {
                 let shadow_maps_started = Instant::now();
-                for ((layer, prepared), buckets) in self
+                for (((layer, prepared), buckets), people) in self
                     .fixture_shadow_layers
                     .iter()
                     .zip(&fixture_shadow_pass_bgs)
                     .zip(&shadow_mesh_buckets)
+                    .zip(&peopled)
                 {
                     // A slot has a bind group exactly when it is both occupied
                     // and dirty, so the two cannot disagree about which passes
@@ -1268,6 +1361,11 @@ impl Renderer {
                         let (first_index, last_index, base) = ranges[mesh];
                         pass.draw_indexed(first_index..last_index, base, first..first + count);
                     }
+                    if let Some(crowd) = crowd.as_ref().filter(|_| !people.is_empty()) {
+                        self.gpu
+                            .crowd()
+                            .draw_shadow(&mut pass, crowd, bind_group, people);
+                    }
                 }
                 shadow_cpu.maps = shadow_maps_started.elapsed();
                 let shadow_hierarchy_started = Instant::now();
@@ -1290,14 +1388,9 @@ impl Renderer {
                 }
             }
 
-            // A cascade's depth map only changes when its projection or its
-            // casters do, exactly as for a fixture map. Redrawing all three
-            // every frame was the sun path missing the check the fixture path
-            // already had.
-            let cascade_keys = cascade_cache_keys(&light_view_proj, depth_hash);
-            if frame.directional.is_some_and(|light| light.shadows) {
+            if sunlit {
                 for (cascade, layer) in self.shadow_layers.iter().enumerate() {
-                    if self.cascade_shadow_cache[cascade] == Some(cascade_keys[cascade]) {
+                    if !cascade_dirty[cascade] {
                         continue;
                     }
                     self.cascade_shadow_cache[cascade] = Some(cascade_keys[cascade]);
@@ -1314,6 +1407,13 @@ impl Renderer {
                     pass.set_bind_group(2, &environment_bg, &[]);
                     pass.set_bind_group(3, &cluster_bg, &[]);
                     draw_depth(&mut pass, false);
+                    let people = &cascade_people[cascade];
+                    if let Some(crowd) = crowd.as_ref().filter(|_| !people.is_empty()) {
+                        let list = shadow_list(&shadow_bgs[cascade].0);
+                        self.gpu
+                            .crowd()
+                            .draw_shadow(&mut pass, crowd, &list, people);
+                    }
                 }
             }
 
@@ -1442,6 +1542,9 @@ impl Renderer {
                 pass.set_bind_group(2, &environment_bg, &[]);
                 pass.set_bind_group(3, &cluster_bg, &[]);
                 draw_depth(&mut pass, true);
+                if let Some(crowd) = &crowd {
+                    self.gpu.crowd().draw_depth(&mut pass, crowd);
+                }
             }
 
             if surface_depth_cull {
@@ -1512,6 +1615,17 @@ impl Renderer {
                         quality: frame.quality,
                     },
                     &mut pass_queries,
+                );
+            }
+
+            // Everybody's fixture light, from every cone of the rig past its
+            // shadow map: the bounce sends on what they send back.
+            if let (Some(crowd), Some(clusters)) = (&crowd, &bounce_cluster_bg) {
+                self.gpu.crowd().light(
+                    &mut encoder,
+                    crowd,
+                    [&lit_bg, &environment_bg, clusters],
+                    pass_queries.compute("crowd-light", None),
                 );
             }
 
@@ -1605,6 +1719,12 @@ impl Renderer {
                 pass.set_bind_group(0, &lit_bg, &[]);
                 pass.set_bind_group(2, &environment_bg, &[]);
                 pass.set_bind_group(3, &cluster_bg, &[]);
+                // People go first: they stand in front of the costliest pixels
+                // of the frame, the lit floor's.
+                if let Some(crowd) = &crowd {
+                    gpu.crowd()
+                        .draw_lit(&gpu.device, &mut pass, crowd, SCENE_FORMAT, samples);
+                }
                 // Depth first (`Gpu::early_depth`): each sample then shades
                 // only the surface it shows. Every lit draw lands on the
                 // depth laid here (`VsOut::clip` is invariant) and passes
@@ -1800,7 +1920,8 @@ impl Renderer {
                     &mut encoder,
                     frame,
                     grid_fog && cached_shadows && fixture_shadows && !fixture_cones.is_empty(),
-                    depth_hash,
+                    // The rays end on people too.
+                    depth_hash ^ crowd_identity,
                     &inv_view_proj,
                     camera_far,
                     (width, height),
@@ -2776,4 +2897,38 @@ where
     ),
 {
     encode
+}
+
+/// The people of `huddles` whose shadows can fall in a sun cascade. One before
+/// or behind its slice counts: the map reaches back to them.
+fn shadowing<'a>(
+    view_proj: &Mat4,
+    huddles: &'a [crate::crowd::Huddle],
+) -> impl Iterator<Item = &'a crate::crowd::Huddle> {
+    let map = *view_proj;
+    // Orthographic: a metre is as long everywhere across the map.
+    let metre = map.row(0).truncate().length();
+    huddles.iter().filter(move |huddle| {
+        let at = map.transform_point3(huddle.middle).truncate().abs();
+        at.max_element() <= 1.0 + huddle.reach * metre
+    })
+}
+
+/// The people of `huddles` whom the cone's light can reach.
+fn reached<'a>(
+    cone: &crate::frame::FixtureCone,
+    huddles: &'a [crate::crowd::Huddle],
+) -> impl Iterator<Item = &'a crate::crowd::Huddle> {
+    let direction = cone.direction.try_normalize().unwrap_or(Vec3::NEG_Z);
+    let (apex, range, cos_field) = (cone.apex(), cone.apex_reach(), cone.cos_field);
+    huddles.iter().filter(move |huddle| {
+        crate::light_index::cone_reaches_sphere(
+            apex,
+            direction,
+            range,
+            cos_field,
+            huddle.middle,
+            huddle.reach,
+        )
+    })
 }

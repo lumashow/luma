@@ -587,7 +587,7 @@ impl Session {
         let (mut scene, definitions) = self.geometry.show_scene(&self.settings);
         let camera = self
             .aim
-            .camera(&scene, &definitions, self.geometry.booth(), self.size);
+            .camera(&scene, &definitions, self.geometry.booth(), None, self.size);
         scene.camera.position = coords::three_from_world(camera.position()).to_array();
         scene.camera.target = coords::three_from_world(camera.target).to_array();
         scene.render.fov = camera.fov_y_deg;

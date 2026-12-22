@@ -1,10 +1,11 @@
 //! What a set piece's `catalog_ref` names, read once.
 //!
-//! The column is a string and syncs as one, and it has two spellings:
+//! The column is a string and syncs as one, and it has three spellings:
 //!
 //! - a [`catalog`](crate::catalog) id, such as `truss/straight`;
 //! - `glb:<sha256>`, a GLB the venue owns, and after an `@` how it stands in
-//!   its node if not as it is ([`Placement`]).
+//!   its node if not as it is ([`Placement`]);
+//! - [`AREA_REF`], where the audience stands.
 //!
 //! [`AssetRef::parse`] is the only reader of those spellings and [`ModelRef`]'s
 //! `Display` the only writer of the model reference. A light without a definition can
@@ -18,6 +19,7 @@ use glam::{Mat4, Vec3, Vec4};
 use sha2::{Digest, Sha256};
 
 use crate::aabb::Aabb;
+use crate::audience::AREA_REF;
 use crate::catalog::{self, Piece};
 use crate::venue::NodeKind;
 
@@ -28,6 +30,8 @@ const FILE: &str = "glb:";
 pub enum AssetRef {
     Catalog(&'static Piece),
     Model(ModelRef),
+    /// An area of the floor ([`crate::audience`]), which draws nothing.
+    Audience,
 }
 
 impl AssetRef {
@@ -45,6 +49,9 @@ impl AssetRef {
             let file = file.parse().ok()?;
             return Some(Self::Model(ModelRef { file, placement }));
         }
+        if catalog_ref == AREA_REF {
+            return Some(Self::Audience);
+        }
         catalog::piece(catalog_ref).map(Self::Catalog)
     }
 
@@ -53,7 +60,7 @@ impl AssetRef {
     #[must_use]
     pub fn of(kind: NodeKind, catalog_ref: Option<&str>) -> Option<Self> {
         match Self::parse(catalog_ref?)? {
-            Self::Catalog(_) if kind == NodeKind::Fixture => None,
+            Self::Catalog(_) | Self::Audience if kind == NodeKind::Fixture => None,
             asset => Some(asset),
         }
     }
@@ -62,7 +69,7 @@ impl AssetRef {
     pub fn piece(&self) -> Option<&'static Piece> {
         match self {
             Self::Catalog(piece) => Some(piece),
-            Self::Model(_) => None,
+            Self::Model(_) | Self::Audience => None,
         }
     }
 }

@@ -33,6 +33,9 @@ pub(crate) struct QualityBudget {
     pub moving_coarsening: f32,
     /// Most moved fixture shadow maps redrawn in one frame.
     pub shadow_redraws: usize,
+    /// Most fixture shadow maps redrawn in one frame only because the people
+    /// in them moved.
+    pub crowd_shadow_redraws: usize,
     /// Far-field fog grid cell size in pixels.
     pub fog_tile: u32,
     /// Scene-pass samples per pixel.
@@ -89,6 +92,7 @@ impl QualityBudget {
                 shadow_steps: 1.0,
                 moving_coarsening: 1.0,
                 shadow_redraws: 64,
+                crowd_shadow_redraws: 16,
                 fog_tile: crate::fog_grid::TILE_SIZE,
                 msaa: crate::gpu::MSAA_SAMPLES,
                 ambient_divisor: 1,
@@ -132,6 +136,7 @@ impl QualityBudget {
                 shadow_steps: 0.5,
                 moving_coarsening: 2.0,
                 shadow_redraws: 16,
+                crowd_shadow_redraws: 6,
                 fog_tile: crate::fog_grid::LOW_TILE_SIZE,
                 msaa: 1,
                 ambient_divisor: 1,

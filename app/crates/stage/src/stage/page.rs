@@ -136,8 +136,12 @@ pub(super) fn select_element(s: &mut Luma, id: String, tx: &mut Tx) {
         .graph
         .node(&id)
         .is_some_and(|n| n.kind == NodeKind::Fixture);
+    let area = build.is_audience(&id);
     build.select(Some(id.clone()));
-    if light {
+    if area {
+        // Not drawn as a piece, so the picture has nothing to mark.
+        state.clear_selection();
+    } else if light {
         share_lights(s, vec![id], tx);
     } else {
         state.replace_selection([EditorObject::StagePiece(id)]);
@@ -288,7 +292,9 @@ pub(crate) fn on_action(s: &mut Luma, action: Action, tx: &mut Tx) -> bool {
             true
         }
         Action::DeleteStageElement => {
-            super::edit::delete(s);
+            if !super::audience::step_back(s) {
+                super::edit::delete(s);
+            }
             true
         }
         Action::CancelBuild => {

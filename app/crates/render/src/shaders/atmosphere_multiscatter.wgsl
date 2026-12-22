@@ -62,5 +62,5 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     // any physical medium, but the clamp keeps a degenerate parameter set from
     // dividing by zero.
     let psi = second_order / max(vec3<f32>(1.0) - transfer, vec3<f32>(1e-4));
-    textureStore(output_tex, vec2<i32>(id.xy), vec4<f32>(psi, 1.0));
+    textureStore(output_tex, vec2<i32>(id.xy), vec4<f32>(table_store(psi), 1.0));
 }

@@ -91,6 +91,11 @@ const MULTISCATTER_SIZE: u32 = 32;
 const SKYVIEW_WIDTH: u32 = 256;
 const SKYVIEW_HEIGHT: u32 = 256;
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+/// What the tables multiply light by to store it. A twilight sky is a few
+/// millionths of the sun, below where a 16-bit float starts to lose digits
+/// (6e-5), and everything it lit was stepped in pink and blue. The brightest
+/// sky, the haze around the sun, stays under 10.
+const TABLE_GAIN: f32 = 1024.0;
 
 /// The integrand is a sum of three
 /// exponentials over a hundred kilometres; sixty-four midpoints is well past
@@ -122,6 +127,7 @@ fn prelude() -> String {
          const SKYVIEW_WIDTH: u32 = {SKYVIEW_WIDTH}u;\n\
          const SKYVIEW_HEIGHT: u32 = {SKYVIEW_HEIGHT}u;\n\
          const SKY_CUBE_SIZE: u32 = {CUBE_SIZE}u;\n\
+         const TABLE_GAIN: f32 = {TABLE_GAIN:?};\n\
          const CLOUD_MAX_KM: f32 = {:?};\n\
          const SHADOW_BANDS: u32 = {}u;\n{}{}",
         clouds::MAX_MARCH_KM,

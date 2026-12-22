@@ -43,7 +43,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
             let mu_sun = dot(up, sun);
             let sun_transmittance = transmittance_to_top(transmittance_lut, lut_sampler, r, mu_sun);
             let ms_uv = vec2<f32>(mu_sun * 0.5 + 0.5, clamp((r - GROUND_RADIUS_KM) / (TOP_RADIUS_KM - GROUND_RADIUS_KM), 0.0, 1.0));
-            let psi_ms = textureSampleLevel(multiscatter_lut, lut_sampler, ms_uv, 0.0).rgb;
+            let psi_ms = table_load(textureSampleLevel(multiscatter_lut, lut_sampler, ms_uv, 0.0).rgb);
             // The air under a cloud layer is in its shadow where the map
             // says so — which is what cuts shafts through its gaps — and
             // under its grey everywhere (`cfg.clouds.y`).

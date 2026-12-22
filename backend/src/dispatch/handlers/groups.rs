@@ -474,8 +474,8 @@ mod tests {
             .unwrap();
         groups_service::resolve_selection(&services.resources_root, &mut access, selection)
             .await
-        .unwrap()
-        .len()
+            .unwrap()
+            .len()
     }
     async fn venue(services: &AppServices) -> String {
         dispatch(

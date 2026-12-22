@@ -133,6 +133,10 @@ pub(super) struct LiveFrameInputs<'a> {
     pub(super) state: Option<&'a UniverseState>,
     pub(super) lasers: &'a luma_lib::laser::LaserRig,
     pub(super) laser_test: Option<&'a str>,
+    pub(super) crowd: &'a mut super::crowd::Crowd,
+    /// How many people there are, and what they hear.
+    pub(super) people: u32,
+    pub(super) music: Option<luma_crowd::night::Music>,
     pub(super) size: (u32, u32),
     pub(super) camera: Camera,
     /// Measured in the prepaint that is submitting this frame, so they come
@@ -209,6 +213,9 @@ impl Gpu {
             state,
             lasers,
             laser_test,
+            crowd,
+            people,
+            music,
             size: (width, height),
             camera,
             spans,
@@ -237,6 +244,9 @@ impl Gpu {
             let dark = UniverseState::default();
             frame.lasers =
                 stage_render::laser_scans(lasers, state.unwrap_or(&dark), laser_test, moment.time);
+        }
+        if people > 0 && luma_render::crowd_ready() {
+            frame.crowd = crowd.people(people, moment.time, music, &frame, &scene.pieces);
         }
         let haze_time_s = frame.time;
         self.work.build_ms = built.elapsed().as_secs_f32() * 1_000.0;

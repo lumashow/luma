@@ -1,6 +1,7 @@
 use glam::{DQuat, EulerRot};
 use luma_core::Luma;
 use luma_scene::asset::{Dimension, MODEL_SIZE_M};
+use luma_scene::audience::{self, Area, DENSITY_PARAM, PHONES_PARAM};
 use luma_scene::coords;
 use luma_scene::venue::{Attachment, LocalTransform, MAX_OFFSET_M, NodeKind};
 use luma_ui::float;
@@ -126,6 +127,9 @@ pub(crate) fn selection_controls(s: &Luma, build: &Build) -> Option<(&'static st
             );
         }
         card = card.child(field("Layout", track));
+    }
+    if let Some(area) = build.graph.node(&selected.node).and_then(Area::of) {
+        card = area_fields(s, build, &selected.node, &area, card);
     }
     let title = if let Some(edge) = build.graph.edge(&selected.node)
         && let Attachment::Free { at: pose, .. } = &edge.attachment
@@ -284,7 +288,11 @@ pub(crate) fn selection_controls(s: &Luma, build: &Build) -> Option<(&'static st
             ),
         ));
     }
-    if let Some(relation) = selected.relation.clone() {
+    if let Some(relation) = selected
+        .relation
+        .clone()
+        .filter(|_| !build.is_audience(&selected.node))
+    {
         card = card.child(note("relation", relation));
     }
     if let Some(constraint) = selected.constraint.clone() {
@@ -295,6 +303,66 @@ pub(crate) fn selection_controls(s: &Luma, build: &Build) -> Option<(&'static st
         card.child(actions.key("actions"))
             .agent_node(Role::Card, "Selection card"),
     ))
+}
+
+/// How full an area is beside the others, and how many people there are over
+/// all of them.
+fn area_fields(s: &Luma, build: &Build, node: &str, area: &Area, card: El) -> El {
+    let size = audience::size_m2(&area.outline);
+    let (id, phones_of) = (node.to_owned(), node.to_owned());
+    let mut card = card
+        .child(note("area-size", format!("{size:.0} m²")))
+        .child(field(
+            "Density",
+            float::scrub(
+                "audience-density",
+                build.param(node, DENSITY_PARAM, 1.0) * 100.0,
+                0.0,
+                100.0,
+                5.0,
+                SELECTED_CARD_CONTROL_W,
+                move |s: &mut Luma, value: f64, tx: &mut Tx| {
+                    super::edit::set_param(s, &id, DENSITY_PARAM, value / 100.0, tx);
+                },
+            ),
+        ));
+    card = card
+        .child(field(
+            "Phones",
+            float::scrub(
+                "audience-phones",
+                build.phones(node) * 100.0,
+                0.0,
+                100.0,
+                5.0,
+                SELECTED_CARD_CONTROL_W,
+                move |s: &mut Luma, value: f64, tx: &mut Tx| {
+                    super::audience::set_people(s, &phones_of, PHONES_PARAM, value / 100.0, tx);
+                },
+            ),
+        ))
+        .child(float::label("Dress code"))
+        .child(crate::visualizer::dress_rows(
+            node,
+            build.dress(node),
+            "As the venue",
+        ));
+    if let Some(view) = crate::area(s).visualizer.as_ref() {
+        card = card.child(field(
+            "Crowd",
+            float::scrub(
+                "audience-crowd",
+                f64::from(view.crowd()),
+                0.0,
+                f64::from(audience::MOST_PEOPLE),
+                10.0,
+                SELECTED_CARD_CONTROL_W,
+                |s: &mut Luma, value: f64, _tx: &mut Tx| crate::visualizer::set_crowd(s, value),
+            ),
+        ));
+        card = card.child(note("crowd-note", "People over all areas".to_owned()));
+    }
+    card
 }
 
 #[derive(Clone, Copy)]

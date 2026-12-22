@@ -1,0 +1,16 @@
+[package]
+name = "luma-crowd"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# The people in a venue: what they look like, how they move and what each of
+# them is doing now. No GPU and no windowing; `luma-render` draws what this
+# crate describes.
+[dependencies]
+anyhow = "1"
+bytemuck = { version = "1", features = ["derive", "extern_crate_alloc"] }
+glam = "0.30"
+luma-scene = { path = "../scene" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

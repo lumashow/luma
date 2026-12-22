@@ -27,6 +27,7 @@ mod bounce;
 pub(crate) mod cables;
 pub mod camera_export;
 pub mod colour;
+mod crowd;
 pub mod device;
 mod environment;
 pub mod floor;
@@ -84,7 +85,7 @@ pub use viewport::{
     Occupancy, Pacing, Presentation, Presented, Recorder, StageMoment, SubmitOutcome, Viewport,
     Wait, LIVE_HAZE_RESOLUTION, LIVE_SUBFRAMES,
 };
-pub use warmup::{warm, warming, Warming};
+pub use warmup::{crowd_ready, warm, warming, Warming};
 
 /// The live path runs an exponential moving average with `alpha = 0.4`, whose
 /// residual variance is that of roughly four independent samples. Sixteen is a

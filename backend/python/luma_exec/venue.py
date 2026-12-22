@@ -148,6 +148,7 @@ Reading this surface
 Everything that *asks the room* is a verb and takes parentheses: `render()`,
 `tiles()`, `catalog()`, `fixture_library()`, `describe()`, `nodes()`, `extent()`,
 `tip()`, `dangling()`, `groups()`, `group()`, `generate_groups()`, `laser_window()`,
+`audience()`,
 and the build verbs. Everything already
 *in your hand* is a plain attribute — `venue.views`, `cursor.at`,
 `cursor.size`, `placement.parent_id`, `distribution.ok`, `head.path`.
@@ -1249,6 +1250,50 @@ class LaserWindow:
         return f"LaserWindow(turn={self.turn}, tilt={self.tilt}, set={self.set})"
 
 
+def _people(value: Any) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise LumaHostCallError("invalid_argument", "people is a whole number of people")
+    return value
+
+
+def _say_when_nobody_comes(response: Mapping[str, Any]) -> None:
+    if response["areas"] and not response["people"]:
+        print(
+            "audience: the person's Crowd dial is at 0, so their stage shows nobody until they "
+            "turn it up: it is in the stage's view menu and on an audience area's card"
+        )
+
+
+class AudienceArea:
+    """One area of the floor the venue's audience stands in.
+
+    `outline` is its corners `(u, v)` in stage metres, `height` metres above
+    the floor, `size` square metres. `density` is 0 to 1: how full it is beside
+    the venue's other areas. `dress` is its own dress code, or `"auto"` for
+    the venue's. `phones` is 0 to 1: how many of its people ever take their
+    phones out.
+    """
+
+    __slots__ = ("id", "label", "outline", "height", "density", "dress", "phones", "size")
+
+    def __init__(self, row: Mapping[str, Any]) -> None:
+        self.id = str(row["id"])
+        self.label = row.get("label")
+        self.outline = tuple((float(u), float(v)) for u, v in row["outline"])
+        self.height = float(row["height"])
+        self.density = float(row["density"])
+        self.dress = str(row["dress"])
+        self.phones = float(row["phones"])
+        self.size = float(row["size"])
+
+    def __repr__(self) -> str:
+        corners = ", ".join(f"({u:g}, {v:g})" for u, v in self.outline)
+        return (
+            f"<{self.label or 'audience'} {self.id} {self.size:.0f} m2 "
+            f"density {self.density:g} dress {self.dress} phones {self.phones:g} at z={self.height:g}: {corners}>"
+        )
+
+
 class Group:
     """One set of lights, as the venue describes it.
 
@@ -1507,6 +1552,7 @@ class Venue:
         grid: bool = False,
         camera: Any = None,
         focus: Any = None,
+        people: int | None = None,
     ) -> StageImage:
         """Render the stage at `t` seconds and return the resulting figure.
 
@@ -1549,6 +1595,11 @@ class Venue:
         `{"eye": (u, v, z), "target": (u, v, z), "fov": 50}`. Each render
         prints where it looked from and which way the picture is turned.
 
+        `people=400` stands that many people, up to 4000, where the audience
+        does (see `audience()`), waiting for the music: to check an area you
+        drew, or how a show reads over heads. Without it the floor is empty,
+        and nobody is in the way of the rig.
+
         Raises `LumaHostCallError` for a value that is not finite or is out of
         range: `t`, `house`, `sun`, or a frame side outside 1 to 2000 pixels.
         """
@@ -1578,6 +1629,7 @@ class Venue:
             "grid": bool(grid),
             "camera": None if camera is None else _camera(camera),
             "focus": None if focus is None else _targets("focus", focus),
+            "people": None if people is None else _people(people),
         }
         if edit is not None:
             from .score import Edit
@@ -2621,6 +2673,88 @@ class Venue:
         if not all(given):
             return "the room is open floor" if shade is None else "the walls are repainted"
         return "the room is %g x %g x %g m" % size
+
+    def audience(
+        self, *, dress: str | None = None, phones: float | None = None
+    ) -> tuple[AudienceArea, ...]:
+        """The areas of the floor the audience stands in. With none, people
+        stand on the open floor before the stage.
+
+        `dress=` sets what the venue's people wear: `"warehouse"` (black
+        techno), `"rave"` (bass music: jerseys, tie-dye, loud prints),
+        `"festival"` (sun-faded cotton and denim), `"club"` (a night out:
+        satin, shirts), `"street"` (boxy tees, hoodies, cargos), or `"auto"`:
+        festival outdoors and warehouse indoors.
+
+        `phones=` is how many people ever take their phones out, 0 to 1, in
+        every area: 0 is a crowd without one, 0.2 a usual night, 1 most
+        of the crowd filming the drop. The music says when they do.
+        """
+        payload: dict[str, Any] = {}
+        if dress is not None:
+            payload["venueDress"] = str(dress)
+        if phones is not None:
+            payload["venuePhones"] = _finite("phones", phones)
+        response = self._verb("venue.audience", payload)
+        _say_when_nobody_comes(response)
+        return tuple(AudienceArea(row) for row in response["areas"])
+
+    def audience_area(
+        self,
+        outline: Sequence[Sequence[float]] | None = None,
+        *,
+        area: Any = None,
+        height: float | None = None,
+        density: float | None = None,
+        dress: str | None = None,
+        phones: float | None = None,
+        label: str | None = None,
+    ) -> AudienceArea:
+        """Draw an area for the audience, or change one with `area=`.
+
+            pit = v.audience_area([(-6, 2), (6, 2), (8, 12), (-8, 12)], label="Pit")
+            v.audience_area([(9, 4), (12, 4), (12, 9), (9, 9)], height=1.0, density=0.4)
+            v.audience_area(area=pit, density=0.7)
+            v.remove(pit)
+
+        `outline` is 3 to 64 corners `(u, v)` in order round the area, in stage
+        metres, any shape that does not cross itself. Draw as many areas as the
+        room has. People keep clear of whatever stands in one, so an outline may
+        run round a truss or a desk.
+
+        `height` is metres above the floor, for a balcony or a riser. `density`
+        is 0 to 1, how full it is beside the other areas. `dress` is a dress
+        code of its own, by the names `audience` has: `dress="club"` for a VIP
+        deck, `"auto"` for the venue's. `phones` is its own share of people
+        with their phones out, as `audience` has it. How many people come is
+        the person's own Crowd dial, not the venue's; `render(people=400)` shows
+        you the area with people in it.
+        """
+        payload: dict[str, Any] = {}
+        if area is not None:
+            payload["nodeId"] = _node(area)
+        if outline is not None:
+            corners = [tuple(corner) for corner in outline]
+            if any(len(corner) != 2 for corner in corners):
+                raise LumaHostCallError("invalid_argument", "each corner is (u, v) in metres")
+            payload["outline"] = [[_finite("outline", c) for c in corner] for corner in corners]
+        if height is not None:
+            payload["height"] = _finite("height", height)
+        if density is not None:
+            payload["density"] = _finite("density", density)
+        if dress is not None:
+            payload["dress"] = str(dress)
+        if phones is not None:
+            payload["phones"] = _finite("phones", phones)
+        if label is not None:
+            payload["label"] = str(label)
+        if not payload:
+            raise LumaHostCallError("invalid_argument", "audience_area needs an outline")
+        response = self._verb("venue.audience", payload)
+        _say_when_nobody_comes(response)
+        return next(
+            AudienceArea(row) for row in response["areas"] if row["id"] == response["changed"]
+        )
 
     def surface(self, model: Any, *, near: Any) -> Surface:
         """Find the nearest triangle on a GLB to a world point, in metres.

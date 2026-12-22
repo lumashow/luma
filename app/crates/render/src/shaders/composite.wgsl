@@ -267,7 +267,16 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
         let distance = min(length(hit_clip.xyz / hit_clip.w - cfg.camera_pos.xyz), 80.0);
         let transmission = exp(-medium_optical_depth(cfg.medium, cfg.camera_pos.xyz, ray_dir, distance));
         if outdoor {
-            let scattering = outdoor_haze_light(ray_dir, sky.sun.xyz, cfg.outdoor_sun) * (1.0 - transmission);
+            // The sun's part only where it reaches past the stage and the
+            // clouds. Surfaces scaled their own haze in the scene pass, each
+            // at its own depth.
+            var lit = 1.0;
+            if cfg.display.y > 0.5 && debug == 0u {
+                let shaft_depth = select(6e4, depth, raw_depth > 0.0);
+                lit = upsample_shafts(shaft_tex, uv, shaft_depth, ground_depth_range(uv, shaft_depth));
+            }
+            let light = outdoor_ambient_mean.rgb + outdoor_haze_sun(ray_dir, sky.sun.xyz, cfg.outdoor_sun) * lit;
+            let scattering = light * (1.0 - transmission);
             if debug == 7u { haze += scattering; }
             background = background * transmission + scattering;
         } else {
@@ -276,23 +285,6 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
     }
     if debug == 7u { return vec4<f32>(display_transform(haze), 1.0); }
     if outdoor {
-        if cfg.display.y > 0.5 && cfg.medium.min.w > 0.0 && debug == 0u && texel.a < 1.0 {
-            // The sky's haze above was lit with the whole sun; take away the
-            // part the stage and the clouds shade. Surfaces scaled their own
-            // haze in the scene pass, each at its own depth: taken off here,
-            // at the depth of the pixel's centre only, the far ground's share
-            // came off a truss edge in front of it.
-            let shaft_depth = select(6e4, depth, raw_depth > 0.0);
-            let lit = upsample_shafts(shaft_tex, uv, shaft_depth, ground_depth_range(uv, shaft_depth));
-            let clip = vec4<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 0.5, 1.0);
-            let far = cfg.inv_view_proj * clip;
-            let ray_dir = normalize(far.xyz / far.w - cfg.camera_pos.xyz);
-            let sun = outdoor_haze_sun(ray_dir, sky.sun.xyz, cfg.outdoor_sun) * (1.0 - lit);
-            let far_clip = cfg.inv_view_proj * vec4<f32>(clip.xy, 0.0, 1.0);
-            let distance = length(far_clip.xyz / far_clip.w - cfg.camera_pos.xyz);
-            let transmission = exp(-medium_optical_depth(cfg.medium, cfg.camera_pos.xyz, ray_dir, distance));
-            background = max(background - sun * (1.0 - transmission), vec3<f32>(0.0));
-        }
         scene = texel.rgb + (1.0 - texel.a) * background;
     }
     if LINEAR_OUTPUT {

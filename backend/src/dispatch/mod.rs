@@ -9,8 +9,8 @@ pub mod handlers;
 mod member_tests;
 mod services;
 
-pub use crate::engine_dj::{library_in as engine_library_in, resolve_engine_path};
 pub use crate::engine_dj::types::{EngineDjLibraryInfo, EngineDjPlaylist, EngineDjTrack};
+pub use crate::engine_dj::{library_in as engine_library_in, resolve_engine_path};
 pub use crate::rekordbox::types::{RekordboxLibraryInfo, RekordboxPlaylist, RekordboxTrack};
 pub use crate::services::artwork::ArtworkRef;
 pub use services::{AppServices, SharedServices};
@@ -110,10 +110,11 @@ use crate::models::distribute::{DistributeLayout, DistributeReport};
 use crate::models::fixtures::{FixtureDefinition, FixtureEntry, GdtfImport, PatchedFixture};
 use crate::models::folders::Folder;
 use crate::models::groups::{FixtureGroup, GroupTreeNode};
-use crate::models::patch::{AutoPatchReport, DeviceKind, DmxRoute, NetworkInterface, OutputDevice, OutputHealth, UniverseCell};
-use crate::models::perform::{
-    PerformLayout, PerformPattern, PerformSource, PerformState,
+use crate::models::patch::{
+    AutoPatchReport, DeviceKind, DmxRoute, NetworkInterface, OutputDevice, OutputHealth,
+    UniverseCell,
 };
+use crate::models::perform::{PerformLayout, PerformPattern, PerformSource, PerformState};
 use crate::models::scores::{Score, ScoreSummary};
 use crate::models::selection::Selection;
 use crate::models::sync::SyncStatus;
@@ -327,6 +328,12 @@ commands! {
     ) -> PlacementReport;
     stage::get_venue_graph(venue_id: String) -> VenueGraphRows;
     stage::set_room(venue_id: String, size: Option<[f64; 3]>) -> ResolvedVenue;
+    stage::clear_param(venue_id: String, node_ids: Vec<String>, key: String) -> ();
+    stage::set_audience(
+        venue_id: String,
+        node_id: Option<String>,
+        outline: Vec<[f64; 2]>,
+    ) -> PlacementReport;
     stage::restore_graph(
         venue_id: String,
         rows: VenueGraphRows,

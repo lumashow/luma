@@ -317,6 +317,19 @@ impl Library {
         })
     }
 
+    /// Take a parameter off nodes.
+    pub fn clear_param(
+        &self,
+        venue_id: &str,
+        node_ids: Vec<String>,
+        key: &str,
+    ) -> impl Future<Output = Result<(), LibraryError>> + use<> {
+        let (venue_id, key) = (venue_id.to_owned(), key.to_owned());
+        self.call("clear_param", |services| async move {
+            handlers::stage::clear_param(&services, venue_id, node_ids, key).await
+        })
+    }
+
     /// `length_m` of `None` means "to whatever the ray found"; longer than that gap is
     /// refused, and equal to it writes the far-end check as well.
     pub fn extend(
@@ -434,6 +447,20 @@ impl Library {
         let venue_id = venue_id.to_owned();
         self.call("set_room", move |services| async move {
             handlers::stage::set_room(&services, venue_id, size).await
+        })
+    }
+
+    /// Draw an area the audience stands in, its corners `[u, v]` in plan
+    /// metres, or redraw the one `node` names.
+    pub fn set_audience(
+        &self,
+        venue_id: &str,
+        node: Option<&str>,
+        outline: Vec<[f64; 2]>,
+    ) -> impl Future<Output = Result<PlacementReport, LibraryError>> + use<> {
+        let (venue_id, node) = (venue_id.to_owned(), node.map(str::to_owned));
+        self.call("set_audience", move |services| async move {
+            handlers::stage::set_audience(&services, venue_id, node, outline).await
         })
     }
 

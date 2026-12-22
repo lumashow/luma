@@ -1,6 +1,6 @@
 use super::DEPTH_FORMAT;
 
-pub(super) fn depth_state(write: bool) -> wgpu::DepthStencilState {
+pub(crate) fn depth_state(write: bool) -> wgpu::DepthStencilState {
     wgpu::DepthStencilState {
         format: DEPTH_FORMAT,
         depth_write_enabled: Some(write),
@@ -94,7 +94,7 @@ pub(crate) fn rw_storage_entry(
     }
 }
 
-pub(super) fn storage_entry(
+pub(crate) fn storage_entry(
     binding: u32,
     visibility: wgpu::ShaderStages,
 ) -> wgpu::BindGroupLayoutEntry {
@@ -126,7 +126,7 @@ pub(super) fn depth_array_entry(
     }
 }
 
-pub(super) fn texture_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
+pub(crate) fn texture_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
         binding,
         visibility: wgpu::ShaderStages::FRAGMENT,

@@ -245,6 +245,7 @@ fn edit(method: &str, payload: &Value) -> Option<(&'static str, &'static str)> {
         "venue.distribute" => ("stage", "distribute"),
         "venue.move" => ("stage", "move"),
         "venue.room" => ("stage", "room"),
+        "venue.audience" if sets() => ("stage", "audience"),
         "venue.chain" => ("stage", "chain"),
         "venue.aim" => ("stage", "aim"),
         "venue.stamp" => ("stage", "stamp"),

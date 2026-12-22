@@ -26,33 +26,13 @@ const BOUNCE_LIGHTS: u32 = 127u;
 // every cone of the rig in source order, not the camera's light index's
 // in-view subset, so a pool behind the camera still bounces.
 @group(1) @binding(20) var<uniform> bounce_total: vec4<u32>;
+// The light the crowd sends back out, in cells over the ground it stands on
+// (`crowd_light.wgsl`).
+@group(1) @binding(21) var<storage, read> bounce_crowd: array<u32>;
+@group(1) @binding(22) var<uniform> bounce_crowd_ground: CrowdGround;
 
 var<workgroup> bounce_light_count: atomic<u32>;
 var<workgroup> bounce_light_list: array<u32, BOUNCE_LIGHTS>;
-
-/// Whether a cone from `apex` along `axis`, `cos_field` wide and `range`
-/// long, reaches the ball of `radius` round `centre` (Wronski's cone test).
-fn bounce_cone_reaches(
-    apex: vec3<f32>,
-    axis: vec3<f32>,
-    cos_field: f32,
-    range: f32,
-    centre: vec3<f32>,
-    radius: f32,
-) -> bool {
-    let v = centre - apex;
-    let length_sq = dot(v, v);
-    let along = dot(v, axis);
-    if along > range + radius || along < -radius {
-        return false;
-    }
-    if cos_field <= 0.0 {
-        return length_sq < (range + radius) * (range + radius);
-    }
-    let sin_field = sqrt(max(1.0 - cos_field * cos_field, 0.0));
-    let closest = cos_field * sqrt(max(length_sq - along * along, 0.0)) - along * sin_field;
-    return closest <= radius;
-}
 
 /// List, in workgroup memory, the cones that can reach `ball`. Every
 /// invocation of the workgroup calls it: it holds two barriers.
@@ -70,7 +50,7 @@ fn bounce_cull(ball: vec4<f32>, lane: u32) -> u32 {
                 continue;
             }
             let apex = core.position - rest.direction * rest.lens_distance;
-            if !bounce_cone_reaches(apex, rest.direction, rest.cos_field, core.range + rest.lens_distance, ball.xyz, ball.w) {
+            if !cone_reaches(apex, rest.direction, rest.cos_field, core.range + rest.lens_distance, ball.xyz, ball.w) {
                 continue;
             }
             let slot = atomicAdd(&bounce_light_count, 1u);
@@ -115,27 +95,7 @@ fn bounce_fixture_light(disc: BounceDisc, lights: u32) -> vec3<f32> {
             if dot_nl <= 0.0 {
                 continue;
             }
-            var cos_angle = dot(from_light, rest.direction);
-            if rest.lens_distance > 0.0 {
-                cos_angle = lens_cos_angle(q, rest.direction, rest.lens_distance, distance, rest.cos_field);
-            }
-            let angular = angular_profile(cos_angle, rest.cos_beam, rest.cos_field);
-            if angular <= 0.0 {
-                continue;
-            }
-            let aperture = gobo_transmission(
-                from_lens_apex(q, rest.direction, rest.lens_distance),
-                rest.direction,
-                rest.cos_field,
-                rest.gobo,
-                rest.gobo_rotation,
-            );
-            var attenuation = distance_attenuation(distance, core.range);
-            if rest.lens_distance > 0.0 {
-                attenuation *= max(distance * distance, 0.01)
-                    / max(lens_apex_distance2(q, rest.direction, rest.lens_distance), 0.01);
-            }
-            landed += 0.25 * dot_nl * angular * aperture * attenuation;
+            landed += 0.25 * dot_nl * cone_profile(core, rest, q, distance);
         }
         if landed <= 0.0 {
             continue;
@@ -183,6 +143,32 @@ fn bounce_sky_light(disc: BounceDisc) -> vec3<f32> {
     return out;
 }
 
+fn bounce_crowd_cell(cell: vec2<i32>) -> vec3<f32> {
+    let side = i32(CROWD_CELLS);
+    if any(cell < vec2<i32>(0)) || any(cell >= vec2<i32>(side)) {
+        return vec3<f32>(0.0);
+    }
+    let word = u32(cell.y * side + cell.x) * 3u;
+    return vec3<f32>(vec3<u32>(bounce_crowd[word], bounce_crowd[word + 1u], bounce_crowd[word + 2u])) / CROWD_SENT_STEPS;
+}
+
+/// What the people standing on a disc send out, W/m2 of it, as if the floor
+/// under them did.
+fn bounce_crowd_light(disc: BounceDisc) -> vec3<f32> {
+    let ground = bounce_crowd_ground;
+    if ground.per_metre <= 0.0 || disc.normal.z < 0.7 || abs(disc.pos.z - ground.height) > 0.3 {
+        return vec3<f32>(0.0);
+    }
+    let at = (disc.pos.xy - ground.corner) * ground.per_metre - 0.5;
+    let cell = vec2<i32>(floor(at));
+    let f = fract(at);
+    return mix(
+        mix(bounce_crowd_cell(cell), bounce_crowd_cell(cell + vec2<i32>(1, 0)), f.x),
+        mix(bounce_crowd_cell(cell + vec2<i32>(0, 1)), bounce_crowd_cell(cell + vec2<i32>(1, 1)), f.x),
+        f.y,
+    );
+}
+
 @compute @workgroup_size(64)
 fn bounce_relight(
     @builtin(global_invocation_id) id: vec3<u32>,
@@ -196,5 +182,5 @@ fn bounce_relight(
     let disc = bounce_discs[id.x];
     let landing = bounce_sky_light(disc) + bounce_fixture_light(disc, lights)
         + bounce_laser_light(disc);
-    bounce_radiosity[id.x] = vec4<f32>(disc.matte * landing, 0.0);
+    bounce_radiosity[id.x] = vec4<f32>(disc.matte * landing + bounce_crowd_light(disc), 0.0);
 }

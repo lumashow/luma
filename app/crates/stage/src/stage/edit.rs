@@ -286,6 +286,19 @@ pub(crate) fn set_trim(s: &mut Luma, metres: f64) {
 /// `yaw` lands on the edge, which is where a mate's turn about the shared
 /// normal lives.
 pub(crate) fn set_param(s: &mut Luma, node: &str, key: &str, value: f64, tx: &mut Tx) {
+    set_param_over(s, node, Vec::new(), key, value, tx);
+}
+
+/// [`set_param`], and `under`, the nodes whose own value would hide this one,
+/// lose theirs: one edit, and one undo.
+pub(crate) fn set_param_over(
+    s: &mut Luma,
+    node: &str,
+    under: Vec<String>,
+    key: &str,
+    value: f64,
+    tx: &mut Tx,
+) {
     let Some(build) = build_mut(s) else {
         return;
     };
@@ -301,6 +314,7 @@ pub(crate) fn set_param(s: &mut Luma, node: &str, key: &str, value: f64, tx: &mu
         None => {
             build.param_scrub = Some(ParamScrub {
                 node: node.to_string(),
+                under,
                 key: key.to_string(),
                 value,
                 queued: true,
@@ -333,9 +347,17 @@ fn send_param_scrub(s: &mut Luma, tx: &mut Tx) {
     }
     scrub.queued = false;
     let (node, key, value) = (scrub.node.clone(), scrub.key.clone(), scrub.value);
-    let write = s
+    let under = Some(std::mem::take(&mut scrub.under)).filter(|under| !under.is_empty());
+    let clear = under.map(|under| s.library.clear_param(&venue, under, &key));
+    let set = s
         .library
         .set_params(&venue, &node, BTreeMap::from([(key, value)]), None);
+    let write = async move {
+        if let Some(clear) = clear {
+            clear.await?;
+        }
+        set.await
+    };
     s.spawn(write, move |s, result, _| {
         match &result {
             Ok(_) => {

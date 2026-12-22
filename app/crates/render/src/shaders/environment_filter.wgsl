@@ -1,7 +1,9 @@
 const PI: f32 = 3.14159265359;
-const SAMPLE_COUNT: u32 = 64u;
 
-struct Params { size: u32, mode: u32, roughness: f32, source_size: f32 };
+// samples: rays a texel averages. The wider the lobe, the more: a sunset is a
+// thin bright band, and a wide lobe that caught it with a few rays striped
+// every rounded thing it lit.
+struct Params { size: u32, mode: u32, roughness: f32, samples: u32 };
 @group(0) @binding(0) var source: texture_cube<f32>;
 @group(0) @binding(1) var source_sampler: sampler;
 @group(0) @binding(2) var output_tex: texture_storage_2d_array<rgba16float, write>;
@@ -52,8 +54,8 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     let n = face_direction(id.z, uv);
     var sum = vec3<f32>(0.0);
     var weight = 0.0;
-    for (var i = 0u; i < SAMPLE_COUNT; i++) {
-        let xi = vec2<f32>((f32(i) + 0.5) / f32(SAMPLE_COUNT), radical_inverse(i));
+    for (var i = 0u; i < params.samples; i++) {
+        let xi = vec2<f32>((f32(i) + 0.5) / f32(params.samples), radical_inverse(i));
         if params.mode == 0u {
             let l = basis(n, cosine_sample(xi));
             sum += textureSampleLevel(source, source_sampler, l, 0.0).rgb;

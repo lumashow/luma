@@ -22,6 +22,7 @@
 
 pub mod aabb;
 pub mod asset;
+pub mod audience;
 pub mod build;
 pub mod bvh;
 pub mod camera;

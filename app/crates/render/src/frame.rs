@@ -322,6 +322,8 @@ pub struct Frame {
     /// Each laser projector's scan this frame (`crate::laser`). Drawn only
     /// through the camera's post chain, into the HDR scene.
     pub lasers: Vec<crate::laser::LaserScan>,
+    /// The people in the venue (`crate::crowd`).
+    pub crowd: Vec<luma_crowd::Person>,
     pub hazers: Vec<Hazer>,
     /// Supported fixture and house-light cones the venue can produce, capped
     /// at [`MAX_FIXTURE_CONES`] and independent of the current cue's output.
@@ -1732,6 +1734,7 @@ pub fn build_at(
         fixture_cones,
         panels,
         lasers: Vec::new(),
+        crowd: Vec::new(),
         hazers,
         fixture_shadow_capacity_hint,
         fixture_surface_lighting: scene.render.fixture_surface_lighting,

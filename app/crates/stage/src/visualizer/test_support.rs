@@ -21,6 +21,7 @@ pub(super) fn visualizer(build: Option<crate::stage::Build>, pick: PickSnapshot)
         subject: None,
         lit: None,
         bass: None,
+        song: Default::default(),
         motors: Default::default(),
         gpu_enabled: false,
         status: Status::Loading,

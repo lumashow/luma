@@ -49,7 +49,9 @@ pub(crate) async fn usage(access: &mut impl AuthorizedVenue) -> Result<Vec<Group
 
     for pattern in perform_set::list(access).await? {
         for group in pattern.selection.group_ids() {
-            entry(&mut used, group).perform_patterns.push(pattern.id.clone());
+            entry(&mut used, group)
+                .perform_patterns
+                .push(pattern.id.clone());
         }
     }
     if let Some(layout) = perform_set::layout(access).await? {

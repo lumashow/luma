@@ -663,6 +663,34 @@ fn a_thin_post_against_the_far_ground_keeps_its_colour_in_sunlit_haze() {
     );
 }
 
+/// The haze between the camera and the sky is lit less where clouds shade
+/// it, but shade takes away no more than the sun had put there: a low sun
+/// behind cloud used to leave a blue hole in the sky, and then a black one.
+#[test]
+fn shade_in_the_haze_leaves_the_sunset_its_colour() {
+    let mut renderer = Renderer::new().unwrap();
+    for elevation in [12.0, 6.0, 2.0] {
+        let mut frame = frame(
+            outdoor(elevation, CloudCover::FairWeather).with_sun_azimuth(-29.0),
+            Vec3::new(-2.0, 52.0, 3.8),
+            Vec3::new(33.0, 33.0, 9.0),
+            0.0,
+            Quality::High,
+        );
+        frame.haze_density = 0.0;
+        frame.look = held_exposure(&mut renderer, &frame);
+        let clear = renderer.render(&frame, WIDTH, HEIGHT, 1).unwrap();
+        frame.haze_density = 0.24;
+        let hazy = renderer.render(&frame, WIDTH, HEIGHT, 1).unwrap();
+        // The haze seen against the sky is thin: most of the red of the sky
+        // behind comes through, whatever lights the haze.
+        let lost = pixels_in(0..HEIGHT / 3)
+            .filter(|&(x, y)| rgb(&hazy, x, y)[0] < 0.4 * rgb(&clear, x, y)[0])
+            .count();
+        assert!(lost == 0, "{lost} dark pixels, the sun at {elevation}");
+    }
+}
+
 fn sun_view(clouds: CloudCover, toward: bool, haze: f32) -> Frame {
     let target = if toward {
         Vec3::new(10.0, 0.0, 6.0)
@@ -841,5 +869,82 @@ fn under_overcast_the_air_has_no_sun_in_it() {
             (r - 1.0).abs() < 0.05,
             "{deck} haze depends on the sun: {ratio:?}"
         );
+    }
+}
+
+/// A twilight sky is a few millionths of the sun and its light a thin band:
+/// tables that hold it in too few digits, or a probe that finds the band with
+/// too few rays, stripe everything round.
+#[test]
+fn a_ball_at_twilight_has_no_stripes() {
+    let mut renderer = Renderer::new().unwrap();
+    let mut frame = frame(
+        outdoor(-7.0, CloudCover::Clear),
+        Vec3::new(0.0, 6.0, 2.0),
+        Vec3::new(0.0, 0.0, 2.0),
+        1.0,
+        Quality::High,
+    );
+    const ROUND: u32 = 96;
+    let ball = frame
+        .meshes
+        .iter_mut()
+        .find(|mesh| mesh.key == "::sky-clouds-cube")
+        .unwrap();
+    let place = |i: u32, k: u32| {
+        let (up, round) = (
+            std::f32::consts::PI * i as f32 / ROUND as f32,
+            std::f32::consts::TAU * k as f32 / ROUND as f32,
+        );
+        Vec3::new(up.sin() * round.cos(), up.sin() * round.sin(), up.cos())
+    };
+    let corner = ball.vertices[0];
+    ball.vertices = (0..=ROUND)
+        .flat_map(|i| (0..=ROUND).map(move |k| place(i, k)))
+        .map(|n| luma_scene::mesh::Vertex {
+            position: (n * 1.5 + Vec3::Z * 1.5).into(),
+            normal: n.into(),
+            ..corner
+        })
+        .collect();
+    ball.indices = (0..ROUND)
+        .flat_map(|i| (0..ROUND).map(move |k| i * (ROUND + 1) + k))
+        .flat_map(|a| {
+            let below = a + ROUND + 1;
+            [a, below, a + 1, a + 1, below, below + 1]
+        })
+        .collect();
+    // Exposed for the ball: the sky behind it burns out.
+    let mut look = held_exposure(&mut renderer, &frame);
+    look.exposure.ev100 -= 5.0;
+    frame.look = look;
+    let pixels = renderer.render(&frame, WIDTH, HEIGHT, 8).unwrap();
+    capture("twilight-ball", &pixels, WIDTH, HEIGHT);
+
+    // From side to side of it, light rises and falls once.
+    const BLOCK: u32 = 4;
+    let lit = |x: u32, y: u32| {
+        (0..BLOCK * BLOCK)
+            .flat_map(|i| {
+                let at = (((y + i / BLOCK) * WIDTH + x + i % BLOCK) * 4) as usize;
+                pixels[at..at + 3].iter().map(|c| f32::from(*c))
+            })
+            .sum::<f32>()
+            / (BLOCK * BLOCK * 3) as f32
+    };
+    let radius = HEIGHT as f32 * 0.22;
+    for y in (HEIGHT * 3 / 10..HEIGHT * 7 / 10).step_by(BLOCK as usize) {
+        let off = y as f32 - HEIGHT as f32 / 2.0;
+        let half = (radius * radius - off * off).sqrt() as u32;
+        let (mut turns, mut rising, mut last) = (0, None, lit(WIDTH / 2 - half, y));
+        for x in (WIDTH / 2 - half..WIDTH / 2 + half).step_by(BLOCK as usize) {
+            let value = lit(x, y);
+            if (value - last).abs() > 2.0 {
+                turns += u32::from(rising.is_some_and(|rising| rising != (value > last)));
+                rising = Some(value > last);
+                last = value;
+            }
+        }
+        assert!(turns <= 2, "light turns {turns} times across row {y}");
     }
 }

@@ -202,6 +202,12 @@ impl Visualizer {
                 .filter(|_| !self.presentation)
                 .is_some_and(|build| build.hand.owns_pointer());
         let key_controls = self.render_controls.clone();
+        // They hear what plays, and nothing from a parked playhead.
+        let music = self
+            .song
+            .ready()
+            .filter(|_| playing)
+            .map(|song| song.at(f64::from(time)));
         let window_active = slot.window_active;
         let spans = {
             let mut stage = self.stage.borrow_mut();
@@ -255,6 +261,8 @@ impl Visualizer {
                     let rest = if interacting
                         || moving_haze
                         || strobing
+                        // Nobody holds still for long.
+                        || key_controls.crowd > 0
                         || key_controls.look.footage.enabled
                     {
                         stage.idle = None;
@@ -355,6 +363,9 @@ impl Visualizer {
                                 state: universe.as_ref(),
                                 lasers: &stage.lasers,
                                 laser_test: stage.laser_test.as_deref(),
+                                crowd: &mut stage.crowd,
+                                people: key_controls.crowd,
+                                music,
                                 size: (width, height),
                                 camera,
                                 spans,

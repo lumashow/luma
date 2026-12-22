@@ -165,7 +165,7 @@ fn piece(catalog_ref: &str) -> Option<Posed> {
     let geometry = Geometry::of(
         AssetRef::Catalog(piece),
         &luma_scene::venue::Params::default(),
-    );
+    )?;
     Some(Posed {
         pieces: vec![Piece {
             id: "subject".into(),

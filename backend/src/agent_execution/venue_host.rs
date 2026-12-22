@@ -39,10 +39,11 @@ use crate::models::distribute::DistributeLayout;
 use crate::models::fixtures::FixtureEntry;
 use crate::models::universe::UniverseState;
 use crate::services::groups;
-use crate::services::stage_ops::{AimTarget, Draft, Filter, Stage, StageError};
+use crate::services::stage_ops::{AimTarget, AreaChange, Draft, Filter, Stage, StageError};
 use crate::stage_render::{self, Shot, VenueGeometry, MAX_DIMENSION};
 use crate::sync::triggers::TurnAttribution;
 use crate::sync::venue_files::VenueFiles;
+use luma_scene::audience::{DressCode, MOST_PEOPLE};
 use luma_scene::environment::{HazeAppearance, SkyParams, VenueEnvironment, VenueHaze};
 use luma_scene::venue_tiles::TileMap;
 use luma_scene::View;
@@ -116,6 +117,12 @@ impl VenueHost {
         let height = checked_dimension("height", request.height)?;
         let time = self.checked_time(request.t).await?;
         let lighting = dialed(request.house, request.sun)?;
+        if let Some(count) = request.people.filter(|count| *count > MOST_PEOPLE) {
+            return Err(HostCallError::new(
+                "invalid_people",
+                format!("a render holds up to {MOST_PEOPLE} people, not {count}"),
+            ));
+        }
 
         // One venue snapshot for the geometry *and* the selection: a mark on a
         // fixture that is not in the frame is worse than no mark at all.
@@ -183,6 +190,7 @@ impl VenueHost {
                 } else {
                     Floor::Plain
                 },
+                people: request.people,
             },
         )
         .await
@@ -198,6 +206,7 @@ impl VenueHost {
             state,
             size: (width, height),
             floor,
+            people,
         } = shot;
         let (mut scene, definitions) = geometry.scene();
         // The look the operator's stage uses, so a still is what they see:
@@ -211,7 +220,14 @@ impl VenueHost {
         // frame must not show its luminous outline in a blackout.
         scene.render.show_gizmos = scene.render.show_grid;
         let booth = geometry.booth();
-        let (camera, visible) = lens.camera(&scene, &definitions, booth, (width, height));
+        let people = people.map(|count| geometry.people(count));
+        let (camera, visible) = lens.camera(
+            &scene,
+            &definitions,
+            booth,
+            people.as_ref(),
+            (width, height),
+        );
         let lasers = geometry.lasers.clone();
         let lights = geometry.lights();
         let meshes_root = crate::resources::meshes_root(Some(&self.resources_root));
@@ -230,6 +246,7 @@ impl VenueHost {
                     size: (width, height),
                     lasers,
                     lights,
+                    people,
                 },
                 meshes_root,
             )
@@ -1032,6 +1049,63 @@ impl VenueHost {
         Ok(json!({ "describe": self.stage().summary().await? }))
     }
 
+    /// Where the audience stands and what it is like; given anything, changes
+    /// that for the venue, or draws or changes one area and says which.
+    async fn audience(&self, request: AudienceRequest) -> Result<Value, HostCallError> {
+        if let Some(dress) = &request.venue_dress {
+            self.stage().set_dress(dress_code(dress)?).await?;
+        }
+        if let Some(phones) = request.venue_phones {
+            self.stage().set_phones(phones).await?;
+        }
+        let changed = if request.changes() {
+            let report = self
+                .stage()
+                .set_audience(
+                    request.node_id.as_deref(),
+                    AreaChange {
+                        outline: request.outline.as_deref(),
+                        height: request.height,
+                        density: request.density,
+                        dress: request.dress.as_deref().map(dress_code).transpose()?,
+                        phones: request.phones,
+                        label: request.label.as_deref(),
+                    },
+                )
+                .await?;
+            Some(report.node_id)
+        } else {
+            None
+        };
+        let audience = self.stage().audience().await?;
+        let settings = crate::settings::load_settings(&self.pool)
+            .await
+            .map_err(|error| HostCallError::new("internal", error))?;
+        let areas: Vec<Value> = audience
+            .areas
+            .into_iter()
+            .map(|placed| {
+                json!({
+                    "id": placed.node,
+                    "label": placed.label,
+                    "outline": placed.area.outline.iter().map(|at| at.to_array()).collect::<Vec<_>>(),
+                    "height": placed.height,
+                    "density": placed.area.density,
+                    "dress": dress_name(placed.area.dress),
+                    "phones": placed.area.phones.unwrap_or(audience.phones),
+                    "size": luma_scene::audience::size_m2(&placed.area.outline),
+                })
+            })
+            .collect();
+        Ok(json!({
+            "changed": changed,
+            "areas": areas,
+            "dress": dress_name(audience.dress),
+            "phones": audience.phones,
+            "people": settings.stage_crowd,
+        }))
+    }
+
     /// Move one light, keeping its id.
     async fn move_light(&self, request: MoveRequest) -> Result<Value, HostCallError> {
         let socket = match (&request.host_node_id, request.face, request.stay) {
@@ -1389,6 +1463,7 @@ impl VenueHost {
                 state: None,
                 size: (width, height),
                 floor: Floor::None,
+                people: None,
             },
         )
         .await
@@ -1555,6 +1630,7 @@ impl HostCallHandler for VenueHost {
                     "venue.distribute" => self.distribute(decode(payload)?).await,
                     "venue.move" => self.move_light(decode(payload)?).await,
                     "venue.room" => self.room(decode(payload)?).await,
+                    "venue.audience" => self.audience(decode(payload)?).await,
                     "venue.chain" => self.chain(decode(payload)?).await,
                     "venue.query" => self.query(decode(payload)?).await,
                     "venue.extent" => self.extent(decode(payload)?).await,
@@ -1749,6 +1825,59 @@ fn described_haze(haze: VenueHaze) -> Value {
         "no haze".to_string()
     });
     value
+}
+
+/// An audience area to draw, or with `node_id` to change; empty to read them.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct AudienceRequest {
+    node_id: Option<String>,
+    /// Its corners, `(u, v)` in plan metres.
+    outline: Option<Vec<[f64; 2]>>,
+    height: Option<f64>,
+    density: Option<f64>,
+    /// The area's own dress code, by name.
+    dress: Option<String>,
+    /// How many of its people ever take their phones out, 0 to 1.
+    phones: Option<f64>,
+    /// The venue's of both.
+    venue_dress: Option<String>,
+    venue_phones: Option<f64>,
+    label: Option<String>,
+}
+
+impl AudienceRequest {
+    fn changes(&self) -> bool {
+        self.node_id.is_some()
+            || self.outline.is_some()
+            || self.height.is_some()
+            || self.density.is_some()
+            || self.dress.is_some()
+            || self.phones.is_some()
+            || self.label.is_some()
+    }
+}
+
+/// What an agent calls leaving a dress code to the venue.
+const AUTO_DRESS: &str = "auto";
+
+fn dress_code(name: &str) -> Result<Option<DressCode>, HostCallError> {
+    if name == AUTO_DRESS {
+        return Ok(None);
+    }
+    DressCode::named(name).map(Some).ok_or_else(|| {
+        let names = DressCode::ALL
+            .map(|code| code.label().to_lowercase())
+            .join(", ");
+        HostCallError::new(
+            "invalid_argument",
+            format!("`{name}` is no dress code: {names} or {AUTO_DRESS}"),
+        )
+    })
+}
+
+fn dress_name(dress: Option<DressCode>) -> String {
+    dress.map_or(AUTO_DRESS.to_string(), |code| code.label().to_lowercase())
 }
 
 /// The venue's laser window, in degrees; empty to read it.
@@ -2077,6 +2206,7 @@ struct Shoot {
     state: Option<UniverseState>,
     size: (u32, u32),
     floor: Floor,
+    people: Option<u32>,
 }
 
 /// What the picture stands on.
@@ -2106,16 +2236,18 @@ impl Lens {
         scene: &luma_render::scene_desc::Scene,
         definitions: &std::collections::BTreeMap<String, luma_scene::definition::Definition>,
         booth: Option<glam::Vec3>,
+        people: Option<&stage_render::People>,
         size: (u32, u32),
     ) -> (luma_scene::camera::Camera, Option<f32>) {
         match self {
             Self::View(view) => (
-                stage_render::Aim::View(*view).camera(scene, definitions, booth, size),
+                stage_render::Aim::View(*view).camera(scene, definitions, booth, people, size),
                 None,
             ),
             Self::Exact(camera) => (*camera, None),
             Self::Focus(view, marked) => {
-                let from = stage_render::Aim::View(*view).camera(scene, definitions, booth, size);
+                let from =
+                    stage_render::Aim::View(*view).camera(scene, definitions, booth, people, size);
                 let head = glam::Vec3::splat(luma_scene::Framing::HEAD_RADIUS);
                 let targets: Vec<luma_scene::Aabb> = scene
                     .fixtures
@@ -2498,6 +2630,8 @@ struct RenderRequest {
     /// and otherwise only draws lines over the light.
     #[serde(default)]
     grid: bool,
+    /// How many people stand where the audience does; nobody unless asked for.
+    people: Option<u32>,
 }
 
 #[cfg(test)]

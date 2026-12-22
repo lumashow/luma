@@ -18,9 +18,10 @@ pub async fn run(mut args: super::Args) -> Result<(), String> {
     let mut draw = String::from("editor");
     let mut width = 1600u32;
     let mut height = 1000u32;
+    let mut people = 0u32;
     while let Some(arg) = args.next() {
         if arg == "--help" {
-            println!("luma-cli render --venue-id UUID --output PATH [--db PATH] [--state PATH] [--format png|catalogue] [--view front|audience|overhead|quarter_left|quarter_right|dj] [--draw editor|show] [--width PX] [--height PX]");
+            println!("luma-cli render --venue-id UUID --output PATH [--db PATH] [--state PATH] [--format png|catalogue] [--view front|audience|overhead|quarter_left|quarter_right|dj] [--draw editor|show] [--width PX] [--height PX] [--people N]");
             return Ok(());
         }
         let value = args
@@ -40,6 +41,7 @@ pub async fn run(mut args: super::Args) -> Result<(), String> {
             }
             "--width" => width = value.parse().map_err(|_| "width must be an integer")?,
             "--height" => height = value.parse().map_err(|_| "height must be an integer")?,
+            "--people" => people = value.parse().map_err(|_| "people must be an integer")?,
             _ => return Err(format!("unknown argument: {arg}")),
         }
     }
@@ -47,6 +49,12 @@ pub async fn run(mut args: super::Args) -> Result<(), String> {
     let output = output.ok_or("--output is required")?;
     if !(1..=2000).contains(&width) || !(1..=2000).contains(&height) {
         return Err("width and height must be between 1 and 2000 pixels".into());
+    }
+    if people > luma_scene::audience::MOST_PEOPLE {
+        return Err(format!(
+            "people must be at most {}",
+            luma_scene::audience::MOST_PEOPLE
+        ));
     }
     let pool = SqlitePoolOptions::new()
         .max_connections(1)
@@ -107,6 +115,7 @@ pub async fn run(mut args: super::Args) -> Result<(), String> {
         size: (width, height),
         lasers: geometry.lasers.clone(),
         lights: geometry.lights(),
+        people: Some(geometry.people(people)),
     };
     let meshes = luma_lib::resources::meshes_root(Some(&resources_root));
     let png = tokio::task::spawn_blocking(move || {

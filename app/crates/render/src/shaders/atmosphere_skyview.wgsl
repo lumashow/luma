@@ -30,7 +30,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         clamp(dot(sun, vec3<f32>(0.0, 0.0, 1.0)) * 0.5 + 0.5, 0.0, 1.0),
         clamp((radius - GROUND_RADIUS_KM) / (TOP_RADIUS_KM - GROUND_RADIUS_KM), 0.0, 1.0),
     );
-    let psi_ms = textureSampleLevel(multiscatter_lut, lut_sampler, ms_uv, 0.0).rgb;
+    let psi_ms = table_load(textureSampleLevel(multiscatter_lut, lut_sampler, ms_uv, 0.0).rgb);
 
     let scattered = integrate_scattered(
         transmittance_lut,
@@ -43,5 +43,5 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         psi_ms,
         false,
     );
-    textureStore(output_tex, vec2<i32>(id.xy), vec4<f32>(scattered.luminance, 1.0));
+    textureStore(output_tex, vec2<i32>(id.xy), vec4<f32>(table_store(scattered.luminance), 1.0));
 }

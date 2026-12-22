@@ -24,6 +24,7 @@ use luma_render::frame::Moment;
 use luma_render::scene_desc::{self, RenderSettings};
 use luma_render::{assets, build_frame_at, footage, Renderer, DEFAULT_SUBFRAMES};
 use luma_scene::asset::AssetRef;
+use luma_scene::audience::Audience;
 use luma_scene::coords;
 use luma_scene::environment::{VenueEnvironment, VenueHaze};
 use luma_scene::mesh::import::Budget;
@@ -154,7 +155,7 @@ impl VenueGeometry {
             .filter(|pose| pose.is_drawn_as_piece())
             .filter_map(|pose| match pose.asset()? {
                 AssetRef::Model(model) => Some(model.file),
-                AssetRef::Catalog(_) => None,
+                AssetRef::Catalog(_) | AssetRef::Audience => None,
             })
             .collect();
         self.models = load_models(files, &self.venue_id, wanted).await.0;
@@ -281,6 +282,15 @@ impl VenueGeometry {
         })
     }
 
+    /// `count` people where this venue's audience stands.
+    #[must_use]
+    pub fn people(&self, count: u32) -> People {
+        People {
+            audience: Audience::of(&self.venue),
+            count,
+        }
+    }
+
     #[must_use]
     pub fn pieces(&self) -> Vec<scene_desc::Piece> {
         self.venue
@@ -365,7 +375,7 @@ pub fn piece_of(node: &ResolvedNode) -> Option<scene_desc::Piece> {
                 .iter()
                 .map(|(key, value)| (key.clone(), *value))
                 .collect();
-            scene_desc::Geometry::of(asset, &params)
+            scene_desc::Geometry::of(asset, &params)?
         }
         None if node.catalog_ref.is_none() => scene_desc::Geometry::MissingFixture {},
         None => return None,
@@ -586,6 +596,13 @@ pub struct Shot {
     pub size: (u32, u32),
     pub lasers: crate::laser::LaserRig,
     pub lights: StageLights,
+    pub people: Option<People>,
+}
+
+/// Who stands in a picture, as they do before there is any music.
+pub struct People {
+    pub audience: Audience,
+    pub count: u32,
 }
 
 /// Installs the camera: the view is fitted against the scene's own
@@ -611,6 +628,7 @@ pub fn render_rgba(
             shot.size.0.clamp(1, MAX_DIMENSION),
             shot.size.1.clamp(1, MAX_DIMENSION),
         ),
+        shot.people,
     )?;
     let (width, height) = sequence.size();
     // A still is one moment; nothing before it is its predecessor.
@@ -670,22 +688,26 @@ pub fn viewfinder(scene: &scene_desc::Scene, size: (u32, u32)) -> Viewfinder {
 
 impl Aim {
     /// `booth` is
-    /// where the DJ stands; only [`View::Dj`] reads it.
+    /// where the DJ stands; only [`View::Dj`] reads it. A view from outside
+    /// takes in the areas of the `people` in it as well as the rig.
     #[must_use]
     pub fn camera(
         self,
         scene: &scene_desc::Scene,
         definitions: &BTreeMap<String, luma_scene::definition::Definition>,
         booth: Option<Vec3>,
+        people: Option<&People>,
         size: (u32, u32),
     ) -> Camera {
         match self {
-            Self::View(view) => Camera::for_view(
-                view,
-                &scene.framing(definitions),
-                booth,
-                &viewfinder(scene, size),
-            ),
+            Self::View(view) => {
+                let rig = scene.framing(definitions);
+                let framing = match (view, people) {
+                    (View::Audience | View::Dj, _) | (_, None) => rig,
+                    (_, Some(people)) => rig.and(people.audience.corners()),
+                };
+                Camera::for_view(view, &framing, booth, &viewfinder(scene, size))
+            }
             Self::Camera(camera) => camera,
         }
     }
@@ -707,9 +729,10 @@ impl Sequence {
         aim: Aim,
         booth: Option<Vec3>,
         size: (u32, u32),
+        people: Option<People>,
     ) -> Result<Self, String> {
         let size = (size.0.max(1), size.1.max(1));
-        let camera = aim.camera(&scene, &definitions, booth, size);
+        let camera = aim.camera(&scene, &definitions, booth, people.as_ref(), size);
 
         let id = NEXT_SEQUENCE.fetch_add(1, Ordering::Relaxed);
         jobs()
@@ -722,6 +745,7 @@ impl Sequence {
                 camera,
                 size,
                 meshes_root,
+                people,
             })))
             .map_err(|_| "the offscreen renderer stopped".to_string())?;
         Ok(Self { id, size })
@@ -820,6 +844,7 @@ struct Installed {
     lights: StageLights,
     size: (u32, u32),
     meshes_root: PathBuf,
+    people: Option<People>,
 }
 
 /// wgpu's Metal surface types are neither `Send` nor `Sync`, so a [`Renderer`]
@@ -950,6 +975,9 @@ fn one_frame(
     .map_err(|error| format!("could not assemble the frame: {error}"))?;
     if let Some(state) = state {
         frame.lasers = laser_scans(&scene.lasers, state, None, moment.time);
+    }
+    if let Some(People { audience, count }) = &scene.people {
+        frame.crowd = frame.waiting(audience, &scene.scene.pieces, *count as usize);
     }
     frame.camera = footage::turned(
         camera,

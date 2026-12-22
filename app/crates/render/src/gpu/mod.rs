@@ -10,6 +10,7 @@
 
 mod buffers;
 mod camera;
+mod crowd;
 mod descriptors;
 mod encode;
 mod haze_cache;
@@ -50,7 +51,9 @@ use uniforms::FixtureShadowMatrix;
 
 pub(crate) use buffers::local_bounding_sphere;
 pub(crate) use camera::{camera_matrices, cascade_fits, sun_casters};
-pub(crate) use descriptors::{binding, rw_storage_entry, uniform_entry};
+pub(crate) use descriptors::{
+    binding, depth_state, rw_storage_entry, storage_entry, texture_entry, uniform_entry,
+};
 pub(crate) use readback::{FrameFacts, PendingFrame};
 pub use stats::{CpuSpans, FrameTimings, RendererProfile, ShadowStats, UploadStats};
 pub(crate) use wgsl::{scene_max as scene_max_wgsl, shader, specialize_wgsl_overrides, UNCLEARED};
@@ -239,6 +242,8 @@ pub struct Renderer {
     haze_sim: crate::haze_sim::Sim,
     haze_glow: crate::haze_glow::Glow,
     laser_maps: crate::laser::Maps,
+    /// The bent skeletons of the people in view.
+    crowd: crate::crowd::Buffers,
     bounce: crate::bounce::Bounce,
     sky_visibility: crate::sky_visibility::SkyVisibility,
     post: crate::post::Post,
@@ -257,6 +262,10 @@ pub struct Renderer {
     fixture_shadow_drawn: Vec<Option<(Vec3, FixtureShadowMatrix)>>,
     /// Per slot, frames a moved map has waited for its redraw.
     fixture_shadow_age: Vec<u32>,
+    /// Per slot, frames a map has waited to show where its people are now.
+    fixture_shadow_crowd_age: Vec<u32>,
+    /// Frames counted, for the sun cascades' turns to show where people are.
+    crowd_turn: u32,
     texture_views: HashMap<TextureKey, wgpu::TextureView>,
     /// A frame of a live rig names the same textures as the frame before it,
     /// and each upload carries a full mip chain built on the CPU. Keeping them
@@ -342,6 +351,8 @@ pub struct Gpu {
     atmosphere: AtmospherePipelines,
     sun_shafts: crate::sun_shafts::Pipelines,
     laser: crate::laser::Pipelines,
+    /// Built on the first frame with people in it.
+    crowd: std::sync::OnceLock<crate::crowd::Pipelines>,
     haze_glow: crate::haze_glow::Pipelines,
     bounce: crate::bounce::Pipelines,
     scene_layout: wgpu::BindGroupLayout,

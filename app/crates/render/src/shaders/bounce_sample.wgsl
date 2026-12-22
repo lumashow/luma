@@ -30,29 +30,6 @@ struct BounceLight {
     weight: f32,
 };
 
-/// The bounced light on a face turned along the unit direction `d`, at the
-/// air-grid position `g`, W/m2.
-fn bounce_air_light(g: vec3<f32>, d: vec3<f32>) -> vec3<f32> {
-    let dims = vec3<i32>(bounce_field.air_dims.xyz);
-    let c = clamp(g, vec3<f32>(0.0), vec3<f32>(dims - 1));
-    let low = min(vec3<i32>(floor(c)), max(dims - 2, vec3<i32>(0)));
-    let f = c - vec3<f32>(low);
-    let w = d * d;
-    let faces = vec3<i32>(select(1, 0, d.x >= 0.0), select(3, 2, d.y >= 0.0), select(5, 4, d.z >= 0.0));
-    var out = vec3<f32>(0.0);
-    for (var corner = 0; corner < 8; corner++) {
-        let o = vec3<i32>(corner & 1, (corner >> 1) & 1, (corner >> 2) & 1);
-        let at = min(low + o, dims - 1);
-        let share = mix(1.0 - f, f, vec3<f32>(o));
-        let weight = share.x * share.y * share.z;
-        if weight <= 0.0 { continue; }
-        out += weight * (w.x * textureLoad(bounce_air, vec3<i32>(at.xy, at.z + faces.x * dims.z), 0).rgb
-            + w.y * textureLoad(bounce_air, vec3<i32>(at.xy, at.z + faces.y * dims.z), 0).rgb
-            + w.z * textureLoad(bounce_air, vec3<i32>(at.xy, at.z + faces.z * dims.z), 0).rgb);
-    }
-    return out;
-}
-
 /// `bounce_air_light` with the texture unit blending the eight points: three
 /// filtered reads in place of twenty-four loads, for a level that does not
 /// search. Each read is held half a texel inside its face's slab, so the
@@ -105,7 +82,8 @@ fn bounce_tap(
 }
 
 /// The bounced light at `world`, which draws at `pixel`. `dx` and `dy` are
-/// the point's screen derivatives.
+/// the point's screen derivatives. `built` is a surface of the venue: the
+/// discs are cut from those, and one beside a person says nothing of them.
 fn bounce_light(
     world: vec3<f32>,
     n: vec3<f32>,
@@ -113,6 +91,7 @@ fn bounce_light(
     pixel: vec2<f32>,
     dx: vec3<f32>,
     dy: vec3<f32>,
+    built: bool,
 ) -> BounceLight {
     var result: BounceLight;
     result.specular = vec3<f32>(0.0);
@@ -124,6 +103,12 @@ fn bounce_light(
     }
     result.weight = 1.0;
     let search = bounce_field.dims.w < 1.5;
+    let g = bounce_air_place(world);
+    if !built {
+        result.diffuse = bounce_air_light(g, n) * RECIPROCAL_PI;
+        result.specular = bounce_air_light(g, r) * RECIPROCAL_PI;
+        return result;
+    }
     let step = bounce_field.air_dims.w;
     let last = vec2<i32>(ceil(globals.viewport.xy / step)) - 1;
     let at = pixel / step - 0.5;
@@ -159,19 +144,18 @@ fn bounce_light(
         result.mirror = mirror / total;
         return result;
     }
-    let g = (world - bounce_field.air_origin.xyz) / bounce_field.air_origin.w;
     if !search {
         result.diffuse = bounce_air_filtered(g, n) * RECIPROCAL_PI;
         result.specular = bounce_air_filtered(g, r) * RECIPROCAL_PI;
         return result;
     }
     let found = bounce_at(world, n);
-    if found.weight > 0.0 {
-        result.diffuse = found.matte * RECIPROCAL_PI;
-        result.mirror = found.mirror;
-        return result;
+    result.diffuse = found.matte * (found.weight * RECIPROCAL_PI);
+    result.mirror = found.mirror * found.weight;
+    if found.weight < 1.0 {
+        let rest = (1.0 - found.weight) * RECIPROCAL_PI;
+        result.diffuse += bounce_air_light(g, n) * rest;
+        result.specular = bounce_air_light(g, r) * rest;
     }
-    result.diffuse = bounce_air_light(g, n) * RECIPROCAL_PI;
-    result.specular = bounce_air_light(g, r) * RECIPROCAL_PI;
     return result;
 }

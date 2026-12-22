@@ -103,6 +103,8 @@ pub(crate) enum Hand {
     Placing(Box<Held>),
     Extending(Box<Extending>),
     Configuring(Box<Configuring>),
+    /// An audience area, a corner at a time.
+    Drawing(super::audience::Drawing),
 }
 
 impl Hand {
@@ -114,18 +116,21 @@ impl Hand {
     /// the room behind it stays live, which is the whole reason the configure
     /// surface is a popover and not a modal.
     pub(crate) fn owns_pointer(&self) -> bool {
-        matches!(self, Hand::Placing(_) | Hand::Extending(_))
+        matches!(
+            self,
+            Hand::Placing(_) | Hand::Extending(_) | Hand::Drawing(_)
+        )
     }
 
     /// Owning the pointer and being driven by it are two facts, and only
-    /// [`Hand::Placing`] is both. A run owns the pointer — an orbit starting
+    /// [`Hand::Placing`] and [`Hand::Drawing`] are both. A run owns the pointer — an orbit starting
     /// mid-extend would swing the room out from under the measurement — but
     /// its length comes from the box on its own line, not from where the
     /// cursor is. Mounting move and click handlers for it anyway made the
     /// surface repaint the whole layer on every mouse move, which is what ate
     /// the drags aimed at the controls sitting on top of it.
     pub(crate) fn aims_with_pointer(&self) -> bool {
-        matches!(self, Hand::Placing(_))
+        matches!(self, Hand::Placing(_) | Hand::Drawing(_))
     }
 
     pub(crate) fn held(&self) -> Option<&Held> {

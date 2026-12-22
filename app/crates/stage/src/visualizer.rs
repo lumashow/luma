@@ -1,5 +1,6 @@
 mod camera_export;
 mod chrome;
+mod crowd;
 mod editing;
 mod fps_readout;
 mod gpu;
@@ -22,7 +23,9 @@ pub(crate) use chrome::{Chrome, visualizer};
 pub(crate) use navigation::{ZOOM_IN, ZOOM_OUT};
 pub(crate) use rig::load_models;
 pub use rig::scene;
-pub(crate) use settings::{ENVIRONMENT_PANEL_WIDTH, Saves, environment_panel};
+pub(crate) use settings::{
+    ENVIRONMENT_PANEL_WIDTH, Saves, dress_rows, environment_panel, set_crowd,
+};
 pub(crate) use subject::Lit;
 
 use editing::*;
@@ -110,6 +113,8 @@ pub struct Visualizer {
     /// track or of two — re-composites instead of tearing the stage down.
     subject: Option<Lit>,
     bass: Option<Bass>,
+    /// The song the crowd dances to: the open score's.
+    song: crowd::SongLoad,
     motors: luma_lib::motors::Motors,
     /// The score whose composite has actually *landed* on the render engine.
     ///
@@ -199,6 +204,7 @@ struct Stage {
     lasers: luma_lib::laser::LaserRig,
     laser_test: Option<String>,
     gpu: Option<Gpu>,
+    crowd: crowd::Crowd,
     /// The rig's meshes, floor and sky, read and decoded off the UI thread
     /// for the renderer's first frame, which waits for them. `None` once the
     /// renderer has them, or when it already had a library of its own.

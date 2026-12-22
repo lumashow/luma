@@ -114,6 +114,7 @@ impl Visualizer {
             subject,
             lit: None,
             bass: None,
+            song: Default::default(),
             motors: Default::default(),
             gpu_enabled: stage_gpu_enabled(),
             status: Status::Loading,
@@ -379,6 +380,10 @@ impl Visualizer {
         stage.strobes = FixtureStrobes::new(&rig);
         stage.lasers = rig.lasers.clone();
         stage.scene = Some(scene);
+        let build = self.build.as_ref();
+        stage
+            .crowd
+            .moved(build.map(crate::stage::Build::audience).unwrap_or_default());
         // A new scene is a frame owed. The idle gate's key deliberately does
         // not carry scene contents, so a resting viewport handed a reloaded
         // rig would keep re-presenting the room it had — a deleted piece

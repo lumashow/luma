@@ -16,7 +16,7 @@ struct FilterParams {
     size: u32,
     mode: u32,
     roughness: f32,
-    source_size: f32,
+    samples: u32,
 }
 
 #[repr(C)]
@@ -218,7 +218,7 @@ impl EnvironmentPipelines {
                 size: IRRADIANCE_SIZE,
                 mode: 0,
                 roughness: 1.0,
-                source_size: CUBE_SIZE as f32,
+                samples: 1024,
             },
         );
         for mip in 0..SPECULAR_MIPS {
@@ -235,7 +235,7 @@ impl EnvironmentPipelines {
                     size,
                     mode: 1,
                     roughness: mip as f32 / (SPECULAR_MIPS - 1) as f32,
-                    source_size: CUBE_SIZE as f32,
+                    samples: 64 << mip.min(4),
                 },
             );
         }

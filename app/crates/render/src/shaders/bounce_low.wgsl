@@ -28,6 +28,7 @@ struct BounceCamera {
 @group(0) @binding(5) var<storage, read> bounce_landed: array<vec4<f32>>;
 @group(0) @binding(6) var matte_out: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(7) var mirror_out: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(8) var bounce_air: texture_3d<f32>;
 
 fn view_distance(raw: f32) -> f32 {
     let near = view.viewport.z;
@@ -71,8 +72,12 @@ fn bounce_low(@builtin(global_invocation_id) id: vec3<u32>) {
         if dot(n, view.camera.xyz - p) < 0.0 { n = -n; }
         let found = bounce_at(p, n);
         if found.weight > 0.0 {
-            matte = vec4<f32>(found.matte, dot(p - view.camera.xyz, view.forward.xyz));
-            mirror = vec4<f32>(found.mirror, bounce_pack_facing(n));
+            var landing = found.matte;
+            if found.weight < 1.0 {
+                landing = mix(bounce_air_light(bounce_air_place(p), n), landing, found.weight);
+            }
+            matte = vec4<f32>(landing, dot(p - view.camera.xyz, view.forward.xyz));
+            mirror = vec4<f32>(found.mirror * found.weight, bounce_pack_facing(n));
         }
     }
     textureStore(matte_out, texel, matte);

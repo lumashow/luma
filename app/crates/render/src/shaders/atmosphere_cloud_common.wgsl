@@ -254,7 +254,7 @@ fn cloud_light_depth(p: vec3<f32>, sun: vec3<f32>, steps: u32) -> f32 {
 
 fn cloud_sky(sun: vec3<f32>, radius: f32, dir: vec3<f32>) -> vec3<f32> {
     let coords = skyview_coords(sun, dir);
-    return textureSampleLevel(skyview_lut, lut_sampler, skyview_uv(radius, coords.y, coords.x), 0.0).rgb;
+    return table_load(textureSampleLevel(skyview_lut, lut_sampler, skyview_uv(radius, coords.y, coords.x), 0.0).rgb);
 }
 
 /// Cirrus density, 0 to 1, at a ground position under the sheet, km.
@@ -376,7 +376,7 @@ fn cloud_march(origin: vec3<f32>, dir: vec3<f32>, jitter: f32, steps_budget: u32
     // the multiple scattering of the sky under the layer's grey, and the
     // sunlight the cloud diffused down to it.
     let low_air = medium_at(0.0);
-    let ms = textureSampleLevel(multiscatter_lut, lut_sampler, vec2<f32>(mu_sun * 0.5 + 0.5, 0.0), 0.0).rgb;
+    let ms = table_load(textureSampleLevel(multiscatter_lut, lut_sampler, vec2<f32>(mu_sun * 0.5 + 0.5, 0.0), 0.0).rgb);
     let albedo = (low_air.rayleigh_scattering + vec3<f32>(low_air.mie_scattering))
         / max(low_air.extinction, vec3<f32>(1e-9));
     let base_light = albedo * (ms * cfg.clouds.y + ground_sun * INV_PI * 0.5 * cfg.clouds.z);

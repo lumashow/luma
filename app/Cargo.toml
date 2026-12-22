@@ -10,6 +10,7 @@ members = [
     "crates/arrange-doc",
     "crates/arrange-sheet",
     "crates/core",
+    "crates/crowd",
     "crates/md",
     "crates/onboarding",
     "crates/render",
@@ -46,6 +47,7 @@ luma-chat = { path = "crates/chat" }
 luma-ui-float = { path = "crates/ui-float" }
 luma-ui-arg = { path = "crates/ui-arg" }
 luma-core = { path = "crates/core" }
+luma-crowd = { path = "crates/crowd" }
 luma-library = { path = "crates/library" }
 luma-stage = { path = "crates/stage" }
 luma-onboarding = { path = "crates/onboarding" }

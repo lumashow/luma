@@ -94,6 +94,27 @@ impl Visualizer {
             .unwrap_or_else(|| self.view_of(&self.framing));
     }
 
+    /// Look down on the floor before the stage, from the crowd's side: where an
+    /// audience area is drawn.
+    pub(crate) fn look_over_floor(&mut self) {
+        /// How far out from the rig a crowd reaches, metres.
+        const CROWD_M: f32 = 14.0;
+        /// Steep enough to read as a plan, with the stage still upright in it.
+        const POLAR: f32 = 0.65;
+        let (stage, reach) = (self.framing.target(), self.framing.radius().max(8.0));
+        let mut low = Vec2::new(stage.x - reach, stage.y);
+        let mut high = Vec2::new(stage.x + reach, stage.y + reach + CROWD_M);
+        if let Some([width, depth, _]) = self.build.as_ref().and_then(|build| build.room().1) {
+            let wall = Vec2::new(width as f32, depth as f32) / 2.0;
+            (low, high) = (low.max(-wall), high.min(wall));
+        }
+        let floor = self.framing.floor_z();
+        let patch = Aabb::from_points([low.extend(floor), high.extend(floor)]);
+        self.camera.azimuth = std::f32::consts::FRAC_PI_2;
+        self.camera.polar = POLAR;
+        self.camera = self.view_of(&Framing::of([], [patch]));
+    }
+
     /// The view of the selection, unless there is none or it already fills the
     /// view: asking twice steps back out.
     pub(super) fn selection_to_frame(&self) -> Option<Camera> {
@@ -445,6 +466,11 @@ impl Visualizer {
 
     pub(super) fn viewport_size(&self) -> Vec2 {
         self.size
+    }
+
+    /// How many people stand on the floor.
+    pub(crate) fn crowd(&self) -> u32 {
+        self.render_controls.crowd
     }
 
     /// The eye the room is being drawn through — and therefore the one the
