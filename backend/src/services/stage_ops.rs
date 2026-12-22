@@ -32,7 +32,6 @@ use luma_render::scene_desc::Model;
 use luma_scene::asset::{AssetRef, Dimension, ModelRef};
 use luma_scene::build;
 use luma_scene::catalog::VenueSockets;
-use luma_scene::mesh::import;
 use luma_scene::sockets::{ResolvedSocket, SocketType};
 use luma_scene::venue::{
     sockets_of, Attachment, Constraint, Edge, Node, NodeKind, NodeSockets as _, Params,
@@ -379,9 +378,7 @@ impl<'a> Stage<'a> {
         let source = path.to_owned();
         let (bytes, omitted) = tokio::task::spawn_blocking(move || {
             let bytes = crate::sync::venue_files::read_file(&source).map_err(|e| e.to_string())?;
-            import::from_slice(&bytes)
-                .map(|model| (bytes, model.omitted))
-                .map_err(|e| format!("{e:#}"))
+            crate::stage_render::models::validate(&bytes).map(|omitted| (bytes, omitted))
         })
         .await
         .map_err(|error| StageError::Internal(error.to_string()))?

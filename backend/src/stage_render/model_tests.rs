@@ -150,7 +150,13 @@ async fn a_placed_model_survives_a_reload_with_its_hierarchy_and_materials() {
     let directory = tempfile::tempdir().unwrap();
     let (services, venue, piece) = reopened(directory.path()).await;
     let hash = format!("{:x}", Sha256::digest(two_boxes()));
+    let first = geometry(&services, &venue).await;
     let geometry = geometry(&services, &venue).await;
+    let file = FileHash::of(&two_boxes());
+    assert!(Arc::ptr_eq(
+        first.models[&file].as_ref().unwrap(),
+        geometry.models[&file].as_ref().unwrap()
+    ));
     assert!(geometry.venue.warnings().is_empty());
     assert_eq!(
         geometry.venue.pose(&piece).unwrap().catalog_ref,

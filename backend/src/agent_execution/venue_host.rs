@@ -1467,8 +1467,11 @@ impl HostCallHandler for VenueHost {
     ) -> Result<Value, HostCallError> {
         context.check()?;
         let limit = match method {
-            // However long the download takes, up to the cell's own deadline.
-            "venue.acquire_fixture" => context.remaining().unwrap_or_default(),
+            // A cold GPU compiles pipelines before the first frame. Give it
+            // the same cancellable cell deadline as a fixture download.
+            "venue.acquire_fixture" | "venue.render" | "venue.draft.render" => {
+                context.remaining().unwrap_or_default()
+            }
             _ => call_limit(context)?,
         };
         self.runtime.block_on(supervise(
