@@ -718,17 +718,32 @@ impl VenueFiles {
         Ok(venue.commit().await?)
     }
 
-    /// Delete what an interrupted transfer left, and files no row has named
-    /// for [`KEEP_ORPHANS`].
+    /// The last placement going away releases an uploaded model's local
+    /// bytes after the same grace period as a removed file. Keep the synced
+    /// manifest and remote object so an undo on any device can fetch it.
     pub(super) async fn sweep(&self) -> Result<(), VenueFileError> {
-        let named: HashSet<(String, String)> =
-            sqlx::query_as::<_, (String, String)>("SELECT venue_id, sha256 FROM venue_files")
-                .fetch_all(&self.pool)
-                .await?
-                .into_iter()
-                .collect();
+        self.sweep_at(SystemTime::now()).await
+    }
+
+    async fn sweep_at(&self, now: SystemTime) -> Result<(), VenueFileError> {
+        // One snapshot. A model can be shared between pieces, including
+        // differently placed copies (glb:<hash>@...). A pending upload can
+        // still be the only copy. Files of other kinds have other owners.
+        let named: HashSet<(String, String)> = sqlx::query_as::<_, (String, String)>(
+            "SELECT venue_id, sha256 FROM venue_files
+             WHERE media_type <> ? OR storage_path IS NOT (? || '/' || venue_id || '/' || sha256)
+             UNION ALL
+             SELECT venue_id, substr(catalog_ref, 5, 64) FROM venue_nodes
+             WHERE catalog_ref GLOB 'glb:*'",
+        )
+        .bind(crate::services::stage_ops::MODEL_MEDIA_TYPE)
+        .bind(BUCKET)
+        .fetch_all(&self.pool)
+        .await?
+        .into_iter()
+        .collect();
         let disk = self.disk.clone();
-        blocking(move || Ok(disk.sweep(&named, SystemTime::now())?)).await
+        blocking(move || Ok(disk.sweep(&named, now)?)).await
     }
 
     fn retries(&self) -> std::sync::MutexGuard<'_, Retries> {
@@ -1444,6 +1459,50 @@ mod tests {
         assert_eq!(
             std::fs::read(local(&import().await.unwrap())).unwrap(),
             b"mesh"
+        );
+    }
+
+    #[tokio::test]
+    async fn only_the_last_placement_releases_a_backed_up_model() {
+        let storage = FakeStorage::start(None).await;
+        let alice = device("alice", &storage).await;
+        let files = &alice.files;
+        let file = files
+            .import("room", "tree.glb", MESH, &b"tree"[..], Attribution::PERSON)
+            .await
+            .unwrap();
+        let disk = local(&file);
+        files.sweep().await.unwrap();
+        assert!(disk.exists(), "pending upload");
+        let hash = &file.hash;
+        alice.rows_uploaded().await;
+        assert_eq!(alice.upload().await.venue_files_uploaded, 1);
+        let placed = format!("INSERT INTO venue_nodes (id,venue_id,kind,parent_id,my_socket,their_socket,roll,catalog_ref)
+            VALUES ('copy','room','piece','root','origin','floor',0,'glb:{hash}@2,0,0,0,2,0,0,0,2,0,0,0')");
+        alice.run(&format!("INSERT INTO venue_nodes(id,venue_id,kind) VALUES ('root','room','venue');
+            INSERT INTO venue_nodes(id,venue_id,kind,parent_id,my_socket,their_socket,roll,catalog_ref)
+            VALUES ('tree','room','piece','root','origin','floor',0,'glb:{hash}');
+            {placed}")).await;
+        alice.run("DELETE FROM venue_nodes WHERE id='tree'").await;
+        files.sweep().await.unwrap();
+        assert!(disk.exists(), "the placed copy still uses it");
+        alice.run("DELETE FROM venue_nodes WHERE id='copy'").await;
+        files.sweep().await.unwrap();
+        assert!(disk.with_extension(ORPHAN).exists());
+        alice.run(&placed).await;
+        assert_eq!(files.fetch("room", hash).await.unwrap(), disk);
+        assert_eq!(std::fs::read(disk).unwrap(), b"tree");
+        alice.run("DELETE FROM venue_nodes WHERE id='copy'").await;
+        files.sweep().await.unwrap();
+        files
+            .sweep_at(SystemTime::now() + KEEP_ORPHANS * 2)
+            .await
+            .unwrap();
+        assert!(!disk.exists() && !disk.with_extension(ORPHAN).exists());
+        alice.run(&placed).await;
+        assert_eq!(
+            files.resolve("room", hash).await.unwrap().availability,
+            Availability::Remote
         );
     }
 
