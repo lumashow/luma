@@ -1,14 +1,15 @@
 //! A face of cells' light in the haze, baked every frame into a brick of
-//! voxels that the haze reads in place of `panel_scatter`: the march, and
-//! Low's closed form (`haze_analytic.wgsl`).
+//! voxels that the haze reads in place of `panel_scatter`: the march, the
+//! shared grid past the handover, and Low's closed form
+//! (`haze_analytic.wgsl`).
 //!
 //! What a ray picks up from a face of cells at a point is the face's light
 //! that arrives there (`panel.wgsl`, through the stage's shadows and the haze
 //! before it) times the haze's phase toward the camera, and on one frame every
 //! ray leaves the same camera: the light the haze at a point sends the
 //! camera, per unit of haze, depends on the point alone. So it is taken once
-//! per voxel of a brick laid along the face (`panel_volume.wgsl`) and the
-//! march reads it back between voxels, times the haze it walks through at its
+//! per voxel of a brick laid along the face (`panel_volume.wgsl`) and read
+//! back between voxels, the march's times the haze it walks through at its
 //! own nodes. The haze's wisps stay as fine as the march samples them; only
 //! the face's light is the brick's, and its shadows are as soft as a voxel is
 //! wide, well under the penumbra of a source as long as the face.
@@ -16,9 +17,7 @@
 //! A brick is a frustum in front of the face: across it, the face's half
 //! extent widened by the field's spread at each distance, so the cells near
 //! the face are a few voxels each; along it, distances that grow away from
-//! the face, as far as the march carries the face's light before the shared
-//! grid takes it (`fog_grid.rs`), or over its whole throw at Low, which has
-//! no grid. Its light already holds the range's taper and the grid's share.
+//! the face, over its light's whole throw.
 //!
 //! Nothing is kept from one frame to the next: every brick handed out is
 //! baked again from this frame's cells and camera before the haze reads it,
@@ -50,14 +49,6 @@ const WIDEN: f32 = 1.25;
 /// The depth, as a share of the brick's, below which its slices are even:
 /// past it each slice is as many times deeper than the last.
 const NEAR_SHARE: f32 = 0.02;
-
-/// How far in front of its face the march carries a cone's light: its range,
-/// or where the shared grid has taken all of it (`beam_span`).
-fn depth(core: &LightCore, rest: &LightRest) -> f32 {
-    core.range
-        .min(rest.handover * crate::fog_grid::HANDOVER_BAND)
-        .max(1e-3)
-}
 
 /// The cones whose faces get a brick this frame, by their place in `cores`:
 /// each face whose light can be seen and whose voxels are no wider than
@@ -92,10 +83,9 @@ pub(crate) fn bricks(
         .filter(|((_, rest), _)| rest.panel > 0.5 && rest.haze_gain > 0.0)
         .filter_map(|((core, rest), light)| {
             let centre = Vec3::from(core.position);
-            let depth = depth(core, rest);
             let inside = sides
                 .iter()
-                .all(|plane| plane.dot(centre.extend(1.0)) >= -depth);
+                .all(|plane| plane.dot(centre.extend(1.0)) >= -core.range);
             let [_, _, right, up] = words[rest.panel as usize + 2];
             let voxel = (2.0 * right / (BRICK[0] - 1) as f32).max(2.0 * up / (BRICK[1] - 1) as f32);
             let nearest = centre.distance(eye) - right.hypot(up);
@@ -240,7 +230,7 @@ mod tests {
             cone(Vec3::new(0.0, 9.0, 0.0), 40.0),
             // Behind the eye, and far beside the view: no light of theirs
             // can be seen.
-            cone(Vec3::new(0.0, -9.0, 0.0), 80.0),
+            cone(Vec3::new(0.0, -15.0, 0.0), 80.0),
             cone(Vec3::new(30.0, 5.0, 0.0), 120.0),
             // A plain cone has no face to bake.
             cone(Vec3::new(0.0, 2.0, 0.0), 0.0),

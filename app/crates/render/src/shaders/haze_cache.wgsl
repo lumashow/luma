@@ -319,10 +319,11 @@ fn brick_light(li: u32, ray: SceneRay, span: vec2<f32>, first: u32, step: u32) -
         for (var j = first; j < 4u; j += step) {
             let tangent = tan(th0 + (f32(piece) + 0.5 + 0.5 * nodes[j]) * width);
             let t = delta + h * tangent;
-            let light = panel_brick_light(brick, rest.direction, oc + ray.dir * t, ray.dir);
+            let q = oc + ray.dir * t;
+            let light = panel_brick_light(brick, rest.direction, q, ray.dir);
             if all(light <= vec3<f32>(0.0)) { continue; }
             sum += light * (haze_density_at(haze.camera_pos.xyz + ray.dir * t) * camera_transmittance(ray, t)
-                * (1.0 + tangent * tangent) * weights[j]);
+                * (1.0 - grid_share(rest.handover, length(q))) * (1.0 + tangent * tangent) * weights[j]);
         }
     }
     return sum * (0.5 * width * h * rest.intensity * rest.haze_gain * haze.tuning.w * haze.depth.z);

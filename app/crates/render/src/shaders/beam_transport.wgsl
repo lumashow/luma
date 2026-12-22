@@ -694,8 +694,7 @@ fn panel_brick_view(li: u32) -> PanelBrickView {
     view.up = cross(rest.direction, head.xyz);
     view.reach = panel_data[start + 2u].zw;
     view.widen = rest.field_tangent * PANEL_WIDEN;
-    // How far the march carries the light (`beam_span`, `panel_volume::depth`).
-    view.depth = max(min(light_core[li].range, rest.handover * FOG_HANDOVER_BAND), 1e-3);
+    view.depth = light_core[li].range;
     view.slot = panel_data[start + PANEL_HEAD - 1u].y;
     view.corner = panel_brick_corner(u32(max(view.slot, 0.0)));
     view.texel = 1.0 / vec3<f32>(textureDimensions(panel_volume));

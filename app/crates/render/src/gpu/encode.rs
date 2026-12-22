@@ -2157,6 +2157,7 @@ impl Renderer {
                     // residual and hot kernels behind the grid.
                     encode_classify(&mut encoder, &mut pass_queries);
                     encode_medium_cache(&mut encoder, &mut pass_queries, &self.gpu);
+                    encode_panel_volume(&mut encoder, &mut pass_queries);
                     self.fog_blocks_valid = true;
                     let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                         label: Some("fog-classify"),
@@ -2225,7 +2226,6 @@ impl Renderer {
                 // direct stores; the fragment pass below accumulates the MIS
                 // estimator's subframes.
                 if !per_ray {
-                    encode_panel_volume(&mut encoder, &mut pass_queries);
                     let output_entries = [
                         binding(0, wgpu::BindingResource::TextureView(&fog_grid)),
                         binding(1, wgpu::BindingResource::TextureView(&haze_view)),

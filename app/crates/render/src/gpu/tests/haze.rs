@@ -770,30 +770,34 @@ fn a_board_shades_the_haze_lit_from_a_brick() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Without the shared grid a face's brick holds its light over its whole
-/// throw, in voxels far apart. Bars that face the camera send the haze's
-/// forward peak through them: the haze keeps the per-ray reference's light
-/// in every part of the picture, near the bars and far to their sides.
+/// A face's brick holds its light over its whole throw, in voxels far apart.
+/// Bars that face the camera send the haze's forward peak through them: the
+/// haze keeps the per-ray reference's light in every part of the picture,
+/// near the bars and far to their sides.
 #[test]
 fn a_brick_as_deep_as_the_throw_keeps_the_haze_even() -> anyhow::Result<()> {
     let mut renderer = Renderer::new()?;
-    let mut frame = bars(
+    for quality in [
+        crate::scene_desc::Quality::High,
+        crate::scene_desc::Quality::Medium,
         crate::scene_desc::Quality::Low,
-        Vec3::NEG_Y,
-        30.0,
-        [35.0, 60.0],
-    );
-    for cone in &mut frame.fixture_cones {
-        cone.intensity *= 0.03;
-    }
-    let reference = blocks(&renderer.render_reference(&frame, BLOCKED[0], BLOCKED[1], 32)?);
-    let low = blocks(&renderer.render(&frame, BLOCKED[0], BLOCKED[1], 1)?);
-    assert!(
-        reference.iter().all(|light| (20.0..240.0).contains(light)),
-        "lit all over, and nowhere clipped: {reference:?}"
-    );
-    for (low, reference) in low.iter().zip(&reference) {
-        assert!((low - reference).abs() < 2.0, "{low} against {reference}");
+    ] {
+        let mut frame = bars(quality, Vec3::NEG_Y, 30.0, [35.0, 60.0]);
+        for cone in &mut frame.fixture_cones {
+            cone.intensity *= 0.03;
+        }
+        let reference = blocks(&renderer.render_reference(&frame, BLOCKED[0], BLOCKED[1], 32)?);
+        let live = blocks(&renderer.render(&frame, BLOCKED[0], BLOCKED[1], 1)?);
+        assert!(
+            reference.iter().all(|light| (20.0..240.0).contains(light)),
+            "lit all over, and nowhere clipped: {reference:?}"
+        );
+        for (live, reference) in live.iter().zip(&reference) {
+            assert!(
+                (live - reference).abs() < 2.0,
+                "{quality:?}: {live} against {reference}"
+            );
+        }
     }
     Ok(())
 }

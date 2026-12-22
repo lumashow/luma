@@ -1,9 +1,9 @@
 // The haze's light from each face of cells, baked for this frame's camera
 // (`panel_volume.rs`): at each voxel of a face's brick, what the haze there
 // scatters toward the camera per unit of haze, `panel_scatter` along the ray
-// from the camera, tapered by the range and by the shared grid's share, as it
-// arrives: shadowed by the stage, where the march draws shadows, and dimmed
-// by the haze it came through. Appended to `beam_transport.wgsl`.
+// from the camera, tapered by the range, as it arrives: shadowed by the
+// stage, where the march draws shadows, and dimmed by the haze it came
+// through. Appended to `beam_transport.wgsl`.
 
 // The light each brick is for, by the brick's place in the atlas.
 @group(2) @binding(0) var<storage, read> bricks: array<u32>;
@@ -48,7 +48,7 @@ fn bake_panels(@builtin(global_invocation_id) id: vec3<u32>) {
     let world = core.position + q;
     let ray = normalize(world - haze.camera_pos.xyz);
     let distance = length(q);
-    var arrives = beam_range_falloff(distance, core.range) * (1.0 - grid_share(rest.handover, distance));
+    var arrives = beam_range_falloff(distance, core.range);
     if GRID_FOG {
         arrives *= exp(-light_optical_depth(li, world)) * brick_visibility(li, view, vec3<f32>(voxel));
     } else {

@@ -44,9 +44,14 @@ fn light_grid(@builtin(global_invocation_id) cell: vec3<u32>) {
             let d2 = dot(q, q);
             let dist = sqrt(d2);
             if dist >= core.range || dist <= rest.handover { continue; }
+            if has_panel_brick(li) {
+                radiance += panel_brick_light(panel_brick_view(li), rest.direction, q, ray_dir)
+                    * (rest.intensity * rest.haze_gain * haze.tuning.w * grid_share(rest.handover, dist));
+                continue;
+            }
             if rest.panel > 0.5 {
-                // A face of cells: the panel's light here, scattered from
-                // where on the face it comes (`panel.wgsl`).
+                // A face of cells with no brick: the panel's light here,
+                // scattered from where on the face it comes (`panel.wgsl`).
                 let cells = panel_scatter(rest.panel, rest.direction, rest.cos_beam, rest.cos_field, q, ray_dir);
                 if cells.a <= 0.0 { continue; }
                 var lit = 1.0;
