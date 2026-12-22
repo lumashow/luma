@@ -56,6 +56,6 @@ fn bake_panels(@builtin(global_invocation_id) id: vec3<u32>) {
     textureStore(
         panel_volume_out,
         vec3<i32>(panel_brick_corner(u32(brick.slot))) + vec3<i32>(voxel),
-        vec4<f32>(tint * taper, 0.0),
+        vec4<f32>(tint * (taper / panel_brick_shape(reach, brick.direction, q, ray)), 0.0),
     );
 }

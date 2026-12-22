@@ -692,7 +692,7 @@ fn panel_brick_view(li: u32) -> PanelBrickView {
 
 /// The light the haze at `q` (from the cone's position) scatters toward the
 /// camera per unit of haze, read from the face's brick between its voxels.
-fn panel_brick_light(view: PanelBrickView, direction: vec3<f32>, q: vec3<f32>) -> vec3<f32> {
+fn panel_brick_light(view: PanelBrickView, direction: vec3<f32>, q: vec3<f32>, ray_dir: vec3<f32>) -> vec3<f32> {
     let h = dot(q, direction);
     if h <= 0.0 { return vec3<f32>(0.0); }
     let across = vec2<f32>(dot(q, view.right), dot(q, view.up))
@@ -700,7 +700,18 @@ fn panel_brick_light(view: PanelBrickView, direction: vec3<f32>, q: vec3<f32>) -
     if any(abs(across) > vec2<f32>(1.0)) { return vec3<f32>(0.0); }
     let w = min(panel_brick_slice(h, view.depth), 1.0);
     let texel = view.corner + vec3<f32>((across * 0.5 + 0.5) * (PANEL_BRICK.xy - 1.0), w * (PANEL_BRICK.z - 1.0)) + 0.5;
-    return textureSampleLevel(panel_volume, haze_noise_sampler, texel * view.texel, 0.0).rgb;
+    return textureSampleLevel(panel_volume, haze_noise_sampler, texel * view.texel, 0.0).rgb
+        * panel_brick_shape(view.reach, direction, q, ray_dir);
+}
+
+/// The light of face `li` that the haze at `q` (from its cone's position,
+/// `distance` from it) scatters toward the camera per unit of haze: its
+/// brick's, or for a face that has none, the cells' own.
+fn panel_haze_light(brick: PanelBrickView, li: u32, q: vec3<f32>, distance: f32, ray_dir: vec3<f32>) -> vec3<f32> {
+    let rest = light_rest[li];
+    if brick.slot >= 0.0 { return panel_brick_light(brick, rest.direction, q, ray_dir); }
+    return panel_tint(panel_scatter(rest.panel, rest.direction, rest.cos_beam, rest.cos_field, q, ray_dir))
+        * (beam_range_falloff(distance, light_core[li].range) * (1.0 - grid_share(rest.handover, distance)));
 }
 
 fn interval_integral(li: u32, ray: SceneRay, a: f32, b: f32, traced: bool) -> vec3<f32> {
@@ -752,15 +763,7 @@ fn interval_integral(li: u32, ray: SceneRay, a: f32, b: f32, traced: bool) -> ve
             let d2 = dot(q, q);
             let distance = sqrt(d2);
             if panel {
-                // The face's light here toward the camera: its brick's, or
-                // for a face that has none, the cells' own.
-                var light: vec3<f32>;
-                if brick.slot >= 0.0 {
-                    light = panel_brick_light(brick, rest.direction, q);
-                } else {
-                    light = panel_tint(panel_scatter(rest.panel, rest.direction, rest.cos_beam, rest.cos_field, q, ray.dir))
-                        * (beam_range_falloff(distance, core.range) * (1.0 - grid_share(rest.handover, distance)));
-                }
+                let light = panel_haze_light(brick, li, q, distance, ray.dir);
                 let world = haze.camera_pos.xyz + ray.dir * t;
                 var value = haze_density_at(world) * mix(left_field, right_field, nodes[j] * 0.5 + 0.5);
                 if traced { value *= stage_visibility(world, core.position); }

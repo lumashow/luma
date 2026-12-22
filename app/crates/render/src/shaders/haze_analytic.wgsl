@@ -23,11 +23,12 @@
 @group(2) @binding(0) var analytic_out: texture_storage_2d<rgba16float, write>;
 
 // A face of cells (`panel.wgsl`) has no closed form: its light along the ray
-// is whatever cells the ray passes. The same Gauss rule in the equiangular
-// angle about the face's middle, a piece per cell passed and no fewer than
-// the angle the ray turns through about the face calls for. One piece for
-// every ray the cells did not ask more of drew the edge of where they did,
-// an arc around the face, across a strobe's glow.
+// is whatever cells the ray passes, read from the face's brick
+// (`panel_volume.rs`). The same Gauss rule in the equiangular angle about
+// the face's middle, a piece per cell passed and no fewer than the angle the
+// ray turns through about the face calls for. One piece for every ray the
+// cells did not ask more of drew the edge of where they did, an arc around
+// the face, across a strobe's glow.
 fn analytic_panel(li: u32, ray: SceneRay, span: vec2<f32>, clear: f32) -> vec3<f32> {
     let rest = light_rest[li];
     let core = light_core[li];
@@ -42,6 +43,7 @@ fn analytic_panel(li: u32, ray: SceneRay, span: vec2<f32>, clear: f32) -> vec3<f
         clamp(u32(ceil(angular_pieces(th0, th1))), 1u, 32u),
     );
     let half = 0.5 * (th1 - th0) / f32(pieces);
+    let brick = panel_brick_view(li);
     let nodes = array<f32, 3>(-0.7745966692, 0.0, 0.7745966692);
     let weights = array<f32, 3>(0.5555555556, 0.8888888889, 0.5555555556);
     var sum = vec3<f32>(0.0);
@@ -52,11 +54,10 @@ fn analytic_panel(li: u32, ray: SceneRay, span: vec2<f32>, clear: f32) -> vec3<f
             let t = delta + h * tangent;
             let q = oc + ray.dir * t;
             let distance = length(q);
-            let cells = panel_scatter(rest.panel, rest.direction, rest.cos_beam, rest.cos_field, q, ray.dir);
             let density = medium_envelope(haze.medium, haze.camera_pos.xyz + ray.dir * t);
             let transmittance = exp(-sigma * (t - clear + distance));
-            sum += panel_tint(cells) * (weights[j] * beam_range_falloff(distance, core.range)
-                * density * transmittance * (1.0 + tangent * tangent));
+            sum += panel_haze_light(brick, li, q, distance, ray.dir)
+                * (weights[j] * density * transmittance * (1.0 + tangent * tangent));
         }
     }
     return sum * (half * h * rest.intensity * rest.haze_gain * haze.tuning.w * sigma);

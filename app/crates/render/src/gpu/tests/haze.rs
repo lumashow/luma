@@ -646,6 +646,24 @@ fn fog_block_stats_follow_frames_and_resizes() -> anyhow::Result<()> {
 /// with its own brick of light in the haze (`panel_volume.rs`), seen from
 /// the side through even haze.
 fn bars_frame(quality: crate::scene_desc::Quality) -> crate::frame::Frame {
+    // Short enough that the shared grid never takes its light
+    // (`fog_grid::handover`): the march carries all of it.
+    bars(
+        quality,
+        Vec3::NEG_Z,
+        crate::fog_grid::SOURCE_INNER,
+        [12.0, 25.0],
+    )
+}
+
+/// The bars facing `direction`, square to X, with a throw of `range` and
+/// the half angles of their beam and field in degrees.
+fn bars(
+    quality: crate::scene_desc::Quality,
+    direction: Vec3,
+    range: f32,
+    [beam, field]: [f32; 2],
+) -> crate::frame::Frame {
     use crate::panel::{Cell, Footprint, Panel};
     use glam::Vec2;
     let mut frame = fixture_surface_frame(2);
@@ -669,12 +687,11 @@ fn bars_frame(quality: crate::scene_desc::Quality) -> crate::frame::Frame {
     let half = Vec2::new(0.48, 0.04);
     for (i, cone) in frame.fixture_cones.iter_mut().enumerate() {
         cone.position = Vec3::new(if i == 0 { -1.3 } else { 1.3 }, 0.0, 3.0);
-        // Short enough that the shared grid never takes its light
-        // (`fog_grid::handover`): the march carries all of it.
-        cone.range = crate::fog_grid::SOURCE_INNER;
+        cone.direction = direction;
+        cone.range = range;
         cone.intensity = 3.2;
-        cone.cos_beam = 12.0_f32.to_radians().cos();
-        cone.cos_field = 25.0_f32.to_radians().cos();
+        cone.cos_beam = beam.to_radians().cos();
+        cone.cos_field = field.to_radians().cos();
         cone.lens.radius = 0.48;
         frame.panels.push(Panel::new(
             i,
@@ -698,6 +715,46 @@ fn panel_haze_from_its_brick_keeps_the_reference_energy() -> anyhow::Result<()> 
         crate::scene_desc::Quality::Medium,
     ] {
         assert_reference_energy(&mut renderer, &bars_frame(quality))?;
+    }
+    Ok(())
+}
+
+/// Without the shared grid a face's brick holds its light over its whole
+/// throw, in voxels far apart. Bars that face the camera send the haze's
+/// forward peak through them: the haze keeps the per-ray reference's light
+/// in every part of the picture, near the bars and far to their sides.
+#[test]
+fn a_brick_as_deep_as_the_throw_keeps_the_haze_even() -> anyhow::Result<()> {
+    const SIZE: [u32; 2] = [160, 120];
+    const BLOCK: usize = 20;
+    const ROW: usize = SIZE[0] as usize / BLOCK;
+    let mut renderer = Renderer::new()?;
+    let mut frame = bars(
+        crate::scene_desc::Quality::Low,
+        Vec3::NEG_Y,
+        30.0,
+        [35.0, 60.0],
+    );
+    for cone in &mut frame.fixture_cones {
+        cone.intensity *= 0.03;
+    }
+    let blocks = |picture: &[u8]| {
+        let mut light = vec![0.0; ROW * (SIZE[1] as usize / BLOCK)];
+        for (i, pixel) in picture.chunks_exact(4).enumerate() {
+            let (x, y) = (i % SIZE[0] as usize, i / SIZE[0] as usize);
+            light[y / BLOCK * ROW + x / BLOCK] +=
+                pixel[..3].iter().map(|&c| f64::from(c)).sum::<f64>() / (3 * BLOCK * BLOCK) as f64;
+        }
+        light
+    };
+    let reference = blocks(&renderer.render_reference(&frame, SIZE[0], SIZE[1], 32)?);
+    let low = blocks(&renderer.render(&frame, SIZE[0], SIZE[1], 1)?);
+    assert!(
+        reference.iter().all(|light| (20.0..240.0).contains(light)),
+        "lit all over, and nowhere clipped: {reference:?}"
+    );
+    for (low, reference) in low.iter().zip(&reference) {
+        assert!((low - reference).abs() < 2.0, "{low} against {reference}");
     }
     Ok(())
 }

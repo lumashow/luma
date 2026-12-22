@@ -36,3 +36,15 @@ fn panel_brick_corner(slot: u32) -> vec3<f32> {
         0.0,
     );
 }
+
+/// About how a face's light at `q` toward the camera, seen along `ray`,
+/// changes from place to place: how it falls off in front of the face, and
+/// the haze's phase for light from a little behind the face's middle, where
+/// it is smooth up to the face. A voxel holds the light as a share of this.
+/// The share changes little from one voxel to the next, however far apart
+/// they are, where the light itself is no straight line between them.
+fn panel_brick_shape(reach: vec2<f32>, direction: vec3<f32>, q: vec3<f32>, ray: vec3<f32>) -> f32 {
+    let h = dot(q, direction);
+    let from_face = normalize(q + direction * length(reach));
+    return haze_phase(-dot(from_face, ray)) / (dot(reach, reach) + h * h);
+}

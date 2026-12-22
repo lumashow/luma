@@ -1,5 +1,6 @@
 //! A face of cells' light in the haze, baked every frame into a brick of
-//! voxels that the haze's march reads in place of `panel_scatter`.
+//! voxels that the haze reads in place of `panel_scatter`: the march, and
+//! Low's closed form (`haze_analytic.wgsl`).
 //!
 //! What a ray picks up from a face of cells at a point is the face's light
 //! there (`panel.wgsl`) times the haze's phase toward the camera, and on one
@@ -14,8 +15,8 @@
 //! extent widened by the field's spread at each distance, so the cells near
 //! the face are a few voxels each; along it, distances that grow away from
 //! the face, as far as the march carries the face's light before the shared
-//! grid takes it (`fog_grid.rs`). Its light already holds the range's taper
-//! and the grid's share.
+//! grid takes it (`fog_grid.rs`), or over its whole throw at Low, which has
+//! no grid. Its light already holds the range's taper and the grid's share.
 //!
 //! Nothing is kept from one frame to the next: every brick handed out is
 //! baked again from this frame's cells and camera before the haze reads it,
