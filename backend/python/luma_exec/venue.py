@@ -35,7 +35,7 @@ is clamped to the end, and render() prints that it did.
 
 Use `highlight=group_name` for full-brightness group identification. Use
 `edit=score_edit` to see an uncommitted lighting draft, optionally `only=clip`
-to isolate an effect. `house=` or `sun=` overrides the environment for this
+to isolate an effect. `house=` or `sun=` adjusts the light level for this
 frame only. These previews leave the saved score and user viewport unchanged.
 
 Building
@@ -1526,11 +1526,12 @@ class Venue:
         floor for reading distances; it is off so the pixels go to the rig.
 
         `house` (0 to 1) and `sun` (-90 to 90 degrees) light *this frame only*.
-        They are a camera setting, not an edit: pass `house=1` to see the room
-        with the house lights up, `house=0.2` for a dim room, or `sun=30` for
-        daylight, and the venue is exactly as it was afterwards.
-        Pass one or the other — a frame has one sky. `environment()` is the way
-        to change the room itself.
+        The room stays indoor or outdoor. `house=0` previews darkness and
+        `house=1` full light. Outdoors this moves the sun from midnight to
+        noon, keeping the weather and sun direction. Use `sun=30` outdoors
+        for exactly 30 degrees of elevation. Indoors, −90 to 90 maps to
+        house levels 0 to 1. Pass one or the other. Use `environment()` to
+        change the venue itself.
 
         `highlight` is a selection (`"moving_spots"`, `"spots | washes"`,
         `"all"`), or a list of fixtures and cells: ids, fixture
@@ -1808,7 +1809,7 @@ class Venue:
 
             booth = v.import_glb("booth.glb", at=(0, -2), label="DJ booth")
             print(booth.id, booth.warnings)
-            v.render(view="quarter_left", sun=30)
+            v.render(view="quarter_left", house=1)
 
         In Blender, work in metres with Z up and the foot at world zero.
         At zero yaw, Blender +Y faces the audience. Export glTF Binary with
@@ -1835,13 +1836,13 @@ class Venue:
         venue. To place the exact revision, use the fixture returned here.
 
         Compare a model you made with the user's pictures from two sides,
-        in daylight and with no truss in the way.
+        at full light with no truss in the way.
 
             head = v.import_gdtf("par.gdtf")[0]
             par = v.distribute(head, at=(0, 0), trim=2, face=(0, 0, -1)).fixtures
-            close = v.render(focus=par, sun=30).camera.zoom(0.3)
+            close = v.render(focus=par, house=1).camera.zoom(0.3)
             for turn in (0, 90):
-                v.render(highlight=par, camera=close.orbit(right=turn), sun=30)
+                v.render(highlight=par, camera=close.orbit(right=turn), house=1)
             v.remove(par)  # remove the preview before trying the next revision
 
         To make one from a manual or photo, use the compiler in the user's
