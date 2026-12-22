@@ -993,51 +993,6 @@ luma.views.arrange.open(tracks[0])
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_model_standing_on_its_origin_is_measured_from_its_foot() {
-    use luma_scene::mesh::{box_mesh, export::glb, Material};
-    let Some(f) = Fixture::new("GLB dimensions").await else {
-        return;
-    };
-    let (venue, thread) = f.empty_venue().await;
-    let mut mesh = box_mesh(glam::vec3(4., 2., 1.));
-    for v in std::sync::Arc::make_mut(&mut mesh.vertices) {
-        v.position[1] += 1.;
-    }
-    let path = f._dir.path().join("booth.glb");
-    std::fs::write(&path, glb(&mesh, &Material::default())).unwrap();
-    let out = f
-        .run_in_venue(
-            &thread,
-            &venue,
-            &format!(
-                "luma.venue.import_glb({}, at=(2,3,1), yaw=90, label='Booth')",
-                json!(path)
-            ),
-        )
-        .await;
-    expect_ok(&out, "import a booth");
-    let out = f
-        .run_in_venue(
-            &thread,
-            &venue,
-            r#"
-from math import dist
-v = luma.venue
-saved, = [p for p in v.pieces if p.label == 'Booth']
-live, = v.nodes(label='Booth')
-for p in (saved,live):
-    assert dist(p.origin,(2,3,1)) < 1e-8
-    assert dist(p.at,(2,3)) < 1e-8 and abs(p.z-2) < 1e-8, p
-    assert dist(p.size,(1,4,2)) < 1e-8
-assert dist(v.extent(live).max,(2.5,5,3)) < 1e-8
-"#,
-        )
-        .await;
-    expect_ok(&out, "measure the booth on the next cell");
-    f.service.shutdown_all();
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_python_program_places_two_copies_of_one_glb() {
     use luma_scene::mesh::{box_mesh, export::glb, Material};
     let Some(f) = Fixture::new("venue GLB import").await else {
@@ -2326,4 +2281,49 @@ async fn what_the_agent_changes_and_is_refused_is_counted_as_the_agents() {
     assert_ne!(out.status, "ok", "{out:?}");
     let names: Vec<_> = taken().iter().map(Event::name).collect();
     assert_eq!(names, ["command_failed", "cell_finished"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_model_standing_on_its_origin_is_measured_from_its_foot() {
+    use luma_scene::mesh::{box_mesh, export::glb, Material};
+    let Some(f) = Fixture::new("GLB dimensions").await else {
+        return;
+    };
+    let (venue, thread) = f.empty_venue().await;
+    let mut mesh = box_mesh(glam::vec3(4., 2., 1.));
+    for v in std::sync::Arc::make_mut(&mut mesh.vertices) {
+        v.position[1] += 1.;
+    }
+    let path = f._dir.path().join("booth.glb");
+    std::fs::write(&path, glb(&mesh, &Material::default())).unwrap();
+    let out = f
+        .run_in_venue(
+            &thread,
+            &venue,
+            &format!(
+                "luma.venue.import_glb({}, at=(2,3,1), yaw=90, label='Booth')",
+                json!(path)
+            ),
+        )
+        .await;
+    expect_ok(&out, "import a booth");
+    let out = f
+        .run_in_venue(
+            &thread,
+            &venue,
+            r#"
+from math import dist
+v = luma.venue
+saved, = [p for p in v.pieces if p.label == 'Booth']
+live, = v.nodes(label='Booth')
+for p in (saved,live):
+    assert dist(p.origin,(2,3,1)) < 1e-8
+    assert dist(p.at,(2,3)) < 1e-8 and abs(p.z-2) < 1e-8, p
+    assert dist(p.size,(1,4,2)) < 1e-8
+assert dist(v.extent(live).max,(2.5,5,3)) < 1e-8
+"#,
+        )
+        .await;
+    expect_ok(&out, "measure the booth on the next cell");
+    f.service.shutdown_all();
 }
