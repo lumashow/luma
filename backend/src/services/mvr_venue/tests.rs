@@ -865,8 +865,12 @@ async fn every_edit_is_in_the_next_file_and_comes_back_from_it() {
 
     // Add a model of the person's own, and a light in the group.
     let crate_ = glb(&box_mesh(Vec3::splat(0.5)), &Material::default());
-    let turn = DQuat::from_rotation_y(0.4);
-    let stood = LocalTransform::new(DVec3::new(4.0, 0.25, -1.0), turn).unwrap();
+    let stood = luma_scene::venue::SurfacePlacement {
+        u: 4.0,
+        v: 1.0,
+        trim: 0.25,
+        yaw: 0.4,
+    };
     let path = directory.path().join("crate.glb");
     std::fs::write(&path, &crate_).unwrap();
     stage

@@ -47,10 +47,6 @@ use luma_scene::environment::{HazeAppearance, SkyParams, VenueEnvironment, Venue
 use luma_scene::venue_tiles::TileMap;
 use luma_scene::View;
 
-/// The worker tests use disposable venues. Keep app and CLI writes closed
-/// through the format 10 reader rollout, including the first reader release.
-pub(crate) const IMPORT_GLB: bool = cfg!(test);
-
 /// Construct only from host-resolved scope.
 pub struct VenueHost {
     runtime: Handle,
@@ -523,22 +519,19 @@ impl VenueHost {
     }
 
     async fn import_glb(&self, request: ModelRequest) -> Result<Value, HostCallError> {
-        if !IMPORT_GLB {
-            return Err(
-                StageError::Refused("GLB import is not enabled in this build".into()).into(),
-            );
-        }
-        let origin = luma_scene::build::three_from_facade(request.at.into());
-        let turn = glam::DQuat::from_rotation_y(request.yaw.to_radians());
-        let transform = luma_scene::venue::LocalTransform::new(origin, turn)
-            .map_err(|error| StageError::Refused(error.to_string()))?;
+        let [u, v, trim] = request.at;
         let report = self
             .stage()
             .place_model(
                 self.files()?,
                 &request.path,
                 request.label.as_deref(),
-                transform,
+                luma_scene::venue::SurfacePlacement {
+                    u,
+                    v,
+                    trim,
+                    yaw: request.yaw.to_radians(),
+                },
             )
             .await?;
         self.placed(report).await

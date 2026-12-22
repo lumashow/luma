@@ -1033,15 +1033,20 @@ assert [n.id for n in v.nodes(kind="piece")] == [a.id]
     let files = f.live.venue_files.list(&venue).await.unwrap();
     assert_eq!(files.len(), 1);
     assert_eq!(files[0].hash, luma_scene::asset::FileHash::of(&bytes));
-    let transform: String = sqlx::query_scalar(
-        "SELECT transform FROM venue_nodes WHERE venue_id = ? AND label = 'Left'",
+    let scene = crate::stage_render::VenueGeometry::load(
+        &f.pool,
+        &f.live.venue_files,
+        &f.resources_root,
+        &venue,
     )
-    .bind(&venue)
-    .fetch_one(&f.pool)
     .await
     .unwrap();
-    let pose: luma_scene::venue::LocalTransform = serde_json::from_str(&transform).unwrap();
-    let right = pose.matrix().transform_vector3(glam::DVec3::X);
+    let pose = scene
+        .venue
+        .poses()
+        .find(|p| p.label.as_deref() == Some("Left"))
+        .unwrap();
+    let right = pose.world.transform_vector3(glam::DVec3::X);
     assert!(luma_scene::build::facade_from_three(right).abs_diff_eq(glam::DVec3::Y, 1e-9));
     f.service.shutdown_all();
 }

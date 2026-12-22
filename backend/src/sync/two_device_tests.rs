@@ -3256,6 +3256,85 @@ async fn a_venues_file_reaches_its_members_and_nobody_else() {
     b.close().await;
 }
 
+/// Standalone GLBs must sync even with the server minimum at 7, where a
+/// free transform would cause the whole placement to be refused.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the PowerSync test containers; see deploy/test-stack/run.py"]
+async fn a_glb_stands_on_another_members_floor() {
+    use crate::services::stage_ops::Stage;
+    use crate::stage_render::VenueGeometry;
+    use luma_scene::mesh::{box_mesh, export::glb, Material};
+    use luma_scene::venue::SurfacePlacement;
+
+    let containers = Containers::from_env().expect("test stack environment");
+    let directory = tempfile::tempdir().unwrap();
+    let (at_a, at_b) = (directory.path().join("a"), directory.path().join("b"));
+    let a = device(&at_a, &containers, USER).await;
+    let b = device(&at_b, &containers, OTHER).await;
+    let storage = FakeStorage::start(Some(admin(&containers).await)).await;
+    let owner = venue_files(&a, &at_a, USER, &storage).await;
+    let member = venue_files(&b, &at_b, OTHER, &storage).await;
+    let (venue, code) = (unique("venue"), unique("code"));
+    seed(&a.sql, USER, &venue, &unique("score"), &[]).await;
+    sqlx::query("INSERT INTO venue_nodes (id, uid, venue_id, kind) VALUES (?, ?, ?, 'venue')")
+        .bind(unique("root"))
+        .bind(USER)
+        .bind(&venue)
+        .execute(&a.sql)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE venues SET share_code = ? WHERE id = ?")
+        .bind(&code)
+        .bind(&venue)
+        .execute(&a.sql)
+        .await
+        .unwrap();
+    wait_for_upload(&a.sql).await;
+    assert_eq!(rpc_join(&containers, OTHER, &code).await, venue);
+
+    let resources = crate::resources::source_resources_root().unwrap();
+    let path = directory.path().join("booth.glb");
+    let bytes = glb(&box_mesh(glam::Vec3::ONE), &Material::default());
+    std::fs::write(&path, &bytes).unwrap();
+    let hash = luma_scene::asset::FileHash::of(&bytes);
+    let at = SurfacePlacement {
+        u: 2.0,
+        v: -3.0,
+        trim: 1.5,
+        yaw: 0.4,
+    };
+    let placed = Stage::new(&a.sql, &resources, &venue)
+        .place_model(&owner, &path, None, at)
+        .await
+        .unwrap();
+    wait_for_upload(&a.sql).await;
+    assert_eq!(upload_files(&owner, &containers, USER).await, 1);
+    settles(
+        &b.sql,
+        &format!("SELECT storage_path FROM venue_files WHERE id = '{venue}:{hash}'"),
+        &format!("venue-files/{venue}/{hash}"),
+        "shared GLB",
+    )
+    .await;
+    let fetched = member.fetch(&venue, &hash).await.unwrap();
+    assert_eq!(std::fs::read(fetched).unwrap(), bytes);
+    let scene = VenueGeometry::load(&b.sql, &member, &resources, &venue)
+        .await
+        .unwrap();
+    let pose = scene.venue.pose(&placed.node_id).unwrap();
+    assert_eq!(
+        pose.catalog_ref.as_deref(),
+        Some(format!("glb:{hash}").as_str())
+    );
+    let expected = glam::DMat4::from_rotation_translation(
+        glam::DQuat::from_rotation_y(0.4),
+        glam::DVec3::new(2.0, 1.5, 3.0),
+    );
+    assert!(pose.world.abs_diff_eq(expected, 1e-9), "{:?}", pose.world);
+    a.close().await;
+    b.close().await;
+}
+
 /// The other account has never seen the original file, and no device keeps it.
 /// After downloading what the venue holds, even an offline edit must export
 /// there and reach the owner on reconnect.

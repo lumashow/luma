@@ -35,8 +35,8 @@ use luma_scene::catalog::VenueSockets;
 use luma_scene::mesh::import;
 use luma_scene::sockets::{ResolvedSocket, SocketType};
 use luma_scene::venue::{
-    sockets_of, Attachment, Constraint, Edge, LocalTransform, Node, NodeKind, NodeSockets as _,
-    Params, ResolvedVenue as Solved, VenueGraph, FLOOR_SOCKET, SEAT_PARAMS,
+    sockets_of, Attachment, Constraint, Edge, Node, NodeKind, NodeSockets as _, Params,
+    ResolvedVenue as Solved, SurfacePlacement, VenueGraph, FLOOR_SOCKET, SEAT_PARAMS,
 };
 use sqlx::SqlitePool;
 
@@ -356,15 +356,25 @@ impl<'a> Stage<'a> {
         self.report(access, &node_id).await
     }
 
-    /// Keep the GLB and place its origin relative to the venue root. Read
+    /// Keep the GLB and seat its origin on the venue floor. Read
     /// once, so even an export over the source cannot change what we validated.
     pub(crate) async fn place_model(
         &self,
         files: &VenueFiles,
         path: &Path,
         label: Option<&str>,
-        transform: LocalTransform,
+        placement: SurfacePlacement,
     ) -> Result<PlacementReport> {
+        let SurfacePlacement { u, v, trim, yaw } = placement;
+        if !yaw.is_finite()
+            || [u, v, trim]
+                .iter()
+                .any(|n| !n.is_finite() || n.abs() > luma_scene::venue::MAX_OFFSET_M)
+        {
+            return Err(StageError::Refused(
+                luma_scene::venue::TransformError::OutOfRange.to_string(),
+            ));
+        }
         let owner = files.editor(self.venue_id).await?;
         let source = path.to_owned();
         let (bytes, omitted) = tokio::task::spawn_blocking(move || {
@@ -400,8 +410,8 @@ impl<'a> Stage<'a> {
                 NodeKind::Piece.as_str(),
                 Some(&catalog_ref),
                 Some(label.unwrap_or(&name)),
-                BTreeMap::new(),
-                Edge::free(root, transform),
+                BTreeMap::from([("u".into(), u), ("v".into(), v), ("trim".into(), trim)]),
+                Edge::mated(root, luma_scene::catalog::ORIGIN_SOCKET, FLOOR_SOCKET, yaw),
             )
             .await?;
         let mut report = self.report(access, &node_id).await?;

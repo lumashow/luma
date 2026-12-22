@@ -3,7 +3,7 @@
 use glam::DVec3;
 use luma_render::frame::EditorObject;
 use luma_scene::asset::FileHash;
-use luma_scene::venue::LocalTransform;
+use luma_scene::venue::SurfacePlacement;
 use sha2::{Digest, Sha256};
 
 use super::*;
@@ -102,7 +102,10 @@ async fn reopened(directory: &Path) -> (AppServices, String, String) {
             services.venue_files(),
             &path,
             None,
-            LocalTransform::new(AT, glam::DQuat::IDENTITY).unwrap(),
+            SurfacePlacement {
+                u: AT.x,
+                ..SurfacePlacement::FLUSH
+            },
         )
         .await
         .unwrap();
@@ -370,12 +373,7 @@ async fn a_failed_placement_does_not_publish_the_model() {
     .await
     .unwrap();
     let result = Stage::new(&services.db.0, &resources(), &venue.id)
-        .place_model(
-            services.venue_files(),
-            &path,
-            None,
-            LocalTransform::IDENTITY,
-        )
+        .place_model(services.venue_files(), &path, None, SurfacePlacement::FLUSH)
         .await;
     assert!(result.unwrap_err().to_string().contains("no room"));
     assert!(services
@@ -394,12 +392,7 @@ async fn bytes_that_are_not_a_model_are_refused_and_not_kept() {
     let path = directory.path().join("notes.glb");
     std::fs::write(&path, b"not a model").unwrap();
     let refused = Stage::new(&services.db.0, &resources(), &venue.id)
-        .place_model(
-            services.venue_files(),
-            &path,
-            None,
-            LocalTransform::IDENTITY,
-        )
+        .place_model(services.venue_files(), &path, None, SurfacePlacement::FLUSH)
         .await;
     assert!(
         matches!(refused, Err(StageError::Refused(_))),
