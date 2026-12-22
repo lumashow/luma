@@ -2612,7 +2612,7 @@ impl Renderer {
                             haze_sim: &haze_sim_view,
                             width: t_width,
                             height: t_height,
-                            depth: &self.laser_maps.depth,
+                            depth: &self.laser_maps.depth.all,
                         },
                     );
                 }

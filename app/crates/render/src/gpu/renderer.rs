@@ -102,7 +102,7 @@ impl Renderer {
         let compaction = crate::haze_compact::Compaction::new(&gpu.device);
         let bounce = crate::bounce::Bounce::new(&gpu.device);
         let haze_glow = crate::haze_glow::Glow::new(&gpu.device, &gpu.queue);
-        let laser_maps = crate::laser::Maps::new(&gpu.device);
+        let laser_maps = crate::laser::Maps::new(&gpu.device, 1);
         let early_depth = gpu.adapter_profile.backend != "Metal";
         Self {
             gpu,
