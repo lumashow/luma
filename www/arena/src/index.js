@@ -588,10 +588,16 @@ async function question(env, voter, suite = activeSuite(env), votePool = "main")
     voterSpotCount.set(sk, (voterSpotCount.get(sk) || 0) + 1);
     lastSeenAt.set(v.task, i);
   }
-  const cooldown = 10; // avoid repeating any song from the voter's last 10 votes (out of 16 songs)
+  const allTasks = new Set();
+  for (const list of shared.values()) for (const s of list) allTasks.add(s.task);
+  const cooldown = Math.min(15, Math.max(8, Math.floor(allTasks.size / 3)));
   const isRecent = task => lastSeenAt.has(task) && (mine.length - lastSeenAt.get(task)) <= cooldown;
   const fresh = k => shared.get(k).filter(s => !(judged.get(k) || new Set()).has(s.task + "|" + s.section));
+  const freshCool = k => fresh(k).filter(s => !isRecent(s.task));
+  const freshUnseen = k => freshCool(k).filter(s => (voterTaskCount.get(s.task) || 0) === 0);
   const open = [...shared.keys()].filter(k => fresh(k).length);
+  const openCool = [...shared.keys()].filter(k => freshCool(k).length);
+  const openUnseen = [...shared.keys()].filter(k => freshUnseen(k).length);
   const roll = Math.random();
 
   // 1) Sentinel probe: higher probability in a new voter's first 8 votes so trolls are calibrated fast!
@@ -630,9 +636,10 @@ async function question(env, voter, suite = activeSuite(env), votePool = "main")
     }
   }
 
-  // 3) Settled check pair
+  // 3) Settled check pair (prefer outside song cooldown so check pairs never repeat a recent song)
   const chkRate = Number(env.CHECK || 0.10);
-  const settled = open.filter(k => weights.get(k) && weights.get(k).winner);
+  const checkBase = openCool.length ? openCool : open;
+  const settled = checkBase.filter(k => weights.get(k) && weights.get(k).winner);
   let k;
   let kind = "normal";
   if (roll < sentRate + repRate + chkRate && settled.length) {
@@ -641,11 +648,13 @@ async function question(env, voter, suite = activeSuite(env), votePool = "main")
   } else {
     const known = [...weights.values()].map(x => x.weight);
     const fallback = known.length ? Math.max(...known) : 1;
-    k = drawWeighted(open.length ? open : [...shared.keys()], key => weights.has(key) ? weights.get(key).weight : fallback);
+    const poolKeys = openUnseen.length ? openUnseen : (openCool.length ? openCool : (open.length ? open : [...shared.keys()]));
+    k = drawWeighted(poolKeys, key => weights.has(key) ? weights.get(key).weight : fallback);
   }
 
   const [a, b] = k.split("|");
-  let options = fresh(k);
+  const coolOpts = freshCool(k);
+  let options = coolOpts.length ? coolOpts : fresh(k);
   if (!options.length) {
     const first = s => mine.findIndex(v => v.a === a && v.b === b && v.task === s.task && v.section === s.section);
     const spot = shared.get(k).reduce((x, y) => first(y) < first(x) ? y : x);
