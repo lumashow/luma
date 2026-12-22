@@ -35,7 +35,7 @@ is clamped to the end, and render() prints that it did.
 
 Use `highlight=group_name` for full-brightness group identification. Use
 `edit=score_edit` to see an uncommitted lighting draft, optionally `only=clip`
-to isolate an effect. `house=` or `sun=` overrides the environment for this
+to isolate an effect. `house=` or `sun=` adjusts the light level for this
 frame only. These previews leave the saved score and user viewport unchanged.
 
 Building
@@ -1518,11 +1518,12 @@ class Venue:
         floor for reading distances; it is off so the pixels go to the rig.
 
         `house` (0 to 1) and `sun` (-90 to 90 degrees) light *this frame only*.
-        They are a camera setting, not an edit: pass `house=1` to see the room
-        with the house lights up, `house=0.2` for a dim room, or `sun=30` for
-        daylight, and the venue is exactly as it was afterwards.
-        Pass one or the other — a frame has one sky. `environment()` is the way
-        to change the room itself.
+        The room stays indoor or outdoor. `house=0` previews darkness and
+        `house=1` full light. Outdoors this moves the sun from midnight to
+        noon, keeping the weather and sun direction. Use `sun=30` outdoors
+        for exactly 30 degrees of elevation. Indoors the same range adjusts
+        the house lights. Pass one or the other. Use `environment()` to
+        change the venue itself.
 
         `highlight` is a selection (`"moving_spots"`, `"spots | washes"`,
         `"all"`), or a list of fixtures and cells: ids, fixture

@@ -127,7 +127,7 @@ impl VenueHost {
         // and never written back: `venue.environment` is the edit, this is the
         // exposure.
         if let Some(environment) = lighting {
-            geometry.environment = environment;
+            geometry.environment = preview_light(geometry.environment, environment);
         }
         if geometry.is_empty() {
             return Err(HostCallError::new(
@@ -207,6 +207,9 @@ impl VenueHost {
         }
         scene.render.show_floor = floor != Floor::None;
         scene.render.show_grid = floor == Floor::Grid;
+        // The downstage compass is an editor overlay too. A plain camera
+        // frame must not show its luminous outline in a blackout.
+        scene.render.show_gizmos = scene.render.show_grid;
         let booth = geometry.booth();
         let (camera, visible) = lens.camera(&scene, &definitions, booth, (width, height));
         let lasers = geometry.lasers.clone();
@@ -1601,6 +1604,29 @@ fn dialed(house: Option<f64>, sun: Option<f64>) -> Result<Option<VenueEnvironmen
     }
 }
 
+/// Relight the existing venue without changing its walls, floor or sky.
+fn preview_light(room: VenueEnvironment, dial: VenueEnvironment) -> VenueEnvironment {
+    match dial {
+        VenueEnvironment::Indoor { house_level, .. } => room.lit_at(house_level),
+        VenueEnvironment::Outdoor {
+            sun_elevation_deg, ..
+        } => match room {
+            VenueEnvironment::Outdoor {
+                sun_azimuth_deg,
+                clouds,
+                floor,
+                ..
+            } => VenueEnvironment::Outdoor {
+                sun_elevation_deg,
+                sun_azimuth_deg,
+                clouds,
+                floor,
+            },
+            VenueEnvironment::Indoor { .. } => room.lit_at((sun_elevation_deg + 90.0) / 180.0),
+        },
+    }
+}
+
 fn in_range(name: &str, value: f64, min: f64, max: f64) -> Result<f32, HostCallError> {
     if value.is_finite() && (min..=max).contains(&value) {
         Ok(value as f32)
@@ -2405,4 +2431,27 @@ struct RenderRequest {
     /// and otherwise only draws lines over the light.
     #[serde(default)]
     grid: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use luma_scene::environment::{CloudCover, Floor};
+
+    #[test]
+    fn preview_changes_the_dial_without_rebuilding_the_room() {
+        let field = VenueEnvironment::outdoor(-16.0)
+            .with_floor(Floor::Grass)
+            .with_clouds(CloudCover::Scattered)
+            .with_sun_azimuth(110.0);
+        let hall = VenueEnvironment::indoor(0.5);
+        let full = VenueEnvironment::indoor(1.0);
+        assert_eq!(preview_light(field, full), field.lit_at(1.0));
+        assert_eq!(
+            preview_light(field, VenueEnvironment::outdoor(-16.0)),
+            field
+        );
+        assert_eq!(preview_light(hall, VenueEnvironment::outdoor(90.0)), full);
+        assert_eq!(preview_light(hall, hall), hall);
+    }
 }
