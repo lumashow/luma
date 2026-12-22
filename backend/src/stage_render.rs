@@ -26,7 +26,7 @@ use luma_render::{assets, build_frame_at, footage, Renderer, DEFAULT_SUBFRAMES};
 use luma_scene::asset::AssetRef;
 use luma_scene::coords;
 use luma_scene::environment::{VenueEnvironment, VenueHaze};
-use luma_scene::mesh::import::{self, Budget};
+use luma_scene::mesh::import::Budget;
 use luma_scene::mesh::Glb;
 use luma_scene::strobe::Slice;
 use luma_scene::venue::ResolvedVenue;
@@ -296,6 +296,8 @@ impl VenueGeometry {
     }
 }
 
+pub(crate) mod models;
+
 /// A missing key can be retried. A present key with no mesh is settled.
 pub type VenueModels = BTreeMap<FileHash, Option<Arc<Glb>>>;
 
@@ -322,13 +324,10 @@ pub async fn load_models(
         let mut budget = Budget::default();
         let mut models = BTreeMap::new();
         for (hash, path) in paths {
-            let model = std::fs::File::open(path)
-                .map_err(|e| e.to_string())
-                .and_then(|file| import::read(file, &mut budget).map_err(|e| format!("{e:#}")));
-            let model =
-                model.map_err(|error| log::warn!("[stage] model {hash} is not drawn: {error}"));
+            let model = models::load(&hash, &path, &mut budget)
+                .map_err(|error| log::warn!("[stage] model {hash} is not drawn: {error:#}"));
             lost |= model.is_err();
-            models.insert(hash, model.ok().map(|m| Arc::new(m.glb)));
+            models.insert(hash, model.ok());
         }
         (models, lost)
     })

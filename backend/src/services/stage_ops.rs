@@ -32,7 +32,6 @@ use luma_render::scene_desc::Model;
 use luma_scene::asset::{AssetRef, Dimension, ModelRef};
 use luma_scene::build;
 use luma_scene::catalog::VenueSockets;
-use luma_scene::mesh::import;
 use luma_scene::sockets::{ResolvedSocket, SocketType};
 use luma_scene::venue::{
     sockets_of, Attachment, Constraint, Edge, Node, NodeKind, NodeSockets as _, Params,
@@ -172,6 +171,20 @@ impl From<crate::services::patch::PatchError> for StageError {
 }
 
 type Result<T> = std::result::Result<T, StageError>;
+
+fn floor_placement(placement: SurfacePlacement) -> Result<SurfacePlacement> {
+    let SurfacePlacement { u, v, trim, yaw } = placement;
+    if !yaw.is_finite()
+        || [u, v, trim]
+            .iter()
+            .any(|n| !n.is_finite() || n.abs() > luma_scene::venue::MAX_OFFSET_M)
+    {
+        return Err(StageError::Refused(
+            luma_scene::venue::TransformError::OutOfRange.to_string(),
+        ));
+    }
+    Ok(placement)
+}
 
 /// Constructed per call rather than held: a verb is a transaction, and the
 /// only state between two of them is the rows.
@@ -365,23 +378,12 @@ impl<'a> Stage<'a> {
         label: Option<&str>,
         placement: SurfacePlacement,
     ) -> Result<PlacementReport> {
-        let SurfacePlacement { u, v, trim, yaw } = placement;
-        if !yaw.is_finite()
-            || [u, v, trim]
-                .iter()
-                .any(|n| !n.is_finite() || n.abs() > luma_scene::venue::MAX_OFFSET_M)
-        {
-            return Err(StageError::Refused(
-                luma_scene::venue::TransformError::OutOfRange.to_string(),
-            ));
-        }
+        let SurfacePlacement { u, v, trim, yaw } = floor_placement(placement)?;
         let owner = files.editor(self.venue_id).await?;
         let source = path.to_owned();
         let (bytes, omitted) = tokio::task::spawn_blocking(move || {
             let bytes = crate::sync::venue_files::read_file(&source).map_err(|e| e.to_string())?;
-            import::from_slice(&bytes)
-                .map(|model| (bytes, model.omitted))
-                .map_err(|e| format!("{e:#}"))
+            crate::stage_render::models::validate(&bytes).map(|omitted| (bytes, omitted))
         })
         .await
         .map_err(|error| StageError::Internal(error.to_string()))?
@@ -739,24 +741,119 @@ impl<'a> Stage<'a> {
         let graph = venue_graph::graph(&mut access).await?;
         let steps = duplicate_plan(&graph, node_id, parent_id, their_socket, flip)?;
         drop(graph);
+        let copies = self.copy_steps(&mut access, steps, parent_id).await?;
+        self.report(access, &copies[node_id]).await
+    }
 
-        let patch = crate::database::local::fixtures::get_patched_fixtures(&mut access).await?;
-        let mut numbering = fixture_create::numbering(&mut access).await?;
+    /// Move or copy a floor-mounted model, everything hanging from it, and
+    /// any independently placed floor lights named alongside it. The latter
+    /// rotate about the model's origin, including their own facing.
+    pub(crate) async fn assembly(
+        &self,
+        model: &str,
+        lights: &[String],
+        at: [f64; 3],
+        yaw: Option<f64>,
+        copy: bool,
+    ) -> Result<Vec<String>> {
+        let mut access = self.write().await?;
+        let graph = venue_graph::graph(&mut access).await?;
+        let root = graph.root();
+        let floor = |id: &str| {
+            graph
+                .edge(id)
+                .filter(|e| e.is_on(root, FLOOR_SOCKET))
+                .and_then(|e| e.mate())
+                .map(|m| m.roll)
+                .ok_or_else(|| StageError::Refused(format!("{id} must stand on the venue floor")))
+        };
+        let seat =
+            |node: &Node| DVec3::from_array(SEAT_PARAMS.map(|key| node.params.get(key, 0.0)));
+        let Some(source) = graph
+            .node(model)
+            .filter(|n| n.kind == NodeKind::Piece && matches!(n.asset(), Some(AssetRef::Model(_))))
+        else {
+            return Err(StageError::Refused("Choose an imported model".into()));
+        };
+        let origin = seat(source);
+        let old = floor(model)?;
+        let turn = yaw.unwrap_or(old) - old;
+        let rotation = glam::DQuat::from_rotation_z(turn);
+        let mut steps = Vec::new();
+        let mut ids = vec![model.to_owned()];
+        let mut unique = BTreeSet::new();
+        for id in lights {
+            if !graph.node(id).is_some_and(|n| n.kind == NodeKind::Fixture) || !unique.insert(id) {
+                return Err(StageError::Refused(format!(
+                    "Expected a distinct fixture, got {id}"
+                )));
+            }
+            ids.push(id.clone());
+        }
+        for id in &ids {
+            let roll = floor(id)?;
+            let node = graph
+                .node(id)
+                .ok_or_else(|| StageError::NotFound(id.clone()))?;
+            let point = DVec3::from_array(at) + rotation * (seat(node) - origin);
+            let [u, v, trim] = point.to_array();
+            let placement = floor_placement(SurfacePlacement {
+                u,
+                v,
+                trim,
+                yaw: roll + turn,
+            })?;
+            let params: BTreeMap<_, _> = SEAT_PARAMS
+                .map(str::to_owned)
+                .into_iter()
+                .zip([u, v, trim])
+                .collect();
+            if copy {
+                let mut tree = duplicate_plan(&graph, id, root, FLOOR_SOCKET, false)?;
+                if let Attachment::Socket(mate) = &mut tree[0].attachment {
+                    mate.roll = placement.yaw;
+                }
+                tree[0].params.extend(params);
+                steps.extend(tree);
+            } else {
+                let mut edge = graph.edge(id).unwrap().clone();
+                if let Attachment::Socket(mate) = &mut edge.attachment {
+                    mate.roll = placement.yaw;
+                }
+                venue_graph_db::set_placement(&mut access, id, &edge).await?;
+                venue_graph_db::set_params(&mut access, id, &keep(params)).await?;
+            }
+        }
+        if copy {
+            let minted = self.copy_steps(&mut access, steps, root).await?;
+            for id in &mut ids {
+                *id = minted[id].clone();
+            }
+        }
+        venue_graph::commit_graph(access).await?;
+        Ok(ids)
+    }
+
+    async fn copy_steps(
+        &self,
+        access: &mut VenueAccess<'_, Write>,
+        steps: Vec<CopyStep>,
+        landing: &str,
+    ) -> Result<HashMap<String, String>> {
+        let patch = crate::database::local::fixtures::get_patched_fixtures(access).await?;
+        let mut numbering = fixture_create::numbering(access).await?;
         let mut runs = std::collections::BTreeSet::new();
         let mut minted: HashMap<String, String> = HashMap::new();
-        let mut root_copy = None;
         for step in steps {
-            // The root's parent is the landing host; every later step's parent
-            // was copied first, because the plan lists parents before children.
-            let parent = match (&root_copy, minted.get(&step.parent)) {
-                (None, _) => step.parent.clone(),
-                (Some(_), Some(copy)) => copy.clone(),
-                (Some(_), None) => {
-                    return Err(StageError::Internal(format!(
-                        "the copy of `{}` came before its parent's",
-                        step.source
-                    )))
-                }
+            let parent = if let Some(copy) = minted.get(&step.parent) {
+                copy.clone()
+            } else if step.parent == landing {
+                step.parent.clone()
+            } else {
+                return Err(StageError::Internal(format!(
+                    "the copy of `{}` came before its parent's",
+                    step.source
+                )));
             };
             let edge = Edge {
                 parent,
@@ -772,7 +869,7 @@ impl<'a> Stage<'a> {
                     })?;
                 let (copy, run) = self
                     .insert_light(
-                        &mut access,
+                        access,
                         &mut numbering,
                         source,
                         step.catalog_ref.as_deref(),
@@ -784,7 +881,7 @@ impl<'a> Stage<'a> {
                 copy
             } else {
                 self.insert(
-                    &mut access,
+                    access,
                     step.kind.as_str(),
                     step.catalog_ref.as_deref(),
                     step.label.as_deref(),
@@ -793,34 +890,31 @@ impl<'a> Stage<'a> {
                 )
                 .await?
             };
-            minted.insert(step.source, copy.clone());
-            root_copy.get_or_insert(copy);
+            minted.insert(step.source, copy);
         }
-        let root_copy =
-            root_copy.ok_or_else(|| StageError::NotFound("nothing to duplicate".into()))?;
         // A copy is for what its source is for, and is aimed at the copy of
         // the point where that was copied too.
-        let rows = venue_graph_db::get_graph(&mut access).await?;
+        let rows = venue_graph_db::get_graph(access).await?;
         let copies = rows
             .nodes
             .iter()
             .filter_map(|source| Some((source, minted.get(&source.id)?)));
         for (source, copy) in copies.clone().filter(|(source, _)| source.role.is_some()) {
-            venue_graph_db::set_role(&mut access, copy, source.role).await?;
+            venue_graph_db::set_role(access, copy, source.role).await?;
         }
         for (source, copy) in copies {
             if let Some(point) = &source.focus {
                 let point = minted.get(point).unwrap_or(point);
-                venue_graph_db::set_focus(&mut access, copy, Some(point)).await?;
+                venue_graph_db::set_focus(access, copy, Some(point)).await?;
             }
         }
         // The copies' runs are addressed again now that every light exists,
         // as a distribution's is.
-        let solved = venue_graph::resolved(&mut access, self.resources_root).await?;
+        let solved = venue_graph::resolved(access, self.resources_root).await?;
         for run in &runs {
-            distribute_service::readdress_run(&mut access, &solved, run).await?;
+            distribute_service::readdress_run(access, &solved, run).await?;
         }
-        self.report(access, &root_copy).await
+        Ok(minted)
     }
 
     /// One verb, one transaction: the rows, the nodes, the edges and the

@@ -1807,7 +1807,8 @@ class Venue:
         In Blender, work in metres with Z up and the foot at world zero.
         At zero yaw, Blender +Y faces the audience. Export glTF Binary with
         the default +Y up conversion and embed textures. Each import makes a
-        new piece. Removing a piece leaves its file in the venue.
+        new piece. When the last copy is removed, its uploaded file stays
+        available for undo. The local cache releases it after a grace period.
         Use `import_gdtf` for a light with controls. Read `nodes(ids=[booth])`
         for its origin, centre and size, `extent(booth)` for its limits and
         `nodes(overlapping=booth)` for possible collisions.
@@ -2508,6 +2509,27 @@ class Venue:
                 },
             )
         )
+
+    def assembly(
+        self, model: Any, *, at: Any, lights: Any = (), yaw: float | None = None, copy: bool = False
+    ) -> tuple[str, ...]:
+        """Move a GLB with its children, or duplicate them with copy=True.
+
+        Include separate floor lights using lights=, e.g. a group or a list.
+        Each keeps its position and orientation relative to the model. Give
+        the new model origin in metres (u,v,z). A pair sets z to zero. Yaw
+        is absolute in degrees and defaults to the model's current heading.
+        Returns ids in order, model first, then the named lights. Copied lights
+        receive their own patch. A refusal leaves everything where it was.
+
+            tree2, *pars2 = v.assembly(tree, at=(5,0), lights=pars, yaw=90, copy=True)
+            v.assembly(tree2, at=(6,0), lights=pars2)
+        """
+        response = self._verb("venue.assembly", {
+            "model": _node(model), "at": _point3("at", at), "lights": _node_ids(lights),
+            "yaw": None if yaw is None else _finite("yaw", yaw), "copy": bool(copy),
+        })
+        return tuple(response["ids"])
 
     def duplicate(
         self, node: Any, *, to: Any, socket: str, flip: bool = False
