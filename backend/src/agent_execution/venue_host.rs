@@ -476,6 +476,7 @@ impl VenueHost {
     fn stage(&self) -> Stage<'_> {
         Stage::new(&self.pool, &self.resources_root, &self.venue_id)
             .attributed(self.attribution.get())
+            .with_files(self.files.as_deref())
     }
 
     /// The placeable vocabulary. A read of the catalog, not of the venue, so it
@@ -1149,7 +1150,10 @@ impl VenueHost {
                 let drafts = self.drafts();
                 Self::draft(&drafts, id)?.nodes(supply, &filter)
             }
-            None => self.stage().nodes(&filter).await?,
+            None => match request.overlapping {
+                Some(id) => self.stage().overlapping(&id, &filter).await?,
+                None => self.stage().nodes(&filter).await?,
+            },
         };
         Ok(json!({ "nodes": nodes.iter().map(node_json).collect::<Vec<_>>() }))
     }
@@ -2199,6 +2203,7 @@ impl ChainRequest {
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 struct QueryRequest {
+    overlapping: Option<String>,
     draft_id: Option<String>,
     /// The nodes named outright. Absent narrows nothing; **present and empty**
     /// is a selection of nothing, and answers with nothing.

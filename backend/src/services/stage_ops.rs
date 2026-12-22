@@ -176,6 +176,7 @@ type Result<T> = std::result::Result<T, StageError>;
 /// Constructed per call rather than held: a verb is a transaction, and the
 /// only state between two of them is the rows.
 pub struct Stage<'a> {
+    files: Option<&'a VenueFiles>,
     pool: &'a SqlitePool,
     /// The resources root; the mesh root the catalog resolves against is derived
     /// from it.
@@ -194,6 +195,7 @@ impl<'a> Stage<'a> {
             resources_root,
             venue_id,
             attribution: Attribution::PERSON,
+            files: None,
         }
     }
 
@@ -203,6 +205,10 @@ impl<'a> Stage<'a> {
             attribution,
             ..self
         }
+    }
+
+    pub(crate) fn with_files(self, files: Option<&'a VenueFiles>) -> Self {
+        Self { files, ..self }
     }
 
     pub async fn rows(&self) -> Result<VenueGraphRows> {
@@ -1642,6 +1648,7 @@ pub struct NodeView {
     /// The node it is bolted to, or `None` for a piece on the room itself.
     pub host: Option<String>,
     pub at: build::Footprint,
+    pub origin: [f64; 3],
     /// The node's own `trim` parameter in metres: bottom clearance for a free
     /// piece, lift off the mounting surface for a hosted one. Not `at.z`,
     /// which is the centre height.
@@ -1658,7 +1665,7 @@ impl NodeView {
         serde_json::json!({
             "id": self.id, "kind": self.kind, "catalogRef": self.catalog_ref,
             "short": self.short, "label": self.label, "host": self.host,
-            "at": self.at.at, "z": self.at.z, "trim": self.trim, "size": self.at.size,
+            "origin": self.origin, "at": self.at.at, "z": self.at.z, "trim": self.trim, "size": self.at.size,
             "face": self.face, "member_count": self.member_count,
             "tips": self.tips.iter().map(|tip| serde_json::json!({
                 "node": tip.node, "socket": tip.socket,
@@ -1765,10 +1772,28 @@ pub enum AimTarget {
     At([f64; 3]),
 }
 
+/// A read of one venue can measure meshes that the shared catalog cannot.
+struct Measured {
+    catalog: &'static VenueSockets,
+    models: BTreeMap<String, luma_scene::aabb::DAabb>,
+}
+
+impl luma_scene::venue::NodeSockets for Measured {
+    fn sockets(&self, node: &Node) -> Vec<ResolvedSocket> {
+        self.catalog.sockets(node)
+    }
+
+    fn bounds(&self, node: &Node) -> Option<luma_scene::aabb::DAabb> {
+        self.catalog
+            .bounds(node)
+            .or_else(|| self.models.get(node.catalog_ref.as_ref()?).copied())
+    }
+}
+
 pub(crate) fn views(
     graph: &VenueGraph,
     solved: &Solved,
-    supply: &VenueSockets,
+    supply: &impl luma_scene::venue::NodeSockets,
     filter: &Filter,
 ) -> Vec<NodeView> {
     let scene = build::Scene::new(graph, solved, supply);
@@ -1799,6 +1824,8 @@ pub(crate) fn views(
                 label: node.label.clone(),
                 host: graph.edge(&node.id).map(|e| e.parent.clone()),
                 at,
+                origin: build::facade_from_three(scene.world(&node.id)?.w_axis.truncate())
+                    .to_array(),
                 trim: node.params.get("trim", 0.0),
                 face: scene.mounted_face(&node.id),
                 tips: scene.tips(&node.id),
@@ -2092,25 +2119,78 @@ impl<'a> Stage<'a> {
         })
     }
 
-    pub async fn nodes(&self, filter: &Filter) -> Result<Vec<NodeView>> {
+    async fn survey(&self) -> Result<(VenueGraph, Solved, Measured)> {
         let mut access = self.read().await?;
         let graph = venue_graph::graph(&mut access).await?;
-        let solved = venue_graph::resolved(&mut access, self.resources_root).await?;
-        let supply = venue_graph::sockets(self.resources_root)?;
-        Ok(views(&graph, &solved, supply, filter))
+        drop(access);
+        let catalog = venue_graph::sockets(self.resources_root)?;
+        let solved = luma_scene::venue::resolve(&graph, catalog);
+        let mut supply = Measured {
+            catalog,
+            models: BTreeMap::new(),
+        };
+        if let Some(files) = self.files {
+            let refs: BTreeMap<_, _> = graph
+                .nodes()
+                .filter_map(|node| {
+                    let AssetRef::Model(model) = node.asset()? else {
+                        return None;
+                    };
+                    Some((node.catalog_ref.clone()?, model))
+                })
+                .collect();
+            if !refs.is_empty() {
+                let wanted = refs.values().map(|m| m.file.clone()).collect();
+                let (models, _) = load_models(files, self.venue_id, wanted).await;
+                supply.models = tokio::task::spawn_blocking(move || {
+                    refs.into_iter()
+                        .filter_map(|(key, model)| {
+                            let glb = models.get(&model.file)?.clone();
+                            let b = Model::new(model, glb).bounds()?;
+                            Some((
+                                key,
+                                luma_scene::aabb::DAabb::new(b.min.as_dvec3(), b.max.as_dvec3()),
+                            ))
+                        })
+                        .collect()
+                })
+                .await
+                .map_err(|e| StageError::Internal(e.to_string()))?;
+            }
+        }
+        Ok((graph, solved, supply))
+    }
+
+    pub async fn nodes(&self, filter: &Filter) -> Result<Vec<NodeView>> {
+        let (graph, solved, supply) = self.survey().await?;
+        Ok(views(&graph, &solved, &supply, filter))
+    }
+
+    /// A conservative clearance check. Deliberate intersections are common
+    /// in scenery, so report overlaps without vetoing an import.
+    pub(crate) async fn overlapping(&self, id: &str, filter: &Filter) -> Result<Vec<NodeView>> {
+        let (graph, solved, supply) = self.survey().await?;
+        let scene = build::Scene::new(&graph, &solved, &supply);
+        let Some((world, bounds)) = scene.world(id).zip(scene.bounds(id)) else {
+            return Err(StageError::Refused(format!(
+                "Cannot measure {id} for collisions"
+            )));
+        };
+        let mut nodes = views(&graph, &solved, &supply, filter);
+        nodes.retain(|n| {
+            n.id != id
+                && scene
+                    .world(&n.id)
+                    .zip(scene.bounds(&n.id))
+                    .is_some_and(|(w, b)| luma_scene::aabb::collides(bounds, &world, b, &w))
+        });
+        Ok(nodes)
     }
 
     pub async fn extent(&self, filter: &Filter) -> Result<Option<build::Extent>> {
-        let mut access = self.read().await?;
-        let graph = venue_graph::graph(&mut access).await?;
-        let solved = venue_graph::resolved(&mut access, self.resources_root).await?;
-        let supply = venue_graph::sockets(self.resources_root)?;
-        let ids: Vec<String> = views(&graph, &solved, supply, filter)
-            .into_iter()
-            .map(|view| view.id)
-            .collect();
-        let scene = build::Scene::new(&graph, &solved, supply);
-        Ok(scene.extent(ids.iter().map(String::as_str)))
+        let (graph, solved, supply) = self.survey().await?;
+        let nodes = views(&graph, &solved, &supply, filter);
+        Ok(build::Scene::new(&graph, &solved, &supply).extent(nodes.iter().map(|n| n.id.as_str())))
     }
 
     pub async fn tip(&self, node_id: &str, end: Option<[f64; 3]>) -> Result<build::Tip> {

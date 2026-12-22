@@ -1023,6 +1023,15 @@ assert (left.id, right.id) == (a.id, b.id) and a.id != b.id
 assert left.at == (2, -3) and left.z == 1
 assert right.at == (-2, 3) and right.z == 0
 assert left.catalog_ref == right.catalog_ref
+assert left.origin == (2, -3, 1) and left.size == (1, 1, 1)
+from math import dist
+assert dist(v.extent(a).min, (1.5, -3.5, 0.5)) < 1e-9, v.extent(a).min
+assert not v.nodes(overlapping=a)
+touch = v.import_glb(src, at=(3, -3, 1))
+assert not v.nodes(overlapping=a)
+inside = v.import_glb(src, at=(2.4, -3, 1))
+assert [n.id for n in v.nodes(overlapping=a)] == [inside.id]
+v.remove([touch, inside])
 v.remove(b)
 assert [n.id for n in v.nodes(kind="piece")] == [a.id]
 "#,
