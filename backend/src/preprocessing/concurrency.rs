@@ -1,98 +1,78 @@
 //! How many tracks' analysis may run at once, and the one way to run a batch
 //! under that bound.
 
+use std::sync::Arc;
+
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+
 use crate::preprocessing::AnalysisGuard;
 
-/// The one concurrency knob for per-track background work: how many tracks may
-/// be in flight at once, derived from available system memory (reserve 4 GB for
-/// the OS/app, ~3 GB per worker for stems + beats).
+/// The one concurrency knob for background analysis, derived from installed
+/// memory: reserve 4 GB for the OS and the app, ~3 GB per worker. It bounds two
+/// things.
 ///
-/// Every fan-out over a track batch — the preprocessing DAG and the waveform
-/// branch beside it — bounds itself by this number. That is not only a memory
-/// budget: each in-flight track holds a SQLite connection while it writes its
-/// artifacts, so a batch wider than the pool starves it and the writes fail
-/// with `pool timed out` rather than doing less work more slowly.
+/// How many analysis workers run at once, across every track and batch
+/// ([`worker_slots`]). Each step of a track is a Python process of its own
+/// that loads torch and a model, and a track runs the steps of one layer side
+/// by side, so a bound on tracks alone lets several times this many start.
+/// Past what the machine has, they fail by the dozen: out of memory, or on
+/// Windows unable to load torch's libraries at all ("the paging file is too
+/// small").
 ///
-/// Each branch takes its own permits, so a batch has up to twice this many
-/// tracks in flight; the cap of 6 keeps that inside the app pool's 16
-/// connections. One shared bound would queue the cheap waveform jobs behind
-/// stem separation.
+/// How many tracks are in flight. Each holds a SQLite connection while it
+/// writes its artifacts, so a batch wider than the pool starves it and the
+/// writes fail with `pool timed out` rather than doing less work more slowly.
+/// Each branch beside the DAG (the waveforms) takes its own permits, so a
+/// batch has up to twice this many tracks in flight; the cap of 6 keeps that
+/// inside the app pool's 16 connections. One shared bound would queue the
+/// cheap waveform jobs behind stem separation.
 ///
 /// Memoized, so the number cannot differ between two branches of the same
 /// import and the line is logged once.
 pub fn analysis_worker_count() -> usize {
     static WORKERS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *WORKERS.get_or_init(|| {
-        let ram_gb = total_system_memory_gb();
-        let workers = ((ram_gb as i64 - 4) / 3).clamp(1, 6) as usize;
+        let ram_gb = crate::usage::ram_gb();
+        let workers = ((i64::from(ram_gb) - 4) / 3).clamp(1, 6) as usize;
         log::info!("[background_analysis] {ram_gb} GB RAM → {workers} parallel workers");
         workers
     })
 }
 
-#[cfg(target_os = "macos")]
-fn total_system_memory_gb() -> u64 {
-    use std::mem;
-    let mut memsize: u64 = 0;
-    let mut size = mem::size_of::<u64>();
-    let mut mib = [libc::CTL_HW, libc::HW_MEMSIZE];
-    let ret = unsafe {
-        libc::sysctl(
-            mib.as_mut_ptr(),
-            2,
-            &mut memsize as *mut u64 as *mut libc::c_void,
-            &mut size,
-            std::ptr::null_mut(),
-            0,
-        )
-    };
-    if ret == 0 {
-        memsize / (1024 * 1024 * 1024)
-    } else {
-        8 // conservative fallback
+/// The slots analysis workers run in: [`analysis_worker_count`] of them for
+/// the whole process. A worker holds one while its process runs; a worker that
+/// ran out of memory runs again in all of them, alone.
+pub struct WorkerSlots {
+    permits: Arc<Semaphore>,
+    count: u32,
+}
+
+impl WorkerSlots {
+    #[must_use]
+    pub fn new(count: usize) -> Self {
+        let count = count.clamp(1, Semaphore::MAX_PERMITS);
+        Self {
+            permits: Arc::new(Semaphore::new(count)),
+            count: u32::try_from(count).unwrap_or(u32::MAX),
+        }
+    }
+
+    /// Wait for a slot: one, or with `alone` all of them, so nothing else
+    /// runs beside it. Waiters are served in order, so a worker waiting to run
+    /// alone is not overtaken by ones that need a single slot.
+    pub async fn take(&self, alone: bool) -> OwnedSemaphorePermit {
+        let wanted = if alone { self.count } else { 1 };
+        Arc::clone(&self.permits)
+            .acquire_many_owned(wanted)
+            .await
+            .expect("the slots' semaphore is never closed")
     }
 }
 
-#[cfg(target_os = "linux")]
-fn total_system_memory_gb() -> u64 {
-    use std::fs;
-    fs::read_to_string("/proc/meminfo")
-        .ok()
-        .and_then(|s| {
-            s.lines()
-                .find(|l| l.starts_with("MemTotal:"))
-                .and_then(|l| l.split_whitespace().nth(1))
-                .and_then(|kb| kb.parse::<u64>().ok())
-                .map(|kb| kb / (1024 * 1024))
-        })
-        .unwrap_or(8)
-}
-
-#[cfg(target_os = "windows")]
-fn total_system_memory_gb() -> u64 {
-    use std::mem;
-    #[repr(C)]
-    struct MemoryStatusEx {
-        dw_length: u32,
-        dw_memory_load: u32,
-        ull_total_phys: u64,
-        ull_avail_phys: u64,
-        ull_total_page_file: u64,
-        ull_avail_page_file: u64,
-        ull_total_virtual: u64,
-        ull_avail_virtual: u64,
-        ull_avail_extended_virtual: u64,
-    }
-    extern "system" {
-        fn GlobalMemoryStatusEx(lp_buffer: *mut MemoryStatusEx) -> i32;
-    }
-    let mut status: MemoryStatusEx = unsafe { mem::zeroed() };
-    status.dw_length = mem::size_of::<MemoryStatusEx>() as u32;
-    if unsafe { GlobalMemoryStatusEx(&mut status) } != 0 {
-        status.ull_total_phys / (1024 * 1024 * 1024)
-    } else {
-        8
-    }
+/// This process's [`WorkerSlots`].
+pub fn worker_slots() -> &'static WorkerSlots {
+    static SLOTS: std::sync::OnceLock<WorkerSlots> = std::sync::OnceLock::new();
+    SLOTS.get_or_init(|| WorkerSlots::new(analysis_worker_count()))
 }
 
 /// Run one job per track with at most `limit` in flight, stopping early when
@@ -111,13 +91,13 @@ pub async fn run_bounded_track_jobs<Job, Fut>(
     Job: Fn(String) -> Fut,
     Fut: std::future::Future<Output = ()> + Send + 'static,
 {
-    let permits = std::sync::Arc::new(tokio::sync::Semaphore::new(limit.max(1)));
+    let permits = Arc::new(Semaphore::new(limit.max(1)));
     let mut jobs = tokio::task::JoinSet::new();
     for track_id in track_ids {
         if analysis.checkpoint().is_err() {
             break;
         }
-        let permits = std::sync::Arc::clone(&permits);
+        let permits = Arc::clone(&permits);
         let job = job(track_id.clone());
         jobs.spawn(async move {
             let Ok(_permit) = permits.acquire().await else {
@@ -141,8 +121,36 @@ mod tests {
 
     use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 
-    use super::run_bounded_track_jobs;
+    use futures_util::poll;
+
+    use super::{run_bounded_track_jobs, WorkerSlots};
     use crate::preprocessing::AnalysisTaskGroup;
+
+    /// A worker that runs alone waits for every running one to end, and the
+    /// workers that come after it wait for it to end in turn.
+    #[tokio::test]
+    async fn a_worker_runs_alone_after_the_running_ones_and_before_later_ones() {
+        let slots = WorkerSlots::new(2);
+        let running = slots.take(false).await;
+
+        let alone = slots.take(true);
+        tokio::pin!(alone);
+        assert!(poll!(&mut alone).is_pending(), "it ran beside a worker");
+        let later = slots.take(false);
+        tokio::pin!(later);
+        assert!(
+            poll!(&mut later).is_pending(),
+            "a later worker took the free slot ahead of the one waiting to run alone"
+        );
+
+        drop(running);
+        let std::task::Poll::Ready(alone) = poll!(&mut alone) else {
+            panic!("it still waited once nothing else ran");
+        };
+        assert!(poll!(&mut later).is_pending(), "a worker ran beside it");
+        drop(alone);
+        assert!(poll!(&mut later).is_ready());
+    }
 
     /// An import batch is routinely much larger than the SQLite pool. The bound
     /// is what keeps every job's connection acquire inside the pool's budget —

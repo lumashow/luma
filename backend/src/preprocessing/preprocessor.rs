@@ -18,11 +18,13 @@ use std::sync::Arc;
 
 use crate::models::tracks::TrackSummary;
 use crate::preprocessing::artifact::Artifact;
+use crate::preprocessing::concurrency::worker_slots;
 use crate::preprocessing::{AnalysisGuard, WorkerEnvironment};
 use crate::storage::StorageRoot;
 use crate::sync::triggers::{AttributedWrite, Attribution};
 use async_trait::async_trait;
 use sqlx::SqlitePool;
+use tokio::sync::OwnedSemaphorePermit;
 
 /// Bundle of dependencies a preprocessor implementation needs at run time.
 ///
@@ -95,6 +97,20 @@ impl<'a> PreprocessorContext<'a> {
     /// ([`WorkerEnvironment::ready`]).
     pub async fn python_ready(&self) -> Result<(), String> {
         self.workers.ready(&self.analysis).await
+    }
+
+    /// Wait for a slot to run this step's worker in
+    /// ([`WorkerSlots`](crate::preprocessing::concurrency::WorkerSlots)): one,
+    /// or with `alone` all of them. An identity transition ends the wait.
+    pub async fn worker_slot(&self, alone: bool) -> Result<OwnedSemaphorePermit, String> {
+        tokio::select! {
+            slot = worker_slots().take(alone) => Ok(slot),
+            () = self.analysis.cancelled() => Err(self
+                .analysis
+                .checkpoint()
+                .err()
+                .unwrap_or_else(|| "analysis was cancelled".to_owned())),
+        }
     }
 
     pub(crate) fn activity(&self) -> &crate::preprocessing::activity::AnalysisActivity {
