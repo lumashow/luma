@@ -8,6 +8,7 @@ const BASELINE = 1500;
 
 // Short content hash so the stylesheet link changes whenever site.css does.
 export const CSS = css;
+export const CLIP_VER = "9"; // bump whenever R2 clips are re-rendered to atomically bust edge & browser caches
 export const CSS_VERSION = (() => {
   let h = 5381;
   for (let i = 0; i < css.length; i++) h = ((h << 5) + h + css.charCodeAt(i)) >>> 0;
@@ -337,8 +338,8 @@ function stageWindow(board) {
   const data = JSON.stringify(pairs.map(x => ({ l: x.left, r: x.right, t: songTitle(x.title), v: x.venue || "" }))).replace(/</g, "\\u003c");
   return `<figure class="window" aria-label="Two blind shows of the same bars, played in sync">
     <div class="pair">
-      <div class="show show-a"><video id="fa" autoplay muted loop playsinline preload="auto" src="/arena/clip/${esc(p.left)}.mp4?v=3"></video><b>A</b></div>
-      <div class="show show-b"><video id="fb" autoplay muted loop playsinline preload="auto" src="/arena/clip/${esc(p.right)}.mp4?v=3"></video><b>B</b></div>
+      <div class="show show-a"><video id="fa" autoplay muted loop playsinline preload="auto" src="/arena/clip/${esc(p.left)}.mp4?v=${CLIP_VER}"></video><b>A</b></div>
+      <div class="show show-b"><video id="fb" autoplay muted loop playsinline preload="auto" src="/arena/clip/${esc(p.right)}.mp4?v=${CLIP_VER}"></video><b>B</b></div>
     </div>
     <figcaption class="caption">
       <span class="song" id="fsong"><span>${esc(songTitle(p.title))}</span>${p.venue ? ` · ${esc(p.venue)}` : ""}</span>
@@ -407,7 +408,7 @@ const HOME_SCRIPT = `<script>
     if (nxt) nxt.onclick = () => {
       i = (i + 1) % pairs.length;
       const p = pairs[i], song = document.getElementById("fsong");
-      a.src = "/arena/clip/" + p.l + ".mp4?v=3"; b.src = "/arena/clip/" + p.r + ".mp4?v=3";
+      a.src = "/arena/clip/" + p.l + ".mp4?v=${CLIP_VER}"; b.src = "/arena/clip/" + p.r + ".mp4?v=${CLIP_VER}";
       a.load(); b.load();
       song.textContent = "";
       const t = document.createElement("span"); t.textContent = p.t; song.append(t);

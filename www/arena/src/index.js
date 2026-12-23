@@ -5,12 +5,13 @@ import icon from "./icon.png";
 import dusk from "./dusk.png";
 import {
   home, methodology, openaiTrialBoard, mainPairedBoard, openaiVideoEval, publicBoard,
-  OPENAI_ABLATION_MODELS, MAIN_HIDDEN_V6, CSS, CSS_VERSION,
+  OPENAI_ABLATION_MODELS, MAIN_HIDDEN_V6, CSS, CSS_VERSION, CLIP_VER,
 } from "./pages.js";
 import { recomputeAll } from "./recompute.js";
 import { ogPng } from "./og.js";
 
 const BASE = "/arena";
+const VOTE_HTML = votePage.replaceAll("__CLIP_VER__", CLIP_VER);
 const CLIP = /^\/arena\/clip\/([0-9a-f]{20})\.mp4$/;
 const NAME = /^[0-9a-f]{20}$/;
 const QID = /^[0-9a-f]{32}$/;
@@ -41,9 +42,9 @@ export default {
         return html(await home(env, mainPairedBoard(await board(env, url.searchParams.get("suite")))), "public, max-age=15, stale-while-revalidate=60");
       }
       if (path === BASE + "/vote") {
-        return reading ? html(votePage, "no-cache") : text(405, "");
+        return reading ? html(VOTE_HTML, "no-cache") : text(405, "");
       }
-      if (path === BASE + "/openai/vote") return reading ? html(votePage, "no-cache") : text(405, "");
+      if (path === BASE + "/openai/vote") return reading ? html(VOTE_HTML, "no-cache") : text(405, "");
       if (path === BASE + "/openai") return reading ? html(openaiVideoEval(env, await board(env, "v6")), "public, max-age=15, stale-while-revalidate=60") : text(405, "");
       if (path === BASE + "/openai-video") {
         return reading
@@ -335,8 +336,6 @@ async function board(env, requested = null) {
 }
 
 // --- R2 Byte-Range clip serving with Cloudflare Edge Cache -----------------------------------------------------------
-
-const CLIP_VER = "8"; // bump whenever R2 clips are re-rendered to atomically bust edge & browser caches
 
 async function serveClip(request, env, ctx, key) {
   if (request.method !== "GET" && request.method !== "HEAD") return text(405, "");
