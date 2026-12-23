@@ -46,7 +46,8 @@ fn bake_panels(@builtin(global_invocation_id) id: vec3<u32>) {
     let view = panel_brick_view(li);
     let q = brick_point(view, rest.direction, vec3<f32>(voxel));
     let world = core.position + q;
-    let ray = normalize(world - haze.camera_pos.xyz);
+    let to_world = world - haze.camera_pos.xyz;
+    let ray = select(rest.direction, normalize(to_world), dot(to_world, to_world) > 1e-12);
     let distance = length(q);
     var arrives = beam_range_falloff(distance, core.range);
     if GRID_FOG {
@@ -55,9 +56,14 @@ fn bake_panels(@builtin(global_invocation_id) id: vec3<u32>) {
         arrives *= exp(-haze.depth.z * distance);
     }
     let light = panel_tint(panel_scatter(rest.panel, rest.direction, rest.cos_beam, rest.cos_field, q, ray));
+    // Clamp below f16 max (65504): dividing bright near-face cells by a small
+    // `panel_brick_shape` can overflow `rgba16float` to +inf, which poisons the
+    // bloom pyramid and turns the whole frame white.
+    let shape = max(panel_brick_shape(view.reach, rest.direction, q, ray), 1e-12);
+    let stored = clamp(light * (arrives / shape), vec3<f32>(0.0), vec3<f32>(65000.0));
     textureStore(
         panel_volume_out,
         vec3<i32>(view.corner) + vec3<i32>(voxel),
-        vec4<f32>(light * (arrives / panel_brick_shape(view.reach, rest.direction, q, ray)), 0.0),
+        vec4<f32>(stored, 0.0),
     );
 }

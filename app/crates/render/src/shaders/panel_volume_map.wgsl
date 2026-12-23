@@ -45,6 +45,7 @@ fn panel_brick_corner(slot: u32) -> vec3<f32> {
 /// they are, where the light itself is no straight line between them.
 fn panel_brick_shape(reach: vec2<f32>, direction: vec3<f32>, q: vec3<f32>, ray: vec3<f32>) -> f32 {
     let h = dot(q, direction);
-    let from_face = normalize(q + direction * length(reach));
-    return haze_phase(-dot(from_face, ray)) / (dot(reach, reach) + h * h);
+    let v = q + direction * length(reach);
+    let from_face = select(direction, normalize(v), dot(v, v) > 1e-12);
+    return haze_phase(-dot(from_face, ray)) / max(dot(reach, reach) + h * h, 1e-6);
 }
