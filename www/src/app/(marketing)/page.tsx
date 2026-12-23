@@ -1,6 +1,5 @@
 import Image from "next/image";
 
-const DOWNLOADS = "https://download.luma.show";
 const SOURCE = "https://github.com/lumashow/luma";
 
 export default function LandingPage() {
@@ -22,19 +21,13 @@ export default function LandingPage() {
 					lighting experience needed. Say what you want and watch it happen.
 				</p>
 				<div className="actions">
-					<a className="download" href={`${DOWNLOADS}/stable/Luma-aarch64.dmg`}>
-						Download for Mac
-					</a>
-					<a
-						className="quiet"
-						href={`${DOWNLOADS}/stable/luma-windows-x86_64.zip`}
-					>
-						Windows
+					<a className="discord" href="/discord">
+						Get Luma on Discord
 					</a>
 				</div>
 				<span className="fineprint">
-					Free and open source. The Mac build needs Apple silicon. On Linux:{" "}
-					<code>curl -fsSL {DOWNLOADS}/install.sh | sh</code>
+					Download the latest release from our Discord. Free and open source,
+					for Mac (Apple silicon), Windows and Linux.
 				</span>
 			</div>
 
