@@ -108,3 +108,29 @@ jobs:
             gh release upload "$TAG" --clobber "${files[@]/#/dist/}" "$manifest"
             gh release edit "$TAG" --draft=false --latest
           fi
+      # The website sends people to the Discord for downloads. Without the
+      # secret (the channel's webhook URL) nothing is posted.
+      - name: Post the release to Discord
+        env:
+          WEBHOOK: ${{ secrets.DISCORD_WEBHOOK_URL }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$WEBHOOK" ]]; then
+            echo "::notice::DISCORD_WEBHOOK_URL is not set; nothing posted"
+            exit 0
+          fi
+          base=https://download.luma.show
+          curl -fsS --retry 3 "$base/stable/latest.json" -o latest.json
+          # Discord takes 2000 characters, so a long changelog is cut at a
+          # whole line. Angle brackets stop link previews.
+          jq --arg base "$base" '
+            (reduce .changes[0].lines[] as $line ({text: "", full: false};
+              if .full or (.text + $line | length) > 1500 then .full = true
+              else .text += "- \($line)\n" end)) as $log
+            | {allowed_mentions: {parse: []}, content: (
+                "**Luma \(.version)**\n\($log.text)\(if $log.full then "- and more\n" else "" end)\n"
+                + "Mac (Apple silicon): <\($base)/stable/Luma-aarch64.dmg>\n"
+                + "Windows: <\($base)/stable/luma-windows-x86_64.zip>\n"
+                + "Linux: `curl -fsSL \($base)/install.sh | sh`")}
+          ' latest.json > message.json
+          curl -fsS --retry 3 -H 'Content-Type: application/json' --data-binary @message.json "$WEBHOOK" > /dev/null
