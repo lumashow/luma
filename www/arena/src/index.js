@@ -336,7 +336,7 @@ async function board(env, requested = null) {
 
 // --- R2 Byte-Range clip serving with Cloudflare Edge Cache -----------------------------------------------------------
 
-const CLIP_VER = "7"; // bump whenever R2 clips are re-rendered to atomically bust edge & browser caches
+const CLIP_VER = "8"; // bump whenever R2 clips are re-rendered to atomically bust edge & browser caches
 
 async function serveClip(request, env, ctx, key) {
   if (request.method !== "GET" && request.method !== "HEAD") return text(405, "");
