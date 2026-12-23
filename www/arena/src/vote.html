@@ -437,8 +437,8 @@ function showPair(p, tryUnmuted = false) {
   $("sb").classList.remove("picked", "passed");
   stage.classList.add("dark");
   va.pause(); vb.pause();
-  const urlA = "/arena/clip/" + now.left + ".mp4?v=3";
-  const urlB = "/arena/clip/" + now.right + ".mp4?v=3";
+  const urlA = "/arena/clip/" + now.left + ".mp4?v=__CLIP_VER__";
+  const urlB = "/arena/clip/" + now.right + ".mp4?v=__CLIP_VER__";
   va.src = urlA; va.load();
   vb.src = urlB; vb.load();
   va.muted = !sound;
