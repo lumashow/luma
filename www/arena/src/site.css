@@ -268,7 +268,7 @@ body { overflow-x: clip; }
 /* ------------------------------------------------------------ standings */
 
 .lb {
-  --cols: 2.25rem minmax(0, 15rem) minmax(0, 1fr) 4.5rem 6.5rem;
+  --cols: 2.25rem clamp(18rem, 30vw, 23rem) minmax(0, 1fr) 4.5rem 6.5rem;
   font-family: var(--font-sans);
   font-variant-numeric: tabular-nums;
 }
