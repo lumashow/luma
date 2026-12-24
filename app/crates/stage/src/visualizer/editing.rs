@@ -299,7 +299,15 @@ impl Visualizer {
             EditorDrag::ClickOrbit { gesture, shift, .. }
                 if gesture.released() == ClickOrbitRelease::Click =>
             {
-                if let Some(target) = pick.pick(at, viewport) {
+                let here = self
+                    .build
+                    .as_ref()
+                    .filter(|_| self.rigging && !shift)
+                    .and_then(|build| build.area_at(&pick.ray(at, viewport)));
+                if self.crowd_open() && here.is_some() {
+                    self.selection.clear();
+                    area = here;
+                } else if let Some(target) = pick.pick(at, viewport) {
                     if !shift {
                         if let EditorObject::Fixture(id) = &target {
                             clicked_fixture = Some(id.clone());
@@ -308,12 +316,9 @@ impl Visualizer {
                     self.selection.click(target, shift);
                 } else if !shift {
                     self.selection.clear();
-                    // An area lies under everything there is to pick.
-                    area = self
-                        .build
-                        .as_ref()
-                        .filter(|_| self.rigging)
-                        .and_then(|build| build.area_at(&pick.ray(at, viewport)));
+                    // Nobody is there to click on in an empty area, and its
+                    // outline is not drawn.
+                    area = here.filter(|_| self.people() > 0);
                 }
             }
             EditorDrag::Marquee(marquee) => self.selection.replace(pick.marquee(marquee, viewport)),
@@ -372,6 +377,10 @@ impl Visualizer {
                 self.selection
                     .replace(ordered.into_iter().map(EditorObject::Fixture));
             }
+        }
+        drop(stage);
+        if area.is_some() {
+            self.open_section(Section::Crowd);
         }
         if let Some(build) = self.build.as_mut() {
             let primary = self.selection.primary().map(|object| match object {

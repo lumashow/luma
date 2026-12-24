@@ -40,9 +40,9 @@ pub(crate) mod preview;
 mod row;
 mod scene;
 
-pub(crate) use audience::set_people;
+pub(crate) use audience::{set_people, start as draw_area};
 pub(crate) use build::Build;
-pub(crate) use edit::{commit_pose, set_param, set_room};
+pub(crate) use edit::{commit_pose, remove_walls, set_param};
 pub use hierarchy::elements;
 pub(crate) use inspector::selection_controls;
 pub(crate) use layer::build_layer;

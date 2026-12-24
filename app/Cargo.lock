@@ -3636,6 +3636,7 @@ dependencies = [
  "bytemuck",
  "chrono",
  "glam",
+ "image",
  "log",
  "luma",
  "luma-core",

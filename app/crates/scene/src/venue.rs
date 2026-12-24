@@ -238,6 +238,7 @@ impl Node {
                 .into_iter()
                 .chain([
                     WALL_SHADE_PARAM,
+                    crate::audience::PEOPLE_PARAM,
                     crate::audience::DRESS_PARAM,
                     crate::audience::PHONES_PARAM,
                 ])

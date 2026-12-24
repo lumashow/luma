@@ -26,6 +26,25 @@ pub struct Library {
     /// Model-space bounds by mesh key, `None` for a mesh with no vertices.
     mesh_bounds: HashMap<String, Option<(Vec3, Vec3)>>,
     housings: HashMap<String, Arc<[MeshData]>>,
+    ceiling: Option<(CeilingOf, crate::house::Ceiling)>,
+}
+
+/// What a modelled ceiling was measured from. It holds the models, so an equal
+/// address is the same model.
+struct CeilingOf {
+    models: Vec<(Arc<Glb>, glam::Mat4)>,
+    points: Vec<glam::Vec2>,
+    rig_top: f32,
+}
+
+impl CeilingOf {
+    fn same(&self, other: &Self) -> bool {
+        self.rig_top == other.rig_top
+            && self.points == other.points
+            && self.models.len() == other.models.len()
+            && (self.models.iter().zip(&other.models))
+                .all(|(a, b)| Arc::ptr_eq(&a.0, &b.0) && a.1 == b.1)
+    }
 }
 
 impl Library {
@@ -41,7 +60,34 @@ impl Library {
             fixtures: HashMap::new(),
             mesh_bounds: HashMap::new(),
             housings: HashMap::new(),
+            ceiling: None,
         }
+    }
+
+    /// The ceiling the venue's own models put over its house rig. Every frame
+    /// asks and a model can have millions of triangles, so the last answer is
+    /// kept until a model, or what is rigged, moves.
+    pub(crate) fn modelled_ceiling(
+        &mut self,
+        scene: &crate::scene_desc::Scene,
+        room: luma_scene::Aabb,
+    ) -> crate::house::Ceiling {
+        let models = scene.models();
+        if models.is_empty() {
+            return crate::house::Ceiling::Open;
+        }
+        let of = CeilingOf {
+            models,
+            points: crate::house::points(room),
+            rig_top: scene.rig_top(),
+        };
+        if let Some((_, ceiling)) = self.ceiling.as_ref().filter(|(was, _)| was.same(&of)) {
+            return ceiling.clone();
+        }
+        let triangles = of.models.iter().flat_map(|(glb, at)| glb.triangles(*at));
+        let ceiling = crate::house::ceiling_over(&of.points, of.rig_top, triangles);
+        self.ceiling = Some((of, ceiling.clone()));
+        ceiling
     }
 
     /// The meshes of the library fixture `key`, in node order, each keyed

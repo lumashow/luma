@@ -1537,21 +1537,24 @@ pub fn build_at(
     // beam that vanished would be a lie about the score.
     let lit_room = scene.render.house.and_then(|environment| {
         let bounds = scene.room_bounds();
-        let ceiling = scene.render.walls().map(|[_, _, height]| height);
+        let ceiling = match scene.render.walls() {
+            Some([_, _, height]) => crate::house::Ceiling::Flat(height),
+            None => lib.modelled_ceiling(scene, bounds),
+        };
         if matches!(
             environment,
             luma_scene::environment::VenueEnvironment::Indoor { .. }
         ) {
-            let potential = crate::house::lamps_under(
+            let potential = crate::house::lamps(
                 luma_scene::environment::VenueEnvironment::indoor(1.0),
                 bounds,
-                ceiling,
+                &ceiling,
             );
             fixture_shadow_capacity_hint = fixture_shadow_capacity_hint
                 .saturating_add(potential.len())
                 .min(MAX_FIXTURE_CONES);
         }
-        let lamps = crate::house::lamps_under(environment, bounds, ceiling);
+        let lamps = crate::house::lamps(environment, bounds, &ceiling);
         for lamp in &lamps {
             if fixture_cones.len() >= MAX_FIXTURE_CONES {
                 break;
@@ -1567,7 +1570,7 @@ pub fn build_at(
                 let beam = crate::house::Lamp::beam(hung.transform_vector3(along).normalize());
                 let reach = crate::library_housing::reach(&pendant, &worlds, along);
                 let mouth = face + along * (reach - face.dot(along));
-                for (i, at) in crate::house::rig(environment, bounds, ceiling)
+                for (i, at) in crate::house::rig(environment, bounds, &ceiling)
                     .into_iter()
                     .enumerate()
                 {

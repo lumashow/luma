@@ -141,6 +141,7 @@ pub(super) fn select_element(s: &mut Luma, id: String, tx: &mut Tx) {
     if area {
         // Not drawn as a piece, so the picture has nothing to mark.
         state.clear_selection();
+        state.open_section(crate::visualizer::Section::Crowd);
     } else if light {
         share_lights(s, vec![id], tx);
     } else {

@@ -126,12 +126,16 @@ impl Build {
     /// A node's parameter as it is about to be: a scrub in flight shows the
     /// value asked for, not the graph's.
     pub(super) fn param(&self, node: &str, key: &str, default: f64) -> f64 {
+        self.said(node, key).unwrap_or(default)
+    }
+
+    /// What a node says for `key`, the value being scrubbed included.
+    pub(super) fn said(&self, node: &str, key: &str) -> Option<f64> {
         self.param_scrub
             .as_ref()
             .filter(|scrub| scrub.node == node && scrub.key == key)
             .map(|scrub| scrub.value)
             .or_else(|| self.graph.node(node)?.params.lookup(key))
-            .unwrap_or(default)
     }
 
     /// A verb's report carries the whole solved venue for exactly this: an
