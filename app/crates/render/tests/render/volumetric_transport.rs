@@ -270,6 +270,7 @@ fn house_lights_illuminate_haze_as_the_level_rises() {
     let lamp = luma_render::house::lamps(
         luma_scene::environment::VenueEnvironment::indoor(1.0),
         luma_scene::Aabb::EMPTY,
+        &luma_render::house::Ceiling::Open,
     )[0];
     let mut brightness = Vec::new();
     for level in [0.0, 0.5, 1.0] {
