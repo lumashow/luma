@@ -202,6 +202,7 @@ impl Visualizer {
                 .filter(|_| !self.presentation)
                 .is_some_and(|build| build.hand.owns_pointer());
         let key_controls = self.render_controls.clone();
+        let people = self.people();
         // They hear what plays, and nothing from a parked playhead.
         let music = self
             .song
@@ -262,7 +263,7 @@ impl Visualizer {
                         || moving_haze
                         || strobing
                         // Nobody holds still for long.
-                        || key_controls.crowd > 0
+                        || people > 0
                         || key_controls.look.footage.enabled
                     {
                         stage.idle = None;
@@ -364,7 +365,7 @@ impl Visualizer {
                                 lasers: &stage.lasers,
                                 laser_test: stage.laser_test.as_deref(),
                                 crowd: &mut stage.crowd,
-                                people: key_controls.crowd,
+                                people,
                                 music,
                                 size: (width, height),
                                 camera,
@@ -819,6 +820,7 @@ fn pointer(s: &mut Luma, drag: &mut rune::Drag, tx: &mut Tx) {
             } else if button == rune::PointerButton::Primary {
                 let selecting = state.editor_drag.is_some();
                 let place = state.editor_release(at);
+                let crowd_open = state.crowd_open();
                 let venue = state.venue_id.clone();
                 let selected: Option<Vec<String>> = selecting.then(|| {
                     state
@@ -838,7 +840,10 @@ fn pointer(s: &mut Luma, drag: &mut rune::Drag, tx: &mut Tx) {
                 }
                 match place {
                     Some(ReleaseAct::Reveal(id)) => {
-                        tx.scroll_into_view(format!("venue-element-{id}"))
+                        tx.scroll_into_view(format!("venue-element-{id}"));
+                        if crowd_open {
+                            tx.scroll_into_view("environment-Crowd");
+                        }
                     }
                     Some(ReleaseAct::Place(at)) => crate::stage::click_room(s, at, tx),
                     Some(ReleaseAct::CommitPose(pieces)) => {

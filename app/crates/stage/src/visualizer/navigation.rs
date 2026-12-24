@@ -468,9 +468,13 @@ impl Visualizer {
         self.size
     }
 
-    /// How many people stand on the floor.
-    pub(crate) fn crowd(&self) -> u32 {
-        self.render_controls.crowd
+    /// How many people stand on the floor: the venue's own number, or this
+    /// device's where the venue has none.
+    pub(crate) fn people(&self) -> u32 {
+        self.build
+            .as_ref()
+            .and_then(crate::stage::Build::people)
+            .unwrap_or(self.render_controls.crowd)
     }
 
     /// The eye the room is being drawn through — and therefore the one the

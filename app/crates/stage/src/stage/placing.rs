@@ -127,7 +127,7 @@ pub(crate) fn click_room(s: &mut Luma, at: Vec2, tx: &mut Tx) {
         return;
     }
     if build_state(s).is_some_and(|build| matches!(build.hand, Hand::Drawing(_))) {
-        super::audience::click(s, at);
+        super::audience::click(s, at, tx);
         return;
     }
     aim_from_pointer(s, at, tx);

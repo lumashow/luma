@@ -144,6 +144,7 @@ impl Visualizer {
             settings: Default::default(),
             settings_page: Default::default(),
             view_menu_open: false,
+            section: None,
             presentation: false,
             bottom_bar_visible: false,
             environment_edited: unsettled.is_some(),
@@ -176,14 +177,54 @@ impl Visualizer {
 
     /// Previewing a score uses the saved room: selecting one changes its
     /// fixtures' output, not the time of day or the house lights. Rigging uses
-    /// the same room under a work light of its own, which is never saved, and
+    /// the same room under a work light of its own, which is never saved, until
+    /// the venue's own light is what is being set ([`Self::work_lit`]), and
     /// the camera walkthrough keeps a dark room lit enough to look around — see
     /// [`Self::tour_lit`].
     pub(crate) fn environment(&self) -> VenueEnvironment {
-        if self.rigging {
+        if self.work_lit() {
             self.venue_environment.lit_at(self.work_light)
         } else {
             self.tour_lit(self.venue_environment)
+        }
+    }
+
+    /// Whether the room is seen under the work light. Setting the venue's own
+    /// light shows that light instead: a dial that changes nothing on screen
+    /// reads as broken.
+    pub(crate) fn work_lit(&self) -> bool {
+        self.rigging && self.section != Some(Section::Light)
+    }
+
+    /// The crowd is being worked on: its areas are drawn on the floor, and a
+    /// click on one takes it before anything standing in front of it.
+    pub(crate) fn crowd_open(&self) -> bool {
+        self.rigging && self.section == Some(Section::Crowd)
+    }
+
+    pub(crate) fn open_section(&mut self, section: Section) {
+        self.section = Some(section);
+        self.render_controls.set_environment(self.environment());
+    }
+
+    /// Open `section`, or shut it when it is the open one. An area is edited in
+    /// the crowd's section, so leaving that lets go of the area.
+    pub(crate) fn toggle_section(&mut self, section: Section) {
+        let open = self.section.is_some_and(|open| open.same(section));
+        self.section = (!open).then_some(section);
+        if !self.crowd_open()
+            && let Some(build) = self.build.as_mut().filter(|b| b.selected_area().is_some())
+        {
+            build.select(None);
+        }
+        self.render_controls.set_environment(self.environment());
+    }
+
+    /// Work on one area of the crowd, or with `None` on all of it.
+    pub(crate) fn choose_area(&mut self, area: Option<String>) {
+        self.selection.clear();
+        if let Some(build) = self.build.as_mut() {
+            build.select(area);
         }
     }
 

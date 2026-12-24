@@ -30,6 +30,18 @@ pub const PHONES_PARAM: &str = "phones";
 /// [`PHONES_PARAM`] where nobody has said.
 pub const USUAL_PHONES: f64 = 0.2;
 
+/// How many people the venue holds, over all its areas. On its root.
+pub const PEOPLE_PARAM: &str = "people";
+
+/// What [`PEOPLE_PARAM`] says; `None` where nobody has said.
+#[must_use]
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+pub fn people(params: &Params) -> Option<u32> {
+    params
+        .lookup(PEOPLE_PARAM)
+        .map(|count| count.round().clamp(0.0, f64::from(MOST_PEOPLE)) as u32)
+}
+
 /// What [`PHONES_PARAM`] says on a node; `None` leaves it to the venue.
 #[must_use]
 pub fn phones(params: &Params) -> Option<f64> {
@@ -194,6 +206,38 @@ pub fn holds(outline: &[DVec2], p: DVec2) -> bool {
         == 1
 }
 
+/// Over its people's heads, metres above an area's floor.
+const HEADS_M: f64 = 1.9;
+
+/// How far along a ray it first meets the people of an area `height` metres up:
+/// the space over the outline as high as they are, not only its floor.
+#[must_use]
+pub fn meets(outline: &[DVec2], height: f64, from: DVec3, along: DVec3) -> Option<f64> {
+    let reach = |z: f64| (z - from.z) / along.z;
+    let (feet, heads) = (reach(height), reach(height + HEADS_M));
+    let (enter, leave) = (feet.min(heads).max(0.0), feet.max(heads));
+    if !(enter.is_finite() && leave.is_finite() && enter <= leave) {
+        return None;
+    }
+    let at = |t: f64| (from + along * t).truncate();
+    if holds(outline, at(enter)) {
+        return Some(enter);
+    }
+    let (start, path) = (at(enter), at(leave) - at(enter));
+    edges(outline)
+        .filter_map(|(a, b)| {
+            let side = b - a;
+            let facing = path.perp_dot(side);
+            let (t, u) = (
+                (a - start).perp_dot(side) / facing,
+                (a - start).perp_dot(path) / facing,
+            );
+            ((0.0..=1.0).contains(&t) && (0.0..=1.0).contains(&u)).then_some(t)
+        })
+        .min_by(f64::total_cmp)
+        .map(|t| enter + (leave - enter) * t)
+}
+
 pub fn check(outline: &[DVec2]) -> Result<(), OutlineError> {
     if !(3..=MAX_CORNERS).contains(&outline.len()) {
         return Err(OutlineError::Corners(outline.len()));
@@ -305,6 +349,9 @@ pub struct Audience {
     pub dress: Option<DressCode>,
     /// How many ever take their phones out, 0 to 1.
     pub phones: f64,
+    /// How many people there are. `None` where nobody has said, and the
+    /// device's own number stands in ([`Audience::people_or`]).
+    pub people: Option<u32>,
 }
 
 impl Default for Audience {
@@ -313,11 +360,18 @@ impl Default for Audience {
             areas: Vec::new(),
             dress: None,
             phones: USUAL_PHONES,
+            people: None,
         }
     }
 }
 
 impl Audience {
+    /// How many people there are, `usual` where the venue does not say.
+    #[must_use]
+    pub fn people_or(&self, usual: u32) -> u32 {
+        self.people.unwrap_or(usual).min(MOST_PEOPLE)
+    }
+
     /// How many people fit comfortably across the venue's drawn audience areas,
     /// weighted by each area's density (~1 person per square metre). Zero when
     /// no audience areas are drawn.
@@ -334,7 +388,6 @@ impl Audience {
     /// What a picture of everybody has to hold, in the renderer's world: every
     /// area's corners, on its floor and over its people's heads.
     pub fn corners(&self) -> impl Iterator<Item = Vec3> + '_ {
-        const HEADS_M: f64 = 1.9;
         self.areas.iter().flat_map(|placed| {
             let corners = placed.area.outline.iter();
             corners
@@ -364,6 +417,7 @@ impl Audience {
             areas,
             dress: root.and_then(DressCode::of),
             phones: root.and_then(phones).unwrap_or(USUAL_PHONES),
+            people: root.and_then(people),
         }
     }
 }
@@ -436,6 +490,36 @@ mod tests {
         assert_eq!(check(&bow), Err(OutlineError::Crossed));
         let line = corners(&[(0.0, 0.0), (2.0, 0.0), (4.0, 0.0)]);
         assert_eq!(check(&line), Err(OutlineError::Small));
+    }
+
+    #[test]
+    fn a_ray_meets_the_people_of_an_area_and_not_only_its_floor() {
+        let square = corners(&[(0.0, 0.0), (4.0, 0.0), (4.0, 4.0), (0.0, 4.0)]);
+        let ray = |to: DVec3| {
+            let from = DVec3::new(2.0, 14.0, 4.0);
+            meets(&square, 0.0, from, to - from)
+        };
+        // The floor inside, and a head at the far edge whose ray lands past it.
+        assert!(ray(DVec3::new(2.0, 2.0, 0.0)).is_some());
+        assert!(ray(DVec3::new(2.0, 0.1, 1.7)).is_some());
+        // Beside it, short of it, and over everybody.
+        assert_eq!(ray(DVec3::new(9.0, 2.0, 0.0)), None);
+        assert_eq!(ray(DVec3::new(2.0, 9.0, 0.0)), None);
+        assert_eq!(ray(DVec3::new(2.0, 2.0, 3.5)), None);
+        // Behind the eye.
+        let from = DVec3::new(2.0, 2.0, 5.0);
+        assert_eq!(meets(&square, 0.0, from, DVec3::Z), None);
+    }
+
+    #[test]
+    fn a_venue_without_a_count_takes_the_usual_one() {
+        let said = |people| Audience {
+            people,
+            ..Audience::default()
+        };
+        assert_eq!(said(None).people_or(50), 50);
+        assert_eq!(said(Some(0)).people_or(50), 0);
+        assert_eq!(said(Some(MOST_PEOPLE + 1)).people_or(50), MOST_PEOPLE);
     }
 
     #[test]
