@@ -417,6 +417,8 @@ pub(crate) fn cluster(
             // The sunny ground through a doorway and the floor inside it are
             // never one light.
             disc.indoors > 0.5,
+            // Nor a screen and the wall it hangs on.
+            disc.glow != 0,
             axis * 2 + usize::from(n[axis] < 0.0),
             cell.x,
             cell.y,
@@ -1532,6 +1534,27 @@ pub(super) mod tests {
         assert!(!listed.is_empty());
         for i in buried {
             assert!(!listed.contains(&(i as u32)), "a buried disc is listed");
+        }
+    }
+
+    /// A screen on a wall is far brighter than the wall, so nothing takes the
+    /// two together: a far surface took the screen's light thinned over the
+    /// wall, and a near one did not.
+    #[test]
+    fn a_glowing_panel_is_no_part_of_its_wall() {
+        let mut faces = room(Vec3::ZERO, Vec3::new(8.0, 6.0, 4.0));
+        for face in &mut faces[..1] {
+            face.glow = Vec3::ONE;
+        }
+        let baked = baked(&faces, &[], 0.5);
+        for group in &baked.groups {
+            let run = &baked.patches[group.start as usize..(group.start + group.count) as usize];
+            let discs = run
+                .iter()
+                .flat_map(|p| &baked.discs[p.start as usize..(p.start + p.count) as usize]);
+            let glowing = discs.filter(|disc| disc.glow != 0).count() as u32;
+            let whole: u32 = run.iter().map(|patch| patch.count).sum();
+            assert!(glowing == 0 || glowing == whole, "{glowing} of {whole}");
         }
     }
 
