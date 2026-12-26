@@ -63,7 +63,8 @@ pub(super) struct RenderControls {
     /// pixel budget in [`render_size`], and the rest inside the
     /// renderer.
     pub(super) quality: scene_desc::Quality,
-    /// How many people stand on the floor, the `stage_crowd` device setting.
+    /// How many people stand on the floor of a venue that does not say, the
+    /// `stage_crowd` device setting. See [`Visualizer::people`].
     pub(super) crowd: u32,
     /// A session view choice, never saved.
     pub(super) bounce: scene_desc::BounceView,
@@ -236,7 +237,6 @@ impl RenderControls {
 
 #[derive(Clone, Copy)]
 pub(super) enum ViewToggle {
-    Haze,
     Grid,
     Gizmos,
     BouncedLight,
@@ -255,7 +255,6 @@ pub(super) enum ViewValue {
     HazeLife,
     /// Not a haze dial: the fraction of the element's pixels the stage renders.
     RenderScale,
-    Crowd,
     Compensation,
     Ev100,
     Noise,
@@ -275,10 +274,6 @@ impl ViewValue {
 impl RenderControls {
     pub(super) fn toggle(&mut self, control: ViewToggle) {
         match control {
-            ViewToggle::Haze => {
-                self.haze.enabled = !self.haze.enabled;
-                self.haze = self.haze.sanitized();
-            }
             ViewToggle::Grid => self.grid_enabled = !self.grid_enabled,
             ViewToggle::Gizmos => self.gizmos_enabled = !self.gizmos_enabled,
             ViewToggle::BouncedLight => self.bounce.enabled = !self.bounce.enabled,
@@ -297,10 +292,6 @@ impl RenderControls {
     pub(super) fn set(&mut self, control: ViewValue, value: f32) {
         if matches!(control, ViewValue::RenderScale) {
             self.render_scale_percent = clamp_render_scale(value.round() as i64);
-            return;
-        }
-        if matches!(control, ViewValue::Crowd) {
-            self.crowd = (value.round() as u32).min(luma_scene::audience::MOST_PEOPLE);
             return;
         }
         if control.is_look() {
@@ -323,7 +314,11 @@ impl RenderControls {
             return;
         }
         match control {
-            ViewValue::HazeDensity => self.haze.density = value,
+            // None at all is off, and any is on.
+            ViewValue::HazeDensity => {
+                self.haze.enabled = value > 0.0;
+                self.haze.density = value;
+            }
             ViewValue::Cloudiness => self.haze.appearance.cloudiness = value,
             ViewValue::CloudSize => self.haze.appearance.cloud_size = value,
             ViewValue::Turbulence => self.haze.appearance.turbulence = value,
@@ -334,7 +329,6 @@ impl RenderControls {
             ViewValue::HazeLife => self.haze.appearance.haze_life = value,
             // They are not part of the room's atmosphere.
             ViewValue::RenderScale
-            | ViewValue::Crowd
             | ViewValue::Compensation
             | ViewValue::Ev100
             | ViewValue::Noise
@@ -370,6 +364,10 @@ mod view_tests {
             controls.haze.density,
             luma_scene::environment::VenueHaze::MAX_DENSITY
         );
+        controls.set(ViewValue::HazeDensity, 0.0);
+        assert!(!controls.haze.enabled, "no haze at all is haze off");
+        controls.set(ViewValue::HazeDensity, 0.2);
+        assert!(controls.haze.enabled);
         let grid = controls.grid_enabled;
         controls.toggle(ViewToggle::Grid);
         assert_eq!(controls.grid_enabled, !grid);

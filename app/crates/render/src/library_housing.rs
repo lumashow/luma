@@ -340,7 +340,8 @@ mod tests {
         );
         // And the house lamp's beam leaves through that opening.
         let room = luma_scene::Aabb::EMPTY;
-        let lamp = crate::house::lamps(Default::default(), room)[0].cone();
+        let open = crate::house::Ceiling::Open;
+        let lamp = crate::house::lamps(Default::default(), room, &open)[0].cone();
         assert!(
             (0.95 * opening..=1.05 * opening).contains(&lamp.lens.radius),
             "the lamp's lens is {} m in radius, the opening {opening} m",

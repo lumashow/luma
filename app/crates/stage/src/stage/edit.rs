@@ -92,7 +92,7 @@ pub(crate) fn reload_venue(
     });
 }
 
-pub(crate) fn set_room(s: &mut Luma, size: Option<[f64; 3]>) {
+pub(crate) fn remove_walls(s: &mut Luma) {
     let Some(build) = build_mut(s) else {
         return;
     };
@@ -102,7 +102,7 @@ pub(crate) fn set_room(s: &mut Luma, size: Option<[f64; 3]>) {
     build.committing = true;
     let snapshot = build.snapshot();
     let venue = build.venue_id.clone();
-    let pending = s.library.set_room(&venue, size);
+    let pending = s.library.set_room(&venue, None);
     s.spawn(pending, move |s, result, tx| {
         if let Some(build) = build_mut(s) {
             build.committing = false;
@@ -111,7 +111,7 @@ pub(crate) fn set_room(s: &mut Luma, size: Option<[f64; 3]>) {
             }
         }
         if let Err(error) = result {
-            s.report_failure("The room was not changed", error);
+            s.report_failure("The walls were not removed", error);
         }
         reload_stage(s, tx);
     });

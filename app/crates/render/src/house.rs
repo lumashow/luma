@@ -34,7 +34,7 @@ use crate::scene_desc::{DirectionalLight, Environment};
 use luma_scene::environment::{SkyParams, VenueEnvironment};
 
 /// Metres between house lamps. At the minimum six-metre mounting height,
-/// neighbouring 60-degree beams overlap at their half-intensity shoulders,
+/// neighbouring beams overlap well inside their half-intensity shoulders,
 /// and one [`LAMP_LUMENS`] lamp per six-metre square is [`FLOOR_LUX`].
 pub const SPACING_M: f32 = 6.0;
 
@@ -75,16 +75,15 @@ pub const MAX_LAMPS: usize = 64;
 pub const WARM: Vec3 = Vec3::new(1.0, 0.80, 0.62);
 
 /// One house lamp's output at full, lumens: an ETC ArcSystem Pro Four-Cell
-/// Round, 3000 K, 60-degree optic — 7,334 field lumens, 9,880 cd peak, 84.2
-/// degree field (ETC ArcSystem Pro Four-Cell Round datasheet, rev Q). A
-/// pendant auditorium house light.
+/// Round's, 3000 K (datasheet rev Q). A pendant auditorium house light.
 const LAMP_LUMENS: f32 = 7_334.0;
 
-/// The same lamp's beam angle, from the datasheet. The renderer's field angle
-/// is a zero-energy cutoff (not the measured 10% field angle), so it keeps a
-/// soft skirt beyond the datasheet's 84.2°.
-const LAMP_FIELD_DEG: f32 = 90.0;
-const LAMP_BEAM_DEG: f32 = 60.0;
+/// Through a wide diffuser, near what a bare face gives. A house light fills a
+/// room and is not itself looked at: the fixture's own 60-degree optic drew a
+/// spotlight's cone in the haze under every lamp and a scalloped edge along
+/// every wall.
+const LAMP_FIELD_DEG: f32 = 140.0;
+const LAMP_BEAM_DEG: f32 = 90.0;
 
 /// The lamp's emitting face, metres in radius: the face of the body it
 /// hangs in ([`PENDANT`], 108 mm across). A face, not a point, so the light
@@ -104,7 +103,7 @@ const FLOOR_VIEW: f32 = 0.5;
 
 /// Cull radius as a multiple of the hanging height, so a lamp's reach always
 /// clears the floor with a pool's worth of spill around it.
-const LAMP_REACH: f32 = 2.4;
+const LAMP_REACH: f32 = 3.0;
 
 /// The body a house lamp hangs in: the fixture library's Elation Colour
 /// Pendant, a house pendant of the ArcSystem's kind. Only its body: the light
@@ -240,80 +239,144 @@ pub fn fill(env: VenueEnvironment) -> Fill {
     }
 }
 
-/// The rule, entire: a lamp every [`SPACING_M`] metres across the room's
-/// footprint — widened to [`MIN_ROOM_M`] a side if the venue is smaller than
-/// that or empty — at [`CLEARANCE_M`] above the tallest thing in it, never
-/// below [`MIN_HEIGHT_M`]. The grid is centred in the footprint and coarsened
-/// until it fits [`MAX_LAMPS`], so the answer is bounded for any room. Each
-/// lamp is [`LAMP_LUMENS`] for a six-metre square of floor, scaled to the
-/// floor it actually serves.
+/// What the house rig hangs from.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Ceiling {
+    /// Nothing: [`CLEARANCE_M`] over the tallest thing in the room.
+    Open,
+    /// A flat one, this many metres up.
+    Flat(f32),
+    /// A modelled one: how high it is over each of [`points`], `None` where
+    /// that point is not under it, and so outside the building.
+    Modelled(Vec<Option<f32>>),
+}
+
+/// How far under a ceiling the house rig hangs, in metres.
+pub const CEILING_DROP_M: f32 = 0.5;
+
+/// Lower than this a surface is furniture and no ceiling, metres.
+const LEAST_CEILING_M: f32 = 2.5;
+
+/// Where lamps go in plan: one every [`SPACING_M`] metres across the room's
+/// footprint, widened to [`MIN_ROOM_M`] a side if the venue is smaller than
+/// that or empty. The grid is centred in the footprint and coarsened until it
+/// fits [`MAX_LAMPS`], so the answer is bounded for any room.
+#[must_use]
+pub fn points(room: Aabb) -> Vec<Vec2> {
+    let (centre, size) = footprint(room);
+    let (nx, ny) = counts(size);
+    (0..ny)
+        .flat_map(|iy| (0..nx).map(move |ix| (ix, iy)))
+        .map(|(ix, iy)| {
+            Vec2::new(
+                cell(centre.x, size.x, nx, ix),
+                cell(centre.y, size.y, ny, iy),
+            )
+        })
+        .collect()
+}
+
+/// The ceiling `triangles` (world metres) make over `points`: over each, the
+/// first surface above `rig_top`, because what is rigged is under the ceiling
+/// it is rigged from. [`Ceiling::Open`] when most of the points have none: a
+/// room modelled without a roof, or a model that is no room.
+#[must_use]
+pub fn ceiling_over(
+    points: &[Vec2],
+    rig_top: f32,
+    triangles: impl Iterator<Item = [Vec3; 3]>,
+) -> Ceiling {
+    let above = rig_top.max(LEAST_CEILING_M);
+    let mut over: Vec<Option<f32>> = vec![None; points.len()];
+    for [a, b, c] in triangles {
+        let (low, high) = (a.min(b).min(c), a.max(b).max(c));
+        if high.z <= above {
+            continue;
+        }
+        for (at, least) in points.iter().zip(&mut over) {
+            if at.cmplt(low.truncate()).any() || at.cmpgt(high.truncate()).any() {
+                continue;
+            }
+            let height = height_at(*at, [a, b, c]).filter(|z| *z > above);
+            if let Some(z) = height {
+                *least = Some(least.map_or(z, |least| least.min(z)));
+            }
+        }
+    }
+    if over.iter().flatten().count() * 2 < points.len() {
+        Ceiling::Open
+    } else {
+        Ceiling::Modelled(over)
+    }
+}
+
+/// How high a triangle is over a point of the plan it covers.
+fn height_at(at: Vec2, [a, b, c]: [Vec3; 3]) -> Option<f32> {
+    let (ab, ac, ap) = ((b - a).truncate(), (c - a).truncate(), at - a.truncate());
+    let area = ab.perp_dot(ac);
+    // Upright: it covers nothing.
+    if area.abs() < 1e-9 {
+        return None;
+    }
+    let (u, v) = (ap.perp_dot(ac) / area, ab.perp_dot(ap) / area);
+    (u >= 0.0 && v >= 0.0 && u + v <= 1.0).then(|| a.z + u * (b.z - a.z) + v * (c.z - a.z))
+}
+
+/// A lamp at each of [`points`] the `ceiling` covers, [`CEILING_DROP_M`] under
+/// it, because a lamp above a ceiling lights the top of the ceiling. With none
+/// they hang [`CLEARANCE_M`] above the tallest thing in the room, never below
+/// [`MIN_HEIGHT_M`] or above [`MAX_HEIGHT_M`]. Each lamp is [`LAMP_LUMENS`]
+/// for a six-metre square of floor, scaled to the floor it actually serves.
 ///
 /// Direct and indirect light both follow the dial linearly and reach zero
 /// together at blackout.
 ///
 /// Outdoors there is no house rig, so there are no lamps.
 #[must_use]
-pub fn lamps(env: VenueEnvironment, room: Aabb) -> Vec<Lamp> {
-    lamps_under(env, room, None)
-}
-
-/// How far under a ceiling the house rig hangs, in metres.
-pub const CEILING_DROP_M: f32 = 0.5;
-
-/// [`lamps`], in a room with a `ceiling` this many metres up: the rig hangs
-/// just under it, however low it is, because a lamp above a ceiling lights
-/// the top of the ceiling.
-#[must_use]
-pub fn lamps_under(env: VenueEnvironment, room: Aabb, ceiling: Option<f32>) -> Vec<Lamp> {
+pub fn lamps(env: VenueEnvironment, room: Aabb, ceiling: &Ceiling) -> Vec<Lamp> {
     let level = env.house_level();
-    if !matches!(env, VenueEnvironment::Indoor { .. }) || level <= 0.0 {
+    // A dimmer this far down is a lamp the picture cannot resolve.
+    if !matches!(env, VenueEnvironment::Indoor { .. }) || level < 0.01 {
         return Vec::new();
     }
-
-    let (centre, size) = footprint(room);
-    let height = match ceiling {
-        Some(ceiling) => (ceiling - CEILING_DROP_M).max(CEILING_DROP_M),
-        None => (room.max.z + CLEARANCE_M).clamp(MIN_HEIGHT_M, MAX_HEIGHT_M),
-    };
-    let (nx, ny) = counts(size);
 
     // A grid that had to spread out to fit the room or the lamp cap hangs a
     // bigger unit at each point, as a designer would: the floor stays at
     // FLOOR_LUX on average whatever the spacing.
-    let cell_area = size.x / nx as f32 * (size.y / ny as f32);
+    let (_, size) = footprint(room);
+    let points = points(room);
+    #[allow(clippy::cast_precision_loss)]
+    let cell_area = size.x * size.y / points.len() as f32;
     let lumens = LAMP_LUMENS * cell_area / (SPACING_M * SPACING_M);
     let intensity = level * cone_intensity(lumens);
-    // A dimmer this far down is a lamp the picture cannot resolve.
-    if level < 0.01 {
-        return Vec::new();
-    }
-    let range = height * LAMP_REACH;
 
-    let mut out = Vec::with_capacity(nx * ny);
-    for iy in 0..ny {
-        for ix in 0..nx {
-            out.push(Lamp {
-                position: Vec3::new(
-                    cell(centre.x, size.x, nx, ix),
-                    cell(centre.y, size.y, ny, iy),
-                    height,
-                ),
+    let under = |ceiling: f32| (ceiling - CEILING_DROP_M).max(CEILING_DROP_M);
+    points
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, at)| {
+            let height = match ceiling {
+                Ceiling::Open => (room.max.z + CLEARANCE_M).clamp(MIN_HEIGHT_M, MAX_HEIGHT_M),
+                Ceiling::Flat(height) => under(*height),
+                Ceiling::Modelled(over) => under((*over.get(i)?)?),
+            };
+            Some(Lamp {
+                position: at.extend(height),
                 intensity,
-                range,
-            });
-        }
-    }
-    out
+                range: height * LAMP_REACH,
+            })
+        })
+        .collect()
 }
 
 /// Where the house's lamps hang, lit or dark: their bodies stay up at
 /// blackout. In the order [`lamps`] gives them.
 #[must_use]
-pub(crate) fn rig(env: VenueEnvironment, room: Aabb, ceiling: Option<f32>) -> Vec<Vec3> {
+pub(crate) fn rig(env: VenueEnvironment, room: Aabb, ceiling: &Ceiling) -> Vec<Vec3> {
     if !matches!(env, VenueEnvironment::Indoor { .. }) {
         return Vec::new();
     }
-    lamps_under(VenueEnvironment::indoor(1.0), room, ceiling)
+    lamps(VenueEnvironment::indoor(1.0), room, ceiling)
         .into_iter()
         .map(|lamp| lamp.position)
         .collect()
@@ -417,6 +480,11 @@ fn cell(centre: f32, extent: f32, n: usize, i: usize) -> f32 {
 mod tests {
     use super::*;
 
+    /// The house over open floor.
+    fn lamps(env: VenueEnvironment, room: Aabb) -> Vec<Lamp> {
+        super::lamps(env, room, &Ceiling::Open)
+    }
+
     fn room(min: Vec3, max: Vec3) -> Aabb {
         Aabb::new(min, max)
     }
@@ -496,9 +564,11 @@ mod tests {
 
     #[test]
     fn the_floor_stays_lit_when_the_grid_coarsens() {
+        // The most floor the grid lights without coarsening, so little of its
+        // light is lost past the edges, as little of the stadium's is.
         let hall = mean_floor_lux(room(
-            Vec3::new(-15.0, -12.0, 0.0),
-            Vec3::new(15.0, 12.0, 10.0),
+            Vec3::new(-24.0, -24.0, 0.0),
+            Vec3::new(24.0, 24.0, 10.0),
         ));
         let stadium = mean_floor_lux(room(
             Vec3::new(-90.0, -60.0, 0.0),
@@ -625,10 +695,10 @@ mod tests {
     #[test]
     fn a_ceiling_holds_the_house_under_it() {
         for ceiling in [3.0, 8.0, 20.0] {
-            let lamps = lamps_under(
+            let lamps = super::lamps(
                 VenueEnvironment::default(),
                 room(Vec3::new(-5.0, -5.0, 0.0), Vec3::new(5.0, 5.0, ceiling)),
-                Some(ceiling),
+                &Ceiling::Flat(ceiling),
             );
             assert!(!lamps.is_empty());
             for lamp in &lamps {
@@ -638,6 +708,39 @@ mod tests {
                     lamp.position.z
                 );
             }
+        }
+    }
+
+    /// A slab's two faces, `half` metres each way from the middle.
+    fn slab(half: f32, low: f32, high: f32) -> Vec<[Vec3; 3]> {
+        [low, high]
+            .into_iter()
+            .flat_map(|z| {
+                let [a, b, c, d] = [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)]
+                    .map(|(x, y)| Vec3::new(x * half, y * half, z));
+                [[a, b, c], [a, c, d]]
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_modelled_roof_holds_the_house_under_it() {
+        // Eaves reach past the walls, and the bounds past the eaves.
+        let room = room(Vec3::new(-15.0, -15.0, 0.0), Vec3::new(15.0, 15.0, 9.4));
+        let points = points(room);
+        let roof = slab(10.0, 9.0, 9.4);
+        let ceiling = ceiling_over(&points, 6.0, roof.iter().copied());
+        assert!(matches!(ceiling, Ceiling::Open), "under a third is covered");
+
+        let roof = slab(13.0, 9.0, 9.4);
+        // A table and the deck are under the rig: neither is a ceiling.
+        let all = [slab(13.0, 0.9, 1.0), slab(13.0, 5.0, 5.2), roof].concat();
+        let ceiling = ceiling_over(&points, 6.0, all.into_iter());
+        let lamps = super::lamps(VenueEnvironment::default(), room, &ceiling);
+        assert!(!lamps.is_empty());
+        for lamp in lamps {
+            assert!((6.0..9.0).contains(&lamp.position.z), "{}", lamp.position);
+            assert!(lamp.position.truncate().abs().max_element() < 13.0);
         }
     }
 

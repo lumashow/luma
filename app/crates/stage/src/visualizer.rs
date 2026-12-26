@@ -2,6 +2,7 @@ mod camera_export;
 mod chrome;
 mod crowd;
 mod editing;
+mod environment_panel;
 mod fps_readout;
 mod gpu;
 mod navigation;
@@ -14,18 +15,20 @@ pub(crate) mod subject;
 mod telemetry;
 #[cfg(test)]
 mod test_support;
+mod tile;
 pub(crate) mod tour;
 mod usage;
 mod view_panel;
 mod viewport;
 
 pub(crate) use chrome::{Chrome, visualizer};
+pub(crate) use environment_panel::{
+    ENVIRONMENT_PANEL_WIDTH, Section, dress_rows, environment_panel,
+};
 pub(crate) use navigation::{ZOOM_IN, ZOOM_OUT};
 pub(crate) use rig::load_models;
 pub use rig::scene;
-pub(crate) use settings::{
-    ENVIRONMENT_PANEL_WIDTH, Saves, dress_rows, environment_panel, set_crowd,
-};
+pub(crate) use settings::Saves;
 pub(crate) use subject::Lit;
 
 use editing::*;
@@ -168,6 +171,8 @@ pub struct Visualizer {
     pub(crate) settings: settings::Dock,
     settings_page: settings::Page,
     view_menu_open: bool,
+    /// The part of the environment panel that is open.
+    section: Option<Section>,
     presentation: bool,
     bottom_bar_visible: bool,
     /// An edit to the room or its haze was made here, so a rig read that

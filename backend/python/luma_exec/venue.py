@@ -2638,6 +2638,9 @@ class Venue:
     ) -> str:
         """Give the room a size in metres, so it has walls and a ceiling.
 
+        A plain box. For a room that looks like the real one, model it and
+        bring it in with `import_glb`.
+
             v.room(width=20, depth=14, height=7)
 
         The floor stays centred on the origin: the walls stand at `u = ±width/2`

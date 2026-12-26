@@ -38,7 +38,7 @@ const BITS_PER_PIXEL: f64 = 0.15;
 /// How many people dance in the recording.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum People {
-    /// Follow the library's Crowd dial (`stage_crowd`).
+    /// As many as the venue holds, or `stage_crowd` where it does not say.
     #[default]
     Setting,
     /// Exact headcount (`0` draws no crowd).
@@ -51,7 +51,7 @@ impl People {
     #[must_use]
     pub fn resolve(self, stage_crowd: u32, audience: &Audience) -> u32 {
         match self {
-            Self::Setting => stage_crowd.min(MOST_PEOPLE),
+            Self::Setting => audience.people_or(stage_crowd),
             Self::Count(count) => count.min(MOST_PEOPLE),
             Self::Auto => audience.capacity(),
         }

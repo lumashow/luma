@@ -274,6 +274,26 @@ impl Glb {
             .flatten()
     }
 
+    /// Every triangle under a placement. Like [`Self::measure`], a walk of
+    /// the whole file: the caller keeps what it learns.
+    pub fn triangles(&self, root: Mat4) -> impl Iterator<Item = [Vec3; 3]> + '_ {
+        let worlds = self.world_matrices(root, &HashMap::new());
+        self.nodes
+            .iter()
+            .zip(worlds)
+            .flat_map(move |(node, world)| {
+                node.primitives.iter().flat_map(move |&p| {
+                    let primitive = &self.primitives[p];
+                    primitive.indices.chunks_exact(3).map(move |corners| {
+                        [0, 1, 2].map(|i| {
+                            let vertex = &primitive.vertices[corners[i] as usize];
+                            world.transform_point3(Vec3::from(vertex.position))
+                        })
+                    })
+                })
+            })
+    }
+
     /// Tight bounds under a placement. This visits every vertex, so the
     /// caller keeps the result for as long as the placement lasts.
     #[must_use]

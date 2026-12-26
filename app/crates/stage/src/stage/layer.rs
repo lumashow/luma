@@ -313,11 +313,12 @@ pub(crate) fn build_layer(
                 .agent_node(Role::Card, "Stage room"),
         );
     }
-    // Lines on the floor belong to building the room, not to watching a show.
+    // Lines on the floor are for working on the crowd. Any other time they
+    // lie over the room and take nothing.
     if crate::area(s)
         .visualizer
         .as_ref()
-        .is_some_and(|view| view.rigging)
+        .is_some_and(crate::visualizer::Visualizer::crowd_open)
     {
         layer = layer.children(super::audience::layer(build, camera, origin, size));
     }

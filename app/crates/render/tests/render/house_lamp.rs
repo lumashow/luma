@@ -106,9 +106,10 @@ fn a_lamps_face_is_bright_from_inside_its_beam_and_dark_beside_it() {
     let mut renderer = Renderer::new().unwrap();
     let mut lit = room(1.0);
     let lamp = lit.fixture_cones[0].position;
+    let edge = lit.fixture_cones[0].cos_field.acos().to_degrees();
     let inside = seen(&mut renderer, &mut lit, lamp, 10.0, "inside");
     assert!(inside > 240.0, "the face from inside the beam is {inside}");
-    for off_axis in [50.0, 60.0, 70.0, 80.0, 88.0] {
+    for off_axis in [edge + 2.0, edge + 10.0, 88.0] {
         let name = format!("beside-{off_axis}");
         let beside = seen(&mut renderer, &mut lit, lamp, off_axis, &name);
         assert!(

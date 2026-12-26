@@ -1355,6 +1355,36 @@ impl Scene {
         bounds
     }
 
+    /// The venue's own loaded models, each with where it stands in the world.
+    pub(crate) fn models(&self) -> Vec<(Arc<Glb>, glam::Mat4)> {
+        let to_world = glam::Mat4::from_mat3(luma_scene::coords::three_to_world_basis());
+        self.pieces
+            .iter()
+            .filter_map(|piece| {
+                let Geometry::Model(model) = &piece.geometry else {
+                    return None;
+                };
+                let at = to_world
+                    * luma_scene::coords::three_pose_from_data(piece.pos, piece.rot)
+                    * glam::Mat4::from_scale(glam::Vec3::splat(piece.scale))
+                    * model.placement.matrix();
+                Some((Arc::clone(model.glb.as_ref()?), at))
+            })
+            .collect()
+    }
+
+    /// How high what is rigged reaches, metres: the lights and the structure,
+    /// and not the venue's own models, which can be the building.
+    pub(crate) fn rig_top(&self) -> f32 {
+        let lights = self.fixtures.iter().map(|fixture| fixture.pos[2]);
+        let structure = self
+            .pieces
+            .iter()
+            .filter(|piece| !matches!(piece.geometry, Geometry::Model(_)))
+            .map(|piece| piece_box(piece).max.z);
+        lights.chain(structure).fold(0.0, f32::max)
+    }
+
     #[must_use]
     pub fn primitive(&self, fixture_id: &str, head: usize) -> Option<PrimitiveState> {
         self.state.get(&format!("{fixture_id}:{head}")).copied()

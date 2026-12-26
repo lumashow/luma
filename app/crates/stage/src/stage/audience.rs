@@ -4,7 +4,7 @@
 use glam::{DVec2, Vec2, Vec4};
 use luma_core::Luma;
 use luma_scene::audience::{
-    self, Area, Audience, DRESS_PARAM, DressCode, PHONES_PARAM, Placed, USUAL_PHONES,
+    self, Area, Audience, DRESS_PARAM, DressCode, PEOPLE_PARAM, PHONES_PARAM, Placed, USUAL_PHONES,
 };
 use luma_scene::build::three_from_facade;
 use luma_scene::{Camera, Ray};
@@ -17,6 +17,7 @@ use super::build::Build;
 use super::edit::set_param_over;
 use super::hand::Hand;
 use super::page::{build_mut, build_state};
+use crate::visualizer::Section;
 
 /// What a corner lands on, metres.
 const GRID_M: f64 = 0.25;
@@ -95,6 +96,7 @@ impl Build {
             areas: self.areas(),
             dress: self.dress(root),
             phones: self.phones(root),
+            people: self.people(),
         }
     }
 
@@ -113,20 +115,36 @@ impl Build {
         self.param(node, PHONES_PARAM, usual)
     }
 
+    /// How many people the venue holds, the number being chosen included.
+    /// `None` where nobody has said.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    pub(crate) fn people(&self) -> Option<u32> {
+        self.said(self.room().0, PEOPLE_PARAM)
+            .map(|count| count.round().clamp(0.0, f64::from(audience::MOST_PEOPLE)) as u32)
+    }
+
+    /// The area that is selected, when what is selected is one.
+    pub(crate) fn selected_area(&self) -> Option<&str> {
+        self.selected
+            .as_deref()
+            .filter(|node| self.is_audience(node))
+    }
+
     pub(crate) fn is_audience(&self, node: &str) -> bool {
         self.graph.node(node).is_some_and(|n| Area::of(n).is_some())
     }
 
-    /// The area a ray falls in, nearest first.
+    /// The area whose people a ray meets first.
     pub(crate) fn area_at(&self, ray: &Ray) -> Option<String> {
+        let (from, along) = (ray.origin.as_dvec3(), ray.dir.as_dvec3());
         self.areas()
             .into_iter()
-            .filter(|placed| {
-                on_level(ray, placed.height)
-                    .is_some_and(|at| audience::holds(&placed.area.outline, at))
+            .filter_map(|placed| {
+                let far = audience::meets(&placed.area.outline, placed.height, from, along)?;
+                Some((far, placed.node))
             })
-            .max_by(|a, b| a.height.total_cmp(&b.height))
-            .map(|placed| placed.node)
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .map(|(_, node)| node)
     }
 }
 
@@ -143,8 +161,9 @@ fn under_pointer(s: &Luma, at: Vec2, height: f64) -> Option<DVec2> {
 }
 
 /// Say what whoever stands on `node` is like: how they dress
-/// ([`DRESS_PARAM`]) or how many have their phones out ([`PHONES_PARAM`]). On
-/// the venue's root that is everybody, so no area keeps a value of its own.
+/// ([`DRESS_PARAM`]), how many have their phones out ([`PHONES_PARAM`]) or, on
+/// the venue's root alone, how many there are ([`PEOPLE_PARAM`]). On the root
+/// that is everybody, so no area keeps a value of its own.
 pub(crate) fn set_people(s: &mut Luma, node: &str, key: &'static str, value: f64, tx: &mut Tx) {
     let Some(build) = build_state(s) else {
         return;
@@ -168,6 +187,7 @@ pub(crate) fn start(s: &mut Luma, tx: &mut Tx) {
     }
     if let Some(state) = crate::visualizer_mut(s) {
         state.clear_selection();
+        state.open_section(Section::Crowd);
         state.look_over_floor();
     }
     tx.blur();
@@ -188,7 +208,7 @@ pub(super) fn aim(s: &mut Luma, at: Vec2) {
     }
 }
 
-pub(super) fn click(s: &mut Luma, at: Vec2) {
+pub(super) fn click(s: &mut Luma, at: Vec2, tx: &mut Tx) {
     let Some(corner) = under_pointer(s, at, 0.0).map(snap) else {
         return;
     };
@@ -204,7 +224,7 @@ pub(super) fn click(s: &mut Luma, at: Vec2) {
         .unwrap_or(false);
     let closed = drawing_mut(s).and_then(|drawing| drawing.click(corner, on_first));
     if let Some(outline) = closed {
-        finish(s, outline);
+        finish(s, outline, tx);
     }
 }
 
@@ -215,7 +235,7 @@ pub(super) fn step_back(s: &mut Luma) -> bool {
         .is_some()
 }
 
-fn finish(s: &mut Luma, outline: Vec<DVec2>) {
+fn finish(s: &mut Luma, outline: Vec<DVec2>, tx: &mut Tx) {
     if let Err(error) = audience::check(&outline) {
         s.report_failure("The area was not drawn", error);
         return;
@@ -227,6 +247,26 @@ fn finish(s: &mut Luma, outline: Vec<DVec2>) {
         build.hand = Hand::Idle;
     }
     write(s, None, &outline);
+    fill_empty(s, &outline, tx);
+}
+
+/// An area drawn in a venue with nobody in it would stay an empty outline:
+/// people come with it, one to a square metre.
+fn fill_empty(s: &mut Luma, outline: &[DVec2], tx: &mut Tx) {
+    let empty = crate::area(s)
+        .visualizer
+        .as_ref()
+        .is_some_and(|view| view.people() == 0);
+    let Some(root) = build_state(s)
+        .filter(|_| empty)
+        .map(|build| build.room().0.to_owned())
+    else {
+        return;
+    };
+    let people = audience::size_m2(outline)
+        .ceil()
+        .min(f64::from(audience::MOST_PEOPLE));
+    set_people(s, &root, PEOPLE_PARAM, people, tx);
 }
 
 fn write(s: &mut Luma, node: Option<&str>, outline: &[DVec2]) {
@@ -497,9 +537,9 @@ fn bar(drawing: &Drawing) -> El {
     };
     let mut done = float::btn_primary("Done").key("audience-done");
     if ready {
-        done = done.on_press(|s: &mut Luma| {
+        done = done.on_press_tx(|s: &mut Luma, tx: &mut Tx| {
             if let Some(corners) = drawing_mut(s).map(|drawing| drawing.corners.clone()) {
-                finish(s, corners);
+                finish(s, corners, tx);
             }
         });
     } else {

@@ -1081,6 +1081,7 @@ impl VenueHost {
         let settings = crate::settings::load_settings(&self.pool)
             .await
             .map_err(|error| HostCallError::new("internal", error))?;
+        let people = audience.people_or(settings.stage_crowd);
         let areas: Vec<Value> = audience
             .areas
             .into_iter()
@@ -1102,7 +1103,7 @@ impl VenueHost {
             "areas": areas,
             "dress": dress_name(audience.dress),
             "phones": audience.phones,
-            "people": settings.stage_crowd,
+            "people": people,
         }))
     }
 

@@ -1,10 +1,8 @@
 use super::*;
 use luma_lib::settings::key;
-use luma_scene::audience::{DRESS_PARAM, DressCode, PHONES_PARAM};
-use luma_ui::Borders as _;
 use luma_ui::float;
 use luma_ui::node::NodeFlags;
-use rune::{Align, Cursor, Effect, ScrollSpec, Side, SpringPair, Transition};
+use rune::{Align, Cursor, Effect, Side, SpringPair, Transition};
 
 /// The dock's popover and the light dial's hover, which outlive a view pass.
 #[derive(Default)]
@@ -112,106 +110,6 @@ fn page_tabs(open: Page) -> El {
 
 const DOCK_WIDTH: f32 = 40.;
 
-pub(crate) const ENVIRONMENT_PANEL_WIDTH: f32 = 260.;
-
-/// The room's settings are venue truth, saved on the venue row, so they live
-/// with the venue and not with the render settings, which are about the
-/// picture.
-pub(crate) fn environment_panel(s: &Luma, state: &Visualizer) -> El {
-    // A selected piece takes the column: its placement is what is being
-    // edited, and the room is what is edited when nothing in it is.
-    let selection = state
-        .build
-        .as_ref()
-        .and_then(|build| crate::stage::selection_controls(s, build));
-    if let Some((title, controls)) = selection {
-        return column(
-            title,
-            col()
-                .key("scene-object-controls")
-                .grow(1.)
-                .min_h(0.)
-                .scroll(ScrollSpec::default())
-                .px(12.)
-                .pb(12.)
-                .child(controls),
-        )
-        .agent_node(Role::Card, "Selected object");
-    }
-    // The builder's catalog holds the rig back for about 120 ms; the default
-    // room shown in its place read as the venue's own on a reopen.
-    if matches!(state.status, Status::Loading) && !state.environment_edited {
-        return column("Environment", el().grow(1.));
-    }
-    let environment = state.venue_environment();
-    let mut rows = col()
-        .key("venue-environment-scroll")
-        .grow(1.)
-        .min_h(0.)
-        .scroll(ScrollSpec::default())
-        .gap(12.)
-        .px(12.)
-        .pb(12.)
-        .child(environment_card(environment));
-    // Sun, clouds and room come and go with the kind of venue, so every
-    // section and its divider carries its own key.
-    let part = |rows: El, title: &'static str, body: El| {
-        rows.child(float::divider().key(format!("{title}-divider")))
-            .child(section(title, body).key(title))
-    };
-    if let Some(sun) = sun_rows(environment) {
-        rows = part(rows, "Sun", sun);
-    }
-    if let Some(clouds) = cloud_rows(environment) {
-        rows = part(rows, "Clouds", clouds);
-    }
-    if let Some(room) = room_rows(state, environment) {
-        rows = part(rows, "Room", room);
-    }
-    let rows = part(rows, "Floor", floor_rows(environment));
-    let mut rows = part(rows, "Haze", super::haze_rows(state, environment));
-    if let Some(build) = state.build.as_ref() {
-        let root = build.room().0;
-        let node = root.to_owned();
-        rows = part(
-            rows,
-            "Crowd",
-            col()
-                .gap(8.)
-                .child(super::scrub_row(
-                    "Phones (%)",
-                    (build.phones(root) * 100.0) as f32,
-                    0.0..=100.0,
-                    5.0,
-                    1.0,
-                    move |s: &mut Luma, percent: f32, tx: &mut Tx| {
-                        let share = f64::from(percent) / 100.0;
-                        crate::stage::set_people(s, &node, PHONES_PARAM, share, tx);
-                    },
-                ))
-                .child(float::label("Dress code"))
-                .child(dress_rows(root, build.dress(root), "Auto")),
-        );
-    }
-    column("Environment", rows).agent_node(Role::Card, "Venue environment")
-}
-
-fn column(title: &'static str, body: El) -> El {
-    col()
-        .w(ENVIRONMENT_PANEL_WIDTH)
-        .h_full()
-        .clip_rounded(0.)
-        .border_l(1., ladder::trim())
-        .child(
-            row().px(12.).py(8.).child(
-                text(title)
-                    .font(luma_ui::fonts::sans(12.5, luma_ui::fonts::REGULAR))
-                    .color(ladder::foreground()),
-            ),
-        )
-        .child(body)
-}
-
 fn debug_rows(state: &Visualizer) -> El {
     let bounce = state.render_controls.bounce;
     // What the renderer is handed, read back from the settings it is sent.
@@ -223,6 +121,7 @@ fn debug_rows(state: &Visualizer) -> El {
             bounce.enabled,
             ViewToggle::BouncedLight,
         ))
+        .child(super::debug_view_row(state))
         .child(el().size(0., 0.).agent_node(
             Role::Text,
             format!(
@@ -350,7 +249,7 @@ fn dial_light(s: &mut Luma, fraction: f32) {
     let Some(state) = crate::visualizer_mut(s) else {
         return;
     };
-    if state.rigging {
+    if state.work_lit() {
         state.set_work_light(fraction);
         return;
     }
@@ -509,7 +408,6 @@ pub(super) fn toggle_view_control(s: &mut Luma, control: ViewToggle) {
         state.render_controls.gizmos_enabled,
     );
     match control {
-        ViewToggle::Haze => save_venue_haze(s),
         // Straight through `set_setting`: it is already FIFO-ordered, and a
         // toggle cannot emit faster than a hand can click, so the
         // coalescing the scrubs need would buy nothing here.
@@ -530,17 +428,9 @@ pub(super) fn set_view_value(s: &mut Luma, control: ViewValue, value: f32) {
             let percent = state.render_controls.render_scale_percent;
             save_view_setting(s, key::RENDER_SCALE, percent.to_string());
         }
-        ViewValue::Crowd => {
-            let people = state.render_controls.crowd;
-            save_view_setting(s, key::STAGE_CROWD, people.to_string());
-        }
         control if control.is_look() => save_look(s),
         _ => save_venue_haze(s),
     }
-}
-
-pub(crate) fn set_crowd(s: &mut Luma, people: f64) {
-    set_view_value(s, ViewValue::Crowd, people as f32);
 }
 
 pub(super) fn set_view_tone(s: &mut Luma, tone: scene_desc::ToneCurve) {
@@ -651,225 +541,4 @@ fn save_view_setting(s: &mut Luma, key: &'static str, value: String) {
             "This view setting was not saved",
         );
     }
-}
-
-fn environment_card(environment: VenueEnvironment) -> El {
-    let mut track = float::segmented().w_full();
-    for (name, indoor) in [("Indoor", true), ("Outdoor", false)] {
-        track = track.child(
-            float::segment(
-                name,
-                matches!(environment, VenueEnvironment::Indoor { .. }) == indoor,
-                format!("environment-{name}"),
-            )
-            .on_press(move |s: &mut Luma| {
-                // Switching modes keeps neither scalar: the other mode's
-                // dial is a different quantity, and a house level read as
-                // an elevation is a sunset at one degree. Each mode opens
-                // at its own default — house at full, sun at mid-morning.
-                let chosen = if indoor {
-                    VenueEnvironment::default()
-                } else {
-                    VenueEnvironment::outdoor(ENVIRONMENT_DEFAULT_SUN_DEG)
-                };
-                set_visualizer_environment(s, chosen);
-            })
-            .agent_node(Role::Toggle, name),
-        );
-    }
-    track.agent_node(Role::Card, "Environment")
-}
-const ENVIRONMENT_DEFAULT_SUN_DEG: f32 = 40.;
-
-/// A segmented track laid out as a column: five labels do not fit across the
-/// panel, and a clipped "Fair weather" reads as a different word.
-fn column_track(segments: Vec<El>) -> El {
-    float::segmented().w_full().h_fit().items_stretch().child(
-        col().grow(1.).gap(luma_ui::rpx(2.)).children(
-            segments
-                .into_iter()
-                .map(|segment| segment.grow(0.).h(luma_ui::CONTROL_HEIGHT - 4.)),
-        ),
-    )
-}
-
-/// `None` indoors, where there is no sky.
-fn cloud_rows(environment: VenueEnvironment) -> Option<El> {
-    if !matches!(environment, VenueEnvironment::Outdoor { .. }) {
-        return None;
-    }
-    let chosen = environment.clouds();
-    let segments = luma_scene::environment::CloudCover::ALL
-        .into_iter()
-        .map(|clouds| {
-            let label = clouds.label();
-            float::segment(label, clouds == chosen, format!("clouds-{label}"))
-                .on_press(move |s: &mut Luma| {
-                    let Some(now) = crate::visualizer_mut(s).map(|s| s.venue_environment()) else {
-                        return;
-                    };
-                    set_visualizer_environment(s, now.with_clouds(clouds));
-                })
-                .agent_node(Role::Toggle, label)
-        })
-        .collect();
-    Some(
-        col().child(column_track(segments)).child(
-            el().size(0., 0.)
-                .agent_node(Role::Text, format!("Clouds = {}", chosen.label())),
-        ),
-    )
-}
-
-fn floor_rows(environment: VenueEnvironment) -> El {
-    let chosen = environment.floor();
-    let indoor = matches!(environment, VenueEnvironment::Indoor { .. });
-    let segments = luma_scene::environment::Floor::options(indoor)
-        .iter()
-        .map(|&floor| {
-            let label = floor.label();
-            float::segment(label, floor == chosen, format!("floor-{label}"))
-                .on_press(move |s: &mut Luma| {
-                    let Some(now) = crate::visualizer_mut(s).map(|s| s.venue_environment()) else {
-                        return;
-                    };
-                    set_visualizer_environment(s, now.with_floor(floor));
-                })
-                .agent_node(Role::Toggle, label)
-        })
-        .collect();
-    col().child(column_track(segments)).child(
-        el().size(0., 0.)
-            .agent_node(Role::Text, format!("Floor = {}", chosen.label())),
-    )
-}
-
-/// What the people on a node dress for: an area, or for the venue's root all
-/// the areas, until one is given its own. `usual` is what to call having
-/// none.
-pub(crate) fn dress_rows(node: &str, chosen: Option<DressCode>, usual: &'static str) -> El {
-    let segments = std::iter::once(None)
-        .chain(DressCode::ALL.map(Some))
-        .map(|dress| {
-            let label = dress.map_or(usual, DressCode::label);
-            let node = node.to_owned();
-            float::segment(label, dress == chosen, format!("dress-{label}"))
-                .on_press_tx(move |s: &mut Luma, tx: &mut Tx| {
-                    // Nought is no code: it leaves an area to the venue, and
-                    // a venue to where it is.
-                    let value = dress.map_or(0.0, DressCode::param);
-                    crate::stage::set_people(s, &node, DRESS_PARAM, value, tx);
-                })
-                .agent_node(Role::Toggle, label)
-        })
-        .collect();
-    col()
-        .child(column_track(segments))
-        .child(el().size(0., 0.).agent_node(
-            Role::Text,
-            format!("Dress code = {}", chosen.map_or(usual, DressCode::label)),
-        ))
-}
-
-fn section(title: &'static str, rows: El) -> El {
-    col().gap(8.).child(float::label(title)).child(rows)
-}
-
-const NEW_ROOM_M: [f64; 3] = [20.0, 14.0, 7.0];
-
-fn room_rows(state: &Visualizer, environment: VenueEnvironment) -> Option<El> {
-    if !matches!(environment, VenueEnvironment::Indoor { .. }) {
-        return None;
-    }
-    let (root, size, shade) = state.build.as_ref()?.room();
-    let (label, to) = match size {
-        Some(_) => ("Remove walls", None),
-        None => ("Add walls and ceiling", Some(NEW_ROOM_M)),
-    };
-    let mut rows = col().gap(8.);
-    for (i, (title, key)) in [
-        ("Width (m)", "width"),
-        ("Depth (m)", "depth"),
-        ("Height (m)", "height"),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let Some(size) = size else { break };
-        let root = root.to_string();
-        rows = rows.child(super::scrub_row(
-            title,
-            size[i] as f32,
-            2.0..=100.0,
-            0.5,
-            1.0,
-            move |s: &mut Luma, metres: f32, tx: &mut Tx| {
-                crate::stage::set_param(s, &root, key, f64::from(metres), tx);
-            },
-        ));
-    }
-    if size.is_some() {
-        let root = root.to_string();
-        let shades = luma_scene::venue::WALL_SHADES;
-        rows = rows.child(super::scrub_row(
-            "Wall brightness (%)",
-            shade * 100.0,
-            shades.start() * 100.0..=shades.end() * 100.0,
-            1.0,
-            1.0,
-            move |s: &mut Luma, percent: f32, tx: &mut Tx| {
-                let shade = f64::from(percent) / 100.0;
-                crate::stage::set_param(s, &root, luma_scene::venue::WALL_SHADE_PARAM, shade, tx);
-            },
-        ));
-    }
-    Some(
-        rows.child(
-            float::btn(label, "room-walls")
-                .on_press(move |s: &mut Luma| crate::stage::set_room(s, to))
-                .agent_node(Role::Button, label),
-        ),
-    )
-}
-
-fn sun_rows(environment: VenueEnvironment) -> Option<El> {
-    if !matches!(environment, VenueEnvironment::Outdoor { .. }) {
-        return None;
-    }
-    Some(
-        col()
-            .gap(8.)
-            .child(super::scrub_row(
-                "Sun elevation (°)",
-                environment.sun_elevation_deg(),
-                -90.0..=90.0,
-                1.0,
-                1.0,
-                |s: &mut Luma, deg: f32, _: &mut Tx| {
-                    let Some(now) = crate::visualizer_mut(s).map(|s| s.venue_environment()) else {
-                        return;
-                    };
-                    set_visualizer_environment(
-                        s,
-                        VenueEnvironment::outdoor(deg)
-                            .with_sun_azimuth(now.sun_azimuth_deg())
-                            .with_clouds(now.clouds())
-                            .with_floor(now.floor()),
-                    );
-                },
-            ))
-            .child(super::scrub_row(
-                "Sun azimuth (°)",
-                environment.sun_azimuth_deg(),
-                0.0..=360.0,
-                1.0,
-                1.0,
-                |s: &mut Luma, deg: f32, _: &mut Tx| {
-                    let Some(now) = crate::visualizer_mut(s).map(|s| s.venue_environment()) else {
-                        return;
-                    };
-                    set_visualizer_environment(s, now.with_sun_azimuth(deg));
-                },
-            )),
-    )
 }

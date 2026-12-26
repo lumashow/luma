@@ -48,6 +48,7 @@ pub(super) fn visualizer(build: Option<crate::stage::Build>, pick: PickSnapshot)
         settings: Default::default(),
         settings_page: Default::default(),
         view_menu_open: false,
+        section: None,
         presentation: false,
         bottom_bar_visible: false,
         environment_edited: false,

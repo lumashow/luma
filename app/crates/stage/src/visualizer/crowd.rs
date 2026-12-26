@@ -40,7 +40,7 @@ pub(super) fn follow_song(s: &mut Luma, track: Option<String>, audio: &Option<Ba
     let Some(state) = crate::visualizer_mut(s) else {
         return;
     };
-    let Some(track) = track.filter(|_| state.render_controls.crowd > 0) else {
+    let Some(track) = track.filter(|_| state.people() > 0) else {
         state.song = SongLoad::None;
         return;
     };

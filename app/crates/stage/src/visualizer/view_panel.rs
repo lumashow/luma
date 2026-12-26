@@ -7,89 +7,7 @@ use luma_lib::settings::RENDER_SCALE_RANGE;
 use luma_ui::node::NodeFlags;
 use rune::Cursor;
 
-/// The room's haze: venue truth, set on the venue page. Indoors the haze is
-/// simulated, and the shapes its clouds take and their drift are the air's,
-/// so only outdoors are those set by hand.
-pub(super) fn haze_rows(state: &Visualizer, environment: VenueEnvironment) -> El {
-    let controls = &state.render_controls;
-    let outdoor = matches!(environment, VenueEnvironment::Outdoor { .. });
-    let appearance = controls.haze.appearance;
-    let mut rows = col()
-        .gap(8.)
-        .child(view_toggle("Haze", controls.haze.enabled, ViewToggle::Haze))
-        .child(debug_view_row(state))
-        .child(view_value(
-            "Haze density",
-            controls.haze.density,
-            0.,
-            luma_scene::environment::VenueHaze::MAX_DENSITY,
-            ViewValue::HazeDensity,
-        ));
-    if outdoor {
-        rows = rows
-            .child(view_value(
-                "Cloudiness",
-                appearance.cloudiness,
-                0.,
-                1.,
-                ViewValue::Cloudiness,
-            ))
-            .child(view_value(
-                "Cloud size (m)",
-                appearance.cloud_size,
-                0.5,
-                20.,
-                ViewValue::CloudSize,
-            ));
-    }
-    rows = rows.child(view_value(
-        "Turbulence",
-        appearance.turbulence,
-        0.,
-        1.,
-        ViewValue::Turbulence,
-    ));
-    if outdoor {
-        rows.child(view_value(
-            "Wind speed (m/s)",
-            appearance.wind_speed,
-            0.,
-            10.,
-            ViewValue::WindSpeed,
-        ))
-        .child(view_value(
-            "Wind direction (°)",
-            appearance.wind_direction,
-            0.,
-            360.,
-            ViewValue::WindDirection,
-        ))
-    } else {
-        rows.child(view_value(
-            "Hazer output (×)",
-            appearance.hazer_output,
-            0.,
-            3.,
-            ViewValue::HazerOutput,
-        ))
-        .child(view_value(
-            "Heat lift (×)",
-            appearance.heat_lift,
-            0.,
-            3.,
-            ViewValue::HeatLift,
-        ))
-        .child(view_value(
-            "Haze life (s)",
-            appearance.haze_life,
-            20.,
-            600.,
-            ViewValue::HazeLife,
-        ))
-    }
-}
-
-fn debug_view_row(state: &Visualizer) -> El {
+pub(super) fn debug_view_row(state: &Visualizer) -> El {
     const VIEWS: [(scene_desc::DebugView, &str); 2] = [
         (scene_desc::DebugView::Pbr, "Scene"),
         (scene_desc::DebugView::HazeDensity, "Haze density"),
@@ -141,14 +59,7 @@ pub(super) fn view_page(state: &Visualizer) -> El {
             controls.gizmos_enabled,
             ViewToggle::Gizmos,
         ));
-    let crowd = col().gap(8.).child(view_value(
-        "Crowd",
-        controls.crowd as f32,
-        0.,
-        luma_scene::audience::MOST_PEOPLE as f32,
-        ViewValue::Crowd,
-    ));
-    page([cost, crowd, chrome])
+    page([cost, chrome])
 }
 
 pub(super) fn camera_page(state: &Visualizer) -> El {
@@ -330,15 +241,18 @@ pub(super) fn view_toggle(label: &'static str, checked: bool, control: ViewToggl
         .agent_node_with(Role::Toggle, label, NodeFlags::focused(checked))
 }
 
-fn view_value(label: &'static str, value: f32, min: f32, max: f32, control: ViewValue) -> El {
+pub(super) fn view_value(
+    label: &'static str,
+    value: f32,
+    min: f32,
+    max: f32,
+    control: ViewValue,
+) -> El {
     let (step, power) = match control {
-        ViewValue::HazeDensity => (0.001, 2.0),
         // A whole percent, linearly: the quantity is already a percentage, so a
         // power curve would only make the number under the hand lie about where
         // the hand is.
         ViewValue::RenderScale => (1.0, 1.0),
-        // Tens of people matter in a club and not at a festival.
-        ViewValue::Crowd => (10.0, 2.0),
         // A tenth of a stop: finer than anyone can see, coarse enough that a
         // drag does not stop on 0.37.
         ViewValue::Compensation | ViewValue::Ev100 => (0.1, 1.0),
