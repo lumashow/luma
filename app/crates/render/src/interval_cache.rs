@@ -215,11 +215,10 @@ impl IntervalCacheState {
     /// `keys[s]` is `None` for
     /// a slot with no resident cone.
     ///
-    /// Writes are gated on the frame key having settled: a frame whose camera
-    /// or depth differs from the previous frame's traverses without writing,
-    /// so a continuous orbit never pays for stores it could not reuse. The
-    /// first still frame writes, the second reads. A per-slot change on a
-    /// still camera (a moving head) writes immediately.
+    /// A slot whose output is not still the answer writes on that same frame,
+    /// a moving camera's included. Every frame then draws through the same
+    /// pipelines, which matters because two pipelines round the same walk
+    /// differently: a view's first frame is the picture it keeps.
     pub(crate) fn plan(&mut self, frame: FrameKey, keys: &[Option<SlotKey>]) -> Vec<SlotEntry> {
         if self.slots.len() != keys.len() {
             self.allocator.reset();
@@ -229,8 +228,7 @@ impl IntervalCacheState {
         if self.gens.len() < keys.len() {
             self.gens.resize(keys.len(), 0);
         }
-        let same_frame = self.frame == Some(frame);
-        self.frame = Some(frame);
+        let same_frame = self.frame.replace(frame) == Some(frame);
         self.reallocated = 0;
         self.epoch = (self.epoch % 4095) + 1;
         if !same_frame {
@@ -256,7 +254,7 @@ impl IntervalCacheState {
                     let same_key = state.key == Some(*key);
                     let sized = state.region.is_some_and(|(_, len)| len == key.blocks());
                     if same_key && sized {
-                        hits[slot] = same_frame && state.written;
+                        hits[slot] = state.written;
                     } else {
                         if let Some((start, len)) = state.region.take() {
                             self.allocator.release(start, len);
@@ -309,7 +307,7 @@ impl IntervalCacheState {
             .iter()
             .enumerate()
             .map(|(slot, key)| match (key, self.slots[slot].region) {
-                (Some(key), Some((start, _))) if key.scatters && same_frame => {
+                (Some(key), Some((start, _))) if key.scatters => {
                     let mode = if hits[slot] { MODE_READ } else { MODE_WRITE };
                     let gen = &mut self.gens[slot];
                     if mode == MODE_WRITE {
@@ -394,10 +392,8 @@ mod tests {
     fn every_write_frame_has_a_fresh_generation() {
         let mut state = IntervalCacheState::new(1000);
         let keys = vec![Some(key(1, [0, 0, 10, 10]))];
-        state.plan(frame(1), &keys);
         let a = state.plan(frame(1), &keys)[0][3] >> 8;
         let b = state.plan(frame(1), &keys)[0][3] >> 8;
-        state.plan(frame(2), &keys);
         let c = state.plan(frame(2), &keys)[0][3] >> 8;
         assert_eq!(a, b, "a read frame keeps the generation");
         assert_ne!(b, c, "a write frame bumps it");
@@ -422,19 +418,13 @@ mod tests {
     }
 
     #[test]
-    fn cold_start_settles_then_writes_then_reads() {
+    fn cold_start_writes_then_reads() {
         let mut state = IntervalCacheState::new(1000);
         let keys = vec![
             Some(key(1, [0, 0, 10, 10])),
             Some(key(2, [2, 3, 4, 5])),
             None,
         ];
-        let cold = state.plan(frame(1), &keys);
-        assert_eq!(
-            modes(&cold),
-            [MODE_OFF, MODE_OFF, MODE_OFF],
-            "an unsettled frame never writes"
-        );
         let first = state.plan(frame(1), &keys);
         assert_eq!(modes(&first), [MODE_WRITE, MODE_WRITE, MODE_OFF]);
         assert_eq!(first[0][0], 0, "first region starts at the pool origin");
@@ -447,7 +437,7 @@ mod tests {
                 read: 0,
                 write: 2,
                 off: 1,
-                reallocated: 0
+                reallocated: 2
             }
         );
         let second = state.plan(frame(1), &keys);
@@ -457,27 +447,17 @@ mod tests {
     }
 
     #[test]
-    fn camera_move_clears_every_slot_and_keeps_regions() {
+    fn camera_move_writes_every_slot_and_keeps_regions() {
         let mut state = IntervalCacheState::new(1000);
         let keys = vec![Some(key(1, [0, 0, 10, 10])), Some(key(2, [0, 0, 5, 5]))];
         state.plan(frame(1), &keys);
         state.plan(frame(1), &keys);
         state.plan(frame(1), &keys);
         let moved = state.plan(frame(2), &keys);
-        assert_eq!(
-            modes(&moved),
-            [MODE_OFF, MODE_OFF],
-            "the moving frame traverses without writing"
-        );
+        assert_eq!(modes(&moved), [MODE_WRITE, MODE_WRITE]);
         assert_eq!(state.reallocated, 0);
-        let settled = state.plan(frame(2), &keys);
-        assert_eq!(modes(&settled), [MODE_WRITE, MODE_WRITE]);
-        assert_eq!((settled[0][0], settled[1][0]), (0, 100));
+        assert_eq!((moved[0][0], moved[1][0]), (0, 100));
         assert_eq!(modes(&state.plan(frame(2), &keys)), [MODE_READ, MODE_READ]);
-        // A camera that never rests never writes.
-        for i in 3..10 {
-            assert_eq!(modes(&state.plan(frame(i), &keys)), [MODE_OFF, MODE_OFF]);
-        }
     }
 
     #[test]
@@ -585,13 +565,13 @@ mod tests {
     }
 
     #[test]
-    fn idle_then_frame_change_is_off() {
+    fn idle_then_frame_change_writes() {
         let mut state = IntervalCacheState::new(1000);
         let keys = vec![Some(key(1, [0, 0, 10, 10]))];
         state.plan(frame(1), &keys);
         state.plan(frame(1), &keys);
         state.idle();
-        assert_eq!(modes(&state.plan(frame(2), &keys)), [MODE_OFF]);
+        assert_eq!(modes(&state.plan(frame(2), &keys)), [MODE_WRITE]);
     }
 
     #[test]

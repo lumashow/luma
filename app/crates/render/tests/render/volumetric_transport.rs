@@ -7,7 +7,7 @@ use glam::Vec3;
 use luma_render::assets::Library;
 use luma_render::frame::FixtureCone;
 use luma_render::scene_desc::{
-    CameraPose, DebugView, Environment, Geometry, Piece, RenderSettings, Scene,
+    CameraPose, DebugView, Environment, Exposure, Geometry, Metering, Piece, RenderSettings, Scene,
 };
 use luma_render::{
     build_frame_with, AsyncPresentation, AsyncViewport, Frame, Renderer, SubmitOutcome, Viewport,
@@ -694,11 +694,13 @@ fn deterministic_haze_is_independent_of_live_subframe_budget() {
     input.haze_resolution = 1.0;
     input.geometry_shadows = true;
     input.fixture_shadows = true;
+    // Only the haze is compared: a light that adds none still lights the stage.
+    input.fixture_surface_lighting = false;
     input.haze_appearance.cloudiness = 0.7;
     let mut renderer = Renderer::new().unwrap();
-    let expected = renderer
-        .render_next(&input, WIDTH + 3, HEIGHT + 1, 1)
-        .unwrap();
+    // A still waits for the walls the haze goes round, which a live view
+    // finds while it draws.
+    let expected = renderer.render(&input, WIDTH + 3, HEIGHT + 1, 1).unwrap();
     assert!(
         crate::common::mean_rgb(&expected) > 1.0,
         "test requires a visible volume"
@@ -712,23 +714,30 @@ fn deterministic_haze_is_independent_of_live_subframe_budget() {
             "deterministic radiance changed with {samples} live subframes"
         );
     }
-    // Force the extra stochastic pass without contributing extra radiance.
-    // The deterministic part must still be added exactly once, at full weight.
-    let mut inactive_gobo = light(1);
-    inactive_gobo.haze_gain = 0.0;
-    input.fixture_cones.push(inactive_gobo);
+    // A light that adds no haze changes none of it, however far off it is.
+    let mut hazeless = light(1);
+    hazeless.haze_gain = 0.0;
+    hazeless.position.x += 500.0;
+    input.fixture_cones.push(hazeless);
     assert_eq!(
         expected,
         renderer
             .render_next(&input, WIDTH + 3, HEIGHT + 1, 2)
             .unwrap(),
-        "a stochastic pass changed deterministic beam energy"
+        "a light that adds no haze changed it"
     );
     input.fixture_cones.pop();
     // As the haze moves, a renderer that has played the same times draws
-    // the same, whatever subframes either took.
+    // the same, whatever subframes either took. The exposure is held: live
+    // frames ease toward what they meter, and a still takes it at once.
+    let [stops, _] = renderer.metered_exposure().unwrap();
+    input.look.exposure = Exposure {
+        metering: Metering::Manual,
+        compensation: 0.0,
+        ev100: luma_render::photometry::ev100_for_stops(stops),
+    };
     let mut fresh = Renderer::new().unwrap();
-    fresh.render_next(&input, WIDTH + 3, HEIGHT + 1, 1).unwrap();
+    fresh.render(&input, WIDTH + 3, HEIGHT + 1, 1).unwrap();
     for time in [0.1, 0.2] {
         input.time = time;
         let current = renderer
@@ -769,9 +778,17 @@ fn live_shadow_intervals_agree_with_converged_transport() {
             fov_y_deg: 50.0,
         };
         input.haze_resolution = 1.0;
+        // A still waits for the walls the haze goes round, which a live view
+        // finds while it draws.
+        let first = renderer.render(&input, 960, 640, 1).unwrap();
         let live = renderer
             .render_next(&input, 960, 640, luma_render::LIVE_SUBFRAMES)
             .unwrap();
+        assert!(
+            first == live,
+            "{} changed after its first frame",
+            pose["id"]
+        );
         input.haze_steps = 32;
         let reference = renderer.render_reference(&input, 960, 640, 64).unwrap();
         let mut errors = Vec::with_capacity(960 * 640 * 3);

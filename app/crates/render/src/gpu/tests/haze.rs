@@ -423,12 +423,10 @@ fn compact_output_dispatch_tracks_equal_area_reshape() -> anyhow::Result<()> {
     }
     assert!(renderer.compact_stats().active);
 
-    // Both sizes have 216 haze workgroups. Let the reshaped frame key
-    // settle, then compare its compact READ frame with a forced fused
-    // frame at the same size. The rebuild must refresh the indirect x/y
-    // dimensions even though the total workgroup count did not change.
-    renderer.render(&frame, 72, 96, 1)?;
-    assert!(!renderer.compact_stats().active);
+    // Both sizes have 216 haze workgroups. Compare the reshaped view's
+    // compact READ frame with a forced fused frame at the same size. The
+    // rebuild must refresh the indirect x/y dimensions even though the
+    // total workgroup count did not change.
     renderer.render(&frame, 72, 96, 1)?;
     assert!(renderer.compact_stats().active);
     assert!(renderer.compact_stats().rebuilt);

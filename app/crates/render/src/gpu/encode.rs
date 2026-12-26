@@ -2031,9 +2031,8 @@ impl Renderer {
                     &fixture_cones,
                     &rests,
                 );
-            // Residual compaction needs a settled cache (some slot reading or
-            // writing; a moving camera traverses every pair, which the fused
-            // kernel does as fast), and list entries carry a 22-bit pixel
+            // Residual compaction classifies the cache's slots, so some slot
+            // must read or write, and list entries carry a 22-bit pixel
             // index.
             let cache = self.interval_cache.stats();
             let compact_plan = if grid_fog {
