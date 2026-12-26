@@ -832,33 +832,36 @@ fn under_overcast_the_air_has_no_sun_in_it() {
         ratio.push(mean_luma(&toward, 0..HEIGHT) / mean_luma(&away, 0..HEIGHT));
     }
     eprintln!("haze toward the sun over haze away from it, clear, overcast, storm: {ratio:?}");
-    // The lens glare, at one exposure, the clear sky's: with the sun behind
-    // a deck at the camera's back there is no sun off the frame to veil it.
+    // What the lens adds to a picture, at one exposure, the clear sky's. It
+    // spreads the frame's own light whatever the sky; the sun adds to that
+    // only from ahead, and only where it reaches the lens.
     let held = held_exposure(&mut renderer, &sun_view(CloudCover::Clear, false, 0.0));
-    let glare = |clouds: CloudCover,
-                 glare: Option<luma_render::scene_desc::Lens>,
-                 renderer: &mut Renderer| {
-        let mut frame = sun_view(clouds, false, 0.0);
-        frame.look = Look { glare, ..held };
-        mean_luma(
-            &renderer.render(&frame, WIDTH, HEIGHT, 1).unwrap(),
-            0..HEIGHT,
-        )
+    let mut added = |clouds, toward| {
+        let mut light = |glare| {
+            let mut frame = sun_view(clouds, toward, 0.0);
+            frame.look = Look { glare, ..held };
+            mean_luma(
+                &renderer.render(&frame, WIDTH, HEIGHT, 1).unwrap(),
+                0..HEIGHT,
+            )
+        };
+        light(Some(luma_render::scene_desc::Lens::Cinema)) / light(None) - 1.0
     };
-    let mut veil = |clouds| {
-        glare(
-            clouds,
-            Some(luma_render::scene_desc::Lens::Cinema),
-            &mut renderer,
-        ) / glare(clouds, None, &mut renderer)
-    };
-    let (clear_veil, overcast_veil) = (veil(CloudCover::Clear), veil(CloudCover::Overcast));
-    eprintln!("glare over no glare, sun at the back: clear {clear_veil}, overcast {overcast_veil}");
-    // The lens spreads the frame's own light, a percent of it; a sun at the
-    // back adds nothing to that.
+    let sunless = added(CloudCover::Storm, false);
+    let [clear, overcast] = [CloudCover::Clear, CloudCover::Overcast]
+        .map(|clouds| [true, false].map(|toward| added(clouds, toward)));
+    eprintln!(
+        "the lens adds, toward the sun and away: clear {clear:?}, overcast {overcast:?}; with no sun {sunless}"
+    );
     assert!(
-        overcast_veil < 1.01 && clear_veil < 1.01,
-        "a sun behind the deck still veils the lens: {overcast_veil} (clear {clear_veil})"
+        clear[1] <= sunless && overcast[1] <= sunless,
+        "a sun behind the camera veils the lens: clear {}, overcast {}, with no sun {sunless}",
+        clear[1],
+        overcast[1]
+    );
+    assert!(
+        (overcast[0] - overcast[1]).abs() < 0.25 * (clear[0] - clear[1]),
+        "a sun behind the deck veils the lens: clear {clear:?}, overcast {overcast:?}"
     );
     assert!(
         ratio[0] > 1.3,
