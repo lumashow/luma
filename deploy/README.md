@@ -356,6 +356,12 @@ after it. A new migration adds its line here.
   can join a new mode to a previous mode's addresses. The format check
   sees the build replaying the edit. Refuse incompatible edits as a unit
   and verify the output skips any blocks whose widths disagree with the mode.
+- `20261226230000_rows_name_their_venues.sql` — then redeploy
+  `powersync/sync-config.yaml`, which filters by the `venue_id` and
+  `venue_ids` it adds. The deploy replaces every bucket, so each device
+  downloads its library again once. Older clients are unaffected: the columns
+  are the server's, and no client reads or writes them. Server only; there is
+  no local migration
 
 `row_model.sql` drops the old sync schema first and builds the row model, so
 the folder starts there and runs on a project that has been reset. On an

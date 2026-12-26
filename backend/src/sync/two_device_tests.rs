@@ -1875,6 +1875,189 @@ async fn every_venue_child_shape_reaches_a_member() {
     a.close().await;
     b.close().await;
 }
+/// PowerSync stops syncing an account that needs more than 1000 buckets, or
+/// whose parameter queries return more than 1000 rows. What an account costs
+/// may grow with the venues it opens, never with what is in them.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the PowerSync test containers; see deploy/test-stack/run.py"]
+async fn a_big_venue_costs_its_members_no_more_buckets() {
+    let Some(containers) = Containers::from_env() else {
+        eprintln!("skipping: LUMA_TEST_POWERSYNC_URL / _POSTGREST_URL / _JWT_SECRET unset");
+        return;
+    };
+    let directory = tempfile::tempdir().expect("temp dir");
+    let a = device(&directory.path().join("a"), &containers, USER).await;
+    let b = device(&directory.path().join("b"), &containers, OTHER).await;
+
+    let (venue, score, code) = (unique("venue"), unique("score"), unique("code"));
+    seed(&a.sql, USER, &venue, &score, &[("one", 0.0)]).await;
+    sqlx::query("UPDATE venues SET share_code = ? WHERE id = ?")
+        .bind(&code)
+        .bind(&venue)
+        .execute(&a.sql)
+        .await
+        .expect("share code");
+    wait_for_upload(&a.sql).await;
+    assert_eq!(rpc_join(&containers, OTHER, &code).await, venue);
+    settles(
+        &b.sql,
+        &count("clips", "score_id", &score),
+        "1",
+        "the venue",
+    )
+    .await;
+
+    // Past both limits, with a clip on every score: an import of a library.
+    let admin = admin(&containers).await;
+    for statement in [
+        "INSERT INTO tracks (id, uid, track_hash, title)
+         SELECT $1 || '-' || n, $2::uuid, $1 || '-' || n, 'Song' FROM generate_series(1, 1100) n",
+        "INSERT INTO scores (id, uid, track_id, venue_id)
+         SELECT $1 || '-s' || n, $2::uuid, $1 || '-' || n, $1 FROM generate_series(1, 1100) n",
+        "INSERT INTO clips (id, uid, score_id, label, name, graph_json, graph, start, duration,
+             seed, selection_json, z_index, blend_mode)
+         SELECT $1 || '-c' || n, $2::uuid, $1 || '-s' || n, 'c', 'Strobe',
+                '{\"version\":1,\"nodes\":{}}', '', 0, 4, '1', '{\"all\":true}', 0, 'replace'
+         FROM generate_series(1, 1100) n",
+    ] {
+        sqlx::query(statement)
+            .bind(&venue)
+            .bind(USER)
+            .execute(&admin)
+            .await
+            .unwrap_or_else(|error| panic!("{statement}: {error}"));
+    }
+
+    for device in [&a, &b] {
+        for (table, column) in [("tracks", "id"), ("scores", "id"), ("clips", "id")] {
+            settles(
+                &device.sql,
+                &format!(
+                    "SELECT CAST(COUNT(*) AS TEXT) FROM {table} WHERE {column} LIKE '{venue}-%'"
+                ),
+                if table == "tracks" { "1101" } else { "1100" },
+                &format!("the venue's {table}"),
+            )
+            .await;
+        }
+    }
+    // One for each venue the account opens, one for the account, and the one
+    // the SDK keeps for itself. Other tests share the accounts, so the venues
+    // are counted here and not assumed.
+    for device in [&a, &b] {
+        settles(
+            &device.sql,
+            "SELECT CAST((SELECT COUNT(*) FROM ps_buckets)
+                 <= (SELECT COUNT(*) FROM venues) + 2 AS TEXT)",
+            "1",
+            "a bucket for each venue",
+        )
+        .await;
+    }
+
+    a.close().await;
+    b.close().await;
+}
+
+/// A song is a member's to see while a score of it stands in a venue they can
+/// open, with its beat grid and clips, and is theirs in no other way: the
+/// venues a row names are the server's to write.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the PowerSync test containers; see deploy/test-stack/run.py"]
+async fn a_song_follows_its_scores_between_venues() {
+    use serde_json::json;
+    let Some(containers) = Containers::from_env() else {
+        eprintln!("skipping: LUMA_TEST_POWERSYNC_URL / _POSTGREST_URL / _JWT_SECRET unset");
+        return;
+    };
+    let directory = tempfile::tempdir().expect("temp dir");
+    let a = device(&directory.path().join("a"), &containers, USER).await;
+    let b = device(&directory.path().join("b"), &containers, OTHER).await;
+
+    let (private, shared) = (unique("private"), unique("shared"));
+    let (score, code) = (unique("score"), unique("code"));
+    seed(&a.sql, USER, &private, &score, &[("one", 0.0)]).await;
+    let track = format!("{private}-track");
+    for statement in [
+        format!(
+            "INSERT INTO venues (id, uid, name, role, share_code)
+             VALUES ('{shared}', '{USER}', 'Shared', 'owner', '{code}')"
+        ),
+        format!(
+            "INSERT INTO track_beats (id, track_id, uid, beats_json, downbeats_json)
+             VALUES ('{}', '{track}', '{USER}', '[]', '[]')",
+            id()
+        ),
+    ] {
+        sqlx::query(sqlx::AssertSqlSafe(statement.clone()))
+            .execute(&a.sql)
+            .await
+            .unwrap_or_else(|error| panic!("{statement}: {error}"));
+    }
+    wait_for_upload(&a.sql).await;
+    assert_eq!(rpc_join(&containers, OTHER, &code).await, shared);
+    settles(
+        &b.sql,
+        &count("venues", "id", &shared),
+        "1",
+        "the shared venue",
+    )
+    .await;
+
+    // Naming the venue on the row is not a way in.
+    let (status, _) = try_rest(
+        &containers,
+        USER,
+        reqwest::Method::PATCH,
+        &format!("/tracks?id=eq.{track}"),
+        Some(&json!({ "venue_ids": [shared], "title": "Borealis" })),
+    )
+    .await;
+    assert!(status.is_success(), "renaming the track: {status}");
+    let named: Vec<String> = sqlx::query_scalar("SELECT venue_ids FROM tracks WHERE id = $1")
+        .bind(&track)
+        .fetch_one(&admin(&containers).await)
+        .await
+        .expect("the track's venues");
+    assert_eq!(named, [private.clone()]);
+
+    let move_to = |venue: String| {
+        let (pool, score) = (a.sql.clone(), score.clone());
+        async move {
+            sqlx::query("UPDATE scores SET venue_id = ? WHERE id = ?")
+                .bind(venue)
+                .bind(score)
+                .execute(&pool)
+                .await
+                .expect("move the score");
+            wait_for_upload(&pool).await;
+        }
+    };
+    let shapes = [
+        ("scores", "id", score.as_str()),
+        ("clips", "score_id", score.as_str()),
+        ("tracks", "id", track.as_str()),
+        ("track_beats", "track_id", track.as_str()),
+    ];
+    for (venue, held) in [(&shared, "1"), (&private, "0")] {
+        move_to(venue.clone()).await;
+        for (table, column, scope) in shapes {
+            settles(
+                &b.sql,
+                &count(table, column, scope),
+                held,
+                &format!("{table} with the score in {venue}"),
+            )
+            .await;
+        }
+    }
+    for (table, column, scope) in shapes {
+        settles(&a.sql, &count(table, column, scope), "1", "the owner's own").await;
+    }
+
+    a.close().await;
+    b.close().await;
+}
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs the PowerSync test containers; see deploy/test-stack/run.py"]
@@ -3721,7 +3904,10 @@ async fn rows_sent_to_a_build_without_their_table_are_there_after_it_updates() {
         )
         .await
         .expect("import");
-    let parked = "SELECT COUNT(*) || '' FROM ps_untyped WHERE type = 'venue_files'";
+    // This venue's: the account holds other tests' files too.
+    let parked = &format!(
+        "SELECT COUNT(*) || '' FROM ps_untyped WHERE type = 'venue_files' AND id LIKE '{venue}:%'"
+    );
     settles(&b.sql, parked, "1", "the row the older build cannot place").await;
     b.close().await;
 
