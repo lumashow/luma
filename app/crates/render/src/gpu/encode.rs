@@ -540,9 +540,11 @@ impl Renderer {
         self.panel_volume
             .ensure(&self.gpu.device, panel_bricks.len());
         // The far-field grid's radial extent: the haze uniform's `shadow.w`,
-        // and the surface pass's `surface_fog.x` when it reads that grid.
+        // and the surface pass's `surface_fog.x` when it reads that grid. A
+        // cone that adds no haze would only stretch its slices.
         let fog_far = fixture_cones
             .iter()
+            .filter(|c| c.haze_gain > 0.0)
             .map(|c| frame.camera.eye.distance(c.position) + c.range)
             .fold(1.0_f32, f32::max)
             .min(camera_far);
