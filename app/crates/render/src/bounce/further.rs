@@ -164,7 +164,9 @@ pub(crate) fn links(
 }
 
 /// One patch's row as links: a group where its patches all send by their
-/// size, and patches one by one where they do not.
+/// size, and patches one by one where they do not. A group with a patch that
+/// sends nothing here is never taken whole, however faint: that patch may lie
+/// in the sun on the far side of a wall.
 fn gathered(
     row: &[Vec3],
     patches: &[Patch],
@@ -190,7 +192,8 @@ fn gathered(
                 (row[p] - even).abs().element_sum()
             })
             .sum();
-        if stray <= allowed {
+        let all_send = row[run.clone()].iter().all(|cell| *cell != Vec3::ZERO);
+        if all_send && stray <= allowed {
             link(discs + patches.len() + g, whole);
         } else {
             run.for_each(|p| link(discs + p, row[p]));
@@ -261,5 +264,35 @@ mod tests {
             .map(|link| link.weight * unpack_tint(link.node))
             .sum();
         assert!(sent.x / sent.y > red.x / red.y, "{sent}");
+    }
+
+    /// A wall parts every bounce: nothing on one side sends on what the
+    /// other side sends, though a group may lie on both.
+    #[test]
+    fn no_bounce_passes_a_wall() {
+        let mut faces = room(Vec3::ZERO, Vec3::new(8.0, 4.0, 3.0));
+        faces.extend(room(Vec3::new(8.0, 0.0, 0.0), Vec3::new(16.0, 4.0, 3.0)));
+        let baked = baked(&faces, &[Vec3::new(4.0, 2.0, 1.0)], 0.5);
+        let (discs, patches) = (baked.discs.len(), baked.patches.len());
+        let near = |p: usize| {
+            let disc = &baked.discs[baked.patches[p].start as usize];
+            disc.pos[0] + disc.normal[0] * 0.1 < 8.0
+        };
+        for p in 0..patches {
+            let run = &baked.starts[discs + 1 + p..];
+            for link in &baked.links[run[0] as usize..run[1] as usize] {
+                let node = (link.node & ((1 << NODE_BITS) - 1)) as usize - discs;
+                let from = match node.checked_sub(patches) {
+                    None => node..node + 1,
+                    Some(g) => {
+                        let group = &baked.groups[g];
+                        group.start as usize..(group.start + group.count) as usize
+                    }
+                };
+                for q in from {
+                    assert_eq!(near(p), near(q), "light through the wall");
+                }
+            }
+        }
     }
 }

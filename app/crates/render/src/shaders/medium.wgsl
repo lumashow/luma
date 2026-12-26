@@ -219,10 +219,15 @@ fn medium_wisps(m: ProceduralMedium, world: vec3<f32>, footprint: f32) -> f32 {
 
 // Finite support for expensive fixture lighting, never an outdoor density edge.
 fn medium_lighting_span(m: ProceduralMedium, origin: vec3<f32>, direction: vec3<f32>, distance: f32) -> vec2<f32> {
+    return box_span(m.min.xyz, m.max.xyz, origin, direction, distance);
+}
+
+// Where a ray `distance` long is inside the box from `low` to `high`.
+fn box_span(low: vec3<f32>, high: vec3<f32>, origin: vec3<f32>, direction: vec3<f32>, distance: f32) -> vec2<f32> {
     let safe = select(vec3<f32>(-1e-6), vec3<f32>(1e-6), direction >= vec3<f32>(0.0));
     let inverse = 1.0 / select(safe, direction, abs(direction) > vec3<f32>(1e-6));
-    let a = (m.min.xyz - origin) * inverse;
-    let b = (m.max.xyz - origin) * inverse;
+    let a = (low - origin) * inverse;
+    let b = (high - origin) * inverse;
     let lo = min(a, b);
     let hi = max(a, b);
     let start = max(0.0, max(lo.x, max(lo.y, lo.z)));

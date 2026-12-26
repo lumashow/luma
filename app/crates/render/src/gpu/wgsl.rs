@@ -55,7 +55,7 @@ pub(super) fn beam_transport_wgsl() -> String {
 
 pub(super) fn composite_wgsl() -> String {
     format!(
-        "{}{}{}{}{}{}{}{}{}{}",
+        "{}{}{}{}{}{}{}{}{}{}{}",
         scene_max(),
         crate::haze_field::prelude(),
         include_str!("../shaders/medium.wgsl"),
@@ -65,6 +65,7 @@ pub(super) fn composite_wgsl() -> String {
         include_str!("../shaders/shaft_upsample.wgsl"),
         include_str!("../shaders/tone.wgsl"),
         include_str!("../shaders/haze_glow_sample.wgsl"),
+        crate::bounce::prelude(),
         include_str!("../shaders/composite.wgsl")
     )
 }

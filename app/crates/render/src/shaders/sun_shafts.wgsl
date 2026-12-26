@@ -7,7 +7,8 @@
 // surface's haze) and the composite (for the sky's) scale the closed form's
 // sun term by the answer, so a roof casts a dark shaft into the haze and a
 // gap in the clouds a bright one. Indoors the sky's light is scaled the
-// same way, by how much of the sky the air there sees (`bounce/bake.rs`).
+// same way, by how much of it reaches the air there (`light_fog` in
+// `bounce_spread.wgsl`).
 //
 // Samples are placed where the scattered light comes from, not evenly in
 // distance: each takes an equal share of `1 - T`, the fraction of the view
@@ -24,8 +25,8 @@ struct Shafts {
 @group(1) @binding(1) var shaft_out: texture_storage_2d<rgba32uint, write>;
 @group(1) @binding(2) var<uniform> shafts: Shafts;
 @group(1) @binding(3) var<uniform> bounce_field: BounceField;
-// At each air point, rgb the share of the sky's light in the air there and a
-// whether it is indoors.
+// At each of the haze's points, rgb the share of the sky's light in the air
+// there and a whether it is indoors.
 @group(1) @binding(4) var air_sky: texture_3d<f32>;
 
 /// `shaft_unpack`'s other half (`shaft_upsample.wgsl`).
@@ -43,8 +44,8 @@ fn shaft_sky(p: vec3<f32>) -> vec3<f32> {
     if bounce_field.dims.w < 0.5 {
         return vec3<f32>(1.0);
     }
-    let g = (p - bounce_field.air_origin.xyz) / bounce_field.air_origin.w;
-    let last = bounce_field.air_dims.xyz - 1.0;
+    let g = (p - bounce_field.fog_origin.xyz) / bounce_field.fog_origin.w;
+    let last = bounce_field.fog_dims.xyz - 1.0;
     if any(g < vec3<f32>(-0.5)) || any(g > last + 0.5) {
         return vec3<f32>(1.0);
     }

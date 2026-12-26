@@ -17,6 +17,9 @@ const MIN_AREA_M2: f32 = 0.02;
 const GROUND_MARGIN_M: f32 = 4.0;
 /// Most air points along each axis: the air texture's size.
 pub(crate) const AIR_MAX: UVec3 = UVec3::new(32, 32, 16);
+/// Most points along each axis the haze takes the sky's light at: the fog
+/// texture's size.
+pub(crate) const FOG_MAX: UVec3 = UVec3::new(64, 64, 32);
 /// Air points a stage gets when it is big enough to want more.
 const AIR_POINTS: f32 = 1500.0;
 /// Most cells in the grid that finds discs.
@@ -276,6 +279,9 @@ pub(crate) struct Stage {
     /// The ball round each [`BLOCK`] of discs: xyz its centre, w its radius.
     pub balls: Vec<[f32; 4]>,
     pub air: Lattice,
+    /// Finer points for the haze and what each sees of the sky; without
+    /// them it takes the air points'.
+    pub fog: Option<(Lattice, Vec<bake::AirSky>)>,
     /// Everything that stands in light's way, for the sun's ([`Self::sun`]).
     blockers: Blockers,
 }
@@ -368,6 +374,7 @@ pub(crate) fn build(input: Input, stop: &AtomicBool) -> Option<Stage> {
         cell_discs,
         balls,
         air,
+        fog: None,
         blockers,
     })
 }

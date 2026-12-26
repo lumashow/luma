@@ -47,6 +47,10 @@ override TEN_BIT_OUTPUT: bool = false;
 @group(0) @binding(8) var haze_glow_volume: texture_3d<f32>;
 @group(0) @binding(9) var haze_glow_sampler: sampler;
 @group(0) @binding(10) var<uniform> haze_glow: HazeGlow;
+// The light surfaces bounce into the air (`gather_air` in
+// `bounce_spread.wgsl`).
+@group(0) @binding(11) var bounce_air: texture_3d<f32>;
+@group(0) @binding(12) var<uniform> bounce_field: BounceField;
 
 struct EnvironmentParams {
     intensity: f32,
@@ -302,49 +306,72 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
     return vec4<f32>(max(display + sky_dither(display, frag.xy), vec3<f32>(0.0)), 1.0);
 }
 
-/// The haze's second scattering of its own glow (`haze_glow_sample.wgsl`)
-/// toward the camera, from the eye to the pixel's depth: where the haze is
-/// lit by its beams, it lights the haze round it, and that haze is seen.
-/// The glow is smooth over a cell, so a few steps through the grid hold it,
+/// The light from lit surfaces in the air at `p`: the mean of its radiance
+/// from every side, which is what haze that scatters every way glows with.
+fn bounced_light(p: vec3<f32>) -> vec3<f32> {
+    let g = (p - bounce_field.air_origin.xyz) / bounce_field.air_origin.w;
+    let at = clamp(g, vec3<f32>(0.0), bounce_field.air_dims.xyz - 1.0);
+    let slab = vec3<f32>(0.0, 0.0, 6.0 * bounce_field.air_dims.z);
+    let uvw = (at + slab + 0.5) / vec3<f32>(textureDimensions(bounce_air));
+    return textureSampleLevel(bounce_air, haze_glow_sampler, uvw, 0.0).rgb;
+}
+
+/// The haze's second scattering toward the camera, from the eye to the
+/// pixel's depth: where the haze is lit by its beams, it lights the haze
+/// round it (`haze_glow_sample.wgsl`), and a lit floor or wall lights it too.
+/// Both are smooth over a cell, so a few steps through the grid hold them,
 /// and their sum hides the trilinear read's creases.
+///
+/// Each is marched through its own box: the lamps' reach, and the stage.
 fn glow_along(uv: vec2<f32>, raw_depth: f32) -> vec3<f32> {
-    if haze_glow.max.w <= 0.0 {
-        return vec3<f32>(0.0);
-    }
     let eye = cfg.camera_pos.xyz;
     // The direction from a point at middle depth: reverse-Z puts depth 0,
     // where nothing is drawn, at infinity.
     let clip = vec2<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
     let middle = cfg.inv_view_proj * vec4<f32>(clip, 0.5, 1.0);
     let ray_dir = normalize(middle.xyz / middle.w - eye);
-    // The steps are laid along the whole ray through the grid, and a surface
+    var seen = 1e5;
+    if raw_depth > 0.0 {
+        let hit = cfg.inv_view_proj * vec4<f32>(clip, raw_depth, 1.0);
+        seen = length(hit.xyz / hit.w - eye);
+    }
+    // The steps are laid along the whole ray through the box, and a surface
     // only cuts them short: laid between the eye and the surface, they moved
     // with the surface's distance, row to row across a floor, and the haze
     // over it showed the clouds as bands the haze over nothing did not.
-    let span = medium_lighting_span(cfg.medium, eye, ray_dir, 1e5);
-    var end = span.y;
-    if raw_depth > 0.0 {
-        let hit = cfg.inv_view_proj * vec4<f32>(clip, raw_depth, 1.0);
-        end = min(end, length(hit.xyz / hit.w - eye));
-    }
-    if end <= span.x {
-        return vec3<f32>(0.0);
-    }
-    let sigma = haze_glow.min.w;
-    let step = (span.y - span.x) / f32(GLOW_STEPS);
     var light = vec3<f32>(0.0);
-    for (var i = 0u; i < GLOW_STEPS; i += 1u) {
-        let a = span.x + f32(i) * step;
-        if a >= end {
-            break;
+    if haze_glow.max.w > 0.0 {
+        let span = medium_lighting_span(cfg.medium, eye, ray_dir, 1e5);
+        let step = (span.y - span.x) / f32(GLOW_STEPS);
+        for (var i = 0u; i < GLOW_STEPS; i += 1u) {
+            let a = span.x + f32(i) * step;
+            let b = min(a + step, seen);
+            if a >= b { break; }
+            let p = eye + ray_dir * 0.5 * (a + b);
+            light += haze_step(p, a, b) * haze_glow_fluence_coarse(p);
         }
-        let b = min(a + step, end);
-        let t = 0.5 * (a + b);
-        let p = eye + ray_dir * t;
-        let scattering = sigma * medium_density(cfg.medium, p);
-        light += scattering * haze_glow_fluence_coarse(p) * exp(-sigma * t) * (b - a);
+    }
+    if bounce_field.dims.w > 0.5 {
+        let low = bounce_field.air_origin.xyz;
+        let high = low + (bounce_field.air_dims.xyz - 1.0) * bounce_field.air_origin.w;
+        let span = box_span(low, high, eye, ray_dir, 1e5);
+        let step = (span.y - span.x) / f32(GLOW_STEPS);
+        for (var i = 0u; i < GLOW_STEPS; i += 1u) {
+            let a = span.x + f32(i) * step;
+            let b = min(a + step, seen);
+            if a >= b { break; }
+            let p = eye + ray_dir * 0.5 * (a + b);
+            light += haze_step(p, a, b) * bounced_light(p);
+        }
     }
     return light;
+}
+
+/// The share of the light at `p` that the haze from `a` to `b` along the ray
+/// sends to the eye.
+fn haze_step(p: vec3<f32>, a: f32, b: f32) -> f32 {
+    let sigma = cfg.medium.min.w;
+    return sigma * medium_density(cfg.medium, p) * exp(-sigma * 0.5 * (a + b)) * (b - a);
 }
 const GLOW_STEPS: u32 = 12u;
 

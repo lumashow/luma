@@ -214,6 +214,8 @@ fn a_red_window_lets_red_daylight_in() {
         let slabs = [three_walls_and_a_roof(), last_wall(true)].concat();
         let shot = |name: &str, colour: Option<(Vec3, Glass)>| {
             let mut frame = inside(&slabs, 0.05, quality);
+            // For the room the window lights: burnt out, red goes white.
+            frame.look.exposure.ev100 = 7.0;
             if let Some((colour, glass)) = colour {
                 glaze(&mut frame, pane, colour, glass);
             }

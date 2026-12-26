@@ -191,22 +191,6 @@ pub(crate) struct AirSky {
     pub faces: [[f32; 4]; 6],
 }
 
-impl AirSky {
-    pub fn indoors(&self) -> f32 {
-        self.faces[0][3]
-    }
-
-    /// The share of the sky's light in the air here, from every side.
-    pub fn mean(&self) -> Vec3 {
-        let sum: Vec3 = self
-            .faces
-            .iter()
-            .map(|face| Vec3::new(face[0], face[1], face[2]))
-            .sum();
-        sum / 6.0
-    }
-}
-
 /// A unit direction in 32 bits (octahedral); `unpack_direction` in
 /// `bounce_common.wgsl` reads it.
 pub(crate) fn pack_direction(d: Vec3) -> u32 {
@@ -429,6 +413,9 @@ pub(crate) fn cluster(
         };
         let cell = (pos(disc) / size).floor().as_ivec3();
         (
+            // The sunny ground through a doorway and the floor inside it are
+            // never one light.
+            disc.indoors > 0.5,
             axis * 2 + usize::from(n[axis] < 0.0),
             cell.x,
             cell.y,
@@ -573,6 +560,9 @@ struct Receiver {
     face: Option<Vec3>,
     /// The disc it is, which sends itself nothing.
     own: Option<usize>,
+    /// In a room under a sky: what it does not see may lie in the sun, and
+    /// be thousands of times brighter than what it does.
+    shaded: bool,
 }
 
 #[derive(Default)]
@@ -594,7 +584,8 @@ struct Emitters<'a> {
     groups: &'a [Group],
     blockers: &'a Blockers,
     error: f32,
-    faintest: f32,
+    /// [`Settings::daylight`].
+    daylight: bool,
 }
 
 impl Emitters<'_> {
@@ -639,7 +630,8 @@ impl Emitters<'_> {
     /// A receiver's links, appended to `out`: those of a disc's `face`, or
     /// with none those of a point in the air, which weighs each emitter by
     /// its size and leaves the facing to each of its six faces.
-    fn links(&self, face: Option<Vec3>, seen: &mut Seen, out: &mut Vec<Link>) {
+    fn links(&self, receiver: &Receiver, seen: &mut Seen, out: &mut Vec<Link>) {
+        let face = receiver.face;
         seen.weight.clear();
         seen.weight.extend(
             seen.size
@@ -660,7 +652,7 @@ impl Emitters<'_> {
         // The air's light is spread over a truss or a lamp's body, which
         // shows less of it than a wall does.
         let allowed = self.error * total * if face.is_some() { 1.0 } else { AIR_ERROR };
-        let floor = allowed * self.faintest;
+        let floor = allowed * if self.daylight { 0.002 } else { 0.05 };
         let (disc_count, patch_count) = (self.discs.len(), self.patches.len());
         let mut link = |node: usize, range: std::ops::Range<usize>| {
             let weight: f32 = seen.weight[range.clone()].iter().sum();
@@ -695,8 +687,11 @@ impl Emitters<'_> {
                 .map(|d| (seen.weight[d] - weight * self.discs[d].area / area).abs())
                 .sum();
             if face.is_none() {
-                let toward: Vec3 = range.map(|d| seen.dir[d] * seen.weight[d]).sum();
+                let toward: Vec3 = range.clone().map(|d| seen.dir[d] * seen.weight[d]).sum();
                 stray += weight - toward.length();
+            }
+            if receiver.shaded && seen.weight[range].contains(&0.0) {
+                stray = f32::INFINITY;
             }
             (weight, stray)
         };
@@ -781,7 +776,7 @@ pub(crate) fn all_threads() -> usize {
 
 fn links(
     emitters: &Emitters<'_>,
-    air: &[Vec3],
+    (air, air_sky): (&[Vec3], &[AirSky]),
     threads: usize,
     stop: &AtomicBool,
 ) -> Option<(Vec<u32>, Vec<Link>)> {
@@ -802,16 +797,18 @@ fn links(
                         at: pos(disc) + face * LIFT,
                         face: Some(face),
                         own: Some(index),
+                        shaded: emitters.daylight && disc.indoors > 0.0,
                     }
                 } else {
                     Receiver {
                         at: air[index - disc_count],
                         face: None,
                         own: None,
+                        shaded: emitters.daylight && air_sky[index - disc_count].faces[0][3] > 0.0,
                     }
                 };
                 emitters.look(&receiver, seen);
-                emitters.links(receiver.face, seen, &mut out);
+                emitters.links(&receiver, seen, &mut out);
                 counts.push((out.len() - before) as u32);
             }
             (counts, out)
@@ -1073,6 +1070,16 @@ pub(crate) fn bake(
     let threads = settings.threads;
     let air = &unbury(&blockers.solid, air, dims, threads, stop)?;
     let mut discs = discs(faces, settings.spacing);
+    let turn = |i: usize| (i as f32 * 0.754_877_7).fract();
+    let views = on_threads(discs.len(), threads, stop, |run, (): &mut ()| {
+        run.map(|i| sky_on_disc(blockers, &discs[i], turn(i)))
+            .collect::<Vec<_>>()
+    })?;
+    for (disc, view) in discs.iter_mut().zip(views.concat()) {
+        disc.sky = view.share.to_array();
+        disc.sky_toward = pack_direction(view.toward);
+        disc.indoors = view.indoors;
+    }
     // What parts a surface in two is another surface standing on it: a
     // tripod's leg in front of a wall hides some of it and parts nothing.
     // Glass does: the ground before a window and behind it are lit apart.
@@ -1095,9 +1102,14 @@ pub(crate) fn bake(
         groups: &groups,
         blockers,
         error: settings.error,
-        faintest: if settings.daylight { 0.002 } else { 0.05 },
+        daylight: settings.daylight,
     };
-    let (mut starts, mut links) = links(&emitters, air, threads, stop)?;
+    let air_sky = on_threads(air.len(), threads, stop, |run, (): &mut ()| {
+        run.map(|i| sky_in_air(blockers, air[i], turn(i)))
+            .collect::<Vec<_>>()
+    })?
+    .concat();
+    let (mut starts, mut links) = links(&emitters, (air, &air_sky), threads, stop)?;
     let (further, more) = super::further::links(
         (&discs, &patches, &groups),
         (&starts, &links),
@@ -1108,21 +1120,6 @@ pub(crate) fn bake(
     let before = links.len() as u32;
     starts.extend(further[1..].iter().map(|start| before + start));
     links.extend(more);
-    let turn = |i: usize| (i as f32 * 0.754_877_7).fract();
-    let views = on_threads(discs.len(), threads, stop, |run, (): &mut ()| {
-        run.map(|i| sky_on_disc(blockers, &discs[i], turn(i)))
-            .collect::<Vec<_>>()
-    })?;
-    let air_sky = on_threads(air.len(), threads, stop, |run, (): &mut ()| {
-        run.map(|i| sky_in_air(blockers, air[i], turn(i)))
-            .collect::<Vec<_>>()
-    })?
-    .concat();
-    for (disc, view) in discs.iter_mut().zip(views.concat()) {
-        disc.sky = view.share.to_array();
-        disc.sky_toward = pack_direction(view.toward);
-        disc.indoors = view.indoors;
-    }
     Some(Baked {
         discs,
         patches,
@@ -1497,8 +1494,10 @@ pub(super) mod tests {
         assert!(stopped.is_none());
     }
 
+    /// The share of the sky's light in the air there, from every side.
     fn share(sky: &AirSky) -> f32 {
-        sky.mean().element_sum() / 3.0
+        let faces = sky.faces.iter().flat_map(|face| &face[..3]);
+        faces.sum::<f32>() / 18.0
     }
 
     #[test]
@@ -1508,7 +1507,7 @@ pub(super) mod tests {
         // A wall is two faces: without its last, the room has an opening.
         let open: Vec<Face> = closed.iter().copied().skip(1).collect();
         let (dark, lit) = (baked(&closed, &[middle], 1.0), baked(&open, &[middle], 1.0));
-        assert!(dark.air_sky[0].indoors() > 0.99 && lit.air_sky[0].indoors() > 0.9);
+        assert!(dark.air_sky[0].faces[0][3] > 0.99 && lit.air_sky[0].faces[0][3] > 0.9);
         assert_eq!(share(&dark.air_sky[0]), 0.0);
         assert!(dark.discs.iter().all(|disc| disc.sky == [0.0; 3]));
         assert!(share(&lit.air_sky[0]) > 0.0);
@@ -1541,7 +1540,8 @@ pub(super) mod tests {
             Vec3::new(2.5, 1.5, 0.5),
         ];
         for (at, sky) in air.iter().zip(&baked(&faces, &air, 1.0).air_sky) {
-            assert!(sky.indoors() < 0.05, "{at} is indoors: {}", sky.indoors());
+            let indoors = sky.faces[0][3];
+            assert!(indoors < 0.05, "{at} is indoors: {indoors}");
         }
     }
 }

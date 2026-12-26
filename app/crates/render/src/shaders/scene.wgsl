@@ -944,7 +944,9 @@ fn shade(
     );
     let occlusion = ao * visibility.r;
     let reflected = reflect(-v, n);
-    let local = bounce_light(in.world, n, reflected, in.clip.xy, dx, dy, !surface.person);
+    let nearness = 1.0 / dot(in.world - globals.camera_pos.xyz, globals.camera_forward.xyz);
+    let nearing = vec2<f32>(dpdx(nearness), dpdy(nearness));
+    let local = bounce_light(in.world, n, reflected, in.clip.xy, nearing, !surface.person);
     // The ambient is the house's bounce off the floor (`house.rs`), a flat
     // stand-in: nothing on a frame whose bounced light is live (`bounce.rs`).
     out += globals.ambient.rgb * glow * diffuse_color * RECIPROCAL_PI * occlusion;

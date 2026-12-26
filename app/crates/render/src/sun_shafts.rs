@@ -225,7 +225,7 @@ pub(crate) struct FrameInput<'a> {
     pub aerial: &'a crate::atmosphere::AerialTextures,
     pub depth: &'a wgpu::TextureView,
     /// `BounceField`, and what each of its air points sees of the sky.
-    pub air_sky: (&'a wgpu::Buffer, &'a wgpu::TextureView),
+    pub fog_sky: (&'a wgpu::Buffer, &'a wgpu::TextureView),
     pub inv_view_proj: Mat4,
     pub quality: Quality,
 }
@@ -344,11 +344,11 @@ impl Cache {
                 },
                 wgpu::BindGroupEntry {
                     binding: 3,
-                    resource: input.air_sky.0.as_entire_binding(),
+                    resource: input.fog_sky.0.as_entire_binding(),
                 },
                 wgpu::BindGroupEntry {
                     binding: 4,
-                    resource: wgpu::BindingResource::TextureView(input.air_sky.1),
+                    resource: wgpu::BindingResource::TextureView(input.fog_sky.1),
                 },
             ],
         });

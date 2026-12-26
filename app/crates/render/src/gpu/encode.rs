@@ -1687,6 +1687,7 @@ impl Renderer {
             // the cloud shadow map, all drawn above; the scene pass reads it.
             let inv_view_proj = view_proj.inverse();
             if shafts.is_some() {
+                self.bounce.encode_fog(&self.gpu.bounce, &mut encoder);
                 self.sun_shafts.encode(
                     &self.gpu.sun_shafts,
                     &self.gpu.device,
@@ -1699,7 +1700,7 @@ impl Renderer {
                         haze_field: (&self.gpu.haze_field.view, &self.gpu.haze_field.sampler),
                         aerial: &aerial,
                         depth: &depth_view,
-                        air_sky: self.bounce.air_sky(),
+                        fog_sky: self.bounce.fog_sky(),
                         inv_view_proj,
                         quality: frame.quality,
                     },
@@ -2583,6 +2584,7 @@ impl Renderer {
                 "composite",
             );
             let composite_glow = self.haze_glow.bindings(8);
+            let bounced = self.bounce.bindings();
             let bind_group = self
                 .gpu
                 .device
@@ -2611,6 +2613,8 @@ impl Renderer {
                         composite_glow[0].clone(),
                         composite_glow[1].clone(),
                         composite_glow[2].clone(),
+                        binding(11, wgpu::BindingResource::TextureView(bounced.air)),
+                        binding(12, bounced.field.as_entire_binding()),
                     ],
                 });
             {

@@ -502,6 +502,12 @@ impl Gpu {
                 glow_entries[1],
                 glow_entries[2],
                 crate::haze_sim::layout_entry(wgpu::ShaderStages::FRAGMENT),
+                // The light surfaces bounce into the haze (`bounce`).
+                wgpu::BindGroupLayoutEntry {
+                    binding: 11,
+                    ..crate::haze_sim::layout_entry(wgpu::ShaderStages::FRAGMENT)
+                },
+                uniform_entry(12, wgpu::ShaderStages::FRAGMENT),
             ],
         });
 

@@ -47,6 +47,11 @@ struct BounceField {
     counts: vec4<u32>,
     // xyz: the eye. w: how much an emitter's size widens its highlight.
     eye: vec4<f32>,
+    // The finer lattice the haze takes the sky's light at: xyz its first
+    // point, w metres between points.
+    fog_origin: vec4<f32>,
+    // xyz: its points along each axis.
+    fog_dims: vec4<f32>,
 };
 
 /// A unit direction and a share, 0 to 1, as one number a half float holds

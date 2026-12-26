@@ -41,7 +41,7 @@ use wgpu::util::DeviceExt;
 
 use crate::frame::{Draw, Frame};
 use crate::quality::QualityBudget;
-use stage::{Stage, AIR_MAX, BLOCK};
+use stage::{Stage, AIR_MAX, BLOCK, FOG_MAX};
 
 /// The low pictures' size, texels: they are cut to the output's size over
 /// the level's step, and the step grows when that would not fit. 1080p
@@ -77,6 +77,8 @@ struct Field {
     air_dims: [f32; 4],
     counts: [u32; 4],
     eye: [f32; 4],
+    fog_origin: [f32; 4],
+    fog_dims: [f32; 4],
 }
 
 /// Fixture light, the sun and the clouds are the relight's, and change
@@ -184,6 +186,7 @@ pub(crate) struct Pipelines {
     /// `pull_patches`, `pull_groups`, `gather_further`, `take_further`,
     /// `gather_discs`, `gather_air`.
     spread: [wgpu::ComputePipeline; 6],
+    fog: wgpu::ComputePipeline,
     low_layout: wgpu::BindGroupLayout,
     low: wgpu::ComputePipeline,
 }
@@ -261,6 +264,8 @@ impl Pipelines {
                 layout_entry(9, storage(true)),
                 layout_entry(10, storage(true)),
                 layout_entry(11, uniform()),
+                layout_entry(12, storage(true)),
+                layout_entry(13, storage_texture(wgpu::TextureViewDimension::D3)),
             ],
         );
         let spread_module = shader(
@@ -271,6 +276,14 @@ impl Pipelines {
                 include_str!("../shaders/bounce_spread.wgsl")
             ),
         );
+        let spreading = |entry_point: &str| {
+            pipeline(
+                "bounce-spread",
+                &[Some(&spread_layout)],
+                &spread_module,
+                entry_point,
+            )
+        };
         let spread = [
             "pull_patches",
             "pull_groups",
@@ -279,14 +292,8 @@ impl Pipelines {
             "gather_discs",
             "gather_air",
         ]
-        .map(|entry_point| {
-            pipeline(
-                "bounce-spread",
-                &[Some(&spread_layout)],
-                &spread_module,
-                entry_point,
-            )
-        });
+        .map(spreading);
+        let fog = spreading("light_fog");
 
         let low_layout = layout(
             "bounce-low",
@@ -335,6 +342,7 @@ impl Pipelines {
             relight,
             spread_layout,
             spread,
+            fog,
             low_layout,
             low,
         }
@@ -363,6 +371,7 @@ struct Resident {
     patches: u32,
     groups: u32,
     air_points: u32,
+    fog_points: u32,
     relight: wgpu::BindGroup,
     spread: wgpu::BindGroup,
     lookup: Lookup,
@@ -397,9 +406,9 @@ pub(crate) struct Bounce {
     matte: wgpu::TextureView,
     mirror: wgpu::TextureView,
     air: wgpu::TextureView,
-    /// What each air point sees of the sky, for the haze (`sun_shafts.wgsl`).
-    air_sky: wgpu::Texture,
-    air_sky_view: wgpu::TextureView,
+    /// How much of the sky's light reaches each of the haze's points
+    /// (`sun_shafts.wgsl`).
+    fog: wgpu::TextureView,
     field: wgpu::Buffer,
     written: Option<Field>,
     /// Every fixture cone of the frame in source order, for the relight's
@@ -458,23 +467,16 @@ impl Bounce {
                 mapped_at_creation: false,
             })
         };
-        let air_sky = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("bounce-air-sky"),
-            size: wgpu::Extent3d {
-                width: AIR_MAX.x,
-                height: AIR_MAX.y,
-                depth_or_array_layers: AIR_MAX.z,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D3,
-            format: FORMAT,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-        });
         Self {
-            air_sky_view: air_sky.create_view(&wgpu::TextureViewDescriptor::default()),
-            air_sky,
+            fog: texture(
+                "bounce-fog",
+                wgpu::Extent3d {
+                    width: FOG_MAX.x,
+                    height: FOG_MAX.y,
+                    depth_or_array_layers: FOG_MAX.z,
+                },
+                wgpu::TextureDimension::D3,
+            ),
             matte: texture("bounce-matte", low, wgpu::TextureDimension::D2),
             mirror: texture("bounce-mirror", low, wgpu::TextureDimension::D2),
             air: texture(
@@ -482,7 +484,7 @@ impl Bounce {
                 wgpu::Extent3d {
                     width: AIR_MAX.x,
                     height: AIR_MAX.y,
-                    depth_or_array_layers: AIR_MAX.z * 6,
+                    depth_or_array_layers: AIR_MAX.z * 7,
                 },
                 wgpu::TextureDimension::D3,
             ),
@@ -510,9 +512,10 @@ impl Bounce {
         }
     }
 
-    /// The field, and what each of its air points sees of the sky.
-    pub(crate) fn air_sky(&self) -> (&wgpu::Buffer, &wgpu::TextureView) {
-        (&self.field, &self.air_sky_view)
+    /// The field, and the share of the sky's light at each of the haze's
+    /// points in it.
+    pub(crate) fn fog_sky(&self) -> (&wgpu::Buffer, &wgpu::TextureView) {
+        (&self.field, &self.fog)
     }
 
     pub(crate) fn bindings(&self) -> crate::environment::LocalBounce<'_> {
@@ -598,16 +601,10 @@ impl Bounce {
         self.enabled && (self.job.is_some() || self.held.0 != self.key)
     }
 
-    fn finish(
-        &mut self,
-        pipelines: &Pipelines,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        probe: &wgpu::Buffer,
-    ) {
+    fn finish(&mut self, pipelines: &Pipelines, device: &wgpu::Device, probe: &wgpu::Buffer) {
         if let Some(job) = self.job.take() {
             if let Ok(Some(stage)) = job.done.recv() {
-                self.install(pipelines, device, queue, probe, stage);
+                self.install(pipelines, device, probe, stage);
             }
         }
     }
@@ -634,7 +631,7 @@ impl Bounce {
         if let Some(job) = &self.job {
             match job.done.try_recv() {
                 Ok(Some(stage)) => {
-                    self.install(pipelines, device, queue, probe, stage);
+                    self.install(pipelines, device, probe, stage);
                     self.job = None;
                 }
                 Ok(None) | Err(TryRecvError::Disconnected) => self.job = None,
@@ -668,7 +665,7 @@ impl Bounce {
                 }
             }
             if !self.live_view {
-                self.finish(pipelines, device, queue, probe);
+                self.finish(pipelines, device, probe);
             }
         }
         if let Some((stage, sun)) = self.stage.as_mut().zip(frame.directional) {
@@ -718,7 +715,6 @@ impl Bounce {
         &mut self,
         pipelines: &Pipelines,
         device: &wgpu::Device,
-        queue: &wgpu::Queue,
         probe: &wgpu::Buffer,
         stage: Stage,
     ) {
@@ -757,30 +753,13 @@ impl Bounce {
         let landed = zeroed("bounce-landed", discs * 2);
         let daylight = zeroed("bounce-daylight", discs);
         let air_sky = storage_init("bounce-air-sky", bytemuck::cast_slice(&baked.air_sky));
-        let texels: Vec<[half::f16; 4]> = baked
-            .air_sky
-            .iter()
-            .map(|sky| {
-                sky.mean()
-                    .extend(sky.indoors())
-                    .to_array()
-                    .map(half::f16::from_f32)
-            })
-            .collect();
-        queue.write_texture(
-            self.air_sky.as_image_copy(),
-            bytemuck::cast_slice(&texels),
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(stage.air.dims.x * 8),
-                rows_per_image: Some(stage.air.dims.y),
-            },
-            wgpu::Extent3d {
-                width: stage.air.dims.x,
-                height: stage.air.dims.y,
-                depth_or_array_layers: stage.air.dims.z,
-            },
-        );
+        let (fog, fog_sky) = match &stage.fog {
+            Some((fog, sky)) => (
+                *fog,
+                storage_init("bounce-fog-sky", bytemuck::cast_slice(sky)),
+            ),
+            None => (stage.air, air_sky.clone()),
+        };
         let air_points = stage.air.dims.x * stage.air.dims.y * stage.air.dims.z;
         let field = Field {
             origin: stage.cells.origin.extend(stage.cells.step).to_array(),
@@ -789,6 +768,8 @@ impl Bounce {
             air_dims: stage.air.dims.as_vec3().extend(0.0).to_array(),
             counts: [discs as u32, patches as u32, groups as u32, air_points],
             eye: [0.0; 4],
+            fog_origin: fog.origin.extend(fog.step).to_array(),
+            fog_dims: fog.dims.as_vec3().extend(0.0).to_array(),
         };
         let relight = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("bounce-relight"),
@@ -819,6 +800,8 @@ impl Bounce {
                 entry(9, daylight.as_entire_binding()),
                 entry(10, air_sky.as_entire_binding()),
                 entry(11, probe.as_entire_binding()),
+                entry(12, fog_sky.as_entire_binding()),
+                entry(13, wgpu::BindingResource::TextureView(&self.fog)),
             ],
         });
         self.stage = Some(Resident {
@@ -830,6 +813,7 @@ impl Bounce {
             patches: patches as u32,
             groups: groups as u32,
             air_points,
+            fog_points: fog.dims.element_product(),
             relight,
             spread,
             lookup: Lookup {
@@ -839,6 +823,21 @@ impl Bounce {
             },
         });
         self.stages += 1;
+    }
+
+    /// The sky's light at the haze's points: before the pass that marches the
+    /// haze ([`crate::sun_shafts`]) reads it.
+    pub(crate) fn encode_fog(&self, pipelines: &Pipelines, encoder: &mut wgpu::CommandEncoder) {
+        let Some(stage) = self.stage.as_ref().filter(|_| self.enabled) else {
+            return;
+        };
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("bounce-fog"),
+            timestamp_writes: None,
+        });
+        pass.set_pipeline(&pipelines.fog);
+        pass.set_bind_group(0, &stage.spread, &[]);
+        pass.dispatch_workgroups(stage.fog_points.div_ceil(64), 1, 1);
     }
 
     /// Light the discs by this frame's light, then spread it: before the

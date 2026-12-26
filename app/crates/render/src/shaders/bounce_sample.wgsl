@@ -65,8 +65,7 @@ fn bounce_tap(
     world: vec3<f32>,
     n: vec3<f32>,
     pixel: vec2<f32>,
-    dx: vec3<f32>,
-    dy: vec3<f32>,
+    nearing: vec2<f32>,
 ) -> BounceTap {
     var tap: BounceTap;
     tap.weight = 0.0;
@@ -75,11 +74,12 @@ fn bounce_tap(
         return tap;
     }
     // Where this surface would be at that texel, had it gone on flat: the
-    // texel saw the same surface if it is that far away.
+    // texel saw the same surface if it is that far away. Over the picture a
+    // flat surface's distance is no straight line, but one over it is.
     let forward = globals.camera_forward.xyz;
     let away = (vec2<f32>(texel) + 0.5) * bounce_field.air_dims.w - pixel;
-    let there = dot(world + dx * away.x + dy * away.y - globals.camera_pos.xyz, forward);
     let depth = dot(world - globals.camera_pos.xyz, forward);
+    let there = 1.0 / max(1.0 / depth + dot(nearing, away), 1e-4);
     let shine = textureLoad(bounce_mirror, texel, 0);
     // And if it faces the same way: a case against a wall is as far away
     // as the wall.
@@ -90,16 +90,15 @@ fn bounce_tap(
     return tap;
 }
 
-/// The bounced light at `world`, which draws at `pixel`. `dx` and `dy` are
-/// the point's screen derivatives. `built` is a surface of the venue: the
+/// The bounced light at `world`, which draws at `pixel`. `nearing` is
+/// how one over its distance ahead changes from pixel to pixel. `built` is a surface of the venue: the
 /// discs are cut from those, and one beside a person says nothing of them.
 fn bounce_light(
     world: vec3<f32>,
     n: vec3<f32>,
     r: vec3<f32>,
     pixel: vec2<f32>,
-    dx: vec3<f32>,
-    dy: vec3<f32>,
+    nearing: vec2<f32>,
     built: bool,
 ) -> BounceLight {
     var result: BounceLight;
@@ -131,7 +130,7 @@ fn bounce_light(
     var total = 0.0;
     for (var k = 0; k < 4; k++) {
         let o = vec2<i32>(k & 1, k >> 1);
-        let tap = bounce_tap(clamp(corner + o, vec2<i32>(0), last), world, n, pixel, dx, dy);
+        let tap = bounce_tap(clamp(corner + o, vec2<i32>(0), last), world, n, pixel, nearing);
         let share = (mix(1.0 - f.x, f.x, f32(o.x)) * mix(1.0 - f.y, f.y, f32(o.y)) + 0.01) * tap.weight;
         matte += share * tap.matte;
         mirror += share * tap.mirror;
@@ -145,7 +144,7 @@ fn bounce_light(
         for (var k = 0; k < 16; k++) {
             let o = vec2<i32>(k & 3, k >> 2) - 1;
             if (o.x == 0 || o.x == 1) && (o.y == 0 || o.y == 1) { continue; }
-            let tap = bounce_tap(clamp(corner + o, vec2<i32>(0), last), world, n, pixel, dx, dy);
+            let tap = bounce_tap(clamp(corner + o, vec2<i32>(0), last), world, n, pixel, nearing);
             matte += tap.weight * tap.matte;
             mirror += tap.weight * tap.mirror;
             total += tap.weight;

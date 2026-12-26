@@ -45,6 +45,10 @@ struct BounceLink { node: u32, weight: f32, size: f32, dir: u32 };
 // The sky probe's mean, then its lobes on +x -x +y -y +z -z
 // (`environment_ambient.wgsl`): E / pi.
 @group(0) @binding(11) var<uniform> probe: array<vec4<f32>, 7>;
+// What the haze sees of the sky at each of its points, as `air_sky`, and the
+// share of an open sky's light it comes to this frame (`sun_shafts.wgsl`).
+@group(0) @binding(12) var<storage, read> fog_sky: array<BounceAirSky>;
+@group(0) @binding(13) var fog_out: texture_storage_3d<rgba16float, write>;
 
 /// The surface's own shine of a light `size` big in its sky, toward `l`,
 /// widened by that size so neighbouring lights join up.
@@ -173,7 +177,9 @@ fn gather_discs(@builtin(global_invocation_id) id: vec3<u32>) {
 // Each point in the air: the bounced light on six faces, +x -x +y -y +z -z,
 // each a slab of the air texture along z. A point has one list of links,
 // and each face takes of a link what comes from its side. `a` is whether
-// it is indoors, as a disc's is.
+// it is indoors, as a disc's is. A seventh slab holds the surfaces' light
+// from every side at once, the mean radiance, for the haze: the sky's it has
+// from `light_fog`.
 @compute @workgroup_size(64)
 fn gather_air(@builtin(global_invocation_id) id: vec3<u32>) {
     if id.x >= field.counts.w { return; }
@@ -193,14 +199,36 @@ fn gather_air(@builtin(global_invocation_id) id: vec3<u32>) {
         minus[1] += sent * max(-l.y, 0.0);
         minus[2] += sent * max(-l.z, 0.0);
     }
+    // A light all round puts pi of itself on each of six faces.
+    let around = (plus[0] + plus[1] + plus[2] + minus[0] + minus[1] + minus[2]) / (6.0 * 3.14159265);
     for (var axis = 0u; axis < 3u; axis++) {
         plus[axis] += indoors * 3.14159265 * sky.faces[axis * 2u].rgb * probe[1u + axis * 2u].rgb;
         minus[axis] += indoors * 3.14159265 * sky.faces[axis * 2u + 1u].rgb * probe[2u + axis * 2u].rgb;
     }
     let dims = vec3<u32>(field.air_dims.xyz);
     let at = vec3<u32>(id.x % dims.x, (id.x / dims.x) % dims.y, id.x / (dims.x * dims.y));
+    textureStore(air_out, vec3<u32>(at.xy, at.z + 6u * dims.z), vec4<f32>(around, 1.0));
     for (var axis = 0u; axis < 3u; axis++) {
         textureStore(air_out, vec3<u32>(at.xy, at.z + (axis * 2u) * dims.z), vec4<f32>(plus[axis], indoors));
         textureStore(air_out, vec3<u32>(at.xy, at.z + (axis * 2u + 1u) * dims.z), vec4<f32>(minus[axis], indoors));
     }
+}
+
+// Each of the haze's points: the share of an open sky's light that reaches
+// it, side by side, so a window to the sunset brings its colour. `a` is
+// whether it is indoors.
+@compute @workgroup_size(64)
+fn light_fog(@builtin(global_invocation_id) id: vec3<u32>) {
+    let dims = vec3<u32>(field.fog_dims.xyz);
+    if id.x >= dims.x * dims.y * dims.z { return; }
+    let sky = fog_sky[id.x];
+    var light = vec3<f32>(0.0);
+    var open = vec3<f32>(0.0);
+    for (var face = 0u; face < 6u; face++) {
+        let lobe = probe[1u + face].rgb;
+        light += sky.faces[face].rgb * lobe;
+        open += lobe;
+    }
+    let at = vec3<u32>(id.x % dims.x, (id.x / dims.x) % dims.y, id.x / (dims.x * dims.y));
+    textureStore(fog_out, at, vec4<f32>(light / max(open, vec3<f32>(1e-9)), sky.faces[0].w));
 }
