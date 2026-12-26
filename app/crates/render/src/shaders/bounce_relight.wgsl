@@ -10,7 +10,8 @@
 // A fixture that turns red sends red off the floor in the frame it turns.
 // Beams and haze are left out: discs are surfaces.
 //
-// A disc sends out its matte colour times the direct light found here: the
+// A disc sends out its own glow and its matte colour times the direct light
+// found here: the
 // light bounces once, and nothing of one frame's light is left in the next.
 //
 // Each workgroup is 64 discs that lie together. It first lists, in
@@ -180,6 +181,12 @@ fn bounce_crowd_light(disc: BounceDisc) -> vec3<f32> {
     );
 }
 
+/// A disc's own light, radiance: `pack_glow` (`bounce/bake.rs`).
+fn bounce_glow(packed: u32) -> vec3<f32> {
+    let mantissa = vec3<u32>(packed, packed >> 9u, packed >> 18u) & vec3<u32>(511u);
+    return vec3<f32>(mantissa) * exp2(f32(packed >> 27u) - 24.0);
+}
+
 @compute @workgroup_size(64)
 fn bounce_relight(
     @builtin(global_invocation_id) id: vec3<u32>,
@@ -204,5 +211,5 @@ fn bounce_relight(
         let share = vec3<f32>(0.2126, 0.7152, 0.0722);
         known = (1.0 - disc.indoors) * dot(day, share) / max(dot(landing, share), 1e-9);
     }
-    bounce_radiosity[id.x] = vec4<f32>(disc.matte * landing + bounce_crowd_light(disc), known);
+    bounce_radiosity[id.x] = vec4<f32>(disc.matte * landing + bounce_crowd_light(disc) + 3.14159265 * bounce_glow(disc.glow), known);
 }

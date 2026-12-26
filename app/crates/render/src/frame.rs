@@ -7,14 +7,14 @@ use crate::assets::{HdrImage, Library};
 use crate::overlay::Overlay;
 use crate::panel::Panel;
 use crate::scene_desc::{Geometry, Model, PrimitiveState, Scene};
-use luma_scene::Aabb;
 use luma_scene::coords::{three_pose_from_data, three_to_world_basis, world_from_three};
 use luma_scene::definition::{Beam, Definition, Drive};
 use luma_scene::luminaire::{
-    Lens, Luminaire, ModelKind, PIXEL_FIELD_DEG, beam_direction, cone_from_opening, cone_of_beam,
-    is_procedural, lens_for, luminaire_for, model_kind, output_lumens, pixel_lens,
+    beam_direction, cone_from_opening, cone_of_beam, is_procedural, lens_for, luminaire_for,
+    model_kind, output_lumens, pixel_lens, Lens, Luminaire, ModelKind, PIXEL_FIELD_DEG,
 };
-use luma_scene::mesh::{Glb, Image, Material, MeshData, Vertex, box_mesh};
+use luma_scene::mesh::{box_mesh, Glb, Image, Material, MeshData, Vertex};
+use luma_scene::Aabb;
 
 pub type Definitions = std::collections::BTreeMap<String, Definition>;
 
@@ -2105,13 +2105,11 @@ mod tests {
         frame.open_room_to_camera();
         assert_eq!(frame.draws.len() + frame.room_hidden.len(), before);
         let opaque = frame.draws.len() - frame.transparent.len();
-        assert!(
-            frame.draws[opaque..]
-                .iter()
-                .zip(&frame.transparent)
-                .any(|(draw, kind)| *kind == Transparent::FadingWall
-                    && draw.model.transform_vector3(Vec3::Z).x < -0.9)
-        );
+        assert!(frame.draws[opaque..]
+            .iter()
+            .zip(&frame.transparent)
+            .any(|(draw, kind)| *kind == Transparent::FadingWall
+                && draw.model.transform_vector3(Vec3::Z).x < -0.9));
     }
 
     #[test]

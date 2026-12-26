@@ -6,9 +6,10 @@ use std::collections::BTreeMap;
 
 use glam::{Mat4, Vec3};
 use luma_render::{
-    Frame, Renderer, build_frame,
+    build_frame,
     frame::{Draw, FixtureCone, MaterialTextures, Transparent},
     scene_desc::{CameraPose, Exposure, Metering, Quality, RenderSettings, Scene},
+    Frame, Renderer,
 };
 use luma_scene::environment::{VenueEnvironment, VenueHaze};
 use luma_scene::luminaire::Lens;

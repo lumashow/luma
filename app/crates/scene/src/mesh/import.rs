@@ -65,8 +65,8 @@ pub enum Omission {
     Animations,
     Cameras,
     VertexColors,
-    /// Blended and cut-out materials are drawn solid.
-    Transparency,
+    /// Cut-out materials are drawn solid.
+    CutOuts,
     /// A texture that stops or mirrors at its edge repeats instead.
     TextureWrapping,
     /// Maps laid out on other coordinates than the base colour's, or on none.
@@ -86,7 +86,7 @@ impl fmt::Display for Omission {
             Self::Animations => "animations",
             Self::Cameras => "cameras",
             Self::VertexColors => "vertex colors",
-            Self::Transparency => "transparency",
+            Self::CutOuts => "cut-out transparency",
             Self::TextureWrapping => "texture edge modes",
             Self::TextureCoordinates => "textures on a second set of coordinates",
             Self::Extension(name) => return write!(f, "the {name} extension"),
@@ -431,7 +431,10 @@ impl<'a> Importer<'a> {
         omit(document.scenes().len() > 1, Omission::OtherScenes);
         omit(document.animations().len() > 0, Omission::Animations);
         for name in document.extensions_used() {
-            omit(true, Omission::Extension(shown(name)));
+            omit(
+                name != "KHR_materials_transmission",
+                Omission::Extension(shown(name)),
+            );
         }
 
         let mut nodes = Vec::new();
@@ -687,8 +690,8 @@ impl<'a> Importer<'a> {
             ),
             (primitive.morph_targets().len() > 0, Omission::MorphTargets),
             (
-                material.alpha_mode() != gltf::material::AlphaMode::Opaque,
-                Omission::Transparency,
+                material.alpha_mode() == gltf::material::AlphaMode::Mask,
+                Omission::CutOuts,
             ),
             (
                 maps.iter().any(|&(set, _)| set != uv_set || !has_uvs),
@@ -1330,7 +1333,7 @@ pub(super) mod tests {
             { "attributes": colored, "material": 0, "targets": [{ "POSITION": 0 }] },
             { "attributes": attributes, "mode": 1 },
         ]);
-        model.json["materials"] = json!([{ "alphaMode": "BLEND" }]);
+        model.json["materials"] = json!([{ "alphaMode": "MASK" }]);
         model.json["cameras"] =
             json!([{ "type": "perspective", "perspective": { "yfov": 1, "znear": 1 } }]);
         model.json["skins"] = json!([{ "joints": [0] }]);
@@ -1350,7 +1353,7 @@ pub(super) mod tests {
                 Omission::MorphTargets,
                 Omission::Cameras,
                 Omission::VertexColors,
-                Omission::Transparency,
+                Omission::CutOuts,
                 Omission::Extension("KHR_lights_punctual".into()),
             ])
         );

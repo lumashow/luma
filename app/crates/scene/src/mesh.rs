@@ -107,7 +107,11 @@ impl Material {
         } else {
             color * glass.share
         };
-        if glass.closed { tint.powf(0.5) } else { tint }
+        if glass.closed {
+            tint.powf(0.5)
+        } else {
+            tint
+        }
     }
 }
 
@@ -243,6 +247,41 @@ impl Glb {
             .map(|p| size_of_val(&*p.vertices) + size_of_val(&*p.indices));
         let images = self.images.iter().map(|image| image.rgba.len());
         meshes.chain(images).sum()
+    }
+
+    /// Ordinary surfaces that give off light: the area of them, square metres,
+    /// when it is too much of the model to be lamps, signs or screens. A
+    /// model's maker sets this to keep its pictures from being dark, and here
+    /// it lights the room for good.
+    #[must_use]
+    pub fn plain_glow(&self) -> Option<f32> {
+        const LAMPS_M2: f32 = 20.0;
+        const LAMPS_SHARE: f32 = 0.25;
+        let (mut all, mut glowing) = (0.0, 0.0);
+        for (node, world) in self
+            .nodes
+            .iter()
+            .zip(self.world_matrices(Mat4::IDENTITY, &HashMap::new()))
+        {
+            for primitive in node.primitives.iter().map(|&p| &self.primitives[p]) {
+                let at =
+                    |i: u32| world.transform_point3(primitive.vertices[i as usize].position.into());
+                let area: f32 = primitive
+                    .indices
+                    .chunks_exact(3)
+                    .map(|t| (at(t[1]) - at(t[0])).cross(at(t[2]) - at(t[0])).length() / 2.0)
+                    .sum();
+                // A screen has a picture of its own to show. One that is the
+                // surface's paint again is that same trick.
+                let picture = primitive.emissive_image.is_some()
+                    && primitive.emissive_image != primitive.base_color_image;
+                all += area;
+                if primitive.material.emissive.max_element() > 0.01 && !picture {
+                    glowing += area;
+                }
+            }
+        }
+        (glowing > LAMPS_M2 && glowing > LAMPS_SHARE * all).then_some(glowing)
     }
 
     /// World matrices for every node, parents before children.
@@ -830,7 +869,21 @@ fn closed(positions: &[[f32; 3]], indices: &[u32]) -> bool {
 mod tests {
     use glam::{Vec3, Vec4};
 
-    use super::{Glass, Material, closed, creased_normals, generated_tangents};
+    use super::{closed, creased_normals, generated_tangents, Glass, Material};
+
+    #[test]
+    fn glowing_walls_are_told_from_a_lamp() {
+        let model = |size: f32, emissive: Vec3| {
+            let material = Material {
+                emissive,
+                ..Material::default()
+            };
+            Glb::solid(super::box_mesh(Vec3::splat(size)), material)
+        };
+        assert!(model(8.0, Vec3::splat(0.1)).plain_glow().is_some());
+        assert_eq!(model(8.0, Vec3::ZERO).plain_glow(), None);
+        assert_eq!(model(0.5, Vec3::ONE).plain_glow(), None);
+    }
 
     /// A pane modelled as a sheet and one modelled as a box tint light alike.
     #[test]
@@ -871,6 +924,8 @@ mod tests {
         }
         assert_eq!(Material::default().through(Vec4::ONE), Vec3::ZERO);
     }
+
+    use super::Glb;
 
     #[test]
     fn creased_normals_smooth_shallow_folds_and_keep_hard_edges() {

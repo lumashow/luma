@@ -1385,11 +1385,19 @@ fn pixel_tile(pixel: f32, tile_count: u32) -> u32 {
 }
 
 fn finite(value: f32, fallback: f32) -> f32 {
-    if value.is_finite() { value } else { fallback }
+    if value.is_finite() {
+        value
+    } else {
+        fallback
+    }
 }
 
 fn finite_vec(value: Vec3, fallback: Vec3) -> Vec3 {
-    if value.is_finite() { value } else { fallback }
+    if value.is_finite() {
+        value
+    } else {
+        fallback
+    }
 }
 
 /// This is what keeps a volume straddling the eye plane from claiming the whole

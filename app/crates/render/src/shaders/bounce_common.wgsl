@@ -27,7 +27,8 @@ struct BounceDisc {
     indoors: f32,
     // The share of an open surface's sky that reaches it.
     sky: vec3<f32>,
-    pad: f32,
+    // Its own light, packed (`bounce_glow` in `bounce_relight.wgsl`).
+    glow: u32,
 };
 
 // `Field` in `bounce.rs`.

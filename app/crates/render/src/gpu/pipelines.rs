@@ -11,13 +11,13 @@ use super::descriptors::{
     depth_array_entry, depth_state, rw_storage_entry, storage_entry, texture_entry, uniform_entry,
 };
 use super::materials::{
-    MaterialDefaults, TextureEncoding, material_bind_group, upload_texture_view,
+    material_bind_group, upload_texture_view, MaterialDefaults, TextureEncoding,
 };
-use super::scene_pipelines::{ScenePipelineSource, mesh_vertex_layout};
+use super::scene_pipelines::{mesh_vertex_layout, ScenePipelineSource};
 use super::stats::RendererProfile;
 use super::targets::shadow_texture_array;
 use super::wgsl::{
-    UNCLEARED, beam_transport_wgsl, composite_wgsl, scene_bindings_wgsl, scene_wgsl, shader,
+    beam_transport_wgsl, composite_wgsl, scene_bindings_wgsl, scene_wgsl, shader, UNCLEARED,
 };
 use super::{Channels, Gpu, MSAA_SAMPLES, SCENE_FORMAT};
 

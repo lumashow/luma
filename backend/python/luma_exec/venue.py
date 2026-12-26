@@ -1865,7 +1865,10 @@ class Venue:
 
         In Blender, work in metres with Z up and the foot at world zero.
         At zero yaw, Blender +Y faces the audience. Export glTF Binary with
-        the default +Y up conversion and embed textures. Each import makes a
+        the default +Y up conversion and embed textures. Glass lets light
+        through in its colour when its material has transmission or alpha
+        blending. An emissive surface lights the room, so keep it for lamps,
+        signs and screens. Each import makes a
         new piece. When the last copy is removed, its uploaded file stays
         available for undo. The local cache releases it after a grace period.
         Use `import_gdtf` for a light with controls. Read `nodes(ids=[booth])`

@@ -221,11 +221,9 @@ mod tests {
         device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
         let view = readback.slice(..).get_mapped_range().unwrap();
         let values: &[[f32; 2]] = bytemuck::cast_slice(&view);
-        assert!(
-            values
-                .iter()
-                .all(|v| v.iter().all(|x| (0.0..1.0).contains(x)))
-        );
+        assert!(values
+            .iter()
+            .all(|v| v.iter().all(|x| (0.0..1.0).contains(x))));
         assert!(
             values.iter().all(|v| (v[0] - v[1]).abs() > 0.01),
             "the shadow integration repeats its samples after eight frames"

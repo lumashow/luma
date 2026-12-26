@@ -399,7 +399,7 @@ mod tests {
             json!([{"type": "perspective", "perspective": {"yfov": 1.0, "znear": 0.1}}]);
         model.json["nodes"][0]["camera"] = json!(0);
         model.json["materials"] = json!([{
-            "alphaMode": "BLEND",
+            "alphaMode": "MASK",
             "extensions": {"KHR_materials_ior": {"ior": 1.4}},
         }]);
         model.json["meshes"][0]["primitives"][0]["material"] = json!(0);
@@ -412,7 +412,7 @@ mod tests {
         )
         .unwrap();
         let omitted = from_slice(&made).unwrap().omitted;
-        assert!(omitted.contains(&Omission::Transparency));
+        assert!(omitted.contains(&Omission::CutOuts));
         assert!(omitted.contains(&Omission::Extension("KHR_materials_ior".into())));
         assert!(!omitted.contains(&Omission::Cameras));
         let (json, _) = chunks(&made).unwrap();

@@ -10,34 +10,34 @@ use crate::light_index::{LightCore, LightIndexInput, LightRest};
 use crate::pass_profile::Base;
 use crate::quality::QualityBudget;
 use crate::shadow::{
-    FIXTURE_SHADOW_SIZE, MAX_FIXTURE_SHADOWS, ShadowCacheKey, assign_shadow_slots,
-    fixture_shadow_caster_hash, fixture_shadow_matrix, fixture_shadow_planes,
-    fixture_shadow_texture_array, shadow_matrix_bits,
+    assign_shadow_slots, fixture_shadow_caster_hash, fixture_shadow_matrix, fixture_shadow_planes,
+    fixture_shadow_texture_array, shadow_matrix_bits, ShadowCacheKey, FIXTURE_SHADOW_SIZE,
+    MAX_FIXTURE_SHADOWS,
 };
 use crate::viewport::PRESENTATION_SLOTS;
 
-use super::buffers::{ResidentGeometry, local_bounding_sphere, pad_at_least_one};
+use super::buffers::{local_bounding_sphere, pad_at_least_one, ResidentGeometry};
 use super::camera::{
-    CameraMatrices, camera_matrices, cascade_cache_keys, cascade_matrices, opaque_depth_hash,
-    sun_casters, world_sphere,
+    camera_matrices, cascade_cache_keys, cascade_matrices, opaque_depth_hash, sun_casters,
+    world_sphere, CameraMatrices,
 };
 use super::descriptors::{
     binding, depth_attachment, depth_attachment_load, depth_attachment_transient,
 };
-use super::materials::{MaterialKey, TextureKey, material_bind_group, upload_texture_view};
+use super::materials::{material_bind_group, upload_texture_view, MaterialKey, TextureKey};
 use super::pipelines::overlay_pipeline_index;
 use super::readback::{
-    Completion, Finish, FrameFacts, PendingFrame, PendingProfile, claim_start_timestamp,
+    claim_start_timestamp, Completion, Finish, FrameFacts, PendingFrame, PendingProfile,
 };
 use super::stats::{CpuSpans, FixtureShadowCpuSpans, ShadowStats, SubmissionCpuSpans};
 use super::targets::PresentationTarget;
 use super::uniforms::{
-    CompositeUniform, FixtureShadowMatrix, Globals, HazeUniform, Instance, OverlayInstance,
-    SurfaceClusterUniform, instance_of,
+    instance_of, CompositeUniform, FixtureShadowMatrix, Globals, HazeUniform, Instance,
+    OverlayInstance, SurfaceClusterUniform,
 };
 use super::{
-    CAMERA_NEAR, CASCADE_BLEND, CASCADE_COUNT, CASCADE_SPLITS, Destination, Gpu, QUERY_COUNT,
-    Renderer, SCENE_FORMAT, SHADOW_SIZE, Transport,
+    Destination, Gpu, Renderer, Transport, CAMERA_NEAR, CASCADE_BLEND, CASCADE_COUNT,
+    CASCADE_SPLITS, QUERY_COUNT, SCENE_FORMAT, SHADOW_SIZE,
 };
 
 /// Haze march samples per light for a light the software visibility

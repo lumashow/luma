@@ -29,9 +29,9 @@ pub(crate) mod bake;
 mod panes;
 pub(crate) mod stage;
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
 use glam::Vec3;
@@ -39,7 +39,7 @@ use wgpu::util::DeviceExt;
 
 use crate::frame::{Draw, Frame};
 use crate::quality::QualityBudget;
-use stage::{AIR_MAX, BLOCK, Stage};
+use stage::{Stage, AIR_MAX, BLOCK};
 
 /// The low pictures' size, texels: they are cut to the output's size over
 /// the level's step, and the step grows when that would not fit. 1080p
@@ -95,6 +95,9 @@ fn key(frame: &Frame, opaque: usize, budget: stage::Budget) -> u64 {
             m.base_color.z,
             m.metallic,
             m.roughness,
+            m.emissive.x,
+            m.emissive.y,
+            m.emissive.z,
         ]) {
             bytes.extend(value.to_bits().to_le_bytes());
         }

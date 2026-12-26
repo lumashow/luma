@@ -32,13 +32,27 @@ pub(super) fn load(hash: &FileHash, path: &Path, budget: &mut Budget) -> Result<
     Ok(decode(hash, &bytes, budget)?.0)
 }
 
-pub(crate) fn validate(bytes: &[u8]) -> Result<BTreeSet<Omission>> {
+/// What its maker should know of a model that can be read, each a sentence
+/// about it without its name.
+pub(crate) fn validate(bytes: &[u8]) -> Result<Vec<String>> {
     let hash = FileHash::of(bytes);
     let mut budget = Budget::default();
-    if let Some((_, omitted)) = hit(&hash, &mut budget)? {
-        return Ok(omitted);
+    let (glb, omitted) = match hit(&hash, &mut budget)? {
+        Some(model) => model,
+        None => decode(&hash, bytes, &mut budget)?,
+    };
+    let mut notes: Vec<String> = omitted
+        .iter()
+        .map(|omission| format!("is drawn without {omission}"))
+        .collect();
+    if let Some(area) = glb.plain_glow() {
+        notes.push(format!(
+            "has {area:.0} m2 of plain emissive surface, which lights the room like a lamp. \
+             Set emissive to black on ordinary walls, floors and ceilings, and light them with \
+             fixtures or the house level"
+        ));
     }
-    Ok(decode(&hash, bytes, &mut budget)?.1)
+    Ok(notes)
 }
 
 type Model = (Arc<Glb>, BTreeSet<Omission>);

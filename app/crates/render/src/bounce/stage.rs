@@ -1,10 +1,11 @@
 use std::sync::atomic::AtomicBool;
 
-use glam::{UVec3, Vec3};
+use glam::{UVec3, Vec2, Vec3, Vec4};
 use luma_scene::bvh::TriMesh;
+use luma_scene::mesh::Image;
 
 use super::bake::{self, Baked, Blockers, Face, Settings};
-use super::panes::{Pane, Panes};
+use super::panes::{Colours, Pane, Panes};
 use crate::frame::{Draw, Frame};
 
 /// A triangle narrower than this, in metres, carries no discs: a tube's
@@ -43,11 +44,42 @@ pub(crate) struct Budget {
     pub search: bool,
 }
 
+/// Faces whose glow an image shapes: a screen, a poster. Read on the bake's
+/// thread.
+struct Sign {
+    first: usize,
+    uvs: Vec<[Vec2; 3]>,
+    image: Image,
+}
+
+impl Sign {
+    /// Each face glows as brightly as its image does on the whole.
+    fn light(&self, faces: &mut [Face]) {
+        const POINTS: u32 = 16;
+        let colours = Colours::of(&self.image);
+        for (face, &[a, b, c]) in faces[self.first..].iter_mut().zip(&self.uvs) {
+            let sum: Vec4 = (0..POINTS)
+                .map(|i| {
+                    let (u, v) = bake::even(i, POINTS, 0.0);
+                    let (u, v) = if u + v > 1.0 {
+                        (1.0 - u, 1.0 - v)
+                    } else {
+                        (u, v)
+                    };
+                    colours.at(a + (b - a) * u + (c - a) * v)
+                })
+                .sum();
+            face.glow *= sum.truncate() / POINTS as f32;
+        }
+    }
+}
+
 pub(crate) struct Input {
     faces: Vec<Face>,
     positions: Vec<Vec3>,
     triangles: Vec<[u32; 3]>,
     panes: Vec<Pane>,
+    signs: Vec<Sign>,
     lo: Vec3,
     hi: Vec3,
     /// Where the air points go: round what stands there, without the
@@ -78,6 +110,7 @@ pub(crate) fn input(frame: &Frame, opaque: usize, budget: Budget) -> Option<Inpu
     let mut faces = Vec::new();
     let mut positions = Vec::new();
     let mut triangles = Vec::new();
+    let mut signs = Vec::new();
     let mut lo = Vec3::splat(f32::INFINITY);
     let mut hi = Vec3::splat(f32::NEG_INFINITY);
     let mut ground = None;
@@ -101,6 +134,15 @@ pub(crate) fn input(frame: &Frame, opaque: usize, budget: Budget) -> Option<Inpu
             continue;
         }
         walled |= mesh.key.starts_with(crate::frame::ROOM_PANEL);
+        let mut sign = draw
+            .textures
+            .emissive
+            .filter(|_| material.emissive != Vec3::ZERO)
+            .map(|image| Sign {
+                first: faces.len(),
+                uvs: Vec::new(),
+                image: frame.images[image].image.clone(),
+            });
         let first = positions.len() as u32;
         for vertex in mesh.vertices.iter() {
             let p = draw.model.transform_point3(Vec3::from(vertex.position));
@@ -137,9 +179,16 @@ pub(crate) fn input(frame: &Frame, opaque: usize, budget: Budget) -> Option<Inpu
                     f0,
                     roughness: material.roughness,
                     ground: false,
+                    glow: material.emissive,
                 });
+                if let Some(sign) = &mut sign {
+                    sign.uvs.push(
+                        [tri[0], tri[1], tri[2]].map(|i| mesh.vertices[i as usize].uv.into()),
+                    );
+                }
             }
         }
+        signs.extend(sign);
     }
     if !lo.is_finite() || !hi.is_finite() {
         return None;
@@ -168,6 +217,7 @@ pub(crate) fn input(frame: &Frame, opaque: usize, budget: Budget) -> Option<Inpu
                 f0: Vec3::splat(0.04),
                 roughness,
                 ground: true,
+                glow: Vec3::ZERO,
             });
         }
         lo = lo.min(corners[0]);
@@ -203,6 +253,7 @@ pub(crate) fn input(frame: &Frame, opaque: usize, budget: Budget) -> Option<Inpu
         positions,
         triangles,
         panes,
+        signs,
         lo,
         hi,
         air: (air.0.with_z(lo.z), air.1),
@@ -260,15 +311,19 @@ fn air(lo: Vec3, hi: Vec3) -> Lattice {
 
 pub(crate) fn build(input: Input, stop: &AtomicBool) -> Option<Stage> {
     let Input {
-        faces,
+        mut faces,
         positions,
         triangles,
         panes,
+        signs,
         lo,
         hi,
         air: (air_lo, air_hi),
         settings,
     } = input;
+    for sign in &signs {
+        sign.light(&mut faces);
+    }
     let blockers = Blockers {
         solid: TriMesh::new(positions, triangles),
         panes: Panes::new(&panes),

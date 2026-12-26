@@ -1,7 +1,7 @@
 use glam::{Mat4, Vec3};
 
 use crate::frame::{Draw, Frame};
-use crate::shadow::{ShadowCacheKey, shadow_matrix_bits};
+use crate::shadow::{shadow_matrix_bits, ShadowCacheKey};
 
 use super::{CAMERA_FAR, CAMERA_NEAR, CASCADE_COUNT, CASCADE_SPLITS, SHADOW_SIZE};
 
@@ -247,11 +247,9 @@ mod tests {
         assert!((depth(CAMERA_NEAR) - 1.0).abs() < 1e-5);
         assert!(depth(CAMERA_FAR).abs() < 1e-6);
         let samples = [CAMERA_NEAR, 1.0, 10.0, 100.0, CAMERA_FAR];
-        assert!(
-            samples
-                .windows(2)
-                .all(|pair| depth(pair[0]) > depth(pair[1]))
-        );
+        assert!(samples
+            .windows(2)
+            .all(|pair| depth(pair[0]) > depth(pair[1])));
     }
 
     #[test]

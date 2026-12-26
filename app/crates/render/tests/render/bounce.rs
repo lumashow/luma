@@ -698,3 +698,35 @@ fn a_laser_line_on_a_deck_colours_the_wall_behind_it() {
     );
     assert!(redness(on) > 1.5, "the wall took no red: {on}");
 }
+
+/// A glowing panel in a dark hall lights the wall across from it in its own
+/// colour.
+#[test]
+fn a_glowing_panel_lights_the_room() {
+    let mut renderer = Renderer::new().unwrap();
+    for quality in [Quality::High, Quality::Low] {
+        let mut lit = |emissive: Vec3| {
+            let mut frame = bare_hall(
+                Vec3::new(3.0, -5.5, 2.2),
+                Vec3::new(-1.0, 1.5, 1.2),
+                quality,
+            );
+            let panel = Material { emissive, ..MATTE };
+            add_boxes(
+                &mut frame,
+                &[
+                    (Vec3::new(-1.0, 3.0, 2.0), Vec3::new(8.0, 0.2, 4.0), MATTE),
+                    (Vec3::new(-1.0, -1.0, 0.3), Vec3::new(6.0, 2.0, 0.6), panel),
+                ],
+            );
+            let at = project(&frame, Vec3::new(-1.0, 2.9, 1.6));
+            let pixels = renderer.render(&frame, WIDTH, HEIGHT, 1).unwrap();
+            mean(&pixels, at, 12)
+        };
+        let (dark, green) = (lit(Vec3::ZERO), lit(Vec3::new(0.0, 1.0, 0.0)));
+        assert!(
+            green.y > dark.y + 0.02 && green.y > 1.5 * green.x.max(green.z),
+            "{quality:?}: the wall took no green: {green} against {dark}"
+        );
+    }
+}

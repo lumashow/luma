@@ -22,8 +22,8 @@
 //!   point on the other side of a barrier does not take the disc's light.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Mutex;
 
 use bytemuck::{Pod, Zeroable};
 use glam::{IVec3, UVec3, Vec3};
@@ -48,6 +48,9 @@ pub(crate) struct Face {
     /// Whether it is the ground, which outdoors the sky probe already holds
     /// lit by the sun and the sky.
     pub ground: bool,
+    /// What it gives of its own light, whatever lands on it: radiance, as
+    /// [`luma_scene::mesh::Material::emissive`].
+    pub glow: Vec3,
 }
 
 /// `BounceDisc` in `bounce_common.wgsl`.
@@ -77,7 +80,8 @@ pub(crate) struct Disc {
     pub indoors: f32,
     /// [`SkyView::share`].
     pub sky: [f32; 3],
-    pub _pad: f32,
+    /// [`Face::glow`], as [`pack_glow`] packs it.
+    pub glow: u32,
 }
 
 /// `BouncePatch` in `bounce_common.wgsl`: a run of discs.
@@ -302,11 +306,30 @@ pub(crate) fn discs(faces: &[Face], spacing: f32) -> Vec<Disc> {
                 sky_toward: 0,
                 indoors: 0.0,
                 sky: [0.0; 3],
-                _pad: 0.0,
+                glow: pack_glow(face.glow),
             });
         }
     }
     out
+}
+
+/// Three nine-bit mantissas over one exponent: half a percent of the
+/// brightest channel, in the space of one float. The shader's copy is
+/// `bounce_glow` (`bounce_relight.wgsl`).
+fn pack_glow(glow: Vec3) -> u32 {
+    let most = glow.max_element();
+    if most <= 1e-6 {
+        return 0;
+    }
+    // The least power of two over the brightest channel.
+    let exponent = (most.min(6e4).log2().floor() as i32 + 1).max(-15);
+    let scale = 2f32.powi(9 - exponent);
+    let [r, g, b] = (glow * scale)
+        .round()
+        .clamp(Vec3::ZERO, Vec3::splat(511.0))
+        .to_array()
+        .map(|channel| channel as u32);
+    r | g << 9 | b << 18 | ((exponent + 15) as u32) << 27
 }
 
 fn pos(disc: &Disc) -> Vec3 {
@@ -796,7 +819,7 @@ const ROOF_COS: f32 = 0.8;
 
 /// Point `i` of `count` spread evenly over the unit square, turned by `turn`
 /// so neighbouring receivers do not all miss the same window.
-fn even(i: u32, count: u32, turn: f32) -> (f32, f32) {
+pub(super) fn even(i: u32, count: u32, turn: f32) -> (f32, f32) {
     let u = (i as f32 + 0.5) / count as f32;
     let v = (i as f32 * 0.618_034 + turn).fract();
     (u, v)
@@ -1136,6 +1159,7 @@ mod tests {
             f0: Vec3::splat(0.04),
             roughness: 0.9,
             ground: false,
+            glow: Vec3::ZERO,
         })
     }
 

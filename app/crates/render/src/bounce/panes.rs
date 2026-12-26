@@ -15,18 +15,19 @@ pub(crate) struct Pane {
     pub image: Option<Image>,
 }
 
-/// Its colour texture brought down to at most this many texels a side: a ray
+/// A texture is brought down to at most this many texels a side: a ray
 /// stands for a cone of light, and a disc's sun for a square metre of window.
 const TEXELS: u32 = 32;
 
-struct Colours {
+/// An image seen from afar.
+pub(super) struct Colours {
     size: UVec2,
     /// Linear, alpha as it is.
     texels: Vec<Vec4>,
 }
 
 impl Colours {
-    fn of(image: &Image) -> Self {
+    pub(super) fn of(image: &Image) -> Self {
         let from = UVec2::new(image.width, image.height).max(UVec2::ONE);
         let size = from.min(UVec2::splat(TEXELS));
         let mut sums = vec![(Vec4::ZERO, 0.0f32); (size.x * size.y) as usize];
@@ -53,7 +54,7 @@ impl Colours {
         Self { size, texels }
     }
 
-    fn at(&self, uv: Vec2) -> Vec4 {
+    pub(super) fn at(&self, uv: Vec2) -> Vec4 {
         let size = self.size.as_vec2();
         let at = ((uv - uv.floor()) * size)
             .as_uvec2()
