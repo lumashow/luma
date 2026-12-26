@@ -8,8 +8,14 @@
 //! what they make too much of goes out the extract, so the haze is uneven
 //! the way the air leaves it, not pulled toward one level everywhere. The
 //! renderer reads its density through `medium_density` (`medium.wgsl`), in
-//! units of the room's mean. Outdoors, with no walls to hold it, the haze is
-//! the procedural field.
+//! units of the room's mean.
+//!
+//! The venue's geometry stops the air (`haze_walls.rs`): haze goes round a
+//! wall and out by a door. Where a building closes a room in, the house air
+//! and the room's mean are that room's, and the air round it is the open
+//! air's: clear in a venue with no sky, and under one the procedural field.
+//! Open air with no building on it is the procedural field and nothing else:
+//! a grid over a field is too coarse to show an eddy the field does not.
 //!
 //! The grids span the room from the floor up, 2 m past it: as many air
 //! cells as the quality level spends (400 000 at High), each holding the
@@ -23,10 +29,13 @@
 //! procedural clouds, layered like a room the hazers have worked for a
 //! while, and runs a second of air over it before it is drawn.
 
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+
 use bytemuck::{Pod, Zeroable};
 use glam::{UVec3, Vec3};
 
 use crate::frame::Frame;
+use crate::haze_walls::{Input, Walls};
 
 /// The binding the renderer's medium reads the haze at (`medium.wgsl`).
 pub(crate) const BINDING: u32 = 30;
@@ -82,6 +91,8 @@ struct Step {
     controls: [f32; 4],
     haze: [f32; 4],
     tiles: [u32; 4],
+    room: [f32; 4],
+    vents: [[f32; 4]; 4],
 }
 
 #[repr(C)]
@@ -247,6 +258,7 @@ impl Pipelines {
                 entry(6, storage(true)),
                 entry(7, storage(false)),
                 entry(8, storage(false)),
+                entry(9, storage(true)),
             ],
         });
         let read = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -371,6 +383,11 @@ impl Pipelines {
 
 struct State {
     grid: Grid,
+    /// What `walls` was found from ([`obstacle_key`]), `None` for no walls
+    /// yet.
+    key: Option<u64>,
+    walls: Walls,
+    walls_buffer: wgpu::Buffer,
     steps: wgpu::Buffer,
     hazers: wgpu::Buffer,
     heat: wgpu::Buffer,
@@ -415,6 +432,11 @@ impl State {
             wgpu::BufferUsages::empty(),
         );
         let totals = storage("haze-sim-totals", 8, wgpu::BufferUsages::empty());
+        let walls_buffer = storage(
+            "haze-sim-walls",
+            u64::from(grid.levels()) * 4,
+            wgpu::BufferUsages::COPY_DST,
+        );
         let hazers = storage(
             "haze-sim-hazers",
             (MAX_HAZERS * std::mem::size_of::<GpuHazer>()) as u64,
@@ -483,6 +505,7 @@ impl State {
                 bind(6, tiles.as_entire_binding()),
                 bind(7, mg.as_entire_binding()),
                 bind(8, totals.as_entire_binding()),
+                bind(9, walls_buffer.as_entire_binding()),
             ],
         });
         let read = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -508,6 +531,9 @@ impl State {
         });
         Self {
             grid,
+            key: None,
+            walls: Walls::none(&grid),
+            walls_buffer,
             steps,
             hazers,
             heat,
@@ -523,14 +549,33 @@ impl State {
     }
 }
 
+/// The search for the walls of a stage that changed, off the frame's thread.
+struct Search {
+    grid: Grid,
+    key: u64,
+    done: Receiver<Walls>,
+}
+
 #[derive(Default)]
 pub(crate) struct Sim {
     state: Option<State>,
+    search: Option<Search>,
 }
 
-pub(crate) fn domain(frame: &Frame) -> Option<Grid> {
+/// Everything [`Walls::of`] reads.
+fn obstacle_key(frame: &Frame) -> u64 {
+    let fixtures = frame
+        .draws
+        .iter()
+        .filter(|draw| crate::frame::is_luminaire(frame, draw))
+        .count();
+    crate::shadow::draws_identity(frame, crate::haze_walls::obstacles(frame))
+        .wrapping_add(fixtures as u64)
+}
+
+fn domain(frame: &Frame) -> Option<Grid> {
     let cells = crate::quality::QualityBudget::of(frame.quality).haze_sim?;
-    if frame.sky.is_some() || !(frame.haze_density >= 0.001) {
+    if !(frame.haze_density >= 0.001) {
         return None;
     }
     if let Some(walls) = frame.walls {
@@ -544,7 +589,50 @@ pub(crate) fn domain(frame: &Frame) -> Option<Grid> {
     Grid::over(lo, (bounds.max - inset).max(lo + 1.0), cells)
 }
 
+impl State {
+    fn write_walls(&self, queue: &wgpu::Queue) {
+        queue.write_buffer(
+            &self.walls_buffer,
+            0,
+            bytemuck::cast_slice(&self.walls.cells),
+        );
+    }
+}
+
 impl Sim {
+    /// The walls of `frame`, once they are found, if the state's are not
+    /// them. A `live` frame does not wait: it takes the newest found for
+    /// `grid`, even as a piece is dragged and they are of a moment ago.
+    fn search_walls(&mut self, frame: &Frame, grid: Grid, live: bool) -> Option<(u64, Walls)> {
+        let key = obstacle_key(frame);
+        if !live {
+            self.search = None;
+            let current = self.state.as_ref()?.key == Some(key);
+            return (!current).then(|| (key, Walls::find(&Input::of(frame, grid))));
+        }
+        let found = self.search.as_ref().map(|search| search.done.try_recv());
+        let mut walls = None;
+        if !matches!(found, None | Some(Err(TryRecvError::Empty))) {
+            let search = self.search.take()?;
+            if let (Some(Ok(new)), true) = (found, search.grid == grid) {
+                walls = Some((search.key, new));
+            }
+        }
+        let known = walls.as_ref().map(|(key, _)| *key);
+        let known = known.or(self.state.as_ref()?.key);
+        if self.search.is_none() && known != Some(key) {
+            let input = Input::of(frame, grid);
+            let (send, done) = mpsc::channel();
+            std::thread::spawn(move || {
+                profiling::scope!("haze walls");
+                // Nobody is left to tell when the stage is closed first.
+                let _ = send.send(Walls::find(&input));
+            });
+            self.search = Some(Search { grid, key, done });
+        }
+        walls
+    }
+
     pub(crate) fn update(
         &mut self,
         device: &wgpu::Device,
@@ -553,6 +641,7 @@ impl Sim {
         noise: &crate::haze_field::HazeField,
         encoder: &mut wgpu::CommandEncoder,
         frame: &Frame,
+        live: bool,
         queries: &mut crate::pass_profile::PassQueries<'_>,
     ) -> Option<Reading> {
         let Some(grid) = domain(frame) else {
@@ -560,9 +649,24 @@ impl Sim {
             return None;
         };
         if self.state.as_ref().is_none_or(|state| state.grid != grid) {
-            self.state = Some(State::new(device, pipelines, grid, noise));
+            let state = State::new(device, pipelines, grid, noise);
+            state.write_walls(queue);
+            self.state = Some(state);
+        }
+        if let Some((key, walls)) = self.search_walls(frame, grid, live) {
+            let state = self.state.as_mut().expect("allocated above");
+            (state.key, state.walls) = (Some(key), walls);
+            // A piece moved in view stands in the haze that was there. A still
+            // is of the stage as it is, whatever was drawn before.
+            state.seeded &= live;
+            state.write_walls(queue);
         }
         let state = self.state.as_mut().expect("allocated above");
+        let sky = frame.sky.is_some();
+        if sky && !state.walls.enclosed && (frame.walls.is_none() || state.key.is_none()) {
+            state.seeded = false;
+            return None;
+        }
         let appearance = frame.haze_appearance.sanitized();
         let now = f64::from(if frame.time.is_finite() {
             frame.time
@@ -617,6 +721,13 @@ impl Sim {
                 grid.tiles().z,
                 heat.len() as u32,
             ],
+            room: [
+                (state.walls.room.max(1) * 8) as f32,
+                f32::from(u8::from(sky)),
+                0.0,
+                0.0,
+            ],
+            vents: state.walls.vents.map(|at| at.extend(0.0).to_array()),
         };
         let slots = steps + u32::from(seed);
         for k in 0..slots {

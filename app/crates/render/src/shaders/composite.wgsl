@@ -396,7 +396,7 @@ fn haze_debug(uv: vec2<f32>, raw_depth: f32, scene: vec3<f32>) -> vec4<f32> {
     let steps = 64u;
     for (var i = 0u; i < steps; i += 1u) {
         let p = cfg.camera_pos.xyz + dir * mix(t0, t1, (f32(i) + 0.5) / f32(steps));
-        sum += medium_simulated(m, p);
+        sum += medium_simulated(m, p).x;
     }
     // On the control's scale, then over the default room's 0.5.
     let d = sum / f32(steps) * m.min.w / 0.06 / 0.5;

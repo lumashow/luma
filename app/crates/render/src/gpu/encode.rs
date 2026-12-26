@@ -96,6 +96,7 @@ impl Renderer {
             &self.gpu.haze_field,
             &mut encoder,
             frame,
+            temporal,
             &mut pass_queries,
         );
         let haze_sim_view = self.haze_sim.view(&self.gpu.haze_sim.idle).clone();

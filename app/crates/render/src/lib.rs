@@ -42,6 +42,7 @@ mod haze_field;
 mod haze_glow;
 mod haze_phase;
 mod haze_sim;
+mod haze_walls;
 pub mod house;
 mod hue_housing;
 pub mod image_out;

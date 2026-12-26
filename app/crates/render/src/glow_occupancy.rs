@@ -130,17 +130,9 @@ impl Occupancy {
         }
         self.built.put_in_use(hash.finish(), || {
             profiling::scope!("glow occupancy");
-            let mut solid = Solid::new((min, max), size);
+            let mut solid = Solid::over((min, max), size);
             for draw in casters() {
-                let mesh = &frame.meshes[draw.mesh];
-                for ids in mesh.indices.chunks_exact(3) {
-                    let corner = |i: usize| {
-                        draw.model.transform_point3(Vec3::from_array(
-                            mesh.vertices[ids[i] as usize].position,
-                        ))
-                    };
-                    solid.mark([corner(0), corner(1), corner(2)]);
-                }
+                solid.mark_mesh(&frame.meshes[draw.mesh], &draw.model);
             }
             let view = levels_view(device, queue, &solid, size, levels);
             Built { view, solid }
@@ -183,10 +175,11 @@ fn levels_view(
 
 impl Solid {
     pub(crate) fn empty() -> Self {
-        Self::new((Vec3::ZERO, Vec3::ONE), [0; 3])
+        Self::over((Vec3::ZERO, Vec3::ONE), [0; 3])
     }
 
-    fn new((min, max): (Vec3, Vec3), size: [u32; 3]) -> Self {
+    /// Nothing yet, between the two corners, in `size` cells.
+    pub(crate) fn over((min, max): (Vec3, Vec3), size: [u32; 3]) -> Self {
         let dims = UVec3::from_array(size) * SUB;
         Self {
             dims,
@@ -194,6 +187,15 @@ impl Solid {
             sub: (max - min) / dims.max(UVec3::ONE).as_vec3(),
             marks: vec![false; dims.element_product() as usize],
             touched: vec![false; size.iter().product::<u32>() as usize],
+        }
+    }
+
+    pub(crate) fn mark_mesh(&mut self, mesh: &luma_scene::mesh::MeshData, model: &glam::Mat4) {
+        for ids in mesh.indices.chunks_exact(3) {
+            let corner = |i: usize| {
+                model.transform_point3(Vec3::from_array(mesh.vertices[ids[i] as usize].position))
+            };
+            self.mark([corner(0), corner(1), corner(2)]);
         }
     }
 
@@ -208,7 +210,7 @@ impl Solid {
     /// faces most, each column of sub-cells it overlaps takes the depths
     /// its plane spans across the column, so the work is its area in
     /// sub-cells, clipped to the grid, however large it is.
-    fn mark(&mut self, [a, b, c]: [Vec3; 3]) {
+    pub(crate) fn mark(&mut self, [a, b, c]: [Vec3; 3]) {
         if ![a, b, c].iter().all(|p| p.is_finite()) {
             return;
         }
@@ -300,6 +302,62 @@ impl Solid {
     fn index(&self, p: Vec3) -> Option<usize> {
         let at = self.sub_cell(p)?;
         Some((at.x + self.dims.x * (at.y + self.dims.y * at.z)) as usize)
+    }
+
+    /// [`Self::openness`] of a grid with nothing in it.
+    pub(crate) fn clear(size: [u32; 3]) -> Vec<[f32; 3]> {
+        let cells = UVec3::from_array(size);
+        (0..cells.element_product())
+            .map(|i| {
+                let at = [
+                    i % cells.x,
+                    (i / cells.x) % cells.y,
+                    i / (cells.x * cells.y),
+                ];
+                at.map(|along| if along == 0 { 0.0 } else { 1.0 })
+            })
+            .collect()
+    }
+
+    /// How open the way from each cell's middle to the middles of the cells
+    /// at −x, −y and −z is: the share of its [`SUB`]² straight lines that meet
+    /// nothing. The grid's own low sides are closed.
+    pub(crate) fn openness(&self, size: [u32; 3]) -> Vec<[f32; 3]> {
+        const HALF: u32 = SUB / 2;
+        let cells = UVec3::from_array(size);
+        let index = |at: UVec3| (at.x + self.dims.x * (at.y + self.dims.y * at.z)) as usize;
+        let touched = |c: UVec3| self.touched[(c.x + cells.x * (c.y + cells.y * c.z)) as usize];
+        let mut out = Vec::with_capacity(cells.element_product() as usize);
+        for i in 0..cells.element_product() {
+            let c = UVec3::new(
+                i % cells.x,
+                (i / cells.x) % cells.y,
+                i / (cells.x * cells.y),
+            );
+            out.push([0, 1, 2].map(|axis| {
+                if c[axis] == 0 {
+                    return 0.0;
+                }
+                let mut before = c;
+                before[axis] -= 1;
+                if !touched(c) && !touched(before) {
+                    return 1.0;
+                }
+                let mut stopped = 0;
+                for line in 0..SUB * SUB {
+                    let mut at = c * SUB;
+                    at[(axis + 1) % 3] += line % SUB;
+                    at[(axis + 2) % 3] += line / SUB;
+                    let first = at[axis] - HALF;
+                    stopped += u32::from((first..first + SUB).any(|k| {
+                        at[axis] = k;
+                        self.marks[index(at)]
+                    }));
+                }
+                1.0 - stopped as f32 / (SUB * SUB) as f32
+            }));
+        }
+        out
     }
 
     fn blocking(&self, size: [u32; 3]) -> Vec<[f32; 3]> {
@@ -440,7 +498,7 @@ mod tests {
     use super::*;
 
     fn walled() -> Solid {
-        let mut solid = Solid::new((Vec3::ZERO, Vec3::splat(2.0)), [2; 3]);
+        let mut solid = Solid::over((Vec3::ZERO, Vec3::splat(2.0)), [2; 3]);
         for k in 0..2 * SUB {
             for j in 0..2 * SUB {
                 let at = Vec3::new(0.4, j as f32, k as f32) * solid.sub + 0.5 * solid.sub;
@@ -453,7 +511,7 @@ mod tests {
 
     #[test]
     fn triangles_mark_what_they_pass_through() {
-        let mut solid = Solid::new((Vec3::ZERO, Vec3::splat(2.0)), [2; 3]);
+        let mut solid = Solid::over((Vec3::ZERO, Vec3::splat(2.0)), [2; 3]);
         let corners = [
             Vec3::new(0.3, -1.0, -1.0),
             Vec3::new(0.4, 3.0, -1.0),
@@ -493,7 +551,7 @@ mod tests {
 
     #[test]
     fn a_small_triangle_marks_its_sub_cell() {
-        let mut solid = Solid::new((Vec3::ZERO, Vec3::splat(2.0)), [2; 3]);
+        let mut solid = Solid::over((Vec3::ZERO, Vec3::splat(2.0)), [2; 3]);
         let at = Vec3::new(0.3, 0.3, 0.3);
         solid.mark([
             at,

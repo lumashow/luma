@@ -732,7 +732,7 @@ impl RenderSettings {
         if !self.haze.enabled || !(self.haze.density > 0.0) {
             return false;
         }
-        if self.sky.is_none() {
+        if self.sky.is_none() || self.walls().is_some() {
             return crate::quality::QualityBudget::of(self.quality)
                 .haze_sim
                 .is_some();

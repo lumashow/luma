@@ -6,8 +6,9 @@
 //
 // The air: each cell holds the velocity on its -x, -y and -z faces and the
 // temperature above ambient at its middle, all in one vec4. A face on the
-// domain's boundary is a wall and always 0. The haze: one density per fine
-// cell, in units of the room's mean (1 = what the Haze control describes).
+// domain's boundary is a wall and always 0, and so is one a surface closes
+// (`haze_walls.rs`). The haze: one density per fine cell, in units of the
+// room's mean (1 = what the Haze control describes).
 //
 // Every pass reads one region and writes another (or only its own cells),
 // so no thread reads what another writes in the same dispatch. The haze
@@ -30,6 +31,10 @@ struct Step {
     haze: vec4<f32>,
     // xyz: tiles of 8 air cells per axis; w: heat sources.
     tiles: vec4<u32>,
+    // x: haze cells in the room; y: the haze of the open air round it.
+    room: vec4<f32>,
+    // xyz: where each vent is: 0 and 1 supply, 2 and 3 extract.
+    vents: array<vec4<f32>, 4>,
 };
 
 struct Level {
@@ -67,6 +72,21 @@ struct Hazer {
 // cannot change the sum.
 @group(0) @binding(8) var<storage, read_write> totals: array<atomic<u32>, 2>;
 
+// For every level: how open a cell's -x, -y and -z faces are, a byte each,
+// and the flags below.
+@group(0) @binding(9) var<storage, read> walls: array<u32>;
+const ROOM: u32 = 1u << 24u;
+const OUTSIDE: u32 = 1u << 25u;
+const EDGE: u32 = 1u << 26u;
+const NEAR: u32 = 1u << 27u;
+// Each cell's own low faces, as a share of them open.
+fn openness(wall: u32) -> vec3<f32> {
+    return unpack4x8unorm(wall).xyz;
+}
+fn wall_of(c: vec3<i32>) -> u32 {
+    return walls[air_index(c)];
+}
+
 // Read by the passes that trace.
 @group(1) @binding(0) var velocity: texture_3d<f32>;
 @group(1) @binding(1) var velocity_sampler: sampler;
@@ -87,10 +107,11 @@ const TOTAL_SCALE: f32 = 64.0;
 // How fast the house brings the room's mean back to the Haze control's,
 // seconds.
 const HOLD_S: f32 = 20.0;
+// How long haze that leaves the room lasts in the open air, seconds.
+const CLEARS_S: f32 = 4.0;
 
-// ---- the house air: supply
-// low in the back corners, blowing toward the stage, and extract in the
-// roof, a little behind the middle. The audience is at +y.
+// ---- the house air: supply low in the room's back corners, blowing toward
+// the stage, and extract in its roof (`haze_walls::vents`).
 struct Vent {
     at: vec3<f32>,
     aim: vec3<f32>,
@@ -102,21 +123,10 @@ const VENT_DEPTH: f32 = 0.6;
 fn domain_hi() -> vec3<f32> {
     return sim.origin.xyz + vec3<f32>(air_dims()) * sim.origin.w;
 }
-// Vent `k`: 0 and 1 supply, 2 and 3 extract.
 fn vent(k: u32) -> Vent {
-    let lo = sim.origin.xyz;
-    let hi = domain_hi();
-    let middle = 0.5 * (lo + hi);
-    let side = select(-1.0, 1.0, (k & 1u) == 1u);
-    let spread = max(0.5 * (hi.x - lo.x) - 2.0, 0.0);
-    if k < 2u {
-        let back = max(hi.y - 1.0, middle.y);
-        return Vent(vec3<f32>(middle.x + side * spread, back, lo.z + 0.6), vec3<f32>(0.0, -1.0, 0.0));
-    }
-    let along = middle.y + 0.1 * (hi.y - lo.y);
-    return Vent(vec3<f32>(middle.x + side * min(spread, 5.0), along, max(hi.z - 0.6, middle.z)), vec3<f32>(0.0, 0.0, 1.0));
+    return Vent(sim.vents[k].xyz, select(vec3<f32>(0.0, 0.0, 1.0), vec3<f32>(0.0, -1.0, 0.0), k < 2u));
 }
-// How much of vent `k`'s outflow `x` is in, 0 to 1.
+// How much of vent `k`'s outflow `x`, in the room, is in, 0 to 1.
 fn vent_weight(k: u32, x: vec3<f32>) -> f32 {
     let v = vent(k);
     let r = x - v.at;
@@ -264,6 +274,68 @@ fn haze_at(base: u32, x: vec3<f32>) -> Sample {
     return sample_of(s, f);
 }
 
+// Whether the way from air cell `from_c` to `to`, a cell or less off on each
+// axis, goes through open faces.
+fn reaches(from_c: vec3<i32>, to: vec3<i32>) -> bool {
+    var c = from_c;
+    for (var axis = 0u; axis < 3u; axis++) {
+        if c[axis] == to[axis] { continue; }
+        let own = max(c[axis], to[axis]);
+        c[axis] = own;
+        if openness(wall_of(c))[axis] <= 0.0 { return false; }
+        c[axis] = to[axis];
+    }
+    return true;
+}
+fn air_cell_at(x: vec3<f32>) -> vec3<i32> {
+    return clamp(vec3<i32>(floor((x - sim.origin.xyz) / sim.origin.w)), vec3<i32>(0), air_dims() - 1);
+}
+// The haze as `haze_at` reads it, by a wall: a trace from `home` stops at a
+// closed face, and only haze on its side of one is blended.
+fn haze_beside(base: u32, x_in: vec3<f32>, home: vec3<i32>) -> Sample {
+    var x = x_in;
+    var c = home;
+    let cell = sim.origin.w;
+    for (var axis = 0u; axis < 3u; axis++) {
+        let end = air_cell_at(x)[axis];
+        let by = clamp(end - c[axis], -1, 1);
+        if by == 0 { continue; }
+        var face = c;
+        face[axis] += max(by, 0);
+        if openness(wall_of(face))[axis] > 0.0 {
+            c[axis] += by;
+        } else {
+            let side = sim.origin[axis] + f32(face[axis]) * cell;
+            x[axis] = side - f32(by) * 0.01 * cell;
+        }
+    }
+    let own = air_cell_at(x);
+    let d = fine_dims();
+    let g = clamp((x - sim.origin.xyz) / (0.5 * cell) - 0.5, vec3<f32>(0.0), vec3<f32>(d - 1) - 1e-3);
+    let c0 = min(vec3<i32>(floor(g)), d - 2);
+    let f = g - vec3<f32>(c0);
+    var out = Sample(0.0, 1e30, 0.0);
+    var weight = 0.0;
+    for (var k = 0u; k < 8u; k++) {
+        let step = vec3<i32>(i32(k & 1u), i32((k >> 1u) & 1u), i32(k >> 2u));
+        let q = c0 + step;
+        if !reaches(own, q / 2) { continue; }
+        let s = haze[base + fine_index(q)];
+        let w3 = mix(1.0 - f, f, vec3<f32>(step));
+        let w = w3.x * w3.y * w3.z;
+        out.value += w * s;
+        weight += w;
+        out.low = min(out.low, s);
+        out.high = max(out.high, s);
+    }
+    out.value /= max(weight, 1e-6);
+    return out;
+}
+fn haze_from(base: u32, x: vec3<f32>, home: vec3<i32>, near: bool) -> Sample {
+    if near { return haze_beside(base, x, home); }
+    return haze_at(base, x);
+}
+
 // Where a stored air quantity of cell `c` sits.
 fn component_place(c: vec3<i32>, component: u32) -> vec3<f32> {
     let axis = vec3<f32>(vec3<bool>(component == 0u, component == 1u, component == 2u));
@@ -301,13 +373,14 @@ fn seed_haze(@builtin(global_invocation_id) id: vec3<u32>) {
     let up = (x.z - sim.origin.z) / max(span.z, 1.0);
     let back = (x.y - sim.origin.y) / max(span.y, 1.0);
     let layer = mix(0.6, 1.4, smoothstep(0.06, 0.95, up)) * mix(1.2, 0.8, back);
-    let seeded = max(layer * (1.0 + sim.haze.w * contrast), 0.0);
+    let outside = (wall_of(fine_coord(i) / 2) & OUTSIDE) != 0u;
+    let seeded = select(max(layer * (1.0 + sim.haze.w * contrast), 0.0), sim.room.y, outside);
     let parity = u32(sim.clock.x);
     haze[(1u - parity) * sim.fine.w + i] = seeded;
     haze[parity * sim.fine.w + i] = seeded;
     if i == 0u {
         // The first step takes the room as at the mean it is held to.
-        let mean = u32(f32(sim.fine.w) * TOTAL_SCALE);
+        let mean = u32(sim.room.x * TOTAL_SCALE);
         atomicStore(&totals[0], mean);
         atomicStore(&totals[1], mean);
     }
@@ -490,10 +563,12 @@ fn forces(@builtin(global_invocation_id) id: vec3<u32>) {
     kelvin = clamp(kelvin * exp(-dt / 40.0), -60.0, 60.0);
 
     var faces = v.xyz;
+    let wall = wall_of(c);
+    let open = openness(wall);
     let reach = max(sim.origin.w, 0.25);
     for (var axis = 0u; axis < 3u; axis++) {
         let e = vec3<i32>(vec3<bool>(axis == 0u, axis == 1u, axis == 2u));
-        if c[axis] == 0 {
+        if open[axis] <= 0.0 {
             faces[axis] = 0.0;
             continue;
         }
@@ -517,7 +592,7 @@ fn forces(@builtin(global_invocation_id) id: vec3<u32>) {
             jet(&jets, x, h.at.xyz + h.aim.xyz * 0.3, h.aim.xyz, 4.5 * min(o, 2.0), max(0.22, reach), max(0.25, reach));
         }
         // The house air.
-        for (var k = 0u; k < 4u; k++) {
+        for (var k = 0u; k < 4u && (wall & ROOM) != 0u; k++) {
             let v = vent(k);
             let speed = select(EXTRACT_SPEED, SUPPLY_SPEED, k < 2u) * sim.controls.y;
             jet(&jets, x, v.at, v.aim, speed, VENT_RADIUS, VENT_DEPTH);
@@ -555,6 +630,19 @@ fn level_coord(l: u32, i: u32) -> vec3<i32> {
     return vec3<i32>(vec3<u32>(i % d.x, (i / d.x) % d.y, i / (d.x * d.y)));
 }
 
+// How open the face from cell `c` of a level to its neighbour `k` is, 0 off
+// the grid.
+fn way(l: u32, offset: u32, c: vec3<i32>, k: u32) -> f32 {
+    let axis = k >> 1u;
+    // The high neighbour's own low face, or this cell's.
+    var q = c;
+    if (k & 1u) == 0u {
+        q[axis] += 1;
+        if q[axis] >= level_dims(l)[axis] { return 0.0; }
+    }
+    return openness(walls[level_index(l, offset, q)])[axis];
+}
+
 // A closed room fixes pressure only up to a constant, and a warm-started
 // solve lets it drift until differences drown in rounding; (L − ε) p = f
 // pins it.
@@ -572,19 +660,25 @@ struct Around {
     count: f32,
 };
 fn around(l: u32, offset: u32, c: vec3<i32>) -> Around {
-    let d = level_dims(l);
     var a = Around(0.0, 0.0);
     for (var k = 0u; k < 6u; k++) {
-        let q = c + NEIGHBOURS[k];
-        if inside(q, d) {
-            a.sum += mg[level_index(l, offset, q)].x;
-            a.count += 1.0;
+        let open = way(l, offset, c, k);
+        if open > 0.0 {
+            a.sum += open * mg[level_index(l, offset, c + NEIGHBOURS[k])].x;
+            a.count += open;
         }
     }
     return a;
 }
+// Whether the pressure at `j` is the weather's: the open air at the grid's
+// edge, which takes and gives whatever the room does.
+fn held(j: u32) -> bool {
+    return (walls[j] & EDGE) != 0u;
+}
 fn residual(l: u32, offset: u32, c: vec3<i32>) -> f32 {
-    let m = mg[level_index(l, offset, c)];
+    let j = level_index(l, offset, c);
+    if held(j) { return 0.0; }
+    let m = mg[j];
     let a = around(l, offset, c);
     return m.y - (a.sum - (a.count + epsilon(l)) * m.x);
 }
@@ -599,11 +693,18 @@ fn divergence(@builtin(global_invocation_id) id: vec3<u32>) {
     }
     let c = air_coord(i);
     let d = air_dims();
-    let a = air[REGION_U + i];
-    let x = select(0.0, air[REGION_U + air_index(c + vec3<i32>(1, 0, 0))].x, c.x + 1 < d.x);
-    let y = select(0.0, air[REGION_U + air_index(c + vec3<i32>(0, 1, 0))].y, c.y + 1 < d.y);
-    let z = select(0.0, air[REGION_U + air_index(c + vec3<i32>(0, 0, 1))].z, c.z + 1 < d.z);
-    mg[i].y = finite((x - a.x) + (y - a.y) + (z - a.z));
+    // What goes through a face that is open in part is that part of it.
+    let own = air[REGION_U + i].xyz * openness(walls[i]);
+    var out = -(own.x + own.y + own.z);
+    for (var axis = 0u; axis < 3u; axis++) {
+        var q = c;
+        q[axis] += 1;
+        if q[axis] < d[axis] {
+            let j = air_index(q);
+            out += air[REGION_U + j][axis] * openness(walls[j])[axis];
+        }
+    }
+    mg[i].y = finite(out);
 }
 
 // Red-black Gauss-Seidel on one level, a little over-relaxed.
@@ -619,6 +720,10 @@ fn relax(@builtin(global_invocation_id) id: vec3<u32>) {
     }
     let offset = level_offset(l);
     let j = offset + id.x;
+    if held(j) {
+        mg[j].x = 0.0;
+        return;
+    }
     let a = around(l, offset, c);
     let m = mg[j];
     mg[j].x = finite(mix(m.x, (a.sum - m.y) / (a.count + epsilon(l)), pass_level.omega));
@@ -689,14 +794,15 @@ fn solve_coarse(@builtin(local_invocation_index) t: u32) {
         for (var color = 0u; color < 2u; color++) {
             for (var k = t; k < n; k += 256u) {
                 let c = level_coord(l, k);
-                if u32((c.x + c.y + c.z) & 1) == color {
+                if u32((c.x + c.y + c.z) & 1) == color && !held(offset + k) {
                     var sum = 0.0;
                     var count = 0.0;
                     for (var q6 = 0u; q6 < 6u; q6++) {
                         let q = c + NEIGHBOURS[q6];
-                        if inside(q, d) {
-                            sum += coarse_p[(u32(q.z) * u32(d.y) + u32(q.y)) * u32(d.x) + u32(q.x)];
-                            count += 1.0;
+                        let open = way(l, offset, c, q6);
+                        if open > 0.0 {
+                            sum += open * coarse_p[(u32(q.z) * u32(d.y) + u32(q.y)) * u32(d.x) + u32(q.x)];
+                            count += open;
                         }
                     }
                     coarse_p[k] = finite(mix(coarse_p[k], (sum - coarse_f[k]) / (count + epsilon(l)), COARSE_OMEGA));
@@ -721,9 +827,10 @@ fn project(@builtin(global_invocation_id) id: vec3<u32>) {
     let c = air_coord(i);
     var v = air[REGION_U + i];
     let p = mg[i].x;
+    let open = openness(walls[i]);
     for (var axis = 0u; axis < 3u; axis++) {
         let e = vec3<i32>(vec3<bool>(axis == 0u, axis == 1u, axis == 2u));
-        if c[axis] == 0 {
+        if open[axis] <= 0.0 {
             v[axis] = 0.0;
         } else {
             v[axis] -= p - mg[air_index(c - e)].x;
@@ -748,8 +855,9 @@ fn haze_forward(@builtin(global_invocation_id) id: vec3<u32>) {
     if i >= sim.fine.w {
         return;
     }
-    let x = fine_middle(fine_coord(i));
-    haze[haze_hat() + i] = haze_at(haze_source(), trace(x, sim.clock.z)).value;
+    let c = fine_coord(i);
+    let near = (wall_of(c / 2) & NEAR) != 0u;
+    haze[haze_hat() + i] = haze_from(haze_source(), trace(fine_middle(c), sim.clock.z), c / 2, near).value;
 }
 
 // The haze corrected, the hazers' fresh haze added and what has settled
@@ -763,11 +871,15 @@ fn haze_correct(@builtin(global_invocation_id) id: vec3<u32>) {
         return;
     }
     let dt = sim.clock.z;
-    let x = fine_middle(fine_coord(i));
+    let c = fine_coord(i);
+    let home = c / 2;
+    let wall = wall_of(home);
+    let near = (wall & NEAR) != 0u;
+    let x = fine_middle(c);
     let hat = haze[haze_hat() + i];
     let now = haze[haze_source() + i];
-    let range = haze_at(haze_source(), trace(x, dt));
-    let back = haze_at(haze_hat(), trace(x, -dt)).value;
+    let range = haze_from(haze_source(), trace(x, dt), home, near);
+    let back = haze_from(haze_hat(), trace(x, -dt), home, near).value;
     var d = hat + 0.5 * (now - back);
     d = select(d, hat, d < range.low || d > range.high);
     // Each hazer's haze in a Gaussian at its nozzle, which its jet carries
@@ -783,11 +895,15 @@ fn haze_correct(@builtin(global_invocation_id) id: vec3<u32>) {
     // The room's mean after the step before, and the haze a second the
     // house must bring in (or take out) to hold it at one.
     let parity = u32(sim.clock.x);
-    let mean = f32(atomicLoad(&totals[1u - parity])) / TOTAL_SCALE / f32(sim.fine.w);
-    let span = domain_hi() - sim.origin.xyz;
-    let volume = span.x * span.y * span.z;
+    let mean = f32(atomicLoad(&totals[1u - parity])) / TOTAL_SCALE / sim.room.x;
+    let volume = sim.room.x * pow(0.5 * sim.origin.w, 3.0);
     let rate = (mean / life + (1.0 - mean) / HOLD_S) * volume;
-    if rate > 0.0 {
+    if (wall & ROOM) == 0u {
+        if (wall & OUTSIDE) != 0u {
+            // The open air carries off what comes out of the room.
+            d = mix(sim.room.y, d, exp(-dt / CLEARS_S));
+        }
+    } else if rate > 0.0 {
         let w = vent_weight(0u, x) + vent_weight(1u, x);
         d += dt * rate * w / (2.0 * VENT_VOLUME);
     } else {
@@ -801,13 +917,13 @@ fn haze_correct(@builtin(global_invocation_id) id: vec3<u32>) {
     }
 }
 
-// The step's haze summed into its parity's total: a workgroup adds its
-// cells in a fixed order, then the whole as an integer.
+// The step's haze in the room, summed into its parity's total: a workgroup
+// adds its cells in a fixed order, then the whole as an integer.
 var<workgroup> partial: array<f32, 256>;
 @compute @workgroup_size(256)
 fn haze_total(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_index) t: u32) {
     var own = 0.0;
-    if id.x < sim.fine.w {
+    if id.x < sim.fine.w && (wall_of(fine_coord(id.x) / 2) & ROOM) != 0u {
         own = haze[haze_destination() + id.x];
     }
     partial[t] = own;
@@ -822,7 +938,8 @@ fn haze_total(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invoc
     }
 }
 
-// The haze the renderer reads: this step's slot, as a filterable texture.
+// The haze the renderer reads: this step's slot, as a filterable texture, and
+// in y where it is the open air's, which the procedural field shapes.
 @compute @workgroup_size(4, 4, 4)
 fn pack_haze(@builtin(global_invocation_id) id: vec3<u32>) {
     let c = vec3<i32>(id);
@@ -830,6 +947,7 @@ fn pack_haze(@builtin(global_invocation_id) id: vec3<u32>) {
         return;
     }
     // The last step wrote the slot its parity names as destination.
-    textureStore(field_out, id, vec4<f32>(haze[haze_destination() + fine_index(c)], 0.0, 0.0, 0.0));
+    let outside = f32((wall_of(c / 2) & OUTSIDE) != 0u);
+    textureStore(field_out, id, vec4<f32>(haze[haze_destination() + fine_index(c)], outside, 0.0, 0.0));
 }
 
