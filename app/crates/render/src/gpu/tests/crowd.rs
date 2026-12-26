@@ -147,6 +147,37 @@ fn a_shadow_goes_with_the_person_it_is_of() -> anyhow::Result<()> {
 
 /// A person keeps the few cones that matter most and sums the others: the
 /// same light split into many cones must not look like another light.
+/// A lamp behind a head lights the edge of its hair, through the hair: fair
+/// hair glows and black hair stops it.
+#[test]
+fn light_from_behind_comes_through_fair_hair() -> anyhow::Result<()> {
+    let mut renderer = Renderer::new()?;
+    let mut frame = stage(1);
+    let head = Vec3::new(0.0, 0.0, 1.7);
+    let lamp = &mut frame.fixture_cones[0];
+    lamp.position = Vec3::new(0.0, 3.0, 3.2);
+    lamp.direction = (head - lamp.position).normalize();
+    frame.camera = Camera {
+        eye: Vec3::new(0.0, -2.5, 1.7),
+        target: head,
+        fov_y_deg: 14.0,
+    };
+    let mut lit = |hair: f32| -> anyhow::Result<f64> {
+        let mut worn = person(0.0);
+        worn.clothes[1] = Cloth::plain(Vec3::splat(hair));
+        frame.crowd = vec![worn];
+        frame.fixture_cones[0].intensity = 4.0;
+        let lit = renderer.render(&frame, SIZE.0, SIZE.1, 1)?;
+        frame.fixture_cones[0].intensity = 0.0;
+        let dark = renderer.render(&frame, SIZE.0, SIZE.1, 1)?;
+        let mean = |pixels: &[u8]| region_mean(pixels, SIZE.0 as usize, 60..260, 10..230);
+        Ok(mean(&lit) - mean(&dark))
+    };
+    let (fair, black) = (lit(0.5)?, lit(0.005)?);
+    assert!(fair > black + 0.5, "fair {fair}, black {black}");
+    Ok(())
+}
+
 #[test]
 fn many_lamps_light_a_person_as_one_does() -> anyhow::Result<()> {
     let mut renderer = Renderer::new()?;

@@ -51,7 +51,11 @@ struct CrowdOut {
     @location(8) @interpolate(perspective, centroid) rest: vec3<f32>,
 };
 
+const SKIN_SLOT: u32 = 0u;
 const HAIR_SLOT: u32 = 1u;
+// What the rest of the room's light makes of hair, which has no one side to
+// mirror it.
+const HAIR_ROUGHNESS: f32 = 0.85;
 
 // How deep a layer hair pressed to a body makes, metres: what was further in
 // stays further in.
@@ -198,6 +202,67 @@ fn skin_shine(v: vec3<f32>, l: vec3<f32>, surface: Surface) -> vec3<f32> {
     return 0.85 * brdf_ggx(v, l, f0, surface, surface.n) + 0.15 * brdf_ggx(v, l, f0, oil, oil.n);
 }
 
+// Hair is a fibre, not a surface: what shines is the outside of thousands of
+// thin cylinders, which throw a light into a cone round themselves. The three
+// ways through one (Marschner et al. 2003, as d'Eon's and Karis's lobes): off
+// its outside (R), white; in, off the far side and out (TRT), in the hair's
+// own colour; and straight through (TT), which lights its edge from behind.
+// The scales of the cuticle tilt each off the mirror's angle.
+const HAIR_F0: f32 = 0.046;
+const HAIR_TILT: vec3<f32> = vec3<f32>(-0.07, 0.035, 0.14);
+// How far along the fibre each lobe spreads, as the spread of a sine. Measured
+// on living hair, the first is five to ten degrees, the light that went
+// through half that, and the light that came back out twice it; the wide end,
+// for hair that has been danced in.
+const HAIR_SPREAD: vec3<f32> = vec3<f32>(0.17, 0.085, 0.34);
+
+/// The way the hair lies at a place turned to `n`: down, and off the crown.
+fn hair_fibre(n: vec3<f32>) -> vec3<f32> {
+    let down = vec3<f32>(n.x * n.z, n.y * n.z, n.z * n.z - 1.0);
+    return down / max(length(down), 1e-3);
+}
+
+fn hair_lobe(spread: f32, off: f32) -> f32 {
+    return exp(-0.5 * off * off / (spread * spread)) / (sqrt(6.2831853) * spread);
+}
+
+fn hair_fresnel(cosine: f32) -> f32 {
+    return HAIR_F0 + (1.0 - HAIR_F0) * pow(1.0 - cosine, 5.0);
+}
+
+/// What hair of `surface`'s colour sends toward `v` of the light that crosses
+/// it from `l`, spread `wider` than a point's. In place of a cosine, how much
+/// of the light reaches a fibre among the others is in it.
+fn hair_shine(v: vec3<f32>, l: vec3<f32>, surface: Surface, wider: f32) -> vec3<f32> {
+    let fibre = hair_fibre(surface.n);
+    let along_v = dot(fibre, v);
+    let along_l = dot(fibre, l);
+    let turn = 0.5 * (asin(clamp(along_v, -1.0, 1.0)) - asin(clamp(along_l, -1.0, 1.0)));
+    let cos_turn = max(cos(turn), 0.1);
+    let v_round = v - along_v * fibre;
+    let l_round = l - along_l * fibre;
+    let cos_round = dot(v_round, l_round)
+        / sqrt(max(dot(v_round, v_round) * dot(l_round, l_round), 1e-6));
+    let half_round = sqrt(saturate(0.5 + 0.5 * cos_round));
+    let off = vec3<f32>(along_v + along_l) - HAIR_TILT;
+    let spread = HAIR_SPREAD + wider;
+    let lobes = vec3<f32>(
+        hair_lobe(spread.x, off.x),
+        hair_lobe(spread.y, off.y),
+        hair_lobe(spread.z, off.z),
+    );
+    let outside = hair_fresnel(sqrt(saturate(0.5 + 0.5 * dot(v, l))));
+    let back = hair_fresnel(0.5 * cos_turn);
+    let own = max(surface.base_color, vec3<f32>(1e-3));
+    let lit = max(dot(surface.n, l), 0.0);
+    // Only the thin edge of a head of hair lets light through.
+    let edge = pow(1.0 - abs(dot(surface.n, v)), 3.0);
+    let through = exp(-3.65 * cos_round - 3.98) * pow(own, vec3<f32>(0.5 / cos_turn));
+    let twice = exp(17.0 * cos_round - 16.78) * pow(own, vec3<f32>(0.8 / cos_turn));
+    return lit * (0.25 * half_round * outside * lobes.x + back * (1.0 - back) * (1.0 - back) * lobes.z * twice)
+        + edge * (1.0 - HAIR_F0) * (1.0 - HAIR_F0) * lobes.y * through;
+}
+
 /// The skin's own unevenness at `rest`, drawn from the haze's noise field:
 /// blotches a few centimetres across, and its grain where a pixel is fine
 /// enough to see it.
@@ -246,7 +311,9 @@ fn light_around(who: u32, z: f32) -> LightAround {
 }
 
 /// What the fixtures' light makes of a person's surface.
-fn crowd_fixtures(who: u32, world: vec3<f32>, surface: Surface, skin: bool) -> vec3<f32> {
+fn crowd_fixtures(who: u32, world: vec3<f32>, surface: Surface, slot: u32) -> vec3<f32> {
+    let skin = slot == SKIN_SLOT;
+    let hair = slot == HAIR_SLOT;
     let v = normalize(globals.camera_pos.xyz - world);
     let n = surface.n;
     let f0 = vec3<f32>(0.04);
@@ -263,7 +330,7 @@ fn crowd_fixtures(who: u32, world: vec3<f32>, surface: Surface, skin: bool) -> v
         let distance = max(length(q), 1e-4);
         let l = -q / distance;
         let dot_nl = dot(n, l);
-        if dot_nl <= select(0.0, -SKIN_WRAP.r, skin) || distance >= core.range {
+        if dot_nl <= select(select(0.0, -SKIN_WRAP.r, skin), -1.0, hair) || distance >= core.range {
             continue;
         }
         let profile = cone_profile(core, rest, q, distance);
@@ -274,6 +341,8 @@ fn crowd_fixtures(who: u32, world: vec3<f32>, surface: Surface, skin: bool) -> v
             * crowd_shadow(core, rest, world + l * PERSON_NEARER_M));
         if skin {
             out += passing * (skin_wrap(dot_nl) * matte + max(dot_nl, 0.0) * skin_shine(v, l, surface));
+        } else if hair {
+            out += passing * (max(dot_nl, 0.0) * matte + hair_shine(v, l, surface, 0.0));
         } else {
             out += passing * dot_nl * (matte + brdf_ggx(v, l, f0, surface, surface.n));
         }
@@ -292,7 +361,10 @@ fn crowd_fixtures(who: u32, world: vec3<f32>, surface: Surface, skin: bool) -> v
     let dot_nl = dot(n, moment);
     // Light that comes evenly from every side, or none at all, has no middle:
     // so little is left of it that its length squared is zero, and it is not.
-    if dot_nl > 0.0 && long > 1e-9 {
+    if hair && long > 1e-9 {
+        let ratio = min(long / max(dot(around.all.rgb, white), 1e-9), 1.0);
+        out += around.all.rgb * (ratio * surface.ao) * hair_shine(v, moment / long, surface, 1.0 - ratio);
+    } else if dot_nl > 0.0 && long > 1e-9 {
         var wide = surface;
         let ratio = min(long / max(dot(around.all.rgb, white), 1e-9), 1.0);
         wide.roughness = mix(1.0, surface.roughness, ratio);
@@ -313,7 +385,7 @@ fn fs_crowd(in: CrowdOut, @builtin(front_facing) front: bool) -> @location(0) ve
     let sheet = textureSample(sheets, sheet_sampler, in.uv, in.sheet);
     var n = relief(normalize(in.normal), sheet.xy, in.world, in.uv);
     let across = fwidth(in.rest);
-    let skin = in.slot == 0u;
+    let skin = in.slot == SKIN_SLOT;
     let paint = people[in.person].colors[in.slot];
     var color = paint.rgb;
     if paint.w > 0.0 {
@@ -338,6 +410,9 @@ fn fs_crowd(in: CrowdOut, @builtin(front_facing) front: bool) -> @location(0) ve
             * mix(vec3<f32>(0.96, 1.05, 1.06), vec3<f32>(1.05, 0.90, 0.87), 0.5 + 0.5 * detail.blotch);
         roughness = 0.5 - 0.09 * detail.oil;
     }
+    if in.slot == HAIR_SLOT {
+        roughness = HAIR_ROUGHNESS;
+    }
     surface.metallic = 0.0;
     surface.roughness = specular_aa(n, max(roughness, 0.0525), 1.0);
     surface.ao = open;
@@ -345,7 +420,7 @@ fn fs_crowd(in: CrowdOut, @builtin(front_facing) front: bool) -> @location(0) ve
     surface.unevenness = 0.0;
     surface.emissive = color * in.material.z * 10.0;
     if surface_clusters.flags.x > 0.5 {
-        surface.emissive += crowd_fixtures(in.person, in.world, surface, skin);
+        surface.emissive += crowd_fixtures(in.person, in.world, surface, in.slot);
     }
     surface.person = true;
     return shade(crowd_surface(in), surface, false, dpdx(in.world), dpdy(in.world), 1.0);
