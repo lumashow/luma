@@ -69,7 +69,7 @@ examples:
   cargo test --manifest-path backend/Cargo.toml -p luma --lib NAME \\
       -- --ignored --nocapture
 
-with the stack in the environment, which is how the Rust tests find it:
+in the build box with --box, as CI does, and with the stack in the environment, which is how the Rust tests find it:
 
   LUMA_TEST_POWERSYNC_URL={PS_URL}
   LUMA_TEST_POSTGREST_URL={REST_URL}
@@ -247,15 +247,15 @@ def start(containers):
         capture_output=True).returncode == 0, attempts=400)
 
 
-def run_tests(names):
+def run_tests(names, box):
     for user in TEST_USERS:
         psql(f"insert into auth.users (id) values ('{user}') on conflict do nothing;")
     for name in names:
         print(f"cargo test {name}", flush=True)
         result = subprocess.run(
-            ["cargo", "test", "--manifest-path", str(REPO / "backend/Cargo.toml"),
+            [*([str(REPO / "scripts/runners/box")] if box else []), "cargo", "test", "--manifest-path", str(REPO / "backend/Cargo.toml"),
              "-p", "luma", "--lib", name, "--", "--ignored", "--nocapture"],
-            cwd=REPO, env={**os.environ, **ENVIRONMENT})
+            cwd=REPO, env={**os.environ, **ENVIRONMENT, "LUMA_BOX_NETWORK": "host"})
         if result.returncode:
             raise RuntimeError(f"test failed: {name}")
 
@@ -272,6 +272,8 @@ def main():
                         help=f"open an interactive psql on {PG} (use with --keep to stay)")
     parser.add_argument("--test", action="append", default=[], metavar="NAME",
                         help="a Rust test filter to run against the stack; repeatable")
+    parser.add_argument("--box", action="store_true",
+                        help="run cargo in scripts/runners/box")
     args = parser.parse_args()
 
     refuse_existing()
@@ -282,7 +284,7 @@ def main():
         for key, value in ENVIRONMENT.items():
             print(f"{key}={value}", flush=True)
         if args.test:
-            run_tests(args.test)
+            run_tests(args.test, args.box)
         if args.sql:
             subprocess.run(["docker", "exec", "-it", PG, "psql", "-U", "postgres", "-d", DB])
     except Exception as error:

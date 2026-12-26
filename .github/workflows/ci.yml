@@ -120,6 +120,11 @@ jobs:
       - name: Test backend
         run: ../scripts/runners/box cargo test --workspace --no-fail-fast
         working-directory: backend
+      # The migrations, the sync rules and the client agree only through a
+      # real PowerSync, so a change to any of them is tested against one.
+      - name: Test sync against a live stack
+        if: ${{ !cancelled() }}
+        run: python3 deploy/test-stack/run.py --box --test sync::two_device_tests
       - name: Save the box's cache
         if: ${{ !cancelled() && github.event_name == 'push' && steps.cache.outputs.cache-hit != 'true' }}
         uses: actions/cache/save@v4
