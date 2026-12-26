@@ -6,7 +6,7 @@ use luma_render::{
     build_frame_with,
     frame::FixtureCone,
     panel::{Cell, Footprint, Panel},
-    scene_desc::{CameraPose, DebugView, RenderSettings, Scene},
+    scene_desc::{CameraPose, DebugView, Quality, RenderSettings, Scene},
     Frame, Renderer,
 };
 use luma_scene::{
@@ -28,6 +28,11 @@ enum Lit {
 }
 
 fn frame(target: Vec3, flip: bool, lit: Lit) -> Frame {
+    frame_from(1.0, target, flip, lit)
+}
+
+/// The floor at `target`, seen from `above` metres over it.
+fn frame_from(above: f32, target: Vec3, flip: bool, lit: Lit) -> Frame {
     let mut render = RenderSettings::room(
         VenueEnvironment::outdoor(-12.0),
         VenueHaze::default(),
@@ -46,7 +51,7 @@ fn frame(target: Vec3, flip: bool, lit: Lit) -> Frame {
         times: vec![0.0],
         camera: CameraPose {
             // Straight down; the tiny offset keeps look-at defined.
-            position: three(target + Vec3::new(0.0, -0.001, 1.0)),
+            position: three(target + Vec3::new(0.0, -0.001, above)),
             target: three(target),
         },
         editing: false,
@@ -182,4 +187,44 @@ fn the_floor_far_from_the_face_is_lit_as_a_cone_a_cell_lights_it() {
         "the far floor leans {panel}, the near floor {close}"
     );
     assert!((panel - cells).abs() < 0.01, "panel {panel}, cells {cells}");
+}
+
+/// Haze is lit where the face shines and nowhere beside it. The face throws
+/// 30 m and is 6 cm tall, and the picture is taken along its edge.
+#[test]
+fn haze_beside_a_small_face_with_a_long_throw_stays_dark() {
+    const ABOVE: f32 = 4.0;
+    let mut renderer = Renderer::new().unwrap();
+    for quality in Quality::ALL {
+        let label = format!("{quality:?}");
+        let mut frame = frame_from(ABOVE, Vec3::ZERO, false, Lit::Panel);
+        frame.quality = quality;
+        frame.haze_density = 0.3;
+        // Level haze, so that the two places differ only in their light.
+        frame.haze_appearance.cloudiness = 0.0;
+        let rgba = renderer.render(&frame, WIDTH, HEIGHT, 8).unwrap();
+        capture(&format!("beside-{label}"), &rgba, WIDTH, HEIGHT);
+        // The light a square 5 cm wide at `at`, on a level with the face, sends up.
+        let metre = HEIGHT as f32 / 2.0 / 20f32.to_radians().tan() / (ABOVE - 0.1);
+        let light = |at: Vec2| {
+            let x = WIDTH as f32 / 2.0 + at.x * metre;
+            let y = HEIGHT as f32 / 2.0 - at.y * metre;
+            let mut sum = 0.0;
+            for dy in -2..=2 {
+                for dx in -2..=2 {
+                    let i = ((y as i32 + dy) * WIDTH as i32 + x as i32 + dx) as usize * 4;
+                    sum += rgba[i..i + 3].iter().map(|&c| f32::from(c)).sum::<f32>();
+                }
+            }
+            sum
+        };
+        let front = light(Vec2::new(0.0, 0.03));
+        // Past the field's edge, 60 degrees off the end of the face.
+        let beside = light(Vec2::new(0.36, 0.03)).max(light(Vec2::new(-0.36, 0.03)));
+        assert!(front > 0.0, "{label}: the haze is lit");
+        assert!(
+            beside < 0.1 * front,
+            "{label}: {beside} beside the face, {front} in front of it"
+        );
+    }
 }

@@ -681,6 +681,7 @@ struct PanelBrickView {
     reach: vec2<f32>,
     widen: f32,
     depth: f32,
+    near: f32,
     corner: vec3<f32>,
     slot: f32,
     texel: vec3<f32>,
@@ -696,6 +697,7 @@ fn panel_brick_view(li: u32) -> PanelBrickView {
     view.reach = panel_data[start + 2u].zw;
     view.widen = rest.field_tangent * PANEL_WIDEN;
     view.depth = light_core[li].range;
+    view.near = panel_brick_near(view.reach, view.widen, view.depth);
     view.slot = panel_data[start + PANEL_HEAD - 1u].y;
     view.corner = panel_brick_corner(u32(max(view.slot, 0.0)));
     view.texel = 1.0 / vec3<f32>(textureDimensions(panel_volume));
@@ -717,7 +719,7 @@ fn panel_brick_light(view: PanelBrickView, direction: vec3<f32>, q: vec3<f32>, r
     let across = vec2<f32>(dot(q, view.right), dot(q, view.up))
         / panel_brick_extent(view.reach, view.widen, view.depth, h);
     if any(abs(across) > vec2<f32>(1.0)) { return vec3<f32>(0.0); }
-    let w = min(panel_brick_slice(h, view.depth), 1.0);
+    let w = min(panel_brick_slice(h, view.depth, view.near), 1.0);
     let texel = view.corner + vec3<f32>((across * 0.5 + 0.5) * (PANEL_BRICK.xy - 1.0), w * (PANEL_BRICK.z - 1.0)) + 0.5;
     return textureSampleLevel(panel_volume, haze_noise_sampler, texel * view.texel, 0.0).rgb
         * panel_brick_shape(view.reach, direction, q, ray_dir);
