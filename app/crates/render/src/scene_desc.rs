@@ -175,6 +175,8 @@ pub struct RenderSettings {
     pub haze: HazeSettings,
     /// `None` means genuinely off.
     pub sun: Option<DirectionalLight>,
+    /// The floor's ruler, drawn over the finished picture as the gizmos are:
+    /// it looks the same in the dark and in the sun.
     pub show_grid: bool,
     /// Whether the venue's ground plane is drawn. Off for renders whose
     /// subject is a single piece (the palette thumbnails), on everywhere a

@@ -39,6 +39,7 @@ use super::{
     Destination, Gpu, Renderer, Transport, CAMERA_NEAR, CASCADE_BLEND, CASCADE_COUNT,
     CASCADE_SPLITS, QUERY_COUNT, SCENE_FORMAT, SHADOW_SIZE,
 };
+use crate::overlay::OverlayDepth;
 
 /// Haze march samples per light for a light the software visibility
 /// reference (`visibility_reference`, which only tests turn on) traces.
@@ -1858,8 +1859,6 @@ impl Renderer {
                             }
                             continue;
                         }
-                        crate::frame::Transparent::Grid => &pipelines.grid,
-                        crate::frame::Transparent::Compass => &pipelines.compass,
                         crate::frame::Transparent::Cables => &pipelines.cables,
                         crate::frame::Transparent::FadingWall => &pipelines.fading_wall,
                         crate::frame::Transparent::HiddenWall => continue,
@@ -2349,11 +2348,7 @@ impl Renderer {
                     pass.set_bind_group(0, prefix_group, &[]);
                     pass.set_bind_group(1, &light_index_bg, &[]);
                     pass.set_bind_group(2, &grid_prepare, &[]);
-                    pass.dispatch_workgroups(
-                        fog_cells[0].div_ceil(8),
-                        fog_cells[1].div_ceil(8),
-                        1,
-                    );
+                    pass.dispatch_workgroups(fog_cells[0].div_ceil(8), fog_cells[1].div_ceil(8), 1);
                     drop(pass);
                     // The surfaces' transmittance is the camera volume's, so
                     // the scene pass follows it here and overlaps the lit grid.
@@ -2735,7 +2730,8 @@ impl Renderer {
                 // Editor affordances are display UI, not scene radiance. Drawing
                 // into the final sRGB target after AgX makes authored colours
                 // independent of stage lighting and exposure. Cages load the
-                // full-resolution reverse-Z prepass depth; free gizmos use Always.
+                // full-resolution reverse-Z prepass depth, and so do the
+                // floor's markings; free gizmos use Always.
                 if !frame.overlays.is_empty() {
                     let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                         label: Some("editor-overlays"),
@@ -2756,9 +2752,15 @@ impl Renderer {
                     pass.set_vertex_buffer(0, vertex_buf.slice(..));
                     pass.set_index_buffer(index_buf.slice(..), wgpu::IndexFormat::Uint32);
                     for (i, overlay) in frame.overlays.iter().enumerate() {
-                        pass.set_pipeline(
-                            &self.gpu.overlay_pipelines[overlay_pipeline_index(overlay, channels)],
-                        );
+                        pass.set_pipeline(match overlay.depth {
+                            OverlayDepth::Floor(mark) => {
+                                &self.gpu.floor_mark_pipelines[channels.index()][mark as usize]
+                            }
+                            _ => {
+                                &self.gpu.overlay_pipelines
+                                    [overlay_pipeline_index(overlay, channels)]
+                            }
+                        });
                         let (first, last, base) = ranges[overlay.mesh];
                         pass.draw_indexed(first..last, base, i as u32..i as u32 + 1);
                     }

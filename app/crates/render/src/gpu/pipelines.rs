@@ -590,11 +590,6 @@ impl Gpu {
                 cache: None,
             });
         let composite_module = shader(&device, "composite", &composite_wgsl());
-        let grid_module = shader(
-            &device,
-            "grid",
-            &format!("{bindings}{}", include_str!("../shaders/grid.wgsl")),
-        );
         let cable_module = shader(
             &device,
             "cables",
@@ -628,7 +623,6 @@ impl Gpu {
         let scene_source = ScenePipelineSource {
             layout: scene_pipeline_layout.clone(),
             scene: scene_module.clone(),
-            grid: grid_module.clone(),
             cables: cable_module.clone(),
         };
         let scene_pipelines = scene_source.build(&device, MSAA_SAMPLES);
@@ -1087,9 +1081,10 @@ impl Gpu {
             &device,
             "overlay",
             &format!(
-                "{}{}",
+                "{}{}{}",
                 include_str!("../shaders/tone.wgsl"),
-                include_str!("../shaders/overlay.wgsl")
+                include_str!("../shaders/overlay.wgsl"),
+                include_str!("../shaders/grid.wgsl"),
             ),
         );
         let overlay_pipeline_layout =
@@ -1107,11 +1102,11 @@ impl Gpu {
                 shader_location: 0,
             }],
         };
-        let overlay_pipelines = std::array::from_fn(|i| {
-            let channels = Channels::ALL[i / 4];
-            let variant = i % 4;
-            let lines = variant & 1 == 1;
-            let free = variant & 2 == 2;
+        let overlay_pipeline = |channels: Channels,
+                                fragment: &str,
+                                blend: Option<wgpu::BlendState>,
+                                primitive: wgpu::PrimitiveState,
+                                depth: wgpu::DepthStencilState| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("overlay"),
                 layout: Some(&overlay_pipeline_layout),
@@ -1123,10 +1118,10 @@ impl Gpu {
                 },
                 fragment: Some(wgpu::FragmentState {
                     module: &overlay_module,
-                    entry_point: Some("fs_main"),
+                    entry_point: Some(fragment),
                     targets: &[Some(wgpu::ColorTargetState {
                         format: channels.format(),
-                        blend: free.then_some(wgpu::BlendState::ALPHA_BLENDING),
+                        blend,
                         write_mask: wgpu::ColorWrites::ALL,
                     })],
                     compilation_options: wgpu::PipelineCompilationOptions {
@@ -1138,7 +1133,22 @@ impl Gpu {
                         ..Default::default()
                     },
                 }),
-                primitive: wgpu::PrimitiveState {
+                primitive,
+                depth_stencil: Some(depth),
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let overlay_pipelines = std::array::from_fn(|i| {
+            let variant = i % 4;
+            let lines = variant & 1 == 1;
+            let free = variant & 2 == 2;
+            overlay_pipeline(
+                Channels::ALL[i / 4],
+                "fs_main",
+                free.then_some(wgpu::BlendState::ALPHA_BLENDING),
+                wgpu::PrimitiveState {
                     topology: if lines {
                         wgpu::PrimitiveTopology::LineList
                     } else {
@@ -1149,17 +1159,26 @@ impl Gpu {
                     cull_mode: (!lines).then_some(wgpu::Face::Back),
                     ..Default::default()
                 },
-                depth_stencil: Some(if free {
+                if free {
                     wgpu::DepthStencilState {
                         depth_compare: Some(wgpu::CompareFunction::Always),
                         ..depth_state(false)
                     }
                 } else {
                     depth_state(true)
-                }),
-                multisample: wgpu::MultisampleState::default(),
-                multiview_mask: None,
-                cache: None,
+                },
+            )
+        });
+        // In `FloorMark`'s order.
+        let floor_mark_pipelines = Channels::ALL.map(|channels| {
+            ["fs_grid", "fs_compass"].map(|mark| {
+                overlay_pipeline(
+                    channels,
+                    mark,
+                    Some(wgpu::BlendState::ALPHA_BLENDING),
+                    wgpu::PrimitiveState::default(),
+                    depth_state(false),
+                )
             })
         });
 
@@ -1315,6 +1334,7 @@ impl Gpu {
             fog_grid_read_layout,
             composite_pipelines,
             overlay_pipelines,
+            floor_mark_pipelines,
             hard_shadow_sampler,
             shadow_sampler,
             dummy_shadow,

@@ -284,20 +284,13 @@ pub struct EnvironmentImage {
     pub visible: bool,
 }
 
-/// Declared in paint order: the grid and the compass lie on the floor and the
-/// cables hang in the room over them, so a cable blends over a grid line
-/// rather than under it.
+/// Declared in paint order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Transparent {
     /// A piece's see-through part ([`luma_scene::mesh::Glass`]), the farthest
     /// first: it tints what is behind it, and the light it lets past
     /// (`glass.rs`).
     Glass,
-    Grid,
-    /// Its own draw rather than a branch inside the grid's,
-    /// because it is gated by its own setting: a room can want the ruler and
-    /// not the sign, or the sign and not the ruler.
-    Compass,
     Cables,
     /// A room panel the camera sees nearly edge-on from outside, fading
     /// ([`Frame::shown`]); in front of everything else in the room.
@@ -1666,7 +1659,7 @@ pub fn build_at(
         crate::footage::shake(&scene.render.look.footage, &moment),
     );
 
-    // The glass, the grid and the cables are transparent, so they trail every
+    // The glass and the cables are transparent, so they trail every
     // opaque draw, in the paint order `Transparent` declares. A fixture's own
     // lens stays opaque: its lit face is painted on it.
     let mut glass: Vec<Draw> = draws
@@ -1678,28 +1671,6 @@ pub fn build_at(
     });
     let mut transparent = vec![Transparent::Glass; glass.len()];
     draws.extend(glass);
-    // The grid and the compass are painted on the same lifted quad — the
-    // floor, a couple of millimetres up so it never fights the ground it lies
-    // on. One closure, so a second floor affordance cannot end up at a
-    // different height than the first.
-    let mut floor_decal = |kind: Transparent| {
-        transparent.push(kind);
-        draws.push(Draw {
-            mesh: floor,
-            textures: MaterialTextures::default(),
-            model: to_world
-                * Mat4::from_translation(Vec3::new(0.0, 0.002, 0.0))
-                * Mat4::from_rotation_x(-std::f32::consts::FRAC_PI_2),
-            material: Material::default(),
-            editor_object: None,
-        });
-    };
-    if scene.render.show_grid {
-        floor_decal(Transparent::Grid);
-    }
-    if scene.render.show_gizmos {
-        floor_decal(Transparent::Compass);
-    }
     if let Some(cables) = bodies.mesh() {
         transparent.push(Transparent::Cables);
         // World space, hence the identity model: the drops were solved from
@@ -1722,7 +1693,17 @@ pub fn build_at(
         .editing
         .then(|| crate::overlay::pivot(scene, lib, to_world))
         .flatten();
-    let overlays = crate::overlay::build(
+    // The floor's markings are painted first, on a quad lifted a couple of
+    // millimetres so it never fights the ground it lies on.
+    let mut overlays: Vec<Overlay> = crate::overlay::floor_marks(
+        &scene.render,
+        floor,
+        to_world
+            * Mat4::from_translation(Vec3::new(0.0, 0.002, 0.0))
+            * Mat4::from_rotation_x(-std::f32::consts::FRAC_PI_2),
+    )
+    .collect();
+    overlays.extend(crate::overlay::build(
         scene,
         definitions,
         &camera,
@@ -1730,7 +1711,7 @@ pub fn build_at(
         gizmo_pivot,
         lib,
         &mut bank,
-    );
+    ));
 
     let environment = scene
         .render

@@ -8,8 +8,6 @@ pub(super) struct ScenePipelines {
     pub(super) truss: Option<wgpu::RenderPipeline>,
     pub(super) ground: wgpu::RenderPipeline,
     pub(super) surface_depth: wgpu::RenderPipeline,
-    pub(super) grid: wgpu::RenderPipeline,
-    pub(super) compass: wgpu::RenderPipeline,
     pub(super) cables: wgpu::RenderPipeline,
     pub(super) fading_wall: wgpu::RenderPipeline,
     /// Glass's three draws, in order (`fs_glass_tint` in `scene.wgsl`).
@@ -24,7 +22,6 @@ pub(super) struct ScenePipelines {
 pub(super) struct ScenePipelineSource {
     pub(super) layout: wgpu::PipelineLayout,
     pub(super) scene: wgpu::ShaderModule,
-    pub(super) grid: wgpu::ShaderModule,
     pub(super) cables: wgpu::ShaderModule,
 }
 
@@ -109,7 +106,7 @@ impl ScenePipelineSource {
         let truss = (samples > 1).then(|| lit("truss", "vs_truss", "fs_truss", None));
         let ground = lit("ground", "vs_main", "fs_ground", None);
         // Lit as any surface is, then laid over the room by how much of it
-        // shows; like the grid, it tests the room's depth and writes none.
+        // shows; it tests the room's depth and writes none.
         let fading_wall = lit(
             "fading-wall",
             "vs_main",
@@ -176,74 +173,7 @@ impl ScenePipelineSource {
             cache: None,
         });
 
-        let grid = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("grid"),
-            layout: Some(&self.layout),
-            vertex: wgpu::VertexState {
-                module: &self.grid,
-                entry_point: Some("vs_main"),
-                buffers: &[Some(mesh_vertex_layout())],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &self.grid,
-                entry_point: Some("fs_main"),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: SCENE_FORMAT,
-                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            }),
-            primitive: wgpu::PrimitiveState::default(),
-            // `depthWrite: false` — the grid tests against the stage but never
-            // occludes it.
-            depth_stencil: Some(depth_state(false)),
-            multisample: wgpu::MultisampleState {
-                count: samples,
-                ..Default::default()
-            },
-            multiview_mask: None,
-            cache: None,
-        });
-
-        // The grid's own state, with the grid's own module, down to a second
-        // fragment entry point: the compass is the same quad, blended the same
-        // way, and a divergent depth or blend choice here would be a second
-        // answer to a settled question.
-        let compass = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("compass"),
-            layout: Some(&self.layout),
-            vertex: wgpu::VertexState {
-                module: &self.grid,
-                entry_point: Some("vs_main"),
-                buffers: &[Some(mesh_vertex_layout())],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &self.grid,
-                entry_point: Some("fs_compass"),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: SCENE_FORMAT,
-                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            }),
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: Some(depth_state(false)),
-            multisample: wgpu::MultisampleState {
-                count: samples,
-                ..Default::default()
-            },
-            multiview_mask: None,
-            cache: None,
-        });
-
-        // The grid's own state, with the grid's shader swapped out: both are
-        // transparent scene-space affordances that test depth and never write
-        // it, and a second blend or depth choice here would be a second answer
-        // to the same question.
+        // They test against the stage and never occlude it.
         let cables = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("cables"),
             layout: Some(&self.layout),
@@ -278,8 +208,6 @@ impl ScenePipelineSource {
             truss,
             ground,
             surface_depth,
-            grid,
-            compass,
             cables,
             fading_wall,
             glass,

@@ -416,6 +416,8 @@ pub struct Gpu {
     /// Indexed by [`overlay_pipeline_index`]: the four output formats
     /// crossed with two topologies and two depth behaviours.
     overlay_pipelines: [wgpu::RenderPipeline; 16],
+    /// By [`Channels::index`], then [`crate::overlay::FloorMark`].
+    floor_mark_pipelines: [[wgpu::RenderPipeline; 2]; 4],
     hard_shadow_sampler: wgpu::Sampler,
     shadow_sampler: wgpu::Sampler,
     /// A 1x1 depth array bound where a pass has no real shadow map to offer.
