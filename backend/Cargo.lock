@@ -2574,6 +2574,7 @@ dependencies = [
  "glam",
  "half",
  "image",
+ "libc",
  "log",
  "luma-crowd",
  "luma-fixture",
@@ -2585,6 +2586,7 @@ dependencies = [
  "profiling",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "wgpu",
 ]
 
