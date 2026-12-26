@@ -39,6 +39,9 @@ pub(crate) struct Budget {
     /// About the most discs on any stage: a big one gets them further
     /// apart.
     pub discs: f32,
+    /// How much closer the slow bake's discs are: it takes seconds more to
+    /// find their links, and a frame little to light them.
+    pub finer: f32,
     pub error: f32,
     /// Output pixels per texel of the low pictures, along each axis.
     pub step: u32,
@@ -90,7 +93,9 @@ pub(crate) struct Input {
     /// ground's margin. A point outside a room's walls would lend the inside
     /// of them its daylight.
     air: (Vec3, Vec3),
-    settings: Settings,
+    /// The quick bake's; [`Input::settings`] has the slow one's.
+    quick: Settings,
+    finer: f32,
 }
 
 /// The draws light bounces among: every opaque one but the lights' own
@@ -255,7 +260,8 @@ pub(crate) fn input(frame: &Frame, opaque: usize, budget: Budget) -> Option<Inpu
         lo,
         hi,
         air: (air.0.with_z(lo.z), air.1),
-        settings: Settings {
+        finer: budget.finer,
+        quick: Settings {
             spacing: budget
                 .spacing
                 .max((area / (PIECE_SHARE * budget.discs)).sqrt()),
@@ -334,13 +340,13 @@ impl Lattice {
 pub(crate) enum Detail {
     /// Seconds: a ray a pair of surfaces.
     Quick,
-    /// Up to a minute or two: many rays a pair, and the sky's light in the
-    /// haze on a finer lattice.
+    /// Up to a minute or two: smaller discs ([`Budget::finer`]), several rays
+    /// a pair, and the sky's light in the haze on a finer lattice.
     Fine,
 }
 
 /// Rays from surface to surface in a fine bake.
-const FINE_RAYS: usize = 8;
+const FINE_RAYS: usize = 4;
 
 /// What a bake finds, and what is kept of it ([`super::keep`]).
 #[derive(Default)]
@@ -358,6 +364,17 @@ impl Input {
         }
     }
 
+    fn settings(&self, detail: Detail) -> Settings {
+        match detail {
+            Detail::Quick => self.quick,
+            Detail::Fine => Settings {
+                spacing: self.quick.spacing * self.finer,
+                rays: FINE_RAYS,
+                ..self.quick
+            },
+        }
+    }
+
     fn air(&self) -> Lattice {
         Lattice::between(self.air, AIR_POINTS, 1.0, AIR_MAX)
     }
@@ -372,10 +389,7 @@ impl Input {
         for sign in &self.signs {
             sign.light(&mut faces);
         }
-        let settings = Settings {
-            rays: if fine { FINE_RAYS } else { 1 },
-            ..self.settings
-        };
+        let settings = self.settings(detail);
         let blockers = self.blockers();
         let (air, fog) = (self.air(), self.fog());
         let foggy = fine && settings.daylight;
@@ -403,7 +417,7 @@ impl Input {
         let (lo, hi) = (self.lo - reach, self.hi + reach);
         let extent = hi - lo;
         let cell = self
-            .settings
+            .settings(detail)
             .spacing
             .max((extent.x * extent.y * extent.z / GRID_CELLS).cbrt());
         let cells = Lattice {
@@ -448,7 +462,7 @@ impl Input {
         }
         let mut hash = Sha256::new();
         hash.update(salt);
-        hash.update(format!("{:?}", self.settings));
+        hash.update(format!("{:?}", self.settings(Detail::Fine)));
         for &at in [self.lo, self.hi, self.air.0, self.air.1]
             .iter()
             .chain(&self.positions)

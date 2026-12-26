@@ -134,7 +134,7 @@ fn key(frame: &Frame, opaque: usize, budget: stage::Budget) -> u64 {
     }
     push(format!("{:?}", frame.floor.map(|floor| floor.floor)).as_bytes());
     push(&[u8::from(frame.sky.is_some())]);
-    for value in [budget.spacing, budget.discs, budget.error] {
+    for value in [budget.spacing, budget.discs, budget.finer, budget.error] {
         push(&value.to_bits().to_le_bytes());
     }
     hash

@@ -69,7 +69,8 @@ pub(crate) struct Disc {
     /// Up to two planes, each facing the disc: a point behind one is on the
     /// other side of something. A plane with no normal clips nothing.
     pub clip: [[f32; 4]; 2],
-    /// How far round itself it speaks for the surface.
+    /// How far round itself it speaks for the surface: nowhere, in a gap too
+    /// tight to see into ([`GAP_M`]).
     pub reach: f32,
     /// 1 on the ground ([`Face::ground`]).
     pub ground: f32,
@@ -1122,6 +1123,7 @@ pub(crate) fn bake(
     task.expect((discs.len() + air.len()) * discs.len() * settings.rays);
     task.expect(discs.len() * sky_cost(settings.daylight) * sky_rays);
     task.expect(air_cost(dims) * sky_rays);
+    task.expect(discs.len() * GAP_RAYS as usize);
     let views = task.run(
         discs.len(),
         sky_cost(settings.daylight) * sky_rays,
@@ -1170,6 +1172,15 @@ pub(crate) fn bake(
         settings.error,
         task,
     )?;
+    let tight = task.run(discs.len(), GAP_RAYS as usize, |run, (): &mut ()| {
+        run.map(|i| clearance(&blockers.solid, &discs[i], turn(i)) < GAP_M)
+            .collect::<Vec<_>>()
+    })?;
+    for (disc, tight) in discs.iter_mut().zip(tight.concat()) {
+        if tight {
+            disc.reach = 0.0;
+        }
+    }
     let before = links.len() as u32;
     starts.extend(further[1..].iter().map(|start| before + start));
     links.extend(more);
@@ -1183,6 +1194,29 @@ pub(crate) fn bake(
     })
 }
 
+/// How far off the surfaces round a disc are when it is in a gap too tight to
+/// see into: the wall behind a seat's back, a hand's width away. Such a disc
+/// would speak in the gap's dark for the open wall just over the seat; the
+/// discs beside it speak there instead.
+const GAP_M: f32 = 0.15;
+const GAP_RAYS: u32 = 48;
+
+/// How far off the surfaces a disc faces are: their harmonic mean, so the
+/// near ones count.
+fn clearance(blockers: &TriMesh, disc: &Disc, turn: f32) -> f32 {
+    let n = normal(disc);
+    let origin = pos(disc) + n * LIFT;
+    let near: f32 = (0..GAP_RAYS)
+        .filter_map(|i| {
+            let (u, v) = even(i, GAP_RAYS, turn);
+            let dir = round(n, (1.0 - u).sqrt(), v);
+            blockers.raycast(Ray { origin, dir })
+        })
+        .map(|hit| 1.0 / hit.t.max(LIFT))
+        .sum();
+    GAP_RAYS as f32 / near
+}
+
 /// The share of a surface's surroundings, seen, under which it is buried.
 const BURIED: f32 = 0.05;
 
@@ -1191,11 +1225,11 @@ const BURIED: f32 = 0.05;
 /// would speak for the surface beside it, in black.
 pub(crate) fn grid(baked: &Baked, lo: Vec3, dims: UVec3, cell: f32) -> Vec<u32> {
     let discs = &baked.discs;
-    let buried = |i: usize| {
+    let silent = |i: usize| {
         let links = &baked.links[baked.starts[i] as usize..baked.starts[i + 1] as usize];
         let light: f32 = links.iter().map(|link| link.weight).sum();
         let sky = discs[i].sky.iter().sum::<f32>() / 3.0;
-        links.is_empty() || light + sky < BURIED
+        discs[i].reach <= 0.0 || links.is_empty() || light + sky < BURIED
     };
     let cells = (dims.x * dims.y * dims.z) as usize;
     let touched = |disc: &Disc| {
@@ -1221,7 +1255,7 @@ pub(crate) fn grid(baked: &Baked, lo: Vec3, dims: UVec3, cell: f32) -> Vec<u32> 
     };
     let mut start = vec![0u32; cells + 1];
     for (i, disc) in discs.iter().enumerate() {
-        if buried(i) {
+        if silent(i) {
             continue;
         }
         for c in touched(disc) {
@@ -1234,7 +1268,7 @@ pub(crate) fn grid(baked: &Baked, lo: Vec3, dims: UVec3, cell: f32) -> Vec<u32> 
     let mut cursor = start.clone();
     let mut items = vec![0u32; start[cells] as usize];
     for (i, disc) in discs.iter().enumerate() {
-        if buried(i) {
+        if silent(i) {
             continue;
         }
         for c in touched(disc) {
@@ -1556,6 +1590,38 @@ pub(super) mod tests {
             let whole: u32 = run.iter().map(|patch| patch.count).sum();
             assert!(glowing == 0 || glowing == whole, "{glowing} of {whole}");
         }
+    }
+
+    /// The wall behind a seat's back is dark, and says nothing for the wall
+    /// over it, which its own discs still cover.
+    #[test]
+    fn the_wall_behind_a_seat_leaves_the_wall_over_it_alone() {
+        let mut faces = room(Vec3::ZERO, Vec3::new(8.0, 6.0, 4.0));
+        let back = |y: f32, flip: bool| {
+            let corners = [(2.0, 0.4), (6.0, 0.4), (6.0, 1.0), (2.0, 1.0)];
+            let [a, b, c, d] = corners.map(|(x, z)| Vec3::new(x, y, z));
+            if flip {
+                quad(d, c, b, a)
+            } else {
+                quad(a, b, c, d)
+            }
+        };
+        faces.extend(back(0.05, false));
+        faces.extend(back(0.08, true));
+        let baked = baked(&faces, &[], 0.2);
+        let dims = UVec3::new(8, 6, 4);
+        let cells = grid(&baked, Vec3::ZERO, dims, 1.0);
+        let on_wall = |low: f32, high: f32| {
+            cells[(dims.x * dims.y * dims.z) as usize + 1..]
+                .iter()
+                .map(|&i| &baked.discs[i as usize])
+                .filter(|disc| disc.normal[1] > 0.9 && disc.pos[1] < 0.01)
+                .filter(|disc| (disc.pos[0] - 4.0).abs() < 1.8)
+                .filter(|disc| (low..high).contains(&disc.pos[2]))
+                .count()
+        };
+        assert_eq!(on_wall(0.5, 0.9), 0, "the gap speaks");
+        assert!(on_wall(1.05, 1.5) > 0, "the wall over the seat does not");
     }
 
     /// Neither does the ground close under a floor, though a ray or two find

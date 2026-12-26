@@ -16,7 +16,7 @@ use super::stage::{Input, Solved};
 
 /// Part of every file's name: raise it when a bake of the same stage comes out
 /// different or is laid out differently.
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 /// The most that is kept. Past either, the bakes longest unused go.
 const MOST_FILES: usize = 64;
 const MOST_BYTES: u64 = 512 << 20;
