@@ -2720,6 +2720,7 @@ impl Renderer {
                                 );
                                 (sky.sun_direction, sky.sun_radiance * through)
                             }),
+                            room: frame.ambient,
                         },
                         &output_view,
                         &mut pass_queries,

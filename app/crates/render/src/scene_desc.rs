@@ -393,6 +393,9 @@ pub struct Look {
     /// Absent in a look stored before it existed, which means off.
     #[serde(default)]
     pub footage: Footage,
+    /// Absent in a look stored before it existed.
+    #[serde(default)]
+    pub optics: Optics,
 }
 
 impl Look {
@@ -413,6 +416,7 @@ impl Look {
         },
         glare: None,
         footage: Footage::OFF,
+        optics: Optics::DEFAULT,
     };
 
     /// The live stage's default: the room as an eye standing in it sees it,
@@ -422,16 +426,18 @@ impl Look {
         exposure: Exposure::STAGE,
         glare: Some(Lens::Eye),
         footage: Footage::OFF,
+        optics: Optics::DEFAULT,
     };
 
     /// Whether this look needs the post chain rather than the single
     /// composite pass. Footage settings count only while footage is on: the
-    /// noise lives in the post chain.
+    /// noise lives in the post chain. The optics only shape what it does.
     #[must_use]
     pub fn needs_post(&self) -> bool {
         self.footage.enabled
             || Self {
                 footage: Footage::OFF,
+                optics: Optics::DEFAULT,
                 ..*self
             } != Self::NEUTRAL
     }
@@ -548,8 +554,8 @@ impl Exposure {
 #[serde(rename_all = "camelCase", default)]
 pub struct Footage {
     pub enabled: bool,
-    /// Sensor noise, 0..=1. Scaled by the auto-exposure gain like a real
-    /// sensor's ISO.
+    /// Sensor noise, 0..=1: 1 is what the sensor records ([`Lens::sensor`]),
+    /// and less is what the camera's noise reduction leaves of it.
     pub noise: f32,
     /// Handheld sway, 0..=1: 1 is about half a degree.
     pub handheld: f32,
@@ -613,6 +619,67 @@ pub enum Lens {
 impl Lens {
     /// Every lens, in the order they are offered.
     pub const ALL: [Self; 3] = [Self::Eye, Self::Cinema, Self::Phone];
+
+    /// The sensor behind the lens: a phone's main camera has its own, and the
+    /// rest are seen on full frame.
+    #[must_use]
+    pub const fn sensor(self) -> Sensor {
+        match self {
+            Self::Phone => Sensor {
+                width_mm: 9.8,
+                height_mm: 7.3,
+                photosites: 12.0e6,
+            },
+            Self::Eye | Self::Cinema => Sensor {
+                width_mm: 36.0,
+                height_mm: 24.0,
+                photosites: 24.0e6,
+            },
+        }
+    }
+}
+
+/// What a lens throws its picture on. A small one gathers less light, so its
+/// picture is noisier, and more of it is in focus.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Sensor {
+    pub width_mm: f32,
+    pub height_mm: f32,
+    /// As it is read: a phone's four to a pixel.
+    pub photosites: f32,
+}
+
+/// The settings of the lens itself, as a photographer sets them.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Optics {
+    /// The aperture's f-number: how much light the camera gathers, and with
+    /// it how far into the dark it can expose and how noisy that is.
+    pub f_stop: f32,
+}
+
+impl Optics {
+    /// A fast zoom or prime wide open, as shows are filmed.
+    pub const DEFAULT: Self = Self { f_stop: 1.8 };
+    pub const F_STOP: std::ops::RangeInclusive<f32> = 1.2..=22.0;
+
+    #[must_use]
+    pub fn sanitized(self) -> Self {
+        Self {
+            f_stop: if self.f_stop.is_finite() {
+                self.f_stop
+                    .clamp(*Self::F_STOP.start(), *Self::F_STOP.end())
+            } else {
+                Self::DEFAULT.f_stop
+            },
+        }
+    }
+}
+
+impl Default for Optics {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
 }
 
 /// Scene-wide background and ambient contribution, in linear RGB.

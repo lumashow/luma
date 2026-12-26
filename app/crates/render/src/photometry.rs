@@ -12,9 +12,8 @@
 //!   adapts away from it, but only over [`ADAPT_EV`], a range stated in lux,
 //!   and indoors only [`ADAPTATION`] of the way: a dim room stays dim, a
 //!   blinding one stays blinding, and of two rooms the brighter looks it.
-//!   Daylight, past [`DAYLIGHT_EV`], it adapts to all the way. It closes down
-//!   at once only by [`PUPIL_STOPS`], so a light that arrives in the face of
-//!   an eye used to the dark is blinding too.
+//!   Daylight, past [`DAYLIGHT_EV`], it adapts to all the way. A camera stops
+//!   where its aperture, shutter and sensitivity do ([`darkest_ev100`]).
 //! - **Fixtures.** A cone's `intensity` is a dimmer times its optic's gain
 //!   (`luma_scene::luminaire::cone_from_opening`), on a scale where one unit
 //!   of relative lumens is [`luma_scene::luminaire::LUMENS_PER_UNIT`] real
@@ -106,11 +105,29 @@ pub const ADAPTATION: f32 = 0.75;
 /// brightest does.
 pub const DAYLIGHT_EV: f32 = -6.0;
 
-/// The stops a pupil closes from wide open, which is as far as an eye, or a
-/// camera on its iris, shuts out a light at once: from 8 mm across in the
-/// dark to 2 mm in bright light is a sixteenth of the area. The eye adapts
-/// further, but over about a minute (`post.rs`).
-pub const PUPIL_STOPS: f32 = 4.0;
+/// The slowest shutter a video camera meters with, seconds: half of a frame
+/// at 25 a second, open for as long as motion still looks like motion.
+const SLOWEST_SHUTTER_S: f32 = 1.0 / 50.0;
+/// The sensitivities a camera meters through. Past the higher one its picture
+/// is noise, and it leaves the dark dark.
+const ISO: std::ops::RangeInclusive<f32> = 100.0..=12_800.0;
+
+/// The exposure value at ISO 100 of the darkest scene a camera at `f_stop`
+/// exposes for: its slowest shutter and its highest sensitivity.
+#[must_use]
+pub fn darkest_ev100(f_stop: f32) -> f32 {
+    (f_stop * f_stop / SLOWEST_SHUTTER_S / (ISO.end() / 100.0)).log2()
+}
+
+/// How far over its base sensitivity a camera at `f_stop` is for each unit of
+/// exposure (`exp2` of the stops from 0 EV). A camera takes the light it can
+/// get first, with its slowest shutter, and turns the sensitivity up only for
+/// what is missing: under one, a faster shutter does it and the sensor stays
+/// at its base.
+#[must_use]
+pub(crate) fn sensitivity_per_exposure(f_stop: f32) -> f32 {
+    f_stop * f_stop / SLOWEST_SHUTTER_S / EV100_AT_METER_LUX.exp2()
+}
 
 /// The absolute scale of every cone, surface and haze alike: scene-linear
 /// irradiance at one metre on axis per unit of cone `intensity`.
@@ -197,6 +214,18 @@ mod tests {
         assert_eq!(*ADAPT_EV.end(), ev_for_lux(DARKEST_LUX));
         assert!(ADAPT_EV.contains(&ev_for_lux(METER_LUX)));
         assert!(ADAPT_EV.contains(&DAYLIGHT_EV));
+    }
+
+    #[test]
+    fn a_wider_aperture_sees_further_into_the_dark_with_less_gain() {
+        // A stop of aperture is a stop of light.
+        let stop = std::f32::consts::SQRT_2;
+        assert!((darkest_ev100(2.0 * stop) - darkest_ev100(2.0) - 1.0).abs() < 1e-4);
+        let gain = |f_stop| sensitivity_per_exposure(f_stop) * stops_for_ev100(3.0).exp2();
+        assert!((gain(2.0 * stop) / gain(2.0) - 2.0).abs() < 1e-4);
+        // At the darkest it exposes for, it is at its highest sensitivity.
+        let most = sensitivity_per_exposure(1.8) * stops_for_ev100(darkest_ev100(1.8)).exp2();
+        assert!((most * ISO.start() - ISO.end()).abs() < 1.0, "{most}");
     }
 
     #[test]

@@ -4,8 +4,13 @@
 
 struct Tonemap {
     // x: tone curve (`ToneCurve::shader_code`), y: glare gain (0 for none),
-    // z: sensor noise (0 for none), w: display headroom (1 in SDR).
+    // z unused, w: display headroom (1 in SDR).
     params: vec4<f32>,
+    // The sensor (`post.rs`, `sensor`). x: how much of its noise is left, y:
+    // its sensitivity over its base for each unit of exposure, z: the
+    // electrons a pixel counts for one unit of exposed light at its base, w:
+    // the electrons reading it adds or loses.
+    sensor: vec4<f32>,
     // xy: the frame's extent in the glare texture's uv (the glare grid
     // rounds the frame up to whole texels), z: the frame's noise seed.
     glare: vec4<f32>,
@@ -171,14 +176,6 @@ fn sun_glare(frag: vec2<f32>, size: vec2<f32>, shown: f32) -> vec3<f32> {
     return weight * glare * exposure.w;
 }
 
-// Sensor noise at `amount = 1`, in exposed scene-linear light at unit gain.
-// Shot noise is Poisson, so its deviation grows with the square root of the
-// light; read noise is the same everywhere, so it is what shows in the
-// shadows. Both are measured before the gain: more gain, more of both, and
-// the read noise most of all. At the default amount of 0.3 mid grey carries
-// about one percent of grain.
-const SHOT_NOISE: f32 = 0.024;
-const READ_NOISE: f32 = 0.003;
 // How much of the grain differs between the colour channels: a Bayer
 // sensor's is partly chroma.
 const CHROMA_NOISE: f32 = 0.35;
@@ -201,15 +198,18 @@ fn noise_normal(pixel: vec2<u32>, stream: u32) -> vec2<f32> {
     return r * vec2<f32>(cos(angle), sin(angle));
 }
 
-// The exposed light `exposed` as a sensor at gain `gain` records it.
-fn sensor(exposed: vec3<f32>, gain: f32, pixel: vec2<u32>) -> vec3<f32> {
-    let amount = cfg.params.z;
-    if amount <= 0.0 {
+// The exposed light `exposed` as the sensor records it at `exposure`. A pixel
+// counts electrons, one for each photon it catches: their number scatters by
+// its square root, and reading them out by a few more. The exposure only says
+// how few of them make a picture: every doubling of the sensitivity makes the
+// same grey of half as many.
+fn sensor(exposed: vec3<f32>, exposure: f32, pixel: vec2<u32>) -> vec3<f32> {
+    if cfg.sensor.x <= 0.0 {
         return exposed;
     }
-    let shot = SHOT_NOISE * amount * sqrt(max(exposed, vec3<f32>(0.0)) * gain);
-    let read = vec3<f32>(READ_NOISE * amount * gain);
-    let deviation = sqrt(shot * shot + read * read);
+    let electrons = cfg.sensor.z / max(exposure * cfg.sensor.y, 1.0);
+    let counted = max(exposed, vec3<f32>(0.0)) * electrons;
+    let deviation = cfg.sensor.x * sqrt(counted + cfg.sensor.w * cfg.sensor.w) / electrons;
     let n0 = noise_normal(pixel, 0u);
     let n1 = noise_normal(pixel, 1u);
     let chroma = vec3<f32>(n0.y, n1.x, n1.y);

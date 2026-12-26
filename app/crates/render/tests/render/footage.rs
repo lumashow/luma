@@ -2,7 +2,7 @@
 //! cargo test -p luma-render --test render footage:: -- --test-threads=1
 //! ```
 
-use luma_render::scene_desc::{Catalogue, Footage, Look, Scene};
+use luma_render::scene_desc::{Catalogue, Footage, Lens, Look, Optics, Scene};
 use luma_render::{build_frame_at, footage, Frame, Renderer};
 
 const WIDTH: u32 = 160;
@@ -166,4 +166,39 @@ fn sensor_noise_repeats_per_frame_and_grows_with_the_gain() {
         gained > grain(&clean, &noisy),
         "two stops of gain show more grain"
     );
+}
+
+/// The light a sensor catches decides its grain: a bigger sensor or a wider
+/// aperture, less of it, at the same exposure.
+#[test]
+fn a_sensor_that_catches_more_light_is_less_noisy() {
+    let catalogue = catalogue();
+    let mut renderer = Renderer::new().unwrap();
+    let mut grain = |lens, f_stop| {
+        let mut picture = |noise| {
+            let mut scene = strobe_scene(
+                &catalogue,
+                Footage {
+                    noise,
+                    ..quiet_camera()
+                },
+            );
+            scene.render.look.exposure.ev100 = luma_render::photometry::ev100_for_stops(5.0);
+            scene.render.look.glare = Some(lens);
+            scene.render.look.optics = Optics { f_stop };
+            let frame = frame(&catalogue, &scene, 0.05, footage::FRAME_S);
+            renderer.render(&frame, WIDTH, HEIGHT, 1).unwrap()
+        };
+        let (clean, noisy) = (picture(0.0), picture(1.0));
+        let off: f64 = clean
+            .iter()
+            .zip(&noisy)
+            .map(|(a, b)| f64::from(a.abs_diff(*b)))
+            .sum();
+        off / clean.len() as f64
+    };
+    let (phone, cinema) = (grain(Lens::Phone, 1.8), grain(Lens::Cinema, 1.8));
+    assert!(phone > 1.5 * cinema, "phone {phone}, full frame {cinema}");
+    let stopped = grain(Lens::Phone, 5.6);
+    assert!(stopped > 1.5 * phone, "f/5.6 {stopped}, f/1.8 {phone}");
 }
