@@ -700,6 +700,14 @@ impl Emitters<'_> {
             seen.weight.iter_mut().for_each(|weight| *weight /= total);
             total = 1.0;
         }
+        // Deep in a room next to nothing of what is out of doors is seen, and
+        // a little too much of it is a lot. Beside a doorway, or under a deck
+        // in the open, a little is little.
+        let open: f32 = (0..self.discs.len())
+            .filter(|&d| self.discs[d].indoors <= 0.5)
+            .map(|d| seen.weight[d])
+            .sum();
+        let deep = receiver.shaded && open < 0.1 * total;
         // The air's light is spread over a truss or a lamp's body, which
         // shows less of it than a wall does.
         let allowed = self.error * total * if face.is_some() { 1.0 } else { AIR_ERROR };
@@ -742,10 +750,7 @@ impl Emitters<'_> {
                 stray += weight - toward.length();
             }
             // A cluster is indoors or out as a whole ([`cluster`]).
-            if receiver.shaded
-                && self.discs[range.start].indoors <= 0.5
-                && seen.weight[range].contains(&0.0)
-            {
+            if deep && self.discs[range.start].indoors <= 0.5 && seen.weight[range].contains(&0.0) {
                 stray = f32::INFINITY;
             }
             (weight, stray)
