@@ -95,6 +95,17 @@ fn ray_sphere_distance(r: f32, mu: f32, radius: f32) -> f32 {
     return near;
 }
 
+/// Distance to the ground from a point on it or above it. Negative when the
+/// ray misses it, as every ray that climbs does: at the ground itself the
+/// quadratic's rounding, which differs between GPUs, can put a climbing ray's
+/// last crossing just ahead of it.
+fn ground_distance(r: f32, mu: f32) -> f32 {
+    if mu >= 0.0 {
+        return -1.0;
+    }
+    return ray_sphere_distance(r, mu, GROUND_RADIUS_KM);
+}
+
 //
 // Bruneton's (r, mu) parameterisation: `u` is where the ray's length falls
 // between the shortest and longest a ray from this altitude can be, `v` is the
@@ -117,7 +128,7 @@ fn transmittance_uv(r: f32, mu: f32) -> vec2<f32> {
 /// twilight and night. (The table's rows end at the horizon, so a ray below
 /// it would read the horizon's long red path.)
 fn transmittance_to_top(lut: texture_2d<f32>, samp: sampler, r: f32, mu: f32) -> vec3<f32> {
-    if ray_sphere_distance(r, mu, GROUND_RADIUS_KM) > 0.0 {
+    if ground_distance(r, mu) > 0.0 {
         return vec3<f32>(0.0);
     }
     return textureSampleLevel(lut, samp, transmittance_uv(r, mu), 0.0).rgb;
@@ -234,7 +245,7 @@ fn integrate_scattered(
     if to_top < 0.0 {
         return result;
     }
-    let to_ground = ray_sphere_distance(view_radius, mu, GROUND_RADIUS_KM);
+    let to_ground = ground_distance(view_radius, mu);
     let hits_ground = to_ground > 0.0;
     let length_km = select(to_top, to_ground, hits_ground);
 

@@ -194,15 +194,13 @@ fn cloud_span(origin: vec3<f32>, dir: vec3<f32>) -> vec2<f32> {
     let mu = dot(centred / r, dir);
     let bottom = GROUND_RADIUS_KM + layer.shape.x;
     let top = bottom + layer.shape.y;
-    let ground = ray_sphere_distance(r, mu, GROUND_RADIUS_KM);
+    let ground = ground_distance(r, mu);
     // Entry: at the base from below, at the top from above, here from inside.
     var near = 0.0;
     var far = ray_sphere_distance(r, mu, top);
     if r < bottom {
         near = ray_sphere_distance(r, mu, bottom);
-        // A ray leaving the ground upward cannot meet it again before the
-        // layer; the test is only for a downward ray from above the ground.
-        if near < 0.0 || (mu < 0.0 && ground > 0.0 && ground < near) {
+        if near < 0.0 || (ground > 0.0 && ground < near) {
             return vec2<f32>(1.0, 0.0);
         }
     } else if r > top {
