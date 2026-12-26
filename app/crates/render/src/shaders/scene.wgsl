@@ -951,9 +951,8 @@ fn shade(
     // stand-in: nothing on a frame whose bounced light is live (`bounce.rs`).
     out += globals.ambient.rgb * glow * diffuse_color * RECIPROCAL_PI * occlusion;
     // The light the haze scatters (`haze_glow_sample.wgsl`) comes from every
-    // side: a quarter of its fluence lands on a surface. Read a little off
-    // the surface, in the air that lights it.
-    let haze_light = 0.25 * haze_glow_fluence(in.world + n * 0.3);
+    // side: a quarter of its fluence lands on a surface.
+    let haze_light = 0.25 * haze_glow_fluence(in.world, n);
     out += haze_light * diffuse_color * RECIPROCAL_PI * occlusion;
     // Where the lasers land (`laser_surface.wgsl`), over the pixel's
     // footprint: their own depth maps shade them, so no ambient occlusion.
