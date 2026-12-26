@@ -1,9 +1,11 @@
 // Bounced light, every frame after the discs are lit (`bounce_relight.wgsl`):
-// each patch and group takes its discs' mean, then every receiver adds up
-// what its links bring. Prefixed by `bounce_common.wgsl`.
+// each patch and group takes its discs' mean, then what it sends on of every
+// bounce after the first (`bounce/further.rs`), and then every receiver adds
+// up what its links bring. Prefixed by `bounce_common.wgsl`.
 //
 // `radiosity` holds what each emitter sends out, W/m2, and in `a` the share
-// of it that is open ground's daylight: discs, then patches, then groups. `landed` holds two values a disc: the bounced light landing
+// of it that is open ground's daylight: discs, then patches, then groups. Past
+// them it holds what each patch sends on of the further bounces. `landed` holds two values a disc: the bounced light landing
 // on it, and the bounced light it mirrors toward the eye. Indoors both
 // hold the sky's light too, past whatever opening it comes by: the first's
 // `a` is how much of it is here, and the scene pass leaves that share out.
@@ -96,6 +98,50 @@ fn pull_groups(@builtin(global_invocation_id) id: vec3<u32>) {
         mean_add(&mean, radiosity[first + k], patches[k].area);
     }
     radiosity[first + field.counts.y + id.x] = mean_of(mean, group.area);
+}
+
+/// Where the further bounces' light starts in `radiosity`.
+fn further_first() -> u32 {
+    return field.counts.x + field.counts.y + field.counts.z;
+}
+
+// Each patch: what it sends on of every bounce after the first landing. A
+// patch's links are the last receivers'.
+@compute @workgroup_size(64)
+fn gather_further(@builtin(global_invocation_id) id: vec3<u32>) {
+    if id.x >= field.counts.y { return; }
+    let receiver = field.counts.x + field.counts.w + id.x;
+    var sum = vec3<f32>(0.0);
+    for (var k = starts[receiver]; k < starts[receiver + 1u]; k++) {
+        let link = links[k];
+        sum += link.weight * link_tint(link.node >> 20u) * radiosity[link.node & 0xfffffu].rgb;
+    }
+    radiosity[further_first() + id.x] = vec4<f32>(sum, 0.0);
+}
+
+// Each emitter: its patch's further light over its own. None of that is open
+// ground's daylight as the sky probe has it.
+@compute @workgroup_size(64)
+fn take_further(@builtin(global_invocation_id) id: vec3<u32>) {
+    let node = id.x;
+    let first = further_first();
+    if node >= first { return; }
+    var more = vec3<f32>(0.0);
+    if node < field.counts.x {
+        more = radiosity[first + discs[node].patch_index].rgb;
+    } else if node < field.counts.x + field.counts.y {
+        more = radiosity[first + node - field.counts.x].rgb;
+    } else {
+        let group = groups[node - field.counts.x - field.counts.y];
+        for (var k = group.start; k < group.start + group.count; k++) {
+            more += patches[k].area * radiosity[first + k].rgb;
+        }
+        more /= max(group.area, 1e-9);
+    }
+    let own = radiosity[node];
+    let light = own.rgb + more;
+    let known = own.a * (own.r + own.g + own.b) / max(light.r + light.g + light.b, 1e-9);
+    radiosity[node] = vec4<f32>(light, known);
 }
 
 // Each disc: the bounced light on its face, and the bounced light it

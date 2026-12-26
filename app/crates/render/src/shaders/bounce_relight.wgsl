@@ -11,8 +11,7 @@
 // Beams and haze are left out: discs are surfaces.
 //
 // A disc sends out its own glow and its matte colour times the direct light
-// found here: the
-// light bounces once, and nothing of one frame's light is left in the next.
+// found here. Nothing of one frame's light is left in the next.
 //
 // Each workgroup is 64 discs that lie together. It first lists, in
 // workgroup memory, the fixtures whose cone can reach the ball round them,

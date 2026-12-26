@@ -126,10 +126,18 @@ pub(crate) const NODE_BITS: u32 = 20;
 /// A colour that glass leaves of light in the bits over a [`Link`]'s node,
 /// four a channel: none of them for clear air. The shader's copy is
 /// `link_tint` (`bounce_spread.wgsl`).
-fn pack_tint(tint: Vec3) -> u32 {
+pub(super) fn pack_tint(tint: Vec3) -> u32 {
     let taken = (Vec3::ONE - tint.clamp(Vec3::ZERO, Vec3::ONE).powf(0.5)) * 15.0;
     let [r, g, b] = taken.round().to_array().map(|level| level as u32);
     (r | g << 4 | b << 8) << NODE_BITS
+}
+
+/// The colour [`pack_tint`] left in a [`Link`]'s node.
+pub(super) fn unpack_tint(node: u32) -> Vec3 {
+    let taken = node >> NODE_BITS;
+    let left = |shift: u32| 1.0 - (taken >> shift & 15) as f32 / 15.0;
+    let left = Vec3::new(left(0), left(4), left(8));
+    left * left
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -143,6 +151,8 @@ pub(crate) struct Settings {
     /// brighter than the room, and the faint links to it, left out, drew its
     /// edge across the walls: a stage in daylight keeps them.
     pub daylight: bool,
+    /// Threads the bake may take.
+    pub threads: usize,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -151,7 +161,8 @@ pub(crate) struct Baked {
     pub patches: Vec<Patch>,
     pub groups: Vec<Group>,
     /// Where each receiver's links start: every disc, then every air
-    /// point. One more than the receivers.
+    /// point, then every patch, whose links bring every bounce after the
+    /// first ([`super::further`]). One more than the receivers.
     pub starts: Vec<u32>,
     pub links: Vec<Link>,
     /// What each air point sees of the sky.
@@ -727,18 +738,17 @@ const AIR_ERROR: f32 = 2.0;
 
 const RUN: usize = 32;
 
-/// `work` over `0..count` in runs of [`RUN`], on every core but one, which
-/// is left to the frames that go on meanwhile. In order; `None` if stopped.
-fn on_threads<T: Send, S: Default>(
+/// `work` over `0..count` in runs of [`RUN`], on `threads` threads. In order;
+/// `None` if stopped.
+pub(super) fn on_threads<T: Send, S: Default>(
     count: usize,
+    threads: usize,
     stop: &AtomicBool,
     work: impl Fn(std::ops::Range<usize>, &mut S) -> T + Sync,
 ) -> Option<Vec<T>> {
     let runs = count.div_ceil(RUN);
     let next = AtomicUsize::new(0);
     let done: Mutex<Vec<Option<T>>> = Mutex::new((0..runs).map(|_| None).collect());
-    let threads = std::thread::available_parallelism()
-        .map_or(1, |cores| cores.get().saturating_sub(1).max(1));
     std::thread::scope(|scope| {
         for _ in 0..threads {
             scope.spawn(|| {
@@ -764,38 +774,49 @@ fn on_threads<T: Send, S: Default>(
         .collect()
 }
 
+/// Every core but one, which is left to the frames that go on meanwhile.
+pub(crate) fn all_threads() -> usize {
+    std::thread::available_parallelism().map_or(1, |cores| cores.get().saturating_sub(1).max(1))
+}
+
 fn links(
     emitters: &Emitters<'_>,
     air: &[Vec3],
+    threads: usize,
     stop: &AtomicBool,
 ) -> Option<(Vec<u32>, Vec<Link>)> {
     let disc_count = emitters.discs.len();
-    let runs = on_threads(disc_count + air.len(), stop, |run, seen: &mut Seen| {
-        let mut counts = Vec::new();
-        let mut out = Vec::new();
-        for index in run {
-            let before = out.len();
-            let receiver = if index < disc_count {
-                let disc = &emitters.discs[index];
-                let face = normal(disc);
-                Receiver {
-                    at: pos(disc) + face * LIFT,
-                    face: Some(face),
-                    own: Some(index),
-                }
-            } else {
-                Receiver {
-                    at: air[index - disc_count],
-                    face: None,
-                    own: None,
-                }
-            };
-            emitters.look(&receiver, seen);
-            emitters.links(receiver.face, seen, &mut out);
-            counts.push((out.len() - before) as u32);
-        }
-        (counts, out)
-    })?;
+    let runs = on_threads(
+        disc_count + air.len(),
+        threads,
+        stop,
+        |run, seen: &mut Seen| {
+            let mut counts = Vec::new();
+            let mut out = Vec::new();
+            for index in run {
+                let before = out.len();
+                let receiver = if index < disc_count {
+                    let disc = &emitters.discs[index];
+                    let face = normal(disc);
+                    Receiver {
+                        at: pos(disc) + face * LIFT,
+                        face: Some(face),
+                        own: Some(index),
+                    }
+                } else {
+                    Receiver {
+                        at: air[index - disc_count],
+                        face: None,
+                        own: None,
+                    }
+                };
+                emitters.look(&receiver, seen);
+                emitters.links(receiver.face, seen, &mut out);
+                counts.push((out.len() - before) as u32);
+            }
+            (counts, out)
+        },
+    )?;
     let mut starts = vec![0u32];
     let mut all = Vec::new();
     for (counts, links) in runs {
@@ -881,8 +902,14 @@ fn buried(blockers: &TriMesh, at: Vec3) -> bool {
 
 /// Moves each buried air point to the nearest place beside it that is not:
 /// where it was it would lend black to the surfaces round it.
-fn unbury(solid: &TriMesh, air: &[Vec3], dims: UVec3, stop: &AtomicBool) -> Option<Vec<Vec3>> {
-    let buried = on_threads(air.len(), stop, |run, (): &mut ()| {
+fn unbury(
+    solid: &TriMesh,
+    air: &[Vec3],
+    dims: UVec3,
+    threads: usize,
+    stop: &AtomicBool,
+) -> Option<Vec<Vec3>> {
+    let buried = on_threads(air.len(), threads, stop, |run, (): &mut ()| {
         run.map(|i| buried(solid, air[i])).collect::<Vec<_>>()
     })?
     .concat();
@@ -1001,32 +1028,37 @@ fn sky_in_air(blockers: &Blockers, at: Vec3, turn: f32) -> AirSky {
 /// of the sun beside it. One past a pane of glass sends the disc's middle
 /// what the glass leaves.
 pub(crate) fn sun_on_discs(discs: &[Disc], blockers: &Blockers, to_sun: Vec3) -> Vec<[f32; 4]> {
-    on_threads(discs.len(), &AtomicBool::new(false), |run, (): &mut ()| {
-        run.map(|i| {
-            let n = normal(&discs[i]);
-            if n.dot(to_sun) <= 0.0 {
-                return [0.0; 4];
-            }
-            let (t, b) = n.any_orthonormal_pair();
-            let reach = discs[i].radius * 0.5;
-            let middle = pos(&discs[i]) + n * LIFT;
-            let light: Vec3 = [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)]
-                .into_iter()
-                .map(|(x, y)| {
-                    let out = (t * x + b * y) * reach;
-                    if blockers.solid.blocked(Ray::new(middle, out), out.length()) {
-                        return Vec3::ZERO;
-                    }
-                    let beside = blockers.panes.as_ref().map_or(Vec3::ONE, |panes| {
-                        panes.through(Ray::new(middle, out), out.length())
-                    });
-                    beside * sky_along(blockers, middle + out, to_sun)
-                })
-                .sum();
-            (light / 4.0).extend(0.0).to_array()
-        })
-        .collect::<Vec<_>>()
-    })
+    on_threads(
+        discs.len(),
+        all_threads(),
+        &AtomicBool::new(false),
+        |run, (): &mut ()| {
+            run.map(|i| {
+                let n = normal(&discs[i]);
+                if n.dot(to_sun) <= 0.0 {
+                    return [0.0; 4];
+                }
+                let (t, b) = n.any_orthonormal_pair();
+                let reach = discs[i].radius * 0.5;
+                let middle = pos(&discs[i]) + n * LIFT;
+                let light: Vec3 = [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)]
+                    .into_iter()
+                    .map(|(x, y)| {
+                        let out = (t * x + b * y) * reach;
+                        if blockers.solid.blocked(Ray::new(middle, out), out.length()) {
+                            return Vec3::ZERO;
+                        }
+                        let beside = blockers.panes.as_ref().map_or(Vec3::ONE, |panes| {
+                            panes.through(Ray::new(middle, out), out.length())
+                        });
+                        beside * sky_along(blockers, middle + out, to_sun)
+                    })
+                    .sum();
+                (light / 4.0).extend(0.0).to_array()
+            })
+            .collect::<Vec<_>>()
+        },
+    )
     .unwrap_or_default()
     .concat()
 }
@@ -1038,7 +1070,8 @@ pub(crate) fn bake(
     settings: Settings,
     stop: &AtomicBool,
 ) -> Option<Baked> {
-    let air = &unbury(&blockers.solid, air, dims, stop)?;
+    let threads = settings.threads;
+    let air = &unbury(&blockers.solid, air, dims, threads, stop)?;
     let mut discs = discs(faces, settings.spacing);
     // What parts a surface in two is another surface standing on it: a
     // tripod's leg in front of a wall hides some of it and parts nothing.
@@ -1064,13 +1097,23 @@ pub(crate) fn bake(
         error: settings.error,
         faintest: if settings.daylight { 0.002 } else { 0.05 },
     };
-    let (starts, links) = links(&emitters, air, stop)?;
+    let (mut starts, mut links) = links(&emitters, air, threads, stop)?;
+    let (further, more) = super::further::links(
+        (&discs, &patches, &groups),
+        (&starts, &links),
+        settings.error,
+        threads,
+        stop,
+    )?;
+    let before = links.len() as u32;
+    starts.extend(further[1..].iter().map(|start| before + start));
+    links.extend(more);
     let turn = |i: usize| (i as f32 * 0.754_877_7).fract();
-    let views = on_threads(discs.len(), stop, |run, (): &mut ()| {
+    let views = on_threads(discs.len(), threads, stop, |run, (): &mut ()| {
         run.map(|i| sky_on_disc(blockers, &discs[i], turn(i)))
             .collect::<Vec<_>>()
     })?;
-    let air_sky = on_threads(air.len(), stop, |run, (): &mut ()| {
+    let air_sky = on_threads(air.len(), threads, stop, |run, (): &mut ()| {
         run.map(|i| sky_in_air(blockers, air[i], turn(i)))
             .collect::<Vec<_>>()
     })?
@@ -1146,7 +1189,7 @@ pub(crate) fn grid(baked: &Baked, lo: Vec3, dims: UVec3, cell: f32) -> Vec<u32> 
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     const WHITE: Vec3 = Vec3::splat(0.5);
@@ -1163,7 +1206,7 @@ mod tests {
         })
     }
 
-    fn room(lo: Vec3, hi: Vec3) -> Vec<Face> {
+    pub(crate) fn room(lo: Vec3, hi: Vec3) -> Vec<Face> {
         let p = |x: bool, y: bool, z: bool| {
             Vec3::new(
                 if x { hi.x } else { lo.x },
@@ -1232,7 +1275,7 @@ mod tests {
         }
     }
 
-    fn baked(faces: &[Face], air: &[Vec3], spacing: f32) -> Baked {
+    pub(crate) fn baked(faces: &[Face], air: &[Vec3], spacing: f32) -> Baked {
         bake(
             faces,
             &mesh(faces),
@@ -1241,6 +1284,7 @@ mod tests {
                 spacing,
                 error: 0.01,
                 daylight: false,
+                threads: all_threads(),
             },
             &AtomicBool::new(false),
         )
@@ -1296,7 +1340,7 @@ mod tests {
         );
         // A point in the air has the whole room round it, and counts it by
         // size, not at a slant: four times what a face takes.
-        for point in &totals[baked.discs.len()..] {
+        for point in &totals[baked.discs.len()..=baked.discs.len()] {
             assert!((point - 4.0).abs() < 0.2, "an air point takes {point}");
         }
     }
@@ -1371,7 +1415,8 @@ mod tests {
         }
         // Each half is a closed room of its own.
         let totals = totals(&baked);
-        let mean = totals.iter().sum::<f32>() / totals.len() as f32;
+        let discs = baked.discs.len();
+        let mean = totals[..discs].iter().sum::<f32>() / discs as f32;
         assert!((mean - 1.0).abs() < 0.06, "a disc takes {mean}");
     }
 
@@ -1402,6 +1447,7 @@ mod tests {
                 spacing: 0.5,
                 error: 0.01,
                 daylight: false,
+                threads: all_threads(),
             },
             &AtomicBool::new(false),
         )
@@ -1444,6 +1490,7 @@ mod tests {
                 spacing: 0.5,
                 error: 0.01,
                 daylight: false,
+                threads: all_threads(),
             },
             &AtomicBool::new(true),
         );

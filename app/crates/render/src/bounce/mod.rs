@@ -13,8 +13,9 @@
 //!   pass's own functions. A fixture that turns red sends red off the floor
 //!   that frame.
 //! - **Spread** (`bounce_spread.wgsl`): each receiver adds up what its
-//!   links bring it: one bounce of this frame's direct light. Nothing of
-//!   one frame's light is left in the next, so a blackout is black at once.
+//!   links bring it, every bounce of this frame's light (`further.rs`).
+//!   Nothing of one frame's light is left in the next, so a blackout is
+//!   black at once.
 //! - **Low pictures** (`bounce_low.wgsl`): at every few pixels of the depth
 //!   prepass, the bounce of the discs on the surface there, and of the air
 //!   where they are thin.
@@ -26,6 +27,7 @@
 //! the frame after them.
 
 pub(crate) mod bake;
+mod further;
 mod panes;
 pub(crate) mod stage;
 
@@ -179,8 +181,9 @@ pub(crate) struct Pipelines {
     relight_layout: wgpu::BindGroupLayout,
     relight: wgpu::ComputePipeline,
     spread_layout: wgpu::BindGroupLayout,
-    /// `pull_patches`, `pull_groups`, `gather_discs`, `gather_air`.
-    spread: [wgpu::ComputePipeline; 4],
+    /// `pull_patches`, `pull_groups`, `gather_further`, `take_further`,
+    /// `gather_discs`, `gather_air`.
+    spread: [wgpu::ComputePipeline; 6],
     low_layout: wgpu::BindGroupLayout,
     low: wgpu::ComputePipeline,
 }
@@ -268,15 +271,22 @@ impl Pipelines {
                 include_str!("../shaders/bounce_spread.wgsl")
             ),
         );
-        let spread =
-            ["pull_patches", "pull_groups", "gather_discs", "gather_air"].map(|entry_point| {
-                pipeline(
-                    "bounce-spread",
-                    &[Some(&spread_layout)],
-                    &spread_module,
-                    entry_point,
-                )
-            });
+        let spread = [
+            "pull_patches",
+            "pull_groups",
+            "gather_further",
+            "take_further",
+            "gather_discs",
+            "gather_air",
+        ]
+        .map(|entry_point| {
+            pipeline(
+                "bounce-spread",
+                &[Some(&spread_layout)],
+                &spread_module,
+                entry_point,
+            )
+        });
 
         let low_layout = layout(
             "bounce-low",
@@ -737,7 +747,7 @@ impl Bounce {
         let links = storage_init("bounce-links", bytemuck::cast_slice(&baked.links));
         let balls = storage_init("bounce-balls", bytemuck::cast_slice(&stage.balls));
         let cells = storage_init("bounce-cells", bytemuck::cast_slice(&stage.cell_discs));
-        let radiosity = zeroed("bounce-radiosity", discs + patches + groups);
+        let radiosity = zeroed("bounce-radiosity", discs + 2 * patches + groups);
         let sun = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("bounce-sun"),
             size: (discs.max(1) * 16) as u64,
@@ -866,6 +876,8 @@ impl Bounce {
         for (pipeline, count) in pipelines.spread.iter().zip([
             stage.patches,
             stage.groups,
+            stage.patches,
+            stage.discs + stage.patches + stage.groups,
             stage.discs,
             stage.air_points,
         ]) {

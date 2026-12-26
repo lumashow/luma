@@ -257,6 +257,7 @@ pub(crate) fn input(frame: &Frame, opaque: usize, budget: Budget) -> Option<Inpu
                 .max((area / (PIECE_SHARE * budget.discs)).sqrt()),
             error: budget.error,
             daylight: frame.sky.is_some(),
+            threads: bake::all_threads(),
         },
     })
 }
