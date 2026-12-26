@@ -48,6 +48,10 @@ pub(crate) struct Input {
     triangles: Vec<[u32; 3]>,
     lo: Vec3,
     hi: Vec3,
+    /// Where the air points go: round what stands there, without the
+    /// ground's margin. A point outside a room's walls would lend the inside
+    /// of them its daylight.
+    air: (Vec3, Vec3),
     settings: Settings,
 }
 
@@ -103,7 +107,6 @@ pub(crate) fn input(frame: &Frame, opaque: usize, budget: Budget) -> Option<Inpu
             positions.push(p);
         }
         for tri in mesh.indices.chunks_exact(3) {
-            triangles.push([first + tri[0], first + tri[1], first + tri[2]]);
             let mut corners = [tri[0], tri[1], tri[2]].map(|i| positions[(first + i) as usize]);
             // Wound the way the vertex normals say: stage models are not
             // reliably wound.
@@ -115,9 +118,12 @@ pub(crate) fn input(frame: &Frame, opaque: usize, budget: Budget) -> Option<Inpu
                 })
                 .sum();
             let across = (corners[1] - corners[0]).cross(corners[2] - corners[0]);
+            let mut ids = [first + tri[0], first + tri[1], first + tri[2]];
             if across.dot(facing) < 0.0 {
                 corners.swap(1, 2);
+                ids.swap(1, 2);
             }
+            triangles.push(ids);
             let area = across.length() * 0.5;
             let longest = (0..3)
                 .map(|k| corners[k].distance(corners[(k + 1) % 3]))
@@ -136,6 +142,7 @@ pub(crate) fn input(frame: &Frame, opaque: usize, budget: Budget) -> Option<Inpu
     if !lo.is_finite() || !hi.is_finite() {
         return None;
     }
+    let air = (lo, hi);
     if let Some((z, matte, roughness)) = ground {
         let margin = if walled { 0.0 } else { GROUND_MARGIN_M };
         let (a, b) = (lo.truncate() - margin, hi.truncate() + margin);
@@ -182,11 +189,13 @@ pub(crate) fn input(frame: &Frame, opaque: usize, budget: Budget) -> Option<Inpu
         triangles,
         lo,
         hi,
+        air: (air.0.with_z(lo.z), air.1),
         settings: Settings {
             spacing: budget
                 .spacing
                 .max((area / (PIECE_SHARE * budget.discs)).sqrt()),
             error: budget.error,
+            daylight: frame.sky.is_some(),
         },
     })
 }
@@ -205,18 +214,29 @@ pub(crate) struct Stage {
     /// The ball round each [`BLOCK`] of discs: xyz its centre, w its radius.
     pub balls: Vec<[f32; 4]>,
     pub air: Lattice,
+    /// Everything that stands in light's way, for the sun's ([`Self::sun`]).
+    blockers: TriMesh,
 }
 
+impl Stage {
+    /// The share of the sun that reaches each disc ([`bake::sun_on_discs`]).
+    pub(crate) fn sun(&self, to_sun: Vec3) -> Vec<[f32; 4]> {
+        bake::sun_on_discs(&self.baked.discs, &self.blockers, to_sun)
+    }
+}
+
+/// How far the air points stay off the walls and the floor, which a point on
+/// them would look along.
+const AIR_INSET_M: f32 = 0.1;
+
 fn air(lo: Vec3, hi: Vec3) -> Lattice {
-    // Off the walls and the floor, which a point on them would look along.
-    let inset = 0.1;
-    let extent = (hi - lo - 2.0 * inset).max(Vec3::splat(0.1));
+    let extent = (hi - lo - 2.0 * AIR_INSET_M).max(Vec3::splat(0.1));
     let mut step = (extent.x * extent.y * extent.z / AIR_POINTS)
         .cbrt()
         .max(1.0);
     step = step.max((extent / (AIR_MAX - 1).as_vec3()).max_element());
     Lattice {
-        origin: lo + inset,
+        origin: lo + AIR_INSET_M,
         step,
         dims: ((extent / step).ceil().as_uvec3() + 1).min(AIR_MAX),
     }
@@ -229,17 +249,20 @@ pub(crate) fn build(input: Input, stop: &AtomicBool) -> Option<Stage> {
         triangles,
         lo,
         hi,
+        air: (air_lo, air_hi),
         settings,
     } = input;
     let blockers = TriMesh::new(positions, triangles);
-    let air = air(lo, hi);
+    let air = air(air_lo, air_hi);
     let points: Vec<Vec3> = (0..air.dims.z)
         .flat_map(|z| {
             (0..air.dims.y).flat_map(move |y| (0..air.dims.x).map(move |x| UVec3::new(x, y, z)))
         })
-        .map(|at| air.origin + at.as_vec3() * air.step)
+        // The last of each row can lie past the end, on the far side of a
+        // wall or a roof: it stands in for the place just inside.
+        .map(|at| (air.origin + at.as_vec3() * air.step).min(air_hi - AIR_INSET_M))
         .collect();
-    let baked = bake::bake(&faces, &blockers, &points, settings, stop)?;
+    let baked = bake::bake(&faces, &blockers, (&points, air.dims), settings, stop)?;
     let reach = baked
         .discs
         .iter()
@@ -275,5 +298,6 @@ pub(crate) fn build(input: Input, stop: &AtomicBool) -> Option<Stage> {
         cell_discs,
         balls,
         air,
+        blockers,
     })
 }

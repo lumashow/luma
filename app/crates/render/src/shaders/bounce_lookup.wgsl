@@ -10,7 +10,8 @@
 // light it mirrors toward the eye.
 
 struct BounceFound {
-    matte: vec3<f32>,
+    // a: how much of the sky's light is in it already (`bounce_spread.wgsl`).
+    matte: vec4<f32>,
     mirror: vec3<f32>,
     // How sure the discs are of the surface, 0 to 1: nothing where none
     // speaks for it (a thin thing, an edge). The rest of its light is the
@@ -30,26 +31,26 @@ const BOUNCE_SAME_FACING: f32 = 0.9;
 const BOUNCE_SURE: f32 = 0.5;
 
 /// The bounced light on a face turned along the unit direction `d`, at the
-/// air-grid position `g`, W/m2.
-fn bounce_air_light(g: vec3<f32>, d: vec3<f32>) -> vec3<f32> {
+/// air-grid position `g`, W/m2; a: how much of the sky's is in it.
+fn bounce_air_light(g: vec3<f32>, d: vec3<f32>) -> vec4<f32> {
     let dims = vec3<i32>(bounce_field.air_dims.xyz);
     let c = clamp(g, vec3<f32>(0.0), vec3<f32>(dims - 1));
     let low = min(vec3<i32>(floor(c)), max(dims - 2, vec3<i32>(0)));
     let f = c - vec3<f32>(low);
     let w = d * d;
     let faces = vec3<i32>(select(1, 0, d.x >= 0.0), select(3, 2, d.y >= 0.0), select(5, 4, d.z >= 0.0));
-    var out = vec3<f32>(0.0);
+    var out = vec4<f32>(0.0);
     for (var corner = 0; corner < 8; corner++) {
         let o = vec3<i32>(corner & 1, (corner >> 1) & 1, (corner >> 2) & 1);
         let at = min(low + o, dims - 1);
         let share = mix(1.0 - f, f, vec3<f32>(o));
         let weight = share.x * share.y * share.z;
         if weight <= 0.0 { continue; }
-        out += weight * (w.x * textureLoad(bounce_air, vec3<i32>(at.xy, at.z + faces.x * dims.z), 0).rgb
-            + w.y * textureLoad(bounce_air, vec3<i32>(at.xy, at.z + faces.y * dims.z), 0).rgb
-            + w.z * textureLoad(bounce_air, vec3<i32>(at.xy, at.z + faces.z * dims.z), 0).rgb);
+        out += weight * (w.x * textureLoad(bounce_air, vec3<i32>(at.xy, at.z + faces.x * dims.z), 0)
+            + w.y * textureLoad(bounce_air, vec3<i32>(at.xy, at.z + faces.y * dims.z), 0)
+            + w.z * textureLoad(bounce_air, vec3<i32>(at.xy, at.z + faces.z * dims.z), 0));
     }
-    return out;
+    return out * bounce_air_fade(g);
 }
 
 /// Whether `p` is on the disc's side of everything that stands by it.
@@ -60,7 +61,7 @@ fn bounce_same_side(disc: BounceDisc, p: vec3<f32>) -> bool {
 
 fn bounce_at(p: vec3<f32>, n: vec3<f32>) -> BounceFound {
     var found: BounceFound;
-    found.matte = vec3<f32>(0.0);
+    found.matte = vec4<f32>(0.0);
     found.mirror = vec3<f32>(0.0);
     found.weight = 0.0;
     let dims = vec3<i32>(bounce_field.dims.xyz);
@@ -83,7 +84,7 @@ fn bounce_at(p: vec3<f32>, n: vec3<f32>) -> BounceFound {
         let say = t * t * facing * facing * facing * facing * plane;
         // Small discs speak louder where they are.
         let w = say / (disc.reach * disc.reach);
-        found.matte += w * bounce_landed[j * 2u].rgb;
+        found.matte += w * bounce_landed[j * 2u];
         found.mirror += w * bounce_landed[j * 2u + 1u].rgb;
         total += w;
         found.weight += say;
@@ -96,6 +97,13 @@ fn bounce_at(p: vec3<f32>, n: vec3<f32>) -> BounceFound {
         found.weight = 0.0;
     }
     return found;
+}
+
+/// The air points end where the stage does, and its light dies away past
+/// them: an e-fold every four metres.
+fn bounce_air_fade(g: vec3<f32>) -> f32 {
+    let past = max(max(-g, g - (bounce_field.air_dims.xyz - 1.0)), vec3<f32>(0.0));
+    return exp(-0.25 * max(length(past) - 1.0, 0.0) * bounce_field.air_origin.w);
 }
 
 fn bounce_air_place(p: vec3<f32>) -> vec3<f32> {

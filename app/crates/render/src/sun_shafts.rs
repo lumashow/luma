@@ -4,7 +4,8 @@
 //! as the air beside it, and under overcast the haze still glows toward a
 //! sun nobody can see. This pass marches each view ray at low resolution,
 //! reads the stage's sun cascades and the cloud shadow map where the ray's
-//! haze scatters, and leaves the fraction of that haze the sun reaches. The
+//! haze scatters, and leaves the fraction of that haze the sun reaches, and
+//! indoors the fraction the sky does, by the bounce's air points. The
 //! scene pass scales each fragment's haze by it at the fragment's own depth
 //! (`outdoor_surface.wgsl`), and the composite the uncovered sky's
 //! (`composite.wgsl`). So the pass runs between the depth prepass and the
@@ -17,7 +18,8 @@ use glam::Mat4;
 
 use crate::scene_desc::Quality;
 
-const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+/// Eight halves (`shaft_pack` in `sun_shafts.wgsl`).
+const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba32Uint;
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
@@ -35,7 +37,7 @@ pub(crate) struct Pipelines {
     scene: wgpu::BindGroupLayout,
     target: wgpu::BindGroupLayout,
     pipeline: wgpu::ComputePipeline,
-    /// A 1x1 texel of full sun, bound when the pass does not run.
+    /// A 1x1 texel of full daylight, bound when the pass does not run.
     pub(crate) off: wgpu::TextureView,
 }
 
@@ -134,6 +136,26 @@ impl Pipelines {
                     },
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: compute,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: compute,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D3,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
             ],
         });
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -167,14 +189,14 @@ impl Pipelines {
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
-        let one = half::f16::from_f32(1.0).to_bits();
+        let one = half::f16::ONE.to_bits();
         let far = half::f16::from_f32(6e4).to_bits();
         queue.write_texture(
             off.as_image_copy(),
-            bytemuck::cast_slice(&[one, far, 0, one]),
+            bytemuck::cast_slice(&[one, one, one, far, one, one, one, 0]),
             wgpu::TexelCopyBufferLayout {
                 offset: 0,
-                bytes_per_row: Some(8),
+                bytes_per_row: Some(16),
                 rows_per_image: None,
             },
             wgpu::Extent3d {
@@ -199,6 +221,8 @@ pub(crate) struct FrameInput<'a> {
     pub haze_field: (&'a wgpu::TextureView, &'a wgpu::Sampler),
     pub aerial: &'a crate::atmosphere::AerialTextures,
     pub depth: &'a wgpu::TextureView,
+    /// `BounceField`, and what each of its air points sees of the sky.
+    pub air_sky: (&'a wgpu::Buffer, &'a wgpu::TextureView),
     pub inv_view_proj: Mat4,
     pub quality: Quality,
 }
@@ -310,6 +334,14 @@ impl Cache {
                 wgpu::BindGroupEntry {
                     binding: 2,
                     resource: uniform.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: input.air_sky.0.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::TextureView(input.air_sky.1),
                 },
             ],
         });

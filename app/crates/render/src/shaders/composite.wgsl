@@ -40,10 +40,9 @@ override TEN_BIT_OUTPUT: bool = false;
 @group(0) @binding(4) var depth_tex: texture_depth_2d;
 @group(0) @binding(5) var haze_noise_field: texture_3d<f32>;
 @group(0) @binding(6) var haze_noise_sampler: sampler;
-// r: the fraction of the haze's sunlight the sun reaches past the stage and
-// the clouds, g: the linear view depth it stands for (`sun_shafts.wgsl`).
-// Read for the sky only; the scene pass applied it to the surfaces.
-@group(0) @binding(7) var shaft_tex: texture_2d<f32>;
+// How much of its daylight reaches the haze (`sun_shafts.wgsl`). Read for
+// the sky only; the scene pass applied it to the surfaces.
+@group(0) @binding(7) var shaft_tex: texture_2d<u32>;
 // The haze's glow (`haze_glow.rs`, `haze_glow_sample.wgsl`).
 @group(0) @binding(8) var haze_glow_volume: texture_3d<f32>;
 @group(0) @binding(9) var haze_glow_sampler: sampler;
@@ -267,15 +266,15 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
         let distance = min(length(hit_clip.xyz / hit_clip.w - cfg.camera_pos.xyz), 80.0);
         let transmission = exp(-medium_optical_depth(cfg.medium, cfg.camera_pos.xyz, ray_dir, distance));
         if outdoor {
-            // The sun's part only where it reaches past the stage and the
-            // clouds. Surfaces scaled their own haze in the scene pass, each
+            // The sun's part and the sky's only where they reach past the
+            // stage and the clouds. Surfaces scaled their own haze in the scene pass, each
             // at its own depth.
-            var lit = 1.0;
+            var lit = Shaft(vec3<f32>(1.0), vec3<f32>(1.0));
             if cfg.display.y > 0.5 && debug == 0u {
                 let shaft_depth = select(6e4, depth, raw_depth > 0.0);
                 lit = upsample_shafts(shaft_tex, uv, shaft_depth, ground_depth_range(uv, shaft_depth));
             }
-            let light = outdoor_ambient_mean.rgb + outdoor_haze_sun(ray_dir, sky.sun.xyz, cfg.outdoor_sun) * lit;
+            let light = outdoor_ambient_mean.rgb * lit.sky + outdoor_haze_sun(ray_dir, sky.sun.xyz, cfg.outdoor_sun) * lit.sun;
             let scattering = light * (1.0 - transmission);
             if debug == 7u { haze += scattering; }
             background = background * transmission + scattering;

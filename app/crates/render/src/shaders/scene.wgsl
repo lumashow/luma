@@ -899,8 +899,10 @@ fn shade(
                 environment_direction(reflected),
                 roughness * 7.0,
             ).rgb;
-            diffuse_light = irradiance * visibility.r * environment_params.intensity;
-            specular_light = prefiltered * environment_params.intensity;
+            // Indoors the sky comes with the bounce, by its openings.
+            let open = environment_params.intensity * (1.0 - local.sky);
+            diffuse_light = irradiance * visibility.r * open;
+            specular_light = prefiltered * open;
         }
         let glossy = f0 * brdf.x + brdf.y;
         var ibl = diffuse_light * diffuse_color * (vec3<f32>(1.0) - fresnel)
@@ -1000,7 +1002,8 @@ fn shade(
     let delta = in.world - globals.camera_pos.xyz;
     var radiance: vec3<f32>;
     if ground && span.valid {
-        radiance = surface_haze(ground_aerial(out, span), delta, in.clip.xy, ground_span_depths(span));
+        let shaft = shaft_at(in.clip.xy, view_depth, ground_span_depths(span));
+        radiance = surface_haze(ground_aerial(out, span, shaft.sky), delta, in.clip.xy, shaft);
     } else {
         radiance = surface_radiance(out, delta, in.clip.xy);
     }
@@ -1112,12 +1115,12 @@ fn ground_span_depths(span: GroundSpan) -> vec2<f32> {
 /// The air in front of the span: a step per half octave of distance, up to
 /// eight, since the aerial volume's slices are spaced by the distance's
 /// logarithm. The haze is left to the pixel's centre.
-fn ground_aerial(color: vec3<f32>, span: GroundSpan) -> vec3<f32> {
+fn ground_aerial(color: vec3<f32>, span: GroundSpan, reach: vec3<f32>) -> vec3<f32> {
     let ratio = ground_span_run(span, span.far) / ground_span_run(span, span.near);
     let count = u32(clamp(ceil(2.0 * log2(max(ratio, 1.0))), 1.0, 8.0));
     var sum = vec3<f32>(0.0);
     for (var i = 0u; i < count; i++) {
-        sum += aerial_radiance(color, ground_span_point(span, i, count) - globals.camera_pos.xyz);
+        sum += aerial_radiance(color, ground_span_point(span, i, count) - globals.camera_pos.xyz, reach);
     }
     return sum / f32(count);
 }

@@ -1,4 +1,5 @@
-// One frame-constant value: the mean of the diffuse probe's six axis lobes.
+// Frame-constant values: the mean of the diffuse probe's six axis lobes,
+// and the six, +x -x +y -y +z -z.
 //
 // The surface and composite shaders used to take these six cube samples per
 // fragment for a value that is identical for every fragment in the frame.
@@ -6,7 +7,7 @@
 // the fragment code they replace, so the result is bit-identical.
 @group(0) @binding(0) var source: texture_cube<f32>;
 @group(0) @binding(1) var source_sampler: sampler;
-@group(0) @binding(2) var<storage, read_write> ambient: vec4<f32>;
+@group(0) @binding(2) var<storage, read_write> ambient: array<vec4<f32>, 7>;
 
 @compute @workgroup_size(1)
 fn main() {
@@ -17,7 +18,9 @@ fn main() {
     );
     var total = vec3<f32>(0.0);
     for (var i = 0u; i < 6u; i += 1u) {
-        total += textureSampleLevel(source, source_sampler, axes[i], 0.0).rgb / 6.0;
+        let lobe = textureSampleLevel(source, source_sampler, axes[i], 0.0).rgb;
+        ambient[i + 1u] = vec4<f32>(lobe, 0.0);
+        total += lobe / 6.0;
     }
-    ambient = vec4<f32>(total, 0.0);
+    ambient[0] = vec4<f32>(total, 0.0);
 }

@@ -522,10 +522,12 @@ impl Renderer {
         // The bounced light (`bounce.rs`) takes this frame's stage. Where it
         // is live the house's flat fill, which stands in for the house
         // lamps' bounce off the floor, gives way to the bounce itself.
+        let ambient_buf = self.environment.ambient(&self.gpu.device);
         self.bounce.prepare(
             &self.gpu.bounce,
             &self.gpu.device,
             &self.gpu.queue,
+            &ambient_buf,
             frame,
             opaque,
             (width, height),
@@ -588,7 +590,6 @@ impl Renderer {
         ) {
             self.upload_stats.environments += 1;
         }
-        let ambient_buf = self.environment.ambient(&self.gpu.device);
         let mut ambient_probe = self.environment.irradiance(&self.gpu.environment).clone();
         let local_bounce = self.bounce.bindings();
         let (_environment_uniform, environment_groups) = self.environment.bind_group(
@@ -1006,10 +1007,10 @@ impl Renderer {
         let ambient_visibility =
             self.sky_visibility
                 .output(&self.gpu.device, width, height, budget.ambient_divisor);
-        // Outdoor haze with a sun: the sun-shaft target, which the scene pass
-        // reads per fragment through binding 16. A texel of full sun stands
+        // The air under a sky: the sun-shaft target, which the scene pass reads
+        // per fragment through binding 16. A texel of full daylight stands
         // in when the pass does not run.
-        let shafts = (budget.marched && frame.sky.is_some() && medium.min[3] > 0.0).then(|| {
+        let shafts = frame.sky.is_some().then(|| {
             self.sun_shafts
                 .target(&self.gpu.device, t_width, t_height, frame.quality)
         });
@@ -1611,6 +1612,7 @@ impl Renderer {
                         haze_field: (&self.gpu.haze_field.view, &self.gpu.haze_field.sampler),
                         aerial: &aerial,
                         depth: &depth_view,
+                        air_sky: self.bounce.air_sky(),
                         inv_view_proj,
                         quality: frame.quality,
                     },

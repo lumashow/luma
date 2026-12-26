@@ -131,7 +131,7 @@ impl Gpu {
                 binding: 16,
                 visibility: wgpu::ShaderStages::FRAGMENT,
                 ty: wgpu::BindingType::Texture {
-                    sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                    sample_type: wgpu::TextureSampleType::Uint,
                     view_dimension: wgpu::TextureViewDimension::D2,
                     multisampled: false,
                 },
@@ -484,7 +484,14 @@ impl Gpu {
                     count: None,
                 },
                 // The sun-shaft fraction (`sun_shafts.rs`).
-                texture_entry(7),
+                wgpu::BindGroupLayoutEntry {
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Uint,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    ..texture_entry(7)
+                },
                 // The haze's glow (`haze_glow.rs`).
                 glow_entries[0],
                 glow_entries[1],
@@ -499,7 +506,11 @@ impl Gpu {
         let sun_shafts = crate::sun_shafts::Pipelines::new(
             &device,
             &queue,
-            &format!("{bindings}{}", include_str!("../shaders/sun_shafts.wgsl")),
+            &format!(
+                "{bindings}{}{}",
+                crate::bounce::prelude(),
+                include_str!("../shaders/sun_shafts.wgsl")
+            ),
         );
         let laser = crate::laser::Pipelines::new(&device, SCENE_FORMAT);
         let haze_glow = crate::haze_glow::Pipelines::new(&device);

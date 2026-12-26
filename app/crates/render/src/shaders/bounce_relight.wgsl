@@ -3,8 +3,8 @@
 // disc sends back out of it.
 //
 // Appended to the scene module, so a disc is lit by the same functions as
-// the surface it stands for: the sun through the stage's cascades and the
-// cloud layer's shadow, the sky probe, and each fixture cone with its gobo
+// the surface it stands for: the sun past the stage and the cloud layer's
+// shadow, the sky probe, and each fixture cone with its gobo
 // and its shadow map, and the laser projectors through their maps,
 // averaged over the disc so a dot that lands on it lights it by its share.
 // A fixture that turns red sends red off the floor in the frame it turns.
@@ -30,6 +30,14 @@ const BOUNCE_LIGHTS: u32 = 127u;
 // (`crowd_light.wgsl`).
 @group(1) @binding(21) var<storage, read> bounce_crowd: array<u32>;
 @group(1) @binding(22) var<uniform> bounce_crowd_ground: CrowdGround;
+
+// The sky's light landing on each disc, W/m2, which the spread adds to the
+// bounce indoors.
+// The share of the sun that reaches each disc past the stage, traced when
+// the sun or the stage moves (`sun_on_discs` in `bounce/bake.rs`). The
+// scene's cascades cover only what the camera sees.
+@group(1) @binding(24) var<storage, read> bounce_sun: array<vec4<f32>>;
+@group(1) @binding(23) var<storage, read_write> bounce_daylight: array<vec4<f32>>;
 
 var<workgroup> bounce_light_count: atomic<u32>;
 var<workgroup> bounce_light_list: array<u32, BOUNCE_LIGHTS>;
@@ -115,20 +123,22 @@ fn bounce_laser_light(disc: BounceDisc) -> vec3<f32> {
     return laser_irradiance(disc.pos, n, across, cross(n, across));
 }
 
-/// The sun and the sky probe's light landing on a disc, W/m2. Nothing on
-/// the ground under a sky: the sky probe's lower half is that ground, lit
-/// by this sun and this sky, and the scene pass takes it from there.
+/// The sky probe's light landing on a disc, W/m2: the mean of the probe
+/// round what the disc sees of it. In the open that is the light on its face.
 fn bounce_sky_light(disc: BounceDisc) -> vec3<f32> {
+    if environment_params.enabled < 0.5 {
+        return vec3<f32>(0.0);
+    }
+    let toward = bounce_unpack_direction(disc.sky_toward);
+    // The irradiance cube holds E / pi.
+    return disc.sky * textureSampleLevel(environment_irradiance, environment_sampler, environment_direction(toward), 0.0).rgb
+        * environment_params.intensity * 3.14159265;
+}
+
+/// The sun's light landing on a disc, W/m2.
+fn bounce_sun_light(disc: BounceDisc, index: u32) -> vec3<f32> {
     var out = vec3<f32>(0.0);
-    if disc.ground > 0.5 && aerial_sky.sun.w > 0.5 {
-        return out;
-    }
     let n = disc.normal;
-    if environment_params.enabled > 0.5 && environment_params.intensity > 0.0 {
-        // The irradiance cube holds E / pi.
-        out += textureSampleLevel(environment_irradiance, environment_sampler, environment_direction(n), 0.0).rgb
-            * environment_params.intensity * 3.14159265;
-    }
     if globals.dir_to_light.w > 0.5 {
         let dot_nl = saturate(dot(n, globals.dir_to_light.xyz));
         if dot_nl > 0.0 {
@@ -137,7 +147,7 @@ fn bounce_sky_light(disc: BounceDisc) -> vec3<f32> {
                 cloud = cloud_shadow_at(aerial_cloud_shadow, aerial_sampler, aerial_sky.shadow, aerial_sky.sun.xyz, disc.pos);
             }
             out += dot_nl * globals.dir_color.rgb * cloud * room_glow(disc.pos)
-                * shadow_factor(disc.pos, n, false);
+                * bounce_sun[index].rgb;
         }
     }
     return out;
@@ -180,7 +190,18 @@ fn bounce_relight(
         return;
     }
     let disc = bounce_discs[id.x];
-    let landing = bounce_sky_light(disc) + bounce_fixture_light(disc, lights)
-        + bounce_laser_light(disc);
-    bounce_radiosity[id.x] = vec4<f32>(disc.matte * landing + bounce_crowd_light(disc), 0.0);
+    let daylight = bounce_sky_light(disc);
+    bounce_daylight[id.x] = vec4<f32>(daylight, 0.0);
+    let day = daylight + bounce_sun_light(disc, id.x);
+    let landing = day + bounce_fixture_light(disc, lights) + bounce_laser_light(disc);
+    // The sky probe's lower half is open ground, lit by the sky and the sun,
+    // and the scene pass takes it from there wherever it takes the sky from
+    // there. So what of a disc's light is that is told apart, for the
+    // spread to leave out.
+    var known = 0.0;
+    if disc.ground > 0.5 && aerial_sky.sun.w > 0.5 {
+        let share = vec3<f32>(0.2126, 0.7152, 0.0722);
+        known = (1.0 - disc.indoors) * dot(day, share) / max(dot(landing, share), 1e-9);
+    }
+    bounce_radiosity[id.x] = vec4<f32>(disc.matte * landing + bounce_crowd_light(disc), known);
 }

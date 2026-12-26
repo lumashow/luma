@@ -15,12 +15,15 @@
 //!   where a patch is close or half hidden. A point in the air keeps one
 //!   list for all six of its faces, so its emitters must also lie in one
 //!   direction.
+//! - **Sky** ([`sky_on_disc`], [`sky_in_air`]): how much of the sky each
+//!   receiver sees past everything, and which way. The probe the sky lights
+//!   the stage with is an open one; this is what makes a room dark.
 //! - **Clip planes** ([`clips`]): the faces that stand beside a disc, so a
 //!   point on the other side of a barrier does not take the disc's light.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use bytemuck::{Pod, Zeroable};
 use glam::{IVec3, UVec3, Vec3};
@@ -66,7 +69,13 @@ pub(crate) struct Disc {
     pub reach: f32,
     /// 1 on the ground ([`Face::ground`]).
     pub ground: f32,
-    pub _pad: [f32; 2],
+    /// [`SkyView::toward`], as [`pack_direction`] packs it.
+    pub sky_toward: u32,
+    /// [`SkyView::indoors`].
+    pub indoors: f32,
+    /// [`SkyView::share`].
+    pub sky: [f32; 3],
+    pub _pad: f32,
 }
 
 /// `BouncePatch` in `bounce_common.wgsl`: a run of discs.
@@ -112,6 +121,10 @@ pub(crate) struct Settings {
     /// How much of a receiver's light one link may get wrong before the
     /// emitter is taken in smaller parts.
     pub error: f32,
+    /// Whether there is a sky. A patch of sun by a door is thousands of times
+    /// brighter than the room, and the faint links to it, left out, drew its
+    /// edge across the walls: a stage in daylight keeps them.
+    pub daylight: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -123,6 +136,46 @@ pub(crate) struct Baked {
     /// point. One more than the receivers.
     pub starts: Vec<u32>,
     pub links: Vec<Link>,
+    /// What each air point sees of the sky.
+    pub air_sky: Vec<AirSky>,
+}
+
+/// What a surface sees of the sky past everything on the stage. A ray that
+/// leaves the stage downward meets the ground outside, which the sky probe's
+/// lower half holds, so it counts as the sky does.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct SkyView {
+    /// The share of an open surface's light that reaches it.
+    pub share: Vec3,
+    /// The middle of what it sees.
+    pub toward: Vec3,
+    /// Whether it is indoors, 0 to 1 ([`indoors`]).
+    pub indoors: f32,
+}
+
+/// `BounceAirSky` in `bounce_spread.wgsl`: what a point in the air sees.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
+pub(crate) struct AirSky {
+    /// On faces +x -x +y -y +z -z, the share of an open face's light. The
+    /// first's `w` is [`SkyView::indoors`].
+    pub faces: [[f32; 4]; 6],
+}
+
+impl AirSky {
+    pub fn indoors(&self) -> f32 {
+        self.faces[0][3]
+    }
+
+    /// The share of the sky's light in the air here, from every side.
+    pub fn mean(&self) -> Vec3 {
+        let sum: Vec3 = self
+            .faces
+            .iter()
+            .map(|face| Vec3::new(face[0], face[1], face[2]))
+            .sum();
+        sum / 6.0
+    }
 }
 
 /// A unit direction in 32 bits (octahedral); `unpack_direction` in
@@ -232,7 +285,10 @@ pub(crate) fn discs(faces: &[Face], spacing: f32) -> Vec<Disc> {
                 clip: [[0.0; 4]; 2],
                 reach: (1.6 * piece.stands.sqrt()).max(0.65 * long),
                 ground: f32::from(u8::from(face.ground)),
-                _pad: [0.0; 2],
+                sky_toward: 0,
+                indoors: 0.0,
+                sky: [0.0; 3],
+                _pad: 0.0,
             });
         }
     }
@@ -488,6 +544,7 @@ struct Emitters<'a> {
     groups: &'a [Group],
     blockers: &'a TriMesh,
     error: f32,
+    faintest: f32,
 }
 
 impl Emitters<'_> {
@@ -547,7 +604,7 @@ impl Emitters<'_> {
         // The air's light is spread over a truss or a lamp's body, which
         // shows less of it than a wall does.
         let allowed = self.error * total * if face.is_some() { 1.0 } else { AIR_ERROR };
-        let floor = allowed * 0.05;
+        let floor = allowed * self.faintest;
         let (disc_count, patch_count) = (self.discs.len(), self.patches.len());
         let mut link = |node: usize, range: std::ops::Range<usize>| {
             let weight: f32 = seen.weight[range.clone()].iter().sum();
@@ -623,57 +680,30 @@ const AIR_ERROR: f32 = 2.0;
 
 const RUN: usize = 32;
 
-fn links(
-    emitters: &Emitters<'_>,
-    air: &[Vec3],
+/// `work` over `0..count` in runs of [`RUN`], on every core but one, which
+/// is left to the frames that go on meanwhile. In order; `None` if stopped.
+fn on_threads<T: Send, S: Default>(
+    count: usize,
     stop: &AtomicBool,
-) -> Option<(Vec<u32>, Vec<Link>)> {
-    let disc_count = emitters.discs.len();
-    let receivers = disc_count + air.len();
-    let runs = receivers.div_ceil(RUN);
+    work: impl Fn(std::ops::Range<usize>, &mut S) -> T + Sync,
+) -> Option<Vec<T>> {
+    let runs = count.div_ceil(RUN);
     let next = AtomicUsize::new(0);
-    let done: Mutex<Vec<Option<(Vec<u32>, Vec<Link>)>>> = Mutex::new(vec![None; runs]);
-    // One core is left to the frames that go on meanwhile.
+    let done: Mutex<Vec<Option<T>>> = Mutex::new((0..runs).map(|_| None).collect());
     let threads = std::thread::available_parallelism()
         .map_or(1, |cores| cores.get().saturating_sub(1).max(1));
     std::thread::scope(|scope| {
         for _ in 0..threads {
             scope.spawn(|| {
-                let mut seen = Seen::default();
+                let mut scratch = S::default();
                 loop {
                     let run = next.fetch_add(1, Ordering::Relaxed);
                     if run >= runs || stop.load(Ordering::Relaxed) {
                         return;
                     }
-                    let mut counts = Vec::new();
-                    let mut out = Vec::new();
-                    for index in run * RUN..((run + 1) * RUN).min(receivers) {
-                        let before = out.len();
-                        if index < disc_count {
-                            let disc = &emitters.discs[index];
-                            let face = normal(disc);
-                            let receiver = Receiver {
-                                at: pos(disc) + face * LIFT,
-                                face: Some(face),
-                                own: Some(index),
-                            };
-                            emitters.look(&receiver, &mut seen);
-                            emitters.links(receiver.face, &mut seen, &mut out);
-                        } else {
-                            let receiver = Receiver {
-                                at: air[index - disc_count],
-                                face: None,
-                                own: None,
-                            };
-                            emitters.look(&receiver, &mut seen);
-                            emitters.links(None, &mut seen, &mut out);
-                        }
-                        counts.push((out.len() - before) as u32);
-                    }
-                    let mut done = done
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    done[run] = Some((counts, out));
+                    let out = work(run * RUN..((run + 1) * RUN).min(count), &mut scratch);
+                    done.lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)[run] = Some(out);
                 }
             });
         }
@@ -681,13 +711,47 @@ fn links(
     if stop.load(Ordering::Relaxed) {
         return None;
     }
+    done.into_inner()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .into_iter()
+        .collect()
+}
+
+fn links(
+    emitters: &Emitters<'_>,
+    air: &[Vec3],
+    stop: &AtomicBool,
+) -> Option<(Vec<u32>, Vec<Link>)> {
+    let disc_count = emitters.discs.len();
+    let runs = on_threads(disc_count + air.len(), stop, |run, seen: &mut Seen| {
+        let mut counts = Vec::new();
+        let mut out = Vec::new();
+        for index in run {
+            let before = out.len();
+            let receiver = if index < disc_count {
+                let disc = &emitters.discs[index];
+                let face = normal(disc);
+                Receiver {
+                    at: pos(disc) + face * LIFT,
+                    face: Some(face),
+                    own: Some(index),
+                }
+            } else {
+                Receiver {
+                    at: air[index - disc_count],
+                    face: None,
+                    own: None,
+                }
+            };
+            emitters.look(&receiver, seen);
+            emitters.links(receiver.face, seen, &mut out);
+            counts.push((out.len() - before) as u32);
+        }
+        (counts, out)
+    })?;
     let mut starts = vec![0u32];
     let mut all = Vec::new();
-    for run in done
-        .into_inner()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-    {
-        let (counts, links) = run?;
+    for (counts, links) in runs {
         for count in counts {
             starts.push(starts[starts.len() - 1] + count);
         }
@@ -696,10 +760,220 @@ fn links(
     Some((starts, all))
 }
 
+/// Rays a receiver looks for the sky with, in the open and indoors. A
+/// door ten metres off is a two hundredth of what a floor sees, and all the
+/// light it has.
+const SKY_RAYS: u32 = 256;
+const INDOOR_SKY_RAYS: u32 = 2048;
+/// Rays that ask whether a place is indoors.
+const ROOF_RAYS: u32 = 64;
+/// How far from straight up the rays that look for a roof lean.
+const ROOF_COS: f32 = 0.8;
+
+/// Point `i` of `count` spread evenly over the unit square, turned by `turn`
+/// so neighbouring receivers do not all miss the same window.
+fn even(i: u32, count: u32, turn: f32) -> (f32, f32) {
+    let u = (i as f32 + 0.5) / count as f32;
+    let v = (i as f32 * 0.618_034 + turn).fract();
+    (u, v)
+}
+
+/// The unit direction at height `z` and the turn `v` round `axis`.
+fn round(axis: Vec3, z: f32, v: f32) -> Vec3 {
+    let (across, up) = axis.any_orthonormal_pair();
+    let (sin, cos) = (v * std::f32::consts::TAU).sin_cos();
+    let r = (1.0 - z * z).max(0.0).sqrt();
+    axis * z + (across * cos + up * sin) * r
+}
+
+fn smoothstep(low: f32, high: f32, x: f32) -> f32 {
+    let t = ((x - low) / (high - low)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Whether `at` is indoors, 0 to 1: under a roof that hides most of the sky.
+/// A truss hides next to none of it, and a stage's roof, open all round,
+/// too little.
+fn indoors(blockers: &TriMesh, at: Vec3, turn: f32) -> f32 {
+    let hidden = |least: f32| {
+        let hit = (0..ROOF_RAYS)
+            .filter(|&i| {
+                let (u, v) = even(i, ROOF_RAYS, turn);
+                let dir = round(Vec3::Z, 1.0 - u * (1.0 - least), v);
+                blockers.blocked(Ray { origin: at, dir }, f32::INFINITY)
+            })
+            .count();
+        hit as f32 / ROOF_RAYS as f32
+    };
+    let roof = smoothstep(0.3, 0.7, hidden(ROOF_COS));
+    if roof > 0.0 {
+        roof * smoothstep(0.35, 0.7, hidden(0.0))
+    } else {
+        0.0
+    }
+}
+
+/// Whether an air point is inside something solid (a wall, a case): what it
+/// sees is the back of surfaces close by. A hall modelled inside out is not:
+/// its walls are far.
+fn buried(blockers: &TriMesh, at: Vec3) -> bool {
+    const RAYS: u32 = 32;
+    const CLOSE_M: f32 = 2.0;
+    let (mut backs, mut reach) = (0, 0.0);
+    for i in 0..RAYS {
+        let (u, v) = even(i, RAYS, 0.0);
+        let dir = round(Vec3::Z, 1.0 - 2.0 * u, v);
+        let Some(hit) = blockers.raycast(Ray { origin: at, dir }) else {
+            return false;
+        };
+        backs += u32::from(hit.normal.dot(dir) > 0.0);
+        reach += hit.t / RAYS as f32;
+    }
+    backs * 2 > RAYS && reach < CLOSE_M
+}
+
+/// A buried air point says nothing of its own: it takes the mean of the
+/// points round it that are not.
+fn unbury(sky: &mut [AirSky], buried: &[bool], dims: UVec3) {
+    let index = |at: UVec3| (at.x + dims.x * (at.y + dims.y * at.z)) as usize;
+    let own = sky.to_vec();
+    for z in 0..dims.z {
+        for y in 0..dims.y {
+            for x in 0..dims.x {
+                let at = UVec3::new(x, y, z);
+                if !buried[index(at)] {
+                    continue;
+                }
+                let (low, high) = (at.saturating_sub(UVec3::ONE), (at + 1).min(dims - 1));
+                let (mut sum, mut count) = (AirSky::default(), 0.0f32);
+                for k in low.z..=high.z {
+                    for j in low.y..=high.y {
+                        for i in low.x..=high.x {
+                            let near = index(UVec3::new(i, j, k));
+                            if buried[near] {
+                                continue;
+                            }
+                            count += 1.0;
+                            for (to, from) in sum.faces.iter_mut().zip(&own[near].faces) {
+                                for (to, from) in to.iter_mut().zip(from) {
+                                    *to += from;
+                                }
+                            }
+                        }
+                    }
+                }
+                for value in sum.faces.iter_mut().flatten() {
+                    *value /= count.max(1.0);
+                }
+                sky[index(at)] = sum;
+            }
+        }
+    }
+}
+
+fn sky_rays(indoors: f32) -> u32 {
+    if indoors > 0.0 {
+        INDOOR_SKY_RAYS
+    } else {
+        SKY_RAYS
+    }
+}
+
+/// What a ray from `at` brings of the sky's light: nothing past a surface.
+fn sky_along(blockers: &TriMesh, at: Vec3, dir: Vec3) -> Vec3 {
+    if blockers.blocked(Ray { origin: at, dir }, f32::INFINITY) {
+        Vec3::ZERO
+    } else {
+        Vec3::ONE
+    }
+}
+
+fn sky_on_disc(blockers: &TriMesh, disc: &Disc, turn: f32) -> SkyView {
+    let n = normal(disc);
+    let at = pos(disc) + n * LIFT;
+    // Asked in the air in front of it: right under any surface, however
+    // small, there is nothing but that surface overhead.
+    let clear = blockers
+        .raycast(Ray { origin: at, dir: n })
+        .map_or(f32::INFINITY, |hit| hit.t);
+    let indoors = indoors(blockers, at + n * (clear * 0.5).min(1.0), turn);
+    let rays = sky_rays(indoors);
+    let (mut share, mut toward) = (Vec3::ZERO, Vec3::ZERO);
+    for i in 0..rays {
+        let (u, v) = even(i, rays, turn);
+        // As many rays as a direction counts for on a matte surface.
+        let dir = round(n, (1.0 - u).sqrt(), v);
+        let light = sky_along(blockers, at, dir);
+        share += light;
+        toward += dir * light.element_sum();
+    }
+    SkyView {
+        share: share / rays as f32,
+        toward: toward.normalize_or(n),
+        indoors,
+    }
+}
+
+fn sky_in_air(blockers: &TriMesh, at: Vec3, turn: f32) -> AirSky {
+    let indoors = indoors(blockers, at, turn);
+    let rays = sky_rays(indoors);
+    let mut sum = [Vec3::ZERO; 6];
+    let mut open = [0.0f32; 6];
+    for i in 0..rays {
+        let (u, v) = even(i, rays, turn);
+        let dir = round(Vec3::Z, 1.0 - 2.0 * u, v);
+        let light = sky_along(blockers, at, dir);
+        for axis in 0..3 {
+            let face = axis * 2 + usize::from(dir[axis] < 0.0);
+            sum[face] += light * dir[axis].abs();
+            open[face] += dir[axis].abs();
+        }
+    }
+    let mut faces = [[0.0; 4]; 6];
+    for (face, (sum, open)) in faces.iter_mut().zip(sum.iter().zip(open)) {
+        *face = (*sum / open.max(1e-6)).extend(0.0).to_array();
+    }
+    faces[0][3] = indoors;
+    AirSky { faces }
+}
+
+/// The share of the sun, `to_sun` away, that reaches each disc past
+/// everything on the stage: at four points across it, so an edge that
+/// crosses one lights part of it. A point of the four that something parts
+/// from the disc's middle is another's: ground under a wall's foot takes none
+/// of the sun beside it.
+pub(crate) fn sun_on_discs(discs: &[Disc], blockers: &TriMesh, to_sun: Vec3) -> Vec<[f32; 4]> {
+    on_threads(discs.len(), &AtomicBool::new(false), |run, (): &mut ()| {
+        run.map(|i| {
+            let n = normal(&discs[i]);
+            if n.dot(to_sun) <= 0.0 {
+                return [0.0; 4];
+            }
+            let (t, b) = n.any_orthonormal_pair();
+            let reach = discs[i].radius * 0.5;
+            let middle = pos(&discs[i]) + n * LIFT;
+            let light: Vec3 = [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)]
+                .into_iter()
+                .map(|(x, y)| {
+                    let out = (t * x + b * y) * reach;
+                    if blockers.blocked(Ray::new(middle, out), out.length()) {
+                        return Vec3::ZERO;
+                    }
+                    sky_along(blockers, middle + out, to_sun)
+                })
+                .sum();
+            (light / 4.0).extend(0.0).to_array()
+        })
+        .collect::<Vec<_>>()
+    })
+    .unwrap_or_default()
+    .concat()
+}
+
 pub(crate) fn bake(
     faces: &[Face],
     blockers: &TriMesh,
-    air: &[Vec3],
+    (air, dims): (&[Vec3], UVec3),
     settings: Settings,
     stop: &AtomicBool,
 ) -> Option<Baked> {
@@ -720,14 +994,40 @@ pub(crate) fn bake(
         groups: &groups,
         blockers,
         error: settings.error,
+        faintest: if settings.daylight { 0.002 } else { 0.05 },
     };
     let (starts, links) = links(&emitters, air, stop)?;
+    let turn = |i: usize| (i as f32 * 0.754_877_7).fract();
+    let views = on_threads(discs.len(), stop, |run, (): &mut ()| {
+        run.map(|i| sky_on_disc(blockers, &discs[i], turn(i)))
+            .collect::<Vec<_>>()
+    })?;
+    let (mut air_sky, buried): (Vec<_>, Vec<_>) =
+        on_threads(air.len(), stop, |run, (): &mut ()| {
+            run.map(|i| {
+                (
+                    sky_in_air(blockers, air[i], turn(i)),
+                    buried(blockers, air[i]),
+                )
+            })
+            .collect::<Vec<_>>()
+        })?
+        .into_iter()
+        .flatten()
+        .unzip();
+    unbury(&mut air_sky, &buried, dims);
+    for (disc, view) in discs.iter_mut().zip(views.concat()) {
+        disc.sky = view.share.to_array();
+        disc.sky_toward = pack_direction(view.toward);
+        disc.indoors = view.indoors;
+    }
     Some(Baked {
         discs,
         patches,
         groups,
         starts,
         links,
+        air_sky,
     })
 }
 
@@ -873,10 +1173,11 @@ mod tests {
         bake(
             faces,
             &mesh(faces),
-            air,
+            (air, UVec3::new(air.len() as u32, 1, 1)),
             Settings {
                 spacing,
                 error: 0.01,
+                daylight: false,
             },
             &AtomicBool::new(false),
         )
@@ -1033,10 +1334,11 @@ mod tests {
         let baked = bake(
             &faces,
             &mesh(&all),
-            &[],
+            (&[], UVec3::ZERO),
             Settings {
                 spacing: 0.5,
                 error: 0.01,
+                daylight: false,
             },
             &AtomicBool::new(false),
         )
@@ -1074,13 +1376,62 @@ mod tests {
         let stopped = bake(
             &faces,
             &mesh(&faces),
-            &[],
+            (&[], UVec3::ZERO),
             Settings {
                 spacing: 0.5,
                 error: 0.01,
+                daylight: false,
             },
             &AtomicBool::new(true),
         );
         assert!(stopped.is_none());
+    }
+
+    fn share(sky: &AirSky) -> f32 {
+        sky.mean().element_sum() / 3.0
+    }
+
+    #[test]
+    fn the_sky_reaches_a_room_by_its_opening_alone() {
+        let middle = Vec3::new(4.0, 3.0, 2.0);
+        let closed = room(Vec3::ZERO, Vec3::new(8.0, 6.0, 4.0));
+        // A wall is two faces: without its last, the room has an opening.
+        let open: Vec<Face> = closed.iter().copied().skip(1).collect();
+        let (dark, lit) = (baked(&closed, &[middle], 1.0), baked(&open, &[middle], 1.0));
+        assert!(dark.air_sky[0].indoors() > 0.99 && lit.air_sky[0].indoors() > 0.9);
+        assert_eq!(share(&dark.air_sky[0]), 0.0);
+        assert!(dark.discs.iter().all(|disc| disc.sky == [0.0; 3]));
+        assert!(share(&lit.air_sky[0]) > 0.0);
+        // It sees the opening where it is.
+        let floor = lit
+            .discs
+            .iter()
+            .filter(|disc| disc.normal[2] > 0.9)
+            .max_by(|a, b| a.sky[0].total_cmp(&b.sky[0]))
+            .unwrap();
+        assert!(floor.sky[0] > 0.0 && floor.pos[0] < 4.0);
+    }
+
+    /// Outdoors the height field answers for the sky: a beam overhead, and
+    /// the inside of a case, are not rooms.
+    #[test]
+    fn a_beam_and_a_case_make_nothing_indoors() {
+        let mut faces = quad(
+            Vec3::ZERO,
+            Vec3::new(10.0, 0.0, 0.0),
+            Vec3::new(10.0, 10.0, 0.0),
+            Vec3::new(0.0, 10.0, 0.0),
+        )
+        .to_vec();
+        faces.extend(block(Vec3::new(0.0, 4.8, 5.0), Vec3::new(10.0, 0.4, 0.4)));
+        faces.extend(block(Vec3::new(1.0, 1.0, 0.0), Vec3::splat(1.0)));
+        let air = [
+            Vec3::new(5.0, 5.0, 1.0),
+            Vec3::new(1.5, 1.5, 0.5),
+            Vec3::new(2.5, 1.5, 0.5),
+        ];
+        for (at, sky) in air.iter().zip(&baked(&faces, &air, 1.0).air_sky) {
+            assert!(sky.indoors() < 0.05, "{at} is indoors: {}", sky.indoors());
+        }
     }
 }

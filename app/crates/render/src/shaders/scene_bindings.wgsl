@@ -168,10 +168,9 @@ struct FixtureShadowMatrix {
 // Per-pixel ambient visibility (`ambient_occlusion.wgsl`): r GTAO, g sky
 // visibility, b/a sun and sky visibility of the ground below.
 @group(3) @binding(15) var ambient_visibility: texture_2d<f32>;
-// The sun-shaft fraction (`sun_shafts.wgsl`): r the share of the haze's
-// sunlight the sun reaches past the stage and the clouds, g the view depth
-// it stands for. One texel of full sun when the pass does not run.
-@group(3) @binding(16) var sun_shaft_fraction: texture_2d<f32>;
+// How much of the haze's daylight reaches it (`sun_shafts.wgsl`). One texel
+// of all of it when the pass does not run.
+@group(3) @binding(16) var sun_shafts: texture_2d<u32>;
 // The haze's glow (`haze_glow.rs`, `haze_glow_sample.wgsl`).
 @group(3) @binding(17) var haze_glow_volume: texture_3d<f32>;
 @group(3) @binding(18) var haze_glow_sampler: sampler;

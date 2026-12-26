@@ -28,9 +28,9 @@
 pub(crate) mod bake;
 pub(crate) mod stage;
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
-use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
 use glam::Vec3;
@@ -38,7 +38,7 @@ use wgpu::util::DeviceExt;
 
 use crate::frame::{Draw, Frame};
 use crate::quality::QualityBudget;
-use stage::{Stage, AIR_MAX, BLOCK};
+use stage::{AIR_MAX, BLOCK, Stage};
 
 /// The low pictures' size, texels: they are cut to the output's size over
 /// the level's step, and the step grows when that would not fit. 1080p
@@ -116,6 +116,7 @@ fn key(frame: &Frame, opaque: usize, budget: stage::Budget) -> u64 {
         push(&panel);
     }
     push(format!("{:?}", frame.floor.map(|floor| floor.floor)).as_bytes());
+    push(&[u8::from(frame.sky.is_some())]);
     for value in [budget.spacing, budget.discs, budget.error] {
         push(&value.to_bits().to_le_bytes());
     }
@@ -218,6 +219,8 @@ impl Pipelines {
                 layout_entry(20, uniform()),
                 layout_entry(21, storage(true)),
                 layout_entry(22, uniform()),
+                layout_entry(23, storage(false)),
+                layout_entry(24, storage(true)),
             ],
         );
         let relight = pipeline(
@@ -244,6 +247,9 @@ impl Pipelines {
                 layout_entry(6, storage(true)),
                 layout_entry(7, storage(false)),
                 layout_entry(8, storage_texture(wgpu::TextureViewDimension::D3)),
+                layout_entry(9, storage(true)),
+                layout_entry(10, storage(true)),
+                layout_entry(11, uniform()),
             ],
         );
         let spread_module = shader(
@@ -329,6 +335,10 @@ impl Drop for Job {
 }
 
 struct Resident {
+    stage: Stage,
+    /// The share of the sun that reaches each disc, and the sun it is of.
+    sun: wgpu::Buffer,
+    sun_from: Option<Vec3>,
     /// The field uniform, but for the eye, the step and whether it is live.
     field: Field,
     discs: u32,
@@ -369,6 +379,9 @@ pub(crate) struct Bounce {
     matte: wgpu::TextureView,
     mirror: wgpu::TextureView,
     air: wgpu::TextureView,
+    /// What each air point sees of the sky, for the haze (`sun_shafts.wgsl`).
+    air_sky: wgpu::Texture,
+    air_sky_view: wgpu::TextureView,
     field: wgpu::Buffer,
     written: Option<Field>,
     /// Every fixture cone of the frame in source order, for the relight's
@@ -427,7 +440,23 @@ impl Bounce {
                 mapped_at_creation: false,
             })
         };
+        let air_sky = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("bounce-air-sky"),
+            size: wgpu::Extent3d {
+                width: AIR_MAX.x,
+                height: AIR_MAX.y,
+                depth_or_array_layers: AIR_MAX.z,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D3,
+            format: FORMAT,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
         Self {
+            air_sky_view: air_sky.create_view(&wgpu::TextureViewDescriptor::default()),
+            air_sky,
             matte: texture("bounce-matte", low, wgpu::TextureDimension::D2),
             mirror: texture("bounce-mirror", low, wgpu::TextureDimension::D2),
             air: texture(
@@ -461,6 +490,11 @@ impl Bounce {
             search: true,
             live_view: false,
         }
+    }
+
+    /// The field, and what each of its air points sees of the sky.
+    pub(crate) fn air_sky(&self) -> (&wgpu::Buffer, &wgpu::TextureView) {
+        (&self.field, &self.air_sky_view)
     }
 
     pub(crate) fn bindings(&self) -> crate::environment::LocalBounce<'_> {
@@ -546,10 +580,16 @@ impl Bounce {
         self.enabled && (self.job.is_some() || self.held.0 != self.key)
     }
 
-    pub(crate) fn finish(&mut self, pipelines: &Pipelines, device: &wgpu::Device) {
+    fn finish(
+        &mut self,
+        pipelines: &Pipelines,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        probe: &wgpu::Buffer,
+    ) {
         if let Some(job) = self.job.take() {
             if let Ok(Some(stage)) = job.done.recv() {
-                self.install(pipelines, device, &stage);
+                self.install(pipelines, device, queue, probe, stage);
             }
         }
     }
@@ -562,6 +602,7 @@ impl Bounce {
         pipelines: &Pipelines,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
+        probe: &wgpu::Buffer,
         frame: &Frame,
         opaque: usize,
         size: (u32, u32),
@@ -575,7 +616,7 @@ impl Bounce {
         if let Some(job) = &self.job {
             match job.done.try_recv() {
                 Ok(Some(stage)) => {
-                    self.install(pipelines, device, &stage);
+                    self.install(pipelines, device, queue, probe, stage);
                     self.job = None;
                 }
                 Ok(None) | Err(TryRecvError::Disconnected) => self.job = None,
@@ -609,7 +650,18 @@ impl Bounce {
                 }
             }
             if !self.live_view {
-                self.finish(pipelines, device);
+                self.finish(pipelines, device, queue, probe);
+            }
+        }
+        if let Some((stage, sun)) = self.stage.as_mut().zip(frame.directional) {
+            let to_sun = sun.direction.normalize_or_zero();
+            if stage.sun_from != Some(to_sun) {
+                stage.sun_from = Some(to_sun);
+                queue.write_buffer(
+                    &stage.sun,
+                    0,
+                    bytemuck::cast_slice(&stage.stage.sun(to_sun)),
+                );
             }
         }
         self.search = budget.search;
@@ -643,7 +695,15 @@ impl Bounce {
         }
     }
 
-    fn install(&mut self, pipelines: &Pipelines, device: &wgpu::Device, stage: &Stage) {
+    /// `probe` is the sky probe's lobes (`environment_ambient.wgsl`).
+    fn install(
+        &mut self,
+        pipelines: &Pipelines,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        probe: &wgpu::Buffer,
+        stage: Stage,
+    ) {
         let baked = &stage.baked;
         // A buffer cannot be empty; a spare element is never read.
         let storage_init = |label: &str, bytes: &[u8]| {
@@ -670,7 +730,39 @@ impl Bounce {
         let balls = storage_init("bounce-balls", bytemuck::cast_slice(&stage.balls));
         let cells = storage_init("bounce-cells", bytemuck::cast_slice(&stage.cell_discs));
         let radiosity = zeroed("bounce-radiosity", discs + patches + groups);
+        let sun = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("bounce-sun"),
+            size: (discs.max(1) * 16) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
         let landed = zeroed("bounce-landed", discs * 2);
+        let daylight = zeroed("bounce-daylight", discs);
+        let air_sky = storage_init("bounce-air-sky", bytemuck::cast_slice(&baked.air_sky));
+        let texels: Vec<[half::f16; 4]> = baked
+            .air_sky
+            .iter()
+            .map(|sky| {
+                sky.mean()
+                    .extend(sky.indoors())
+                    .to_array()
+                    .map(half::f16::from_f32)
+            })
+            .collect();
+        queue.write_texture(
+            self.air_sky.as_image_copy(),
+            bytemuck::cast_slice(&texels),
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(stage.air.dims.x * 8),
+                rows_per_image: Some(stage.air.dims.y),
+            },
+            wgpu::Extent3d {
+                width: stage.air.dims.x,
+                height: stage.air.dims.y,
+                depth_or_array_layers: stage.air.dims.z,
+            },
+        );
         let air_points = stage.air.dims.x * stage.air.dims.y * stage.air.dims.z;
         let field = Field {
             origin: stage.cells.origin.extend(stage.cells.step).to_array(),
@@ -689,6 +781,8 @@ impl Bounce {
                 entry(20, self.total.as_entire_binding()),
                 entry(21, self.crowd.as_entire_binding()),
                 entry(22, self.crowd_ground.as_entire_binding()),
+                entry(23, daylight.as_entire_binding()),
+                entry(24, sun.as_entire_binding()),
             ],
         });
         let spread = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -704,9 +798,15 @@ impl Bounce {
                 entry(6, links.as_entire_binding()),
                 entry(7, landed.as_entire_binding()),
                 entry(8, wgpu::BindingResource::TextureView(&self.air)),
+                entry(9, daylight.as_entire_binding()),
+                entry(10, air_sky.as_entire_binding()),
+                entry(11, probe.as_entire_binding()),
             ],
         });
         self.stage = Some(Resident {
+            stage,
+            sun,
+            sun_from: None,
             field,
             discs: discs as u32,
             patches: patches as u32,

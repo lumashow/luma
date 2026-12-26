@@ -1,32 +1,40 @@
 // Apply outdoor transport before alpha blending. A nearby cable sees only
 // the air in front of itself, not the kilometres of air behind it.
 fn scene_radiance(color: vec3<f32>, delta: vec3<f32>, frag_xy: vec2<f32>) -> vec3<f32> {
-    let aerial = aerial_radiance(color, delta);
-    let debug = u32(globals.params.w + 0.5);
-    if globals.medium.max.w <= 0.0 || globals.medium.min.w <= 0.0
-        || (debug >= 1u && debug <= 5u) { return aerial; }
+    let depth = dot(delta, globals.camera_forward.xyz);
+    let shaft = shaft_at(frag_xy, depth, vec2<f32>(depth));
+    let aerial = aerial_radiance(color, delta, shaft.sky);
+    if !surface_hazed() { return aerial; }
     let distance = length(delta);
     let direction = delta / max(distance, 1e-6);
     let transmission = exp(-medium_optical_depth(globals.medium, globals.camera_pos.xyz, direction, distance));
-    let depth = dot(delta, globals.camera_forward.xyz);
-    return aerial * transmission
-        + surface_haze_light(direction, frag_xy, depth, vec2<f32>(depth)) * (1.0 - transmission);
+    return aerial * transmission + surface_haze_light(direction, shaft) * (1.0 - transmission);
+}
+
+// Whether a surface has outdoor haze in front of it to apply here.
+fn surface_hazed() -> bool {
+    let debug = u32(globals.params.w + 0.5);
+    return globals.medium.max.w > 0.0 && globals.medium.min.w > 0.0 && (debug < 1u || debug > 5u);
+}
+
+// How much daylight reaches the air in front of a fragment. Each fragment
+// reads the shafts at its own view `depth`: a pixel is resolved from several
+// fragments, and one depth for all of them took the far ground's shaft off
+// the truss in front of it. `range` is the view depths the fragment covers
+// (`upsample_shafts`).
+fn shaft_at(frag_xy: vec2<f32>, depth: f32, range: vec2<f32>) -> Shaft {
+    // A single texel of full daylight is bound when the pass did not run.
+    if all(textureDimensions(sun_shafts) <= vec2<u32>(1u)) {
+        return Shaft(vec3<f32>(1.0), vec3<f32>(1.0));
+    }
+    return upsample_shafts(sun_shafts, frag_xy * globals.viewport.zw, depth, range);
 }
 
 // The light the haze in front of a fragment scatters toward the camera: the
-// sky's, and the sun's where the sun reaches the air past the stage and the
-// clouds (`sun_shafts.wgsl`). Each fragment reads the shafts at its own view
-// `depth`: a pixel is resolved from several fragments, and one depth for all
-// of them took the far ground's shaft off the truss in front of it. `range`
-// is the view depths the fragment covers (`upsample_shafts`).
-fn surface_haze_light(direction: vec3<f32>, frag_xy: vec2<f32>, depth: f32, range: vec2<f32>) -> vec3<f32> {
-    var lit = 1.0;
-    // A single texel of full sun is bound when the pass did not run.
-    if any(textureDimensions(sun_shaft_fraction) > vec2<u32>(1u)) {
-        lit = upsample_shafts(sun_shaft_fraction, frag_xy * globals.viewport.zw, depth, range);
-    }
-    return outdoor_ambient_mean.rgb
-        + outdoor_haze_sun(direction, aerial_sky.sun.xyz, globals.outdoor_sun) * lit;
+// sky's and the sun's, where each reaches the air.
+fn surface_haze_light(direction: vec3<f32>, shaft: Shaft) -> vec3<f32> {
+    return outdoor_ambient_mean.rgb * shaft.sky
+        + outdoor_haze_sun(direction, aerial_sky.sun.xyz, globals.outdoor_sun) * shaft.sun;
 }
 
 // Camera transmittance for an opaque surface fragment. The fog prefix already
@@ -65,20 +73,16 @@ fn surface_transmittance(direction: vec3<f32>, distance: f32, frag_xy: vec2<f32>
 // position and may read the fog grid instead of marching.
 fn surface_radiance(color: vec3<f32>, delta: vec3<f32>, frag_xy: vec2<f32>) -> vec3<f32> {
     let depth = dot(delta, globals.camera_forward.xyz);
-    return surface_haze(aerial_radiance(color, delta), delta, frag_xy, vec2<f32>(depth));
+    let shaft = shaft_at(frag_xy, depth, vec2<f32>(depth));
+    return surface_haze(aerial_radiance(color, delta, shaft.sky), delta, frag_xy, shaft);
 }
 
 // The haze half of `surface_radiance`, over light that has crossed the
-// aerial perspective already. `range` is the view depths the fragment
-// covers (`upsample_shafts`).
-fn surface_haze(aerial: vec3<f32>, delta: vec3<f32>, frag_xy: vec2<f32>, range: vec2<f32>) -> vec3<f32> {
-    let debug = u32(globals.params.w + 0.5);
-    if globals.medium.max.w <= 0.0 || globals.medium.min.w <= 0.0
-        || (debug >= 1u && debug <= 5u) { return aerial; }
+// aerial perspective already.
+fn surface_haze(aerial: vec3<f32>, delta: vec3<f32>, frag_xy: vec2<f32>, shaft: Shaft) -> vec3<f32> {
+    if !surface_hazed() { return aerial; }
     let distance = length(delta);
     let direction = delta / max(distance, 1e-6);
     let transmission = surface_transmittance(direction, distance, frag_xy);
-    let depth = dot(delta, globals.camera_forward.xyz);
-    return aerial * transmission
-        + surface_haze_light(direction, frag_xy, depth, range) * (1.0 - transmission);
+    return aerial * transmission + surface_haze_light(direction, shaft) * (1.0 - transmission);
 }
