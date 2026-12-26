@@ -57,7 +57,8 @@ struct LightRest {
     // Where this cone's cells start in `panel_data`, or zero (`panel.wgsl`).
     panel: f32,
     // Tail padding to the 80-byte stride; a beam-waist profile would take it.
-    lens_reserved1: f32,
+    // One more than the layer of the glass in front of it (`glass.wgsl`).
+    glass: f32,
     lens_reserved2: f32,
 };
 
@@ -573,7 +574,7 @@ fn beam_scatter(li: u32, ray: SceneRay, sigma: f32) -> vec3<f32> {
             if haze.shadow.x > 0.0 {
                 radiance *= fixture_shadow_visibility(world, li);
             }
-            acc += panel_tint(cells) * (radiance * haze_density_at(world)
+            acc += panel_tint(cells) * fixture_glass_tint(world, rest.shadow_slot, rest.glass) * (radiance * haze_density_at(world)
                 * transport_transmittance(ray, li, t, world) * mis_w);
             continue;
         }
@@ -610,7 +611,7 @@ fn beam_scatter(li: u32, ray: SceneRay, sigma: f32) -> vec3<f32> {
         let nz = haze_density_at(sample_world);
         // dot(sample->source, rayDir) = -(b + t)/dist, since q = oc + t·rayDir.
         let phase = haze_phase(-(b + t) / max(dist, 1e-4));
-        acc += tint * (radiance * phase * nz * transport_transmittance(ray, li, t, haze.camera_pos.xyz + ray.dir * t) * mis_w);
+        acc += tint * fixture_glass_tint(sample_world, rest.shadow_slot, rest.glass) * (radiance * phase * nz * transport_transmittance(ray, li, t, haze.camera_pos.xyz + ray.dir * t) * mis_w);
     }
 
     return acc * sigma;
@@ -731,6 +732,10 @@ fn panel_cell_light(li: u32, q: vec3<f32>, distance: f32, ray_dir: vec3<f32>) ->
         * (beam_range_falloff(distance, light_core[li].range) * (1.0 - grid_share(rest.handover, distance)));
 }
 
+/// The fewest pieces of a beam that glass colours: one of them holds the
+/// step from before the pane to past it.
+const GLASS_PIECES: u32 = 8u;
+
 fn interval_integral(li: u32, ray: SceneRay, a: f32, b: f32, traced: bool) -> vec3<f32> {
     if b <= a { return vec3<f32>(0.0); }
     let core = light_core[li];
@@ -745,7 +750,12 @@ fn interval_integral(li: u32, ray: SceneRay, a: f32, b: f32, traced: bool) -> ve
     // integrated in its own colours, finely enough to resolve the cells the
     // ray passes.
     let panel = rest.panel > 0.5;
-    var panel_sum = vec3<f32>(0.0);
+    // So is a beam with glass in front of it, which changes colour on the way.
+    let glazed = rest.glass > 0.5;
+    var coloured = vec3<f32>(0.0);
+    if glazed {
+        pieces = max(pieces, GLASS_PIECES);
+    }
     if panel {
         pieces = max(pieces, panel_pieces(rest.panel, rest.direction, oc + ray.dir * a, oc + ray.dir * b));
     }
@@ -783,7 +793,7 @@ fn interval_integral(li: u32, ray: SceneRay, a: f32, b: f32, traced: bool) -> ve
                 let world = haze.camera_pos.xyz + ray.dir * t;
                 var value = haze_density_at(world) * mix(left_field, right_field, nodes[j] * 0.5 + 0.5);
                 if traced { value *= stage_visibility(world, core.position); }
-                panel_sum += light * (value * h * (1.0 + tangent * tangent) * width * 0.5 * weights[j]);
+                coloured += light * fixture_glass_tint(world, rest.shadow_slot, rest.glass) * (value * h * (1.0 + tangent * tangent) * width * 0.5 * weights[j]);
                 continue;
             }
             let angular = angular_profile(lens_cos_angle(q, rest.direction, rest.lens_distance, distance, rest.cos_field), rest.cos_beam, rest.cos_field);
@@ -799,12 +809,20 @@ fn interval_integral(li: u32, ray: SceneRay, a: f32, b: f32, traced: bool) -> ve
                     rest.direction, rest.cos_field, rest.gobo, rest.gobo_rotation);
             }
             if traced { value *= stage_visibility(world, core.position); }
-            sum += value * h * (1.0 + tangent * tangent) * width * 0.5 * weights[j];
+            value *= h * (1.0 + tangent * tangent) * width * 0.5 * weights[j];
+            if glazed {
+                coloured += value * fixture_glass_tint(world, rest.shadow_slot, rest.glass);
+            } else {
+                sum += value;
+            }
         }
         left_field = right_field;
     }
     if panel {
-        return panel_sum * (rest.intensity * rest.haze_gain * haze.tuning.w * haze.depth.z);
+        return coloured * (rest.intensity * rest.haze_gain * haze.tuning.w * haze.depth.z);
+    }
+    if glazed {
+        return tint * coloured * (rest.intensity * rest.haze_gain * haze.tuning.w * haze.depth.z);
     }
     return tint * (sum * rest.intensity * rest.haze_gain * haze.tuning.w * haze.depth.z);
 }

@@ -10,34 +10,34 @@ use crate::light_index::{LightCore, LightIndexInput, LightRest};
 use crate::pass_profile::Base;
 use crate::quality::QualityBudget;
 use crate::shadow::{
-    assign_shadow_slots, fixture_shadow_caster_hash, fixture_shadow_matrix, fixture_shadow_planes,
-    fixture_shadow_texture_array, shadow_matrix_bits, ShadowCacheKey, FIXTURE_SHADOW_SIZE,
-    MAX_FIXTURE_SHADOWS,
+    FIXTURE_SHADOW_SIZE, MAX_FIXTURE_SHADOWS, ShadowCacheKey, assign_shadow_slots,
+    fixture_shadow_caster_hash, fixture_shadow_matrix, fixture_shadow_planes,
+    fixture_shadow_texture_array, shadow_matrix_bits,
 };
 use crate::viewport::PRESENTATION_SLOTS;
 
-use super::buffers::{local_bounding_sphere, pad_at_least_one, ResidentGeometry};
+use super::buffers::{ResidentGeometry, local_bounding_sphere, pad_at_least_one};
 use super::camera::{
-    camera_matrices, cascade_cache_keys, cascade_matrices, opaque_depth_hash, sun_casters,
-    world_sphere, CameraMatrices,
+    CameraMatrices, camera_matrices, cascade_cache_keys, cascade_matrices, opaque_depth_hash,
+    sun_casters, world_sphere,
 };
 use super::descriptors::{
     binding, depth_attachment, depth_attachment_load, depth_attachment_transient,
 };
-use super::materials::{material_bind_group, upload_texture_view, MaterialKey, TextureKey};
+use super::materials::{MaterialKey, TextureKey, material_bind_group, upload_texture_view};
 use super::pipelines::overlay_pipeline_index;
 use super::readback::{
-    claim_start_timestamp, Completion, Finish, FrameFacts, PendingFrame, PendingProfile,
+    Completion, Finish, FrameFacts, PendingFrame, PendingProfile, claim_start_timestamp,
 };
 use super::stats::{CpuSpans, FixtureShadowCpuSpans, ShadowStats, SubmissionCpuSpans};
 use super::targets::PresentationTarget;
 use super::uniforms::{
-    instance_of, CompositeUniform, FixtureShadowMatrix, Globals, HazeUniform, Instance,
-    OverlayInstance, SurfaceClusterUniform,
+    CompositeUniform, FixtureShadowMatrix, Globals, HazeUniform, Instance, OverlayInstance,
+    SurfaceClusterUniform, instance_of,
 };
 use super::{
-    Destination, Gpu, Renderer, Transport, CAMERA_NEAR, CASCADE_BLEND, CASCADE_COUNT,
-    CASCADE_SPLITS, QUERY_COUNT, SCENE_FORMAT, SHADOW_SIZE,
+    CAMERA_NEAR, CASCADE_BLEND, CASCADE_COUNT, CASCADE_SPLITS, Destination, Gpu, QUERY_COUNT,
+    Renderer, SCENE_FORMAT, SHADOW_SIZE, Transport,
 };
 
 /// Haze march samples per light for a light the software visibility
@@ -286,6 +286,25 @@ impl Renderer {
                 slot_of[*index] = slot as f32;
             }
         }
+        // The fixtures that shine through glass, each with its layer
+        // (`glass.rs`).
+        let glass = crate::glass::draws(frame);
+        let panes = crate::glass::spheres(frame, |draw| {
+            let geometry = self.geometry.as_ref().expect("frame geometry uploaded");
+            world_sphere(draw, geometry.bounds[draw.mesh])
+        });
+        let glass_layers = crate::glass::layers(
+            shadow_slots
+                .iter()
+                .map(|resident| resident.map(|index| &fixture_cones[index])),
+            &panes,
+        );
+        let mut glass_of = vec![0.0_f32; fixture_cones.len()];
+        for (resident, layer) in shadow_slots.iter().zip(&glass_layers) {
+            if let (Some(index), Some(layer)) = (resident, layer) {
+                glass_of[*index] = (layer + 1) as f32;
+            }
+        }
         let rests: Vec<LightRest> = fixture_cones
             .iter()
             .enumerate()
@@ -317,7 +336,8 @@ impl Renderer {
                     field_tangent: (1.0 - field * field).max(0.0).sqrt() / field.max(0.05),
                     lens_distance: light.lens_distance(),
                     panel: panel_of[index],
-                    lens_reserved: [0.0; 2],
+                    glass: glass_of[index],
+                    lens_reserved: 0.0,
                 }
             })
             .collect();
@@ -435,6 +455,11 @@ impl Renderer {
                 }
             }
         }
+        self.glass.ensure(
+            &self.gpu.device,
+            !glass.is_empty() && frame.directional.is_some_and(|light| light.shadows),
+            glass_layers.iter().flatten().count(),
+        );
         // Build the unified light index for this frame: sanitise + depth-sort +
         // Z-bins on the CPU, tile masks in two compute dispatches, and the
         // reordered light SoA upload. Rebuilt every frame — no cache, no key:
@@ -1086,6 +1111,10 @@ impl Renderer {
                         binding(15, wgpu::BindingResource::TextureView(&ambient_visibility)),
                         binding(16, wgpu::BindingResource::TextureView(&shaft_view)),
                         binding(20, panel_buf.as_entire_binding()),
+                        binding(
+                            crate::glass::BINDING,
+                            wgpu::BindingResource::TextureView(self.glass.fixtures()),
+                        ),
                     ],
                 })
         };
@@ -1418,6 +1447,51 @@ impl Renderer {
                 }
             }
 
+            if !glass.is_empty() {
+                let panes: Vec<usize> = glass.clone().collect();
+                let identity = crate::shadow::draws_identity(frame, frame.draws[glass].iter());
+                let key = |view_proj: &[[f32; 4]; 4]| ShadowCacheKey {
+                    matrix_bits: shadow_matrix_bits(view_proj),
+                    caster_hash: identity,
+                    crowd: 0,
+                };
+                let mut stale = Vec::new();
+                if sunlit {
+                    for (cascade, matrix) in light_view_proj.iter().enumerate() {
+                        let matrix = matrix.to_cols_array_2d();
+                        if let Some(layer) = self.glass.stale_cascade(cascade, key(&matrix)) {
+                            stale.push((layer, matrix));
+                        }
+                    }
+                }
+                for (matrix, layer) in fixture_shadow_matrices.iter().zip(&glass_layers) {
+                    let Some(layer) = *layer else { continue };
+                    let matrix = matrix.view_proj;
+                    if let Some(layer) = self.glass.stale_fixture(layer, key(&matrix)) {
+                        stale.push((layer, matrix));
+                    }
+                }
+                for (index, (layer, matrix)) in stale.iter().enumerate() {
+                    let mut seen = globals;
+                    seen.light_view_proj[0] = *matrix;
+                    let buffer = self.storage(
+                        &mut encoder,
+                        &[seen],
+                        wgpu::BufferUsages::UNIFORM,
+                        &format!("glass-globals-{index}"),
+                    );
+                    let mut pass = crate::glass::pass(
+                        &mut encoder,
+                        layer,
+                        pass_queries
+                            .render("glass-light", claim_start_timestamp(&mut pending_start)),
+                    );
+                    pass.set_pipeline(&self.gpu.glass_light_pipeline);
+                    pass.set_bind_group(0, &shadow_list(&buffer), &[]);
+                    draw_range(&mut pass, &panes);
+                }
+            }
+
             if let Some(redraw) = &sky_field_redraw {
                 for (index, (matrix, layer)) in
                     redraw.matrices.iter().zip(&redraw.layers).enumerate()
@@ -1609,6 +1683,7 @@ impl Renderer {
                         globals: &globals_buf,
                         shadow_map: &self.shadow_map,
                         shadow_sampler: &self.gpu.hard_shadow_sampler,
+                        glass: self.glass.sun(),
                         haze_field: (&self.gpu.haze_field.view, &self.gpu.haze_field.sampler),
                         aerial: &aerial,
                         depth: &depth_view,
@@ -1760,6 +1835,13 @@ impl Renderer {
                 }
                 for (slot, kind) in frame.transparent.iter().enumerate() {
                     pass.set_pipeline(match kind {
+                        crate::frame::Transparent::Glass => {
+                            for pipeline in &pipelines.glass {
+                                pass.set_pipeline(pipeline);
+                                draw_range(&mut pass, &transparent[slot..=slot]);
+                            }
+                            continue;
+                        }
                         crate::frame::Transparent::Grid => &pipelines.grid,
                         crate::frame::Transparent::Compass => &pipelines.compass,
                         crate::frame::Transparent::Cables => &pipelines.cables,
@@ -2105,6 +2187,10 @@ impl Renderer {
                                     ),
                                     binding(6, fixture_shadow_matrix_buf.as_entire_binding()),
                                     binding(13, panel_buf.as_entire_binding()),
+                                    binding(
+                                        crate::glass::BINDING,
+                                        wgpu::BindingResource::TextureView(self.glass.fixtures()),
+                                    ),
                                     binding(14, wgpu::BindingResource::TextureView(bricks)),
                                     binding(
                                         7,
@@ -2846,6 +2932,14 @@ impl Renderer {
             binding(
                 crate::haze_sim::BINDING,
                 wgpu::BindingResource::TextureView(self.haze_sim.view(&self.gpu.haze_sim.idle)),
+            ),
+            binding(
+                crate::glass::BINDING,
+                wgpu::BindingResource::TextureView(if shadows {
+                    self.glass.sun()
+                } else {
+                    self.glass.none()
+                }),
             ),
         ]);
         self.gpu

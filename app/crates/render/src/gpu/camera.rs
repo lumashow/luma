@@ -1,7 +1,7 @@
 use glam::{Mat4, Vec3};
 
 use crate::frame::{Draw, Frame};
-use crate::shadow::{shadow_matrix_bits, ShadowCacheKey};
+use crate::shadow::{ShadowCacheKey, shadow_matrix_bits};
 
 use super::{CAMERA_FAR, CAMERA_NEAR, CASCADE_COUNT, CASCADE_SPLITS, SHADOW_SIZE};
 
@@ -39,8 +39,8 @@ pub(crate) fn sun_casters<'a>(
     frame: &'a Frame,
     mesh_bounds: &'a [(Vec3, f32)],
 ) -> impl Iterator<Item = (&'a Draw, (Vec3, f32))> + 'a {
-    let opaque = frame.draws.len() - frame.transparent.len();
-    frame.draws[..opaque]
+    // Glass is in the sun's way too, and its cascades have to reach it.
+    frame.draws[..crate::glass::draws(frame).end]
         .iter()
         .filter(|draw| !crate::frame::is_ground(&frame.meshes[draw.mesh].key))
         .map(|draw| (draw, world_sphere(draw, mesh_bounds[draw.mesh])))
@@ -247,9 +247,11 @@ mod tests {
         assert!((depth(CAMERA_NEAR) - 1.0).abs() < 1e-5);
         assert!(depth(CAMERA_FAR).abs() < 1e-6);
         let samples = [CAMERA_NEAR, 1.0, 10.0, 100.0, CAMERA_FAR];
-        assert!(samples
-            .windows(2)
-            .all(|pair| depth(pair[0]) > depth(pair[1])));
+        assert!(
+            samples
+                .windows(2)
+                .all(|pair| depth(pair[0]) > depth(pair[1]))
+        );
     }
 
     #[test]

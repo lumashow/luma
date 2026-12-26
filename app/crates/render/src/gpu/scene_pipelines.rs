@@ -12,6 +12,8 @@ pub(super) struct ScenePipelines {
     pub(super) compass: wgpu::RenderPipeline,
     pub(super) cables: wgpu::RenderPipeline,
     pub(super) fading_wall: wgpu::RenderPipeline,
+    /// Glass's three draws, in order (`fs_glass_tint` in `scene.wgsl`).
+    pub(super) glass: [wgpu::RenderPipeline; 3],
     /// Every opaque draw's depth, no colour: drawn first in the scene pass
     /// so the lit draws shade only the surface each sample shows.
     pub(super) depth: wgpu::RenderPipeline,
@@ -114,6 +116,40 @@ impl ScenePipelineSource {
             "fs_main",
             Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
         );
+
+        let blend = |color: [wgpu::BlendFactor; 2], alpha: [wgpu::BlendFactor; 2]| {
+            let component =
+                |[src_factor, dst_factor]: [wgpu::BlendFactor; 2]| wgpu::BlendComponent {
+                    src_factor,
+                    dst_factor,
+                    operation: wgpu::BlendOperation::Add,
+                };
+            Some(wgpu::BlendState {
+                color: component(color),
+                alpha: component(alpha),
+            })
+        };
+        use wgpu::BlendFactor::{One, OneMinusDstAlpha, OneMinusSrcAlpha, Src, Zero};
+        let glass = [
+            lit(
+                "glass-tint",
+                "vs_main",
+                "fs_glass_tint",
+                blend([Zero, Src], [One, OneMinusSrcAlpha]),
+            ),
+            lit(
+                "glass-sky",
+                "vs_main",
+                "fs_glass_sky",
+                blend([OneMinusDstAlpha, One], [Zero, One]),
+            ),
+            lit(
+                "glass",
+                "vs_main",
+                "fs_glass",
+                blend([One, One], [Zero, One]),
+            ),
+        ];
 
         let surface_depth = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("surface-depth"),
@@ -246,6 +282,7 @@ impl ScenePipelineSource {
             compass,
             cables,
             fading_wall,
+            glass,
             depth,
         }
     }

@@ -109,7 +109,8 @@ fn bounce_fixture_light(disc: BounceDisc, lights: u32) -> vec3<f32> {
             continue;
         }
         let visibility = fixture_shadow_visibility(disc.pos, n, light_index);
-        out += rest.color * rest.intensity * beam_gain * landed * visibility;
+        out += rest.color * rest.intensity * beam_gain * landed * visibility
+            * fixture_glass_tint(disc.pos, rest.shadow_slot, rest.glass);
     }
     return out;
 }

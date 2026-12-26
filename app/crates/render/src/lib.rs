@@ -54,6 +54,7 @@ mod medium;
 pub mod metrics;
 pub mod overlay;
 pub mod panel;
+mod glass;
 mod panel_volume;
 mod pass_profile;
 pub mod photometry;

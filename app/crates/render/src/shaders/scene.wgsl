@@ -542,6 +542,21 @@ fn shadow_factor(world: vec3<f32>, n: vec3<f32>, ground: bool) -> f32 {
     return mix(current, cascade_shadow(world, n, cascade + 1u, ground), blend);
 }
 
+/// What glass leaves of the sun at `world`: the cascade that covers it, as
+/// `shadow_factor` picks it, without the blend from one to the next.
+fn sun_through_glass(world: vec3<f32>, view_depth: f32) -> vec3<f32> {
+    if textureDimensions(sun_glass).x <= 1u || view_depth < 0.0 || view_depth > globals.cascade_splits.z {
+        return vec3<f32>(1.0);
+    }
+    let cascade = select(0u, 1u, view_depth > globals.cascade_splits.x) + select(0u, 1u, view_depth > globals.cascade_splits.y);
+    let clip = globals.light_view_proj[cascade] * vec4<f32>(world, 1.0);
+    let uv = vec2<f32>(clip.x * 0.5 + 0.5, 0.5 - clip.y * 0.5);
+    if any(uv < vec2<f32>(0.0)) || any(uv > vec2<f32>(1.0)) {
+        return vec3<f32>(1.0);
+    }
+    return glass_past(sun_glass, uv, i32(cascade), clip.z);
+}
+
 /// How much nearer a light its shadow map is asked than a person's skin is,
 /// metres: they cast by a coarser body than is lit, and they move while
 /// their map waits its turn.
@@ -609,6 +624,8 @@ struct Surface {
     tube: bool,
     normals: array<vec3<f32>, 4>,
     covered: vec4<f32>,
+    // What it lets past of the light behind it, if it is glass.
+    through: vec3<f32>,
 };
 
 /// Smith's masking for GGX, from one direction.
@@ -652,15 +669,90 @@ fn fs_truss(
     @builtin(sample_mask) mask: u32,
 ) -> @location(0) vec4<f32> {
     let in = VsOut(v.clip, v.world, v.normal, v.instance, v.uv, v.tangent, v.on_surface);
-    return mesh_surface(in, front, true, mask);
+    return mesh_surface(in, front, true, mask, false);
+}
+
+/// What one crossing of a see-through surface leaves of light, `texel` its
+/// base colour texture. The bake's copy is `Material::through`.
+fn glass_through(base: vec3<f32>, glass: vec4<f32>, texel: vec4<f32>) -> vec3<f32> {
+    let color = base * texel.rgb;
+    var tint = color * glass.y;
+    if glass.x > 1.5 {
+        tint = color / max(max(color.r, max(color.g, color.b)), 1e-4) * (1.0 - (1.0 - glass.y) * texel.a);
+    }
+    return pow(tint, vec3<f32>(glass.z));
+}
+
+struct GlassLightOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) @interpolate(flat) base: vec3<f32>,
+    @location(2) @interpolate(flat) glass: vec4<f32>,
+};
+
+/// Glass as a light sees it (`glass.rs`).
+@vertex
+fn vs_glass_light(vertex: MeshVertex) -> GlassLightOut {
+    let inst = instances[vertex.instance];
+    var out: GlassLightOut;
+    out.clip = globals.light_view_proj[0] * inst.model * vec4<f32>(vertex.position, 1.0);
+    out.uv = vertex.uv;
+    out.base = inst.base_color.rgb;
+    out.glass = inst.glass;
+    return out;
+}
+
+@fragment
+fn fs_glass_light(in: GlassLightOut) -> @location(0) vec4<f32> {
+    return vec4<f32>(glass_through(in.base, in.glass, textureSample(base_color_map, material_sampler, in.uv)), in.clip.z);
+}
+
+// Glass is painted in three draws. The first tints what is behind it. The
+// sky is not there yet: the composite adds it where the coverage in `a` is
+// short of one, in one amount for all three channels. So `a` is left to let
+// through as much of it as the darkest channel does, and the second draw adds
+// the rest of the other two from the sky probe. The third adds the glass's
+// own light.
+
+/// The share of the sky the composite may add behind a tint. Not quite none:
+/// the second draw is a multiple of it.
+fn glass_darkest(tint: vec3<f32>) -> f32 {
+    return max(min(tint.r, min(tint.g, tint.b)), 0.02);
+}
+
+@fragment
+fn fs_glass_tint(in: VsOut) -> @location(0) vec4<f32> {
+    let inst = instances[in.instance];
+    let tint = glass_through(inst.base_color.rgb, inst.glass, textureSample(base_color_map, material_sampler, in.uv));
+    return vec4<f32>(tint, 1.0 - glass_darkest(tint));
+}
+
+@fragment
+fn fs_glass_sky(in: VsOut) -> @location(0) vec4<f32> {
+    let inst = instances[in.instance];
+    let tint = glass_through(inst.base_color.rgb, inst.glass, textureSample(base_color_map, material_sampler, in.uv));
+    if environment_params.enabled < 0.5 {
+        return vec4<f32>(0.0);
+    }
+    let direction = normalize(in.world - globals.camera_pos.xyz);
+    let sky = textureSampleLevel(environment_specular, environment_sampler, environment_direction(direction), 0.0).rgb
+        * environment_params.intensity;
+    // The composite's haze over the sky: as far out, and as deep.
+    let hazed = surface_haze(sky, direction * 80.0, in.clip.xy, shaft_at(in.clip.xy, 6e4, vec2<f32>(6e4)));
+    return vec4<f32>(min(hazed * max(tint / glass_darkest(tint) - 1.0, vec3<f32>(0.0)), vec3<f32>(SCENE_MAX)), 0.0);
+}
+
+@fragment
+fn fs_glass(in: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+    return mesh_surface(in, front, false, 1u, true);
 }
 
 @fragment
 fn fs_main(in: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
-    return mesh_surface(in, front, false, 1u);
+    return mesh_surface(in, front, false, 1u, false);
 }
 
-fn mesh_surface(in: VsOut, front: bool, truss: bool, mask: u32) -> vec4<f32> {
+fn mesh_surface(in: VsOut, front: bool, truss: bool, mask: u32, glass: bool) -> vec4<f32> {
     let inst = instances[in.instance];
 
     var surface: Surface;
@@ -732,6 +824,13 @@ fn mesh_surface(in: VsOut, front: bool, truss: bool, mask: u32) -> vec4<f32> {
     }
     surface.n = n;
     surface.unevenness = 0.0;
+    if glass {
+        // What does not pass through is lit like any surface.
+        let texel = textureSample(base_color_map, material_sampler, in.uv);
+        surface.through = glass_through(inst.base_color.rgb, inst.glass, texel);
+        surface.base_color *= (1.0 - inst.glass.y) * select(1.0, texel.a, inst.glass.x > 1.5);
+        surface.metallic = 0.0;
+    }
     // A wall fading as it turns away (`Instance::shown`, 1 for everything
     // else) is blended over the room: premultiplied, so radiance and
     // coverage scale together.
@@ -924,7 +1023,7 @@ fn shade(
             if surface.unevenness > 0.0 {
                 sheen *= smith_g1(lobe.a, surface.unevenness);
             }
-            out += globals.dir_color.rgb * shadow * glow
+            out += globals.dir_color.rgb * shadow * sun_through_glass(in.world, view_depth) * glow
                 * (lobe.a * diffuse_color * RECIPROCAL_PI + lobe.rgb * sheen);
         }
     }
@@ -973,7 +1072,8 @@ fn shade(
                 // equally between the two directions, with only the range taper.
                 let taper = distance_attenuation(distance, core.range) * max(distance * distance, 0.01);
                 let irradiance = 0.5 * lit.light.rgb * rest.intensity * surface_clusters.shadow.z
-                    * taper * fixture_shadow_visibility(in.world, n, light_index);
+                    * taper * fixture_shadow_visibility(in.world, n, light_index)
+                    * fixture_glass_tint(in.world, rest.shadow_slot, rest.glass);
                 out += irradiance * (lobe.a * diffuse_color * RECIPROCAL_PI + lobe.rgb * masking);
                 continue;
             }
@@ -991,7 +1091,8 @@ fn shade(
             // same one the haze march applies to the same cone.
             let beam_gain = surface_clusters.shadow.z;
             let irradiance =
-                rest.color * rest.intensity * beam_gain * profile * visibility;
+                rest.color * rest.intensity * beam_gain * profile * visibility
+                * fixture_glass_tint(in.world, rest.shadow_slot, rest.glass);
             out += irradiance * (lobe.a * diffuse_color * RECIPROCAL_PI + lobe.rgb * masking);
         }
     }
@@ -1006,6 +1107,11 @@ fn shade(
         radiance = surface_haze(ground_aerial(out, span, shaft.sky), delta, in.clip.xy, shaft);
     } else {
         radiance = surface_radiance(out, delta, in.clip.xy);
+    }
+    if any(surface.through > vec3<f32>(0.0)) {
+        // The picture behind glass has the air in front of the glass in it
+        // already, and is tinted with it: put back what the tint takes.
+        radiance -= surface.through * surface_radiance(vec3<f32>(0.0), delta, in.clip.xy);
     }
     return vec4<f32>(min(radiance, vec3<f32>(SCENE_MAX)) * coverage, coverage);
 }

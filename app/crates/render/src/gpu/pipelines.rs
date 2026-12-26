@@ -11,13 +11,13 @@ use super::descriptors::{
     depth_array_entry, depth_state, rw_storage_entry, storage_entry, texture_entry, uniform_entry,
 };
 use super::materials::{
-    material_bind_group, upload_texture_view, MaterialDefaults, TextureEncoding,
+    MaterialDefaults, TextureEncoding, material_bind_group, upload_texture_view,
 };
-use super::scene_pipelines::{mesh_vertex_layout, ScenePipelineSource};
+use super::scene_pipelines::{ScenePipelineSource, mesh_vertex_layout};
 use super::stats::RendererProfile;
 use super::targets::shadow_texture_array;
 use super::wgsl::{
-    beam_transport_wgsl, composite_wgsl, scene_bindings_wgsl, scene_wgsl, shader, UNCLEARED,
+    UNCLEARED, beam_transport_wgsl, composite_wgsl, scene_bindings_wgsl, scene_wgsl, shader,
 };
 use super::{Channels, Gpu, MSAA_SAMPLES, SCENE_FORMAT};
 
@@ -67,6 +67,7 @@ impl Gpu {
                 count: None,
             },
             crate::haze_sim::layout_entry(wgpu::ShaderStages::FRAGMENT),
+            crate::glass::layout_entry(wgpu::ShaderStages::FRAGMENT),
         ]);
         // The bounce relight (`bounce.rs`) lights its discs with the scene
         // pass's own functions, in compute, so groups 0 and 3 are visible there.
@@ -85,6 +86,7 @@ impl Gpu {
         // draw counts. Profiler accumulation is a separate compute pass now;
         // never bind a read-write buffer here.)
         let mut cluster_entries = vec![
+            crate::glass::layout_entry(wgpu::ShaderStages::FRAGMENT),
             storage_entry(0, wgpu::ShaderStages::FRAGMENT),
             storage_entry(1, wgpu::ShaderStages::FRAGMENT),
             uniform_entry(4, wgpu::ShaderStages::FRAGMENT),
@@ -181,6 +183,9 @@ impl Gpu {
         let haze_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("haze"),
             entries: &[
+                crate::glass::layout_entry(
+                    wgpu::ShaderStages::FRAGMENT | wgpu::ShaderStages::COMPUTE,
+                ),
                 uniform_entry(
                     0,
                     wgpu::ShaderStages::FRAGMENT | wgpu::ShaderStages::COMPUTE,
@@ -675,6 +680,14 @@ impl Gpu {
                 multiview_mask: None,
                 cache: None,
             });
+
+        let glass_light_pipeline = crate::glass::pipeline(
+            &device,
+            &scene_module,
+            &fixture_shadow_layout,
+            &material_layout,
+            mesh_vertex_layout(),
+        );
 
         let shadow_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("shadow"),
@@ -1276,6 +1289,7 @@ impl Gpu {
             depth_pipeline,
             shadow_pipeline,
             fixture_shadow_layout,
+            glass_light_pipeline,
             fixture_shadow_pipeline,
             haze_pipeline,
             haze_compute_pipeline,

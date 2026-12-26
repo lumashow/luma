@@ -73,6 +73,42 @@ pub struct Material {
     /// and to the side the face is as bright as the light its beam throws
     /// there.
     pub beam: Option<Beam>,
+    /// Set on glass: light passes through it.
+    pub glass: Option<Glass>,
+}
+
+/// What a see-through material lets past: glTF's transmission, or its alpha
+/// blending.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Glass {
+    /// The share of the light that is not reflected: the transmission factor
+    /// of tinted glass, or how much an alpha-blended colour leaves uncovered
+    /// at a texture alpha of 1.
+    pub share: f32,
+    /// Whether it is an alpha-blended colour. Its alpha says how much light
+    /// passes and its colour's hue which; tinted glass's colour says both.
+    pub blended: bool,
+    /// Whether light crosses it twice on its way through: a pane modelled as
+    /// a closed box, whose two faces share the tint between them.
+    pub closed: bool,
+}
+
+impl Material {
+    /// What one crossing of this material's surface leaves of light, where
+    /// its base colour texture reads `texel` (linear). The shader's copy is
+    /// `glass_through` (`scene.wgsl`).
+    pub fn through(&self, texel: Vec4) -> Vec3 {
+        let Some(glass) = self.glass else {
+            return Vec3::ZERO;
+        };
+        let color = self.base_color * texel.truncate();
+        let tint = if glass.blended {
+            color / color.max_element().max(1e-4) * (1.0 - (1.0 - glass.share) * texel.w)
+        } else {
+            color * glass.share
+        };
+        if glass.closed { tint.powf(0.5) } else { tint }
+    }
 }
 
 /// The beam a lamp's lit face throws. What faces along `axis` is the face;
@@ -113,6 +149,7 @@ impl Default for Material {
             occlusion_strength: 1.0,
             led: None,
             beam: None,
+            glass: None,
         }
     }
 }
@@ -709,6 +746,7 @@ fn read_primitive(
         .unwrap_or_else(|| generated_tangents(&positions, &normals, &uvs, &indices));
 
     let pbr = material.pbr_metallic_roughness();
+    let glass = see_through(&material, || closed(&positions, &indices));
     let image = |map: Option<(u32, gltf::Texture)>| {
         map.filter(|&(set, _)| set == uv_set)
             .map(|(_, texture)| texture.source().index())
@@ -745,13 +783,94 @@ fn read_primitive(
                 .map_or(1.0, |map| map.strength()),
             led: None,
             beam: None,
+            glass,
         },
     })
 }
 
+/// What `material` lets light through, if it does. A cut-out (`MASK`) is
+/// solid here.
+fn see_through(material: &gltf::Material, closed: impl Fn() -> bool) -> Option<Glass> {
+    let transmission = material
+        .transmission()
+        .map_or(0.0, |glass| glass.transmission_factor());
+    if transmission > 0.0 {
+        return Some(Glass {
+            share: transmission.min(1.0),
+            blended: false,
+            closed: closed(),
+        });
+    }
+    let alpha = material.pbr_metallic_roughness().base_color_factor()[3];
+    (material.alpha_mode() == gltf::material::AlphaMode::Blend).then(|| Glass {
+        share: (1.0 - alpha).clamp(0.0, 1.0),
+        blended: true,
+        closed: closed(),
+    })
+}
+
+/// Whether triangles enclose a volume: every edge is walked once each way.
+fn closed(positions: &[[f32; 3]], indices: &[u32]) -> bool {
+    let mut open: HashMap<[[u32; 3]; 2], i32> = HashMap::new();
+    let corner = |i: u32| positions[i as usize].map(|x| (x + 0.0).to_bits());
+    for tri in indices.chunks_exact(3) {
+        for k in 0..3 {
+            let (a, b) = (corner(tri[k]), corner(tri[(k + 1) % 3]));
+            if a == b {
+                continue;
+            }
+            let (edge, way) = if a < b { ([a, b], 1) } else { ([b, a], -1) };
+            *open.entry(edge).or_default() += way;
+        }
+    }
+    !open.is_empty() && open.values().all(|&walked| walked == 0)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{creased_normals, generated_tangents};
+    use glam::{Vec3, Vec4};
+
+    use super::{Glass, Material, closed, creased_normals, generated_tangents};
+
+    /// A pane modelled as a sheet and one modelled as a box tint light alike.
+    #[test]
+    fn a_boxed_pane_tints_as_a_sheet_does() {
+        let corner = |i: u32| [i & 1, i >> 1 & 1, i >> 2].map(|x| x as f32);
+        let corners: Vec<[f32; 3]> = (0..8).map(corner).collect();
+        let quads: [[u32; 4]; 6] = [
+            [0, 2, 3, 1],
+            [4, 5, 7, 6],
+            [0, 1, 5, 4],
+            [2, 6, 7, 3],
+            [0, 4, 6, 2],
+            [1, 3, 7, 5],
+        ];
+        let triangles: Vec<u32> = quads
+            .iter()
+            .flat_map(|&[a, b, c, d]| [a, b, c, a, c, d])
+            .collect();
+        assert!(closed(&corners, &triangles));
+        assert!(!closed(&corners, &triangles[..30]));
+
+        for blended in [false, true] {
+            let pane = |closed: bool| Material {
+                base_color: Vec3::new(0.8, 0.2, 0.05),
+                glass: Some(Glass {
+                    share: 0.6,
+                    blended,
+                    closed,
+                }),
+                ..Material::default()
+            };
+            let (sheet, face) = (
+                pane(false).through(Vec4::ONE),
+                pane(true).through(Vec4::ONE),
+            );
+            assert!((face * face - sheet).length() < 1e-5);
+            assert!(sheet.x > sheet.y && sheet.y > sheet.z && sheet.x <= 0.6 + 1e-6);
+        }
+        assert_eq!(Material::default().through(Vec4::ONE), Vec3::ZERO);
+    }
 
     #[test]
     fn creased_normals_smooth_shallow_folds_and_keep_hard_edges() {

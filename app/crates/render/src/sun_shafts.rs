@@ -91,6 +91,7 @@ impl Pipelines {
                 count: None,
             },
         ];
+        scene_entries.push(crate::glass::layout_entry(compute));
         scene_entries.extend(
             crate::atmosphere::AerialTextures::layout_entries().map(|entry| {
                 wgpu::BindGroupLayoutEntry {
@@ -218,6 +219,8 @@ pub(crate) struct FrameInput<'a> {
     pub globals: &'a wgpu::Buffer,
     pub shadow_map: &'a wgpu::TextureView,
     pub shadow_sampler: &'a wgpu::Sampler,
+    /// The sun through tinted glass (`glass.rs`).
+    pub glass: &'a wgpu::TextureView,
     pub haze_field: (&'a wgpu::TextureView, &'a wgpu::Sampler),
     pub aerial: &'a crate::atmosphere::AerialTextures,
     pub depth: &'a wgpu::TextureView,
@@ -313,6 +316,10 @@ impl Cache {
                 resource: wgpu::BindingResource::Sampler(input.haze_field.1),
             },
         ];
+        entries.push(wgpu::BindGroupEntry {
+            binding: crate::glass::BINDING,
+            resource: wgpu::BindingResource::TextureView(input.glass),
+        });
         entries.extend(input.aerial.entries());
         let scene = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("sun-shafts-scene"),

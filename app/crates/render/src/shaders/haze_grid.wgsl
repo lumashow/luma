@@ -58,7 +58,7 @@ fn light_grid(@builtin(global_invocation_id) cell: vec3<u32>) {
                 if haze.shadow.x > 0.0 && (visible & (1u << bit)) == 0u {
                     lit = segment_shadow_visibility(ray_dir, start, end, li);
                 }
-                radiance += panel_tint(cells) * (rest.intensity * rest.haze_gain * haze.tuning.w
+                radiance += panel_tint(cells) * fixture_glass_tint(world, rest.shadow_slot, rest.glass) * (rest.intensity * rest.haze_gain * haze.tuning.w
                     * grid_share(rest.handover, dist) * beam_range_falloff(dist, core.range)
                     * lit
                     * exp(-light_optical_depth(li, world)));
@@ -73,7 +73,7 @@ fn light_grid(@builtin(global_invocation_id) cell: vec3<u32>) {
             if visibility <= 0.0 { continue; }
             let phase = haze_phase(-dot(q, ray_dir) / max(dist, 1e-4));
             let tint = mix(rest.color, vec3<f32>(1.0), haze.transport.x);
-            radiance += tint * (rest.intensity * rest.haze_gain * haze.tuning.w
+            radiance += tint * fixture_glass_tint(world, rest.shadow_slot, rest.glass) * (rest.intensity * rest.haze_gain * haze.tuning.w
                 * grid_share(rest.handover, dist) * angular * beam_range_falloff(dist, core.range) * phase * visibility
                 * exp(-light_optical_depth(li, world)) / max(lens_apex_distance2(q, rest.direction, rest.lens_distance), haze.tuning.z));
         }

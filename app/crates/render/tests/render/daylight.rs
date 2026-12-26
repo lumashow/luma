@@ -1,5 +1,5 @@
 //! What daylight does to a building: it comes in by the openings and nowhere
-//! else.
+//! else, and by glass in the glass's colour. So does a fixture's light.
 //!
 //! `LUMA_RENDER_CAPTURE_DIR` saves every frame these tests look at.
 use std::collections::BTreeMap;
@@ -7,11 +7,12 @@ use std::collections::BTreeMap;
 use glam::{Mat4, Vec3};
 use luma_render::{
     Frame, Renderer, build_frame,
-    frame::{Draw, MaterialTextures},
+    frame::{Draw, FixtureCone, MaterialTextures, Transparent},
     scene_desc::{CameraPose, Exposure, Metering, Quality, RenderSettings, Scene},
 };
 use luma_scene::environment::{VenueEnvironment, VenueHaze};
-use luma_scene::mesh::Material;
+use luma_scene::luminaire::Lens;
+use luma_scene::mesh::{Glass, Material};
 
 use crate::common::{capture, cube, library, mean_rgb};
 
@@ -28,6 +29,7 @@ const PLASTER: Material = Material {
     occlusion_strength: 1.0,
     led: None,
     beam: None,
+    glass: None,
 };
 
 /// A box from `lo` to `hi`.
@@ -68,7 +70,11 @@ fn last_wall(door: bool) -> Vec<Slab> {
 /// The building under a sky with the sun low over -X, seen from inside at an
 /// exposure held for a dark room.
 fn inside(slabs: &[Slab], haze: f32, quality: Quality) -> Frame {
-    let environment = VenueEnvironment::outdoor(25.0).with_sun_azimuth(180.0);
+    let sunny = VenueEnvironment::outdoor(25.0).with_sun_azimuth(180.0);
+    room(sunny, slabs, haze, quality)
+}
+
+fn room(environment: VenueEnvironment, slabs: &[Slab], haze: f32, quality: Quality) -> Frame {
     let haze = VenueHaze {
         enabled: haze > 0.0,
         density: haze,
@@ -145,6 +151,141 @@ fn a_closed_building_is_dark_at_midday_and_a_doorway_lights_it() {
             assert!(
                 open > closed + 5.0,
                 "{quality:?}, haze {haze}: a doorway lit nothing: {open}"
+            );
+        }
+    }
+}
+
+/// Hangs a pane of `glass` from `lo` to `hi` in `frame`.
+fn glaze(frame: &mut Frame, (lo, hi): Slab, base_color: Vec3, glass: Glass) {
+    let mesh = frame.meshes.len();
+    frame.meshes.push(cube("::daylight-pane"));
+    let at = frame.draws.len() - frame.transparent.len();
+    frame.transparent.insert(0, Transparent::Glass);
+    frame.draws.insert(
+        at,
+        Draw {
+            mesh,
+            model: Mat4::from_translation((lo + hi) * 0.5) * Mat4::from_scale(hi - lo),
+            material: Material {
+                base_color,
+                roughness: 0.05,
+                glass: Some(glass),
+                ..PLASTER
+            },
+            textures: MaterialTextures::default(),
+            editor_object: None,
+        },
+    );
+}
+
+const TINTED: Glass = Glass {
+    share: 1.0,
+    blended: false,
+    closed: true,
+};
+const RED: Vec3 = Vec3::new(1.0, 0.05, 0.05);
+
+/// How much redder than white the picture's lit pixels are, on average.
+fn redness(pixels: &[u8]) -> f32 {
+    let mut sum = [0.0f32; 3];
+    for pixel in pixels.chunks_exact(4) {
+        for c in 0..3 {
+            sum[c] += f32::from(pixel[c]);
+        }
+    }
+    sum[0] / (0.5 * (sum[1] + sum[2])).max(1.0)
+}
+
+/// The doorway glazed in red: what it lights is red, on every surface (the
+/// bounce with it) and in the haze, and clear glass changes nothing much.
+#[test]
+fn a_red_window_lets_red_daylight_in() {
+    let pane = (
+        Vec3::new(-HALF.x - 0.15, -1.5, 0.0),
+        Vec3::new(-HALF.x - 0.1, 0.5, 2.4),
+    );
+    for quality in [Quality::High, Quality::Low] {
+        let slabs = [three_walls_and_a_roof(), last_wall(true)].concat();
+        let shot = |name: &str, colour: Option<(Vec3, Glass)>| {
+            let mut frame = inside(&slabs, 0.05, quality);
+            if let Some((colour, glass)) = colour {
+                glaze(&mut frame, pane, colour, glass);
+            }
+            picture(&format!("window-{}-{name}", quality.as_str()), &frame)
+        };
+        let open = shot("open", None);
+        let clear = shot("clear", Some((Vec3::ONE, TINTED)));
+        let red = shot("red", Some((RED, TINTED)));
+        let blend = Glass {
+            share: 0.5,
+            blended: true,
+            closed: true,
+        };
+        let blended = shot("blended", Some((RED, blend)));
+        assert!(
+            (mean_rgb(&clear) / mean_rgb(&open) - 1.0).abs() < 0.05,
+            "{quality:?}: clear glass dims the room: {} against {}",
+            mean_rgb(&clear),
+            mean_rgb(&open)
+        );
+        for (name, pixels) in [("tinted", &red), ("blended", &blended)] {
+            assert!(
+                redness(pixels) > 1.5 * redness(&open),
+                "{quality:?}: {name} glass lets in {} against {}",
+                redness(pixels),
+                redness(&open)
+            );
+        }
+    }
+}
+
+/// A fixture behind a red pane: the wall it lights is red, and so is its beam
+/// past the glass, where before the glass it is white.
+#[test]
+fn a_beam_through_red_glass_leaves_it_red() {
+    for quality in [Quality::High, Quality::Low] {
+        let slabs = [three_walls_and_a_roof(), last_wall(false)].concat();
+        let shot = |haze: f32, glazed: bool| {
+            let dark = VenueEnvironment::indoor(0.0);
+            let mut frame = room(dark, &slabs, haze, quality);
+            frame.fixture_cones.push(FixtureCone {
+                position: Vec3::new(5.0, -2.0, 2.5),
+                range: 40.0,
+                direction: Vec3::NEG_X,
+                cos_beam: 8.0_f32.to_radians().cos(),
+                color: Vec3::ONE,
+                intensity: 3.0,
+                cos_field: 12.0_f32.to_radians().cos(),
+                gobo: 0,
+                gobo_rotation: 0.0,
+                haze_gain: 1.0,
+                lens: Lens::POINT,
+            });
+            if glazed {
+                let pane = (Vec3::new(1.0, -4.0, 0.5), Vec3::new(1.05, 0.0, 4.5));
+                glaze(&mut frame, pane, RED, TINTED);
+            }
+            let name = format!("beam-{}-{haze}-{glazed}", quality.as_str());
+            picture(&name, &frame)
+        };
+        for haze in [0.0, 0.5] {
+            let (white, red) = (shot(haze, false), shot(haze, true));
+            // The wall it lands on is on the picture's right, and the beam
+            // comes to it from the left.
+            let past = |pixels: &[u8]| -> Vec<u8> {
+                pixels
+                    .chunks_exact(4)
+                    .enumerate()
+                    .filter(|(i, _)| *i as u32 % SIZE.0 > SIZE.0 * 6 / 10)
+                    .flat_map(|(_, pixel)| pixel.to_vec())
+                    .collect()
+            };
+            assert!(
+                redness(&past(&red)) > 1.5 * redness(&past(&white)),
+                "{quality:?}, haze {haze}: past the glass the light is {} against {}",
+                redness(&past(&red)),
+                redness(&past(&white))
             );
         }
     }

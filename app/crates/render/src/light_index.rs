@@ -359,7 +359,10 @@ pub(crate) struct LightRest {
     pub panel: f32,
     /// Tail padding to the WGSL stride (the struct aligns to 16 bytes). A
     /// focus-dependent lens profile (beam waist) would take these words.
-    pub lens_reserved: [f32; 2],
+    /// One more than the layer of the glass in front of it (`glass.rs`), or
+    /// zero when there is none.
+    pub glass: f32,
+    pub lens_reserved: f32,
 }
 
 #[repr(C)]
@@ -1382,19 +1385,11 @@ fn pixel_tile(pixel: f32, tile_count: u32) -> u32 {
 }
 
 fn finite(value: f32, fallback: f32) -> f32 {
-    if value.is_finite() {
-        value
-    } else {
-        fallback
-    }
+    if value.is_finite() { value } else { fallback }
 }
 
 fn finite_vec(value: Vec3, fallback: Vec3) -> Vec3 {
-    if value.is_finite() {
-        value
-    } else {
-        fallback
-    }
+    if value.is_finite() { value } else { fallback }
 }
 
 /// This is what keeps a volume straddling the eye plane from claiming the whole
@@ -2004,7 +1999,9 @@ mod tests {
                 checked_edges > if standard_basis { 1000 } else { 0 },
                 "too few cone-boundary samples: {checked_edges}"
             );
-            println!("{checked_support} source support samples retained, including {checked_edges} wide/degenerate/near-plane samples");
+            println!(
+                "{checked_support} source support samples retained, including {checked_edges} wide/degenerate/near-plane samples"
+            );
             assert!(
                 checked_support > if standard_basis { 1000 } else { 0 },
                 "too little visible support: {checked_support}"

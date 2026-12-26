@@ -46,9 +46,7 @@ pub(super) struct PickTopology {
 fn picked(
     frame: &luma_render::Frame,
 ) -> impl Iterator<Item = (&luma_render::frame::Draw, &EditorObject)> {
-    picked_draws(frame)
-        .iter()
-        .filter_map(|draw| Some((draw, draw.editor_object.as_ref()?)))
+    picked_draws(frame).filter_map(|draw| Some((draw, draw.editor_object.as_ref()?)))
 }
 
 impl PickTopology {
@@ -139,10 +137,18 @@ impl PickGeometry {
     }
 }
 
-/// Transparent draws trail the opaque ones and are grid, compass and cables,
-/// none of which is an authored object.
-fn picked_draws(frame: &luma_render::Frame) -> &[luma_render::frame::Draw] {
-    &frame.draws[..frame.draws.len().saturating_sub(frame.transparent.len())]
+/// Transparent draws trail the opaque ones. Of them only a piece's glass is
+/// an authored object, and it comes first ([`Transparent::Glass`]).
+///
+/// [`Transparent::Glass`]: luma_render::frame::Transparent::Glass
+fn picked_draws(frame: &luma_render::Frame) -> impl Iterator<Item = &luma_render::frame::Draw> {
+    let glass = frame
+        .transparent
+        .iter()
+        .filter(|kind| **kind == luma_render::frame::Transparent::Glass)
+        .count();
+    let opaque = frame.draws.len().saturating_sub(frame.transparent.len());
+    frame.draws.iter().take(opaque + glass)
 }
 
 /// It is immutable after submission and only becomes interactive when the
@@ -487,7 +493,6 @@ mod tests {
         let pick = PickSnapshot::from_frame(&frame, &scene, camera, &mut PickCache::default());
         let object = EditorObject::StagePiece("deck".into());
         let drawn = picked_draws(&frame)
-            .iter()
             .find(|draw| draw.editor_object.as_ref() == Some(&object))
             .unwrap();
         let viewport = Vec2::new(1200.0, 800.0);

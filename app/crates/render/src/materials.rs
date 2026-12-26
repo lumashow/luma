@@ -143,6 +143,7 @@ const PLAIN: Material = Material {
     occlusion_strength: 1.0,
     led: None,
     beam: None,
+    glass: None,
 };
 
 /// A name that is not listed keeps its authored constants. The test

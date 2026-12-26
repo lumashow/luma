@@ -17,7 +17,7 @@ bytemuck = { version = "1", features = ["derive"] }
 glam = "0.30"
 # `extras` lets a model carry attributes of its own (`_NAME`), which the reader
 # otherwise takes for a fault.
-gltf = { version = "1.4", default-features = false, features = ["import", "utils", "names", "extras"] }
+gltf = { version = "1.4", default-features = false, features = ["import", "utils", "names", "extras", "KHR_materials_transmission"] }
 # An imported model's textures are measured before they are decoded, which the
 # decoder inside `gltf` does not do.
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }

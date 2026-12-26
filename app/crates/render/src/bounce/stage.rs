@@ -3,7 +3,8 @@ use std::sync::atomic::AtomicBool;
 use glam::{UVec3, Vec3};
 use luma_scene::bvh::TriMesh;
 
-use super::bake::{self, Baked, Face, Settings};
+use super::bake::{self, Baked, Blockers, Face, Settings};
+use super::panes::{Pane, Panes};
 use crate::frame::{Draw, Frame};
 
 /// A triangle narrower than this, in metres, carries no discs: a tube's
@@ -46,6 +47,7 @@ pub(crate) struct Input {
     faces: Vec<Face>,
     positions: Vec<Vec3>,
     triangles: Vec<[u32; 3]>,
+    panes: Vec<Pane>,
     lo: Vec3,
     hi: Vec3,
     /// Where the air points go: round what stands there, without the
@@ -183,10 +185,24 @@ pub(crate) fn input(frame: &Frame, opaque: usize, budget: Budget) -> Option<Inpu
                 * 0.5
         })
         .sum();
+    let panes = frame.draws[crate::glass::draws(frame)]
+        .iter()
+        .map(|draw| Pane {
+            model: draw.model,
+            vertices: frame.meshes[draw.mesh].vertices.clone(),
+            indices: frame.meshes[draw.mesh].indices.clone(),
+            material: draw.material,
+            image: draw
+                .textures
+                .base_color
+                .map(|image| frame.images[image].image.clone()),
+        })
+        .collect();
     Some(Input {
         faces,
         positions,
         triangles,
+        panes,
         lo,
         hi,
         air: (air.0.with_z(lo.z), air.1),
@@ -215,7 +231,7 @@ pub(crate) struct Stage {
     pub balls: Vec<[f32; 4]>,
     pub air: Lattice,
     /// Everything that stands in light's way, for the sun's ([`Self::sun`]).
-    blockers: TriMesh,
+    blockers: Blockers,
 }
 
 impl Stage {
@@ -247,12 +263,16 @@ pub(crate) fn build(input: Input, stop: &AtomicBool) -> Option<Stage> {
         faces,
         positions,
         triangles,
+        panes,
         lo,
         hi,
         air: (air_lo, air_hi),
         settings,
     } = input;
-    let blockers = TriMesh::new(positions, triangles);
+    let blockers = Blockers {
+        solid: TriMesh::new(positions, triangles),
+        panes: Panes::new(&panes),
+    };
     let air = air(air_lo, air_hi);
     let points: Vec<Vec3> = (0..air.dims.z)
         .flat_map(|z| {

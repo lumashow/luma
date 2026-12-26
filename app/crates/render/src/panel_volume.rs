@@ -208,7 +208,8 @@ mod tests {
             field_tangent: 0.48,
             lens_distance: 0.0,
             panel,
-            lens_reserved: [0.0; 2],
+            glass: 0.0,
+            lens_reserved: 0.0,
         };
         (core, rest)
     }

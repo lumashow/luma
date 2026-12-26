@@ -53,15 +53,15 @@ fn shaft_sky(p: vec3<f32>) -> vec3<f32> {
     return mix(vec3<f32>(1.0), seen.rgb, seen.a);
 }
 
-/// Whether the sun reaches `p` past the stage: one tap of the cascade that
+/// What of the sun reaches `p` past the stage: one tap of the cascade that
 /// covers it. The haze between here and the eye blurs the edge anyway.
-fn shaft_stage_sun(p: vec3<f32>) -> f32 {
+fn shaft_stage_sun(p: vec3<f32>) -> vec3<f32> {
     if globals.params.z < 0.5 || globals.dir_to_light.w < 0.5 {
-        return 1.0;
+        return vec3<f32>(1.0);
     }
     let view_depth = dot(p - globals.camera_pos.xyz, globals.camera_forward.xyz);
     if view_depth < 0.0 || view_depth > globals.cascade_splits.z {
-        return 1.0;
+        return vec3<f32>(1.0);
     }
     var cascade = 0u;
     if view_depth > globals.cascade_splits.x {
@@ -75,11 +75,16 @@ fn shaft_stage_sun(p: vec3<f32>) -> f32 {
     let ndc = clip.xyz / clip.w;
     let uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
     if ndc.z > 1.0 || ndc.z < 0.0 || any(uv < vec2<f32>(0.0)) || any(uv > vec2<f32>(1.0)) {
-        return 1.0;
+        return vec3<f32>(1.0);
     }
     // Five centimetres along the light: the air has no surface to acne.
     let depth_per_metre = length(vec3<f32>(matrix[0].z, matrix[1].z, matrix[2].z));
-    return textureSampleCompareLevel(shadow_map, shadow_sampler, uv, i32(cascade), ndc.z + 0.05 * depth_per_metre);
+    let lit = textureSampleCompareLevel(shadow_map, shadow_sampler, uv, i32(cascade), ndc.z + 0.05 * depth_per_metre);
+    // Behind tinted glass (`glass.rs`) it is the glass's colour.
+    if textureDimensions(sun_glass).x <= 1u {
+        return vec3<f32>(lit);
+    }
+    return lit * glass_past(sun_glass, uv, i32(cascade), ndc.z);
 }
 
 /// Jimenez's interleaved gradient noise: a different offset for each of a

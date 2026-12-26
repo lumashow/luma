@@ -7,14 +7,14 @@ use crate::assets::{HdrImage, Library};
 use crate::overlay::Overlay;
 use crate::panel::Panel;
 use crate::scene_desc::{Geometry, Model, PrimitiveState, Scene};
+use luma_scene::Aabb;
 use luma_scene::coords::{three_pose_from_data, three_to_world_basis, world_from_three};
 use luma_scene::definition::{Beam, Definition, Drive};
 use luma_scene::luminaire::{
-    beam_direction, cone_from_opening, cone_of_beam, is_procedural, lens_for, luminaire_for,
-    model_kind, output_lumens, pixel_lens, Lens, Luminaire, ModelKind, PIXEL_FIELD_DEG,
+    Lens, Luminaire, ModelKind, PIXEL_FIELD_DEG, beam_direction, cone_from_opening, cone_of_beam,
+    is_procedural, lens_for, luminaire_for, model_kind, output_lumens, pixel_lens,
 };
-use luma_scene::mesh::{box_mesh, Glb, Image, Material, MeshData, Vertex};
-use luma_scene::Aabb;
+use luma_scene::mesh::{Glb, Image, Material, MeshData, Vertex, box_mesh};
 
 pub type Definitions = std::collections::BTreeMap<String, Definition>;
 
@@ -274,6 +274,10 @@ pub struct EnvironmentImage {
 /// rather than under it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Transparent {
+    /// A piece's see-through part ([`luma_scene::mesh::Glass`]), the farthest
+    /// first: it tints what is behind it, and the light it lets past
+    /// (`glass.rs`).
+    Glass,
     Grid,
     /// Its own draw rather than a branch inside the grid's,
     /// because it is gated by its own setting: a room can want the ruler and
@@ -745,6 +749,16 @@ pub(crate) fn glb_draw(
         textures,
         editor_object,
     }
+}
+
+/// The middle of a draw's box, world space.
+fn draw_middle(draw: &Draw, meshes: &[MeshData]) -> Vec3 {
+    let (mut lo, mut hi) = (Vec3::INFINITY, Vec3::NEG_INFINITY);
+    for vertex in meshes[draw.mesh].vertices.iter() {
+        lo = lo.min(Vec3::from(vertex.position));
+        hi = hi.max(Vec3::from(vertex.position));
+    }
+    draw.model.transform_point3((lo + hi) * 0.5)
 }
 
 fn intern<T>(
@@ -1600,6 +1614,7 @@ pub fn build_at(
     });
 
     let mut bodies = crate::cables::Bodies::default();
+    let first_piece = draws.len();
     for piece in &scene.pieces {
         // Attached pieces arrive already flattened into world poses (see
         // `flatten_pieces` app-side), so a piece's pose here is never relative
@@ -1641,9 +1656,18 @@ pub fn build_at(
         crate::footage::shake(&scene.render.look.footage, &moment),
     );
 
-    // The grid and the cables are transparent, so they trail every opaque
-    // draw, in the paint order `Transparent` declares.
-    let mut transparent = Vec::new();
+    // The glass, the grid and the cables are transparent, so they trail every
+    // opaque draw, in the paint order `Transparent` declares. A fixture's own
+    // lens stays opaque: its lit face is painted on it.
+    let mut glass: Vec<Draw> = draws
+        .extract_if(first_piece.., |draw| draw.material.glass.is_some())
+        .collect();
+    glass.sort_by_key(|draw| {
+        let far = (draw_middle(draw, bank.meshes()) - camera.eye).length();
+        std::cmp::Reverse((far * 1e3) as u64)
+    });
+    let mut transparent = vec![Transparent::Glass; glass.len()];
+    draws.extend(glass);
     // The grid and the compass are painted on the same lifted quad — the
     // floor, a couple of millimetres up so it never fights the ground it lies
     // on. One closure, so a second floor affordance cannot end up at a
@@ -2081,11 +2105,13 @@ mod tests {
         frame.open_room_to_camera();
         assert_eq!(frame.draws.len() + frame.room_hidden.len(), before);
         let opaque = frame.draws.len() - frame.transparent.len();
-        assert!(frame.draws[opaque..]
-            .iter()
-            .zip(&frame.transparent)
-            .any(|(draw, kind)| *kind == Transparent::FadingWall
-                && draw.model.transform_vector3(Vec3::Z).x < -0.9));
+        assert!(
+            frame.draws[opaque..]
+                .iter()
+                .zip(&frame.transparent)
+                .any(|(draw, kind)| *kind == Transparent::FadingWall
+                    && draw.model.transform_vector3(Vec3::Z).x < -0.9)
+        );
     }
 
     #[test]

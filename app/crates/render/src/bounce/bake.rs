@@ -29,6 +29,8 @@ use bytemuck::{Pod, Zeroable};
 use glam::{IVec3, UVec3, Vec3};
 use luma_scene::bvh::{Ray, TriMesh};
 
+use super::panes::Panes;
+
 /// How far off a surface a ray starts and ends, in metres.
 const LIFT: f32 = 0.02;
 /// The most of its light a surface sends on: white paint. A model with no
@@ -98,8 +100,9 @@ pub(crate) struct Group {
     pub _pad: f32,
 }
 
-/// `BounceLink` in `bounce_common.wgsl`. `node` counts discs, then patches,
-/// then groups.
+/// `BounceLink` in `bounce_spread.wgsl`. The low [`NODE_BITS`] of `node`
+/// count discs, then patches, then groups; the rest is what glass between
+/// them takes of the light ([`pack_tint`]).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 pub(crate) struct Link {
@@ -112,6 +115,17 @@ pub(crate) struct Link {
     pub size: f32,
     /// Where it is, as [`pack_direction`] packs it.
     pub dir: u32,
+}
+
+pub(crate) const NODE_BITS: u32 = 20;
+
+/// A colour that glass leaves of light in the bits over a [`Link`]'s node,
+/// four a channel: none of them for clear air. The shader's copy is
+/// `link_tint` (`bounce_spread.wgsl`).
+fn pack_tint(tint: Vec3) -> u32 {
+    let taken = (Vec3::ONE - tint.clamp(Vec3::ZERO, Vec3::ONE).powf(0.5)) * 15.0;
+    let [r, g, b] = taken.round().to_array().map(|level| level as u32);
+    (r | g << 4 | b << 8) << NODE_BITS
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -533,6 +547,8 @@ struct Seen {
     /// or faces away.
     size: Vec<f32>,
     dir: Vec<Vec3>,
+    /// What glass leaves of its light on the way.
+    tint: Vec<Vec3>,
     /// Each disc's weight for the receiver in hand: its share of the
     /// disc's light on a face, its size for a point in the air.
     weight: Vec<f32>,
@@ -542,7 +558,7 @@ struct Emitters<'a> {
     discs: &'a [Disc],
     patches: &'a [Patch],
     groups: &'a [Group],
-    blockers: &'a TriMesh,
+    blockers: &'a Blockers,
     error: f32,
     faintest: f32,
 }
@@ -551,9 +567,11 @@ impl Emitters<'_> {
     fn look(&self, receiver: &Receiver, seen: &mut Seen) {
         seen.size.clear();
         seen.dir.clear();
+        seen.tint.clear();
         for (index, disc) in self.discs.iter().enumerate() {
             let mut size = 0.0;
             let mut dir = Vec3::ZERO;
+            let mut tint = Vec3::ONE;
             if receiver.own != Some(index) {
                 let n = normal(disc);
                 let to = pos(disc) + n * LIFT - receiver.at;
@@ -563,7 +581,7 @@ impl Emitters<'_> {
                 let facing = -n.dot(dir);
                 if facing > 0.0
                     && receiver.face.is_none_or(|face| face.dot(dir) > 0.0)
-                    && !self.blockers.blocked(
+                    && !self.blockers.solid.blocked(
                         Ray {
                             origin: receiver.at,
                             dir,
@@ -573,10 +591,14 @@ impl Emitters<'_> {
                 {
                     // A disc's form factor, which stays finite close up.
                     size = facing * disc.area / (std::f32::consts::PI * r2 + disc.area);
+                    if let Some(panes) = &self.blockers.panes {
+                        tint = panes.through(Ray::new(receiver.at, dir), far);
+                    }
                 }
             }
             seen.size.push(size);
             seen.dir.push(dir);
+            seen.tint.push(tint);
         }
     }
 
@@ -613,14 +635,16 @@ impl Emitters<'_> {
             }
             let mut size = 0.0;
             let mut dir = Vec3::ZERO;
+            let mut tint = Vec3::ZERO;
             for d in range {
                 if seen.weight[d] > 0.0 {
                     size += seen.size[d];
                     dir += seen.dir[d] * seen.size[d];
+                    tint += seen.tint[d] * seen.size[d];
                 }
             }
             out.push(Link {
-                node: node as u32,
+                node: node as u32 | pack_tint(tint / size.max(1e-20)),
                 weight,
                 size,
                 dir: pack_direction(dir.normalize_or_zero()),
@@ -832,43 +856,41 @@ fn buried(blockers: &TriMesh, at: Vec3) -> bool {
     backs * 2 > RAYS && reach < CLOSE_M
 }
 
-/// A buried air point says nothing of its own: it takes the mean of the
-/// points round it that are not.
-fn unbury(sky: &mut [AirSky], buried: &[bool], dims: UVec3) {
+/// Moves each buried air point to the nearest place beside it that is not:
+/// where it was it would lend black to the surfaces round it.
+fn unbury(solid: &TriMesh, air: &[Vec3], dims: UVec3, stop: &AtomicBool) -> Option<Vec<Vec3>> {
+    let buried = on_threads(air.len(), stop, |run, (): &mut ()| {
+        run.map(|i| buried(solid, air[i])).collect::<Vec<_>>()
+    })?
+    .concat();
     let index = |at: UVec3| (at.x + dims.x * (at.y + dims.y * at.z)) as usize;
-    let own = sky.to_vec();
-    for z in 0..dims.z {
-        for y in 0..dims.y {
-            for x in 0..dims.x {
-                let at = UVec3::new(x, y, z);
-                if !buried[index(at)] {
-                    continue;
-                }
-                let (low, high) = (at.saturating_sub(UVec3::ONE), (at + 1).min(dims - 1));
-                let (mut sum, mut count) = (AirSky::default(), 0.0f32);
-                for k in low.z..=high.z {
-                    for j in low.y..=high.y {
-                        for i in low.x..=high.x {
-                            let near = index(UVec3::new(i, j, k));
-                            if buried[near] {
-                                continue;
-                            }
-                            count += 1.0;
-                            for (to, from) in sum.faces.iter_mut().zip(&own[near].faces) {
-                                for (to, from) in to.iter_mut().zip(from) {
-                                    *to += from;
-                                }
-                            }
-                        }
-                    }
-                }
-                for value in sum.faces.iter_mut().flatten() {
-                    *value /= count.max(1.0);
-                }
-                sky[index(at)] = sum;
-            }
-        }
-    }
+    let beside = |i: usize| {
+        let at = UVec3::new(
+            i as u32 % dims.x,
+            i as u32 / dims.x % dims.y,
+            i as u32 / (dims.x * dims.y),
+        );
+        let (low, high) = (at.saturating_sub(UVec3::ONE), (at + 1).min(dims - 1));
+        (low.z..=high.z)
+            .flat_map(|z| {
+                (low.y..=high.y)
+                    .flat_map(move |y| (low.x..=high.x).map(move |x| UVec3::new(x, y, z)))
+            })
+            .map(index)
+            .filter(|&near| !buried[near])
+            .min_by(|&a, &b| {
+                let far = |near: usize| air[near].distance_squared(air[i]);
+                far(a).total_cmp(&far(b))
+            })
+    };
+    Some(
+        (0..air.len())
+            .map(|i| match buried[i].then(|| beside(i)).flatten() {
+                Some(near) => air[near],
+                None => air[i],
+            })
+            .collect(),
+    )
 }
 
 fn sky_rays(indoors: f32) -> u32 {
@@ -879,24 +901,36 @@ fn sky_rays(indoors: f32) -> u32 {
     }
 }
 
-/// What a ray from `at` brings of the sky's light: nothing past a surface.
-fn sky_along(blockers: &TriMesh, at: Vec3, dir: Vec3) -> Vec3 {
-    if blockers.blocked(Ray { origin: at, dir }, f32::INFINITY) {
-        Vec3::ZERO
-    } else {
-        Vec3::ONE
-    }
+/// Everything that stands in light's way.
+pub(crate) struct Blockers {
+    pub solid: TriMesh,
+    /// Glass colours the light that comes through it.
+    pub panes: Option<Panes>,
 }
 
-fn sky_on_disc(blockers: &TriMesh, disc: &Disc, turn: f32) -> SkyView {
+/// What a ray from `at` brings of the sky's light: nothing past a surface,
+/// and what glass leaves of it.
+fn sky_along(blockers: &Blockers, at: Vec3, dir: Vec3) -> Vec3 {
+    let ray = Ray { origin: at, dir };
+    if blockers.solid.blocked(ray, f32::INFINITY) {
+        return Vec3::ZERO;
+    }
+    blockers
+        .panes
+        .as_ref()
+        .map_or(Vec3::ONE, |panes| panes.through(ray, f32::INFINITY))
+}
+
+fn sky_on_disc(blockers: &Blockers, disc: &Disc, turn: f32) -> SkyView {
     let n = normal(disc);
     let at = pos(disc) + n * LIFT;
     // Asked in the air in front of it: right under any surface, however
     // small, there is nothing but that surface overhead.
     let clear = blockers
+        .solid
         .raycast(Ray { origin: at, dir: n })
         .map_or(f32::INFINITY, |hit| hit.t);
-    let indoors = indoors(blockers, at + n * (clear * 0.5).min(1.0), turn);
+    let indoors = indoors(&blockers.solid, at + n * (clear * 0.5).min(1.0), turn);
     let rays = sky_rays(indoors);
     let (mut share, mut toward) = (Vec3::ZERO, Vec3::ZERO);
     for i in 0..rays {
@@ -914,8 +948,8 @@ fn sky_on_disc(blockers: &TriMesh, disc: &Disc, turn: f32) -> SkyView {
     }
 }
 
-fn sky_in_air(blockers: &TriMesh, at: Vec3, turn: f32) -> AirSky {
-    let indoors = indoors(blockers, at, turn);
+fn sky_in_air(blockers: &Blockers, at: Vec3, turn: f32) -> AirSky {
+    let indoors = indoors(&blockers.solid, at, turn);
     let rays = sky_rays(indoors);
     let mut sum = [Vec3::ZERO; 6];
     let mut open = [0.0f32; 6];
@@ -941,8 +975,9 @@ fn sky_in_air(blockers: &TriMesh, at: Vec3, turn: f32) -> AirSky {
 /// everything on the stage: at four points across it, so an edge that
 /// crosses one lights part of it. A point of the four that something parts
 /// from the disc's middle is another's: ground under a wall's foot takes none
-/// of the sun beside it.
-pub(crate) fn sun_on_discs(discs: &[Disc], blockers: &TriMesh, to_sun: Vec3) -> Vec<[f32; 4]> {
+/// of the sun beside it. One past a pane of glass sends the disc's middle
+/// what the glass leaves.
+pub(crate) fn sun_on_discs(discs: &[Disc], blockers: &Blockers, to_sun: Vec3) -> Vec<[f32; 4]> {
     on_threads(discs.len(), &AtomicBool::new(false), |run, (): &mut ()| {
         run.map(|i| {
             let n = normal(&discs[i]);
@@ -956,10 +991,13 @@ pub(crate) fn sun_on_discs(discs: &[Disc], blockers: &TriMesh, to_sun: Vec3) -> 
                 .into_iter()
                 .map(|(x, y)| {
                     let out = (t * x + b * y) * reach;
-                    if blockers.blocked(Ray::new(middle, out), out.length()) {
+                    if blockers.solid.blocked(Ray::new(middle, out), out.length()) {
                         return Vec3::ZERO;
                     }
-                    sky_along(blockers, middle + out, to_sun)
+                    let beside = blockers.panes.as_ref().map_or(Vec3::ONE, |panes| {
+                        panes.through(Ray::new(middle, out), out.length())
+                    });
+                    beside * sky_along(blockers, middle + out, to_sun)
                 })
                 .sum();
             (light / 4.0).extend(0.0).to_array()
@@ -972,20 +1010,27 @@ pub(crate) fn sun_on_discs(discs: &[Disc], blockers: &TriMesh, to_sun: Vec3) -> 
 
 pub(crate) fn bake(
     faces: &[Face],
-    blockers: &TriMesh,
+    blockers: &Blockers,
     (air, dims): (&[Vec3], UVec3),
     settings: Settings,
     stop: &AtomicBool,
 ) -> Option<Baked> {
+    let air = &unbury(&blockers.solid, air, dims, stop)?;
     let mut discs = discs(faces, settings.spacing);
     // What parts a surface in two is another surface standing on it: a
     // tripod's leg in front of a wall hides some of it and parts nothing.
-    let surfaces = TriMesh::new(
-        faces.iter().flat_map(|face| face.corners).collect(),
-        (0..faces.len() as u32)
-            .map(|i| [i * 3, i * 3 + 1, i * 3 + 2])
-            .collect(),
-    );
+    // Glass does: the ground before a window and behind it are lit apart.
+    let glass = blockers.panes.iter().flat_map(Panes::triangles);
+    let corners: Vec<Vec3> = faces
+        .iter()
+        .map(|face| face.corners)
+        .chain(glass)
+        .flatten()
+        .collect();
+    let triangles = (0..corners.len() as u32 / 3)
+        .map(|i| [i * 3, i * 3 + 1, i * 3 + 2])
+        .collect();
+    let surfaces = TriMesh::new(corners, triangles);
     let (patches, groups) = cluster(&mut discs, &surfaces, settings.spacing * 3.0);
     clips(&mut discs, &surfaces);
     let emitters = Emitters {
@@ -1002,20 +1047,11 @@ pub(crate) fn bake(
         run.map(|i| sky_on_disc(blockers, &discs[i], turn(i)))
             .collect::<Vec<_>>()
     })?;
-    let (mut air_sky, buried): (Vec<_>, Vec<_>) =
-        on_threads(air.len(), stop, |run, (): &mut ()| {
-            run.map(|i| {
-                (
-                    sky_in_air(blockers, air[i], turn(i)),
-                    buried(blockers, air[i]),
-                )
-            })
+    let air_sky = on_threads(air.len(), stop, |run, (): &mut ()| {
+        run.map(|i| sky_in_air(blockers, air[i], turn(i)))
             .collect::<Vec<_>>()
-        })?
-        .into_iter()
-        .flatten()
-        .unzip();
-    unbury(&mut air_sky, &buried, dims);
+    })?
+    .concat();
     for (disc, view) in discs.iter_mut().zip(views.concat()) {
         disc.sky = view.share.to_array();
         disc.sky_toward = pack_direction(view.toward);
@@ -1161,12 +1197,15 @@ mod tests {
         faces
     }
 
-    fn mesh(faces: &[Face]) -> TriMesh {
+    fn mesh(faces: &[Face]) -> Blockers {
         let positions: Vec<Vec3> = faces.iter().flat_map(|face| face.corners).collect();
         let triangles = (0..faces.len() as u32)
             .map(|i| [i * 3, i * 3 + 1, i * 3 + 2])
             .collect();
-        TriMesh::new(positions, triangles)
+        Blockers {
+            solid: TriMesh::new(positions, triangles),
+            panes: None,
+        }
     }
 
     fn baked(faces: &[Face], air: &[Vec3], spacing: f32) -> Baked {

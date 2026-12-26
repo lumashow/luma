@@ -26,6 +26,7 @@
 //! the frame after them.
 
 pub(crate) mod bake;
+mod panes;
 pub(crate) mod stage;
 
 use std::sync::Arc;
@@ -110,6 +111,10 @@ fn key(frame: &Frame, opaque: usize, budget: stage::Budget) -> u64 {
         } else {
             push(&draw_bytes(draw));
         }
+    }
+    for draw in &frame.draws[crate::glass::draws(frame)] {
+        push(&draw_bytes(draw));
+        push(format!("{:?}", draw.material.glass).as_bytes());
     }
     panels.sort();
     for panel in panels {

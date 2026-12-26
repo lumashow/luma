@@ -61,7 +61,7 @@ fn analytic_panel(li: u32, ray: SceneRay, span: vec2<f32>, clear: f32) -> vec3<f
             } else {
                 light = panel_cell_light(li, q, distance, ray.dir) * exp(-sigma * distance);
             }
-            sum += light * (weights[j] * density * exp(-sigma * (t - clear)) * (1.0 + tangent * tangent));
+            sum += light * fixture_glass_tint(haze.camera_pos.xyz + ray.dir * t, rest.shadow_slot, rest.glass) * (weights[j] * density * exp(-sigma * (t - clear)) * (1.0 + tangent * tangent));
         }
     }
     return sum * (half * h * rest.intensity * rest.haze_gain * haze.tuning.w * sigma);
@@ -86,13 +86,15 @@ fn analytic_beam(li: u32, ray: SceneRay) -> vec3<f32> {
     let h = sqrt(max(dot(oa, oa) - delta * delta, haze.tuning.z));
     let th0 = atan((span.x - delta) / h);
     let th1 = atan((span.y - delta) / h);
-    let half = 0.5 * (th1 - th0);
-    let centre = th0 + half;
+    // Glass in front of a beam changes its colour along the ray.
+    let pieces = select(1u, GLASS_PIECES, rest.glass > 0.5);
+    let half = 0.5 * (th1 - th0) / f32(pieces);
     let nodes = array<f32, 3>(-0.7745966692, 0.0, 0.7745966692);
     let weights = array<f32, 3>(0.5555555556, 0.8888888889, 0.5555555556);
-    var sum = 0.0;
-    for (var j = 0u; j < 3u; j += 1u) {
-        let t = delta + h * tan(centre + nodes[j] * half);
+    var sum = vec3<f32>(0.0);
+    for (var i = 0u; i < 3u * pieces; i += 1u) {
+        let j = i % 3u;
+        let t = delta + h * tan(th0 + f32(2u * (i / 3u) + 1u) * half + nodes[j] * half);
         let q = oc + ray.dir * t;
         let distance = length(q);
         let angular = angular_profile(lens_cos_angle(q, rest.direction, rest.lens_distance, distance, rest.cos_field), rest.cos_beam, rest.cos_field);
@@ -100,10 +102,11 @@ fn analytic_beam(li: u32, ray: SceneRay) -> vec3<f32> {
         let density = medium_envelope(haze.medium, haze.camera_pos.xyz + ray.dir * t);
         // Camera path and light path, both at the mean extinction.
         let transmittance = exp(-sigma * (t - clear + distance));
-        sum += weights[j] * angular * phase * beam_range_falloff(distance, core.range) * density * transmittance;
+        sum += fixture_glass_tint(haze.camera_pos.xyz + ray.dir * t, rest.shadow_slot, rest.glass)
+            * (weights[j] * angular * phase * beam_range_falloff(distance, core.range) * density * transmittance);
     }
     let tint = beam_tint(li);
-    return tint * (sum * half / h * rest.intensity * rest.haze_gain * haze.tuning.w * sigma);
+    return tint * sum * (half / h * rest.intensity * rest.haze_gain * haze.tuning.w * sigma);
 }
 
 // A pixel whose ray crosses many beams is the dispatch's longest thread, and

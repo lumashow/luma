@@ -25,6 +25,8 @@ fn mean_of(mean: Mean, area: f32) -> vec4<f32> {
 struct BouncePatch { start: u32, count: u32, group: u32, area: f32 };
 struct BounceGroup { start: u32, count: u32, area: f32, pad: f32 };
 struct BounceAirSky { faces: array<vec4<f32>, 6> };
+// The low twenty bits of `node` are the emitter's, the rest what glass on the
+// way takes (`link_tint`).
 struct BounceLink { node: u32, weight: f32, size: f32, dir: u32 };
 
 @group(0) @binding(0) var<uniform> field: BounceField;
@@ -60,11 +62,17 @@ fn shine_of(disc: BounceDisc, v: vec3<f32>, l: vec3<f32>, size: f32) -> vec3<f32
     return size * nol * d * visible * fresnel;
 }
 
+/// What glass leaves of a link's light: `pack_tint` (`bounce/bake.rs`).
+fn link_tint(taken: u32) -> vec3<f32> {
+    let left = 1.0 - vec3<f32>(vec3<u32>(taken & 15u, (taken >> 4u) & 15u, taken >> 8u)) / 15.0;
+    return left * left;
+}
+
 /// What a node sends a receiver that is `indoors`, 0 to 1. Outdoors the
 /// scene pass has open ground's daylight already, from the sky probe.
 fn sent_to(node: u32, indoors: f32) -> vec3<f32> {
-    let sent = radiosity[node];
-    return sent.rgb * (1.0 - sent.a * (1.0 - indoors));
+    let sent = radiosity[node & 0xfffffu];
+    return link_tint(node >> 20u) * sent.rgb * (1.0 - sent.a * (1.0 - indoors));
 }
 
 @compute @workgroup_size(64)
