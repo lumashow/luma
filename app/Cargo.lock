@@ -3656,7 +3656,10 @@ dependencies = [
 name = "luma-sync"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
+ "futures-util",
  "libsqlite3-sys",
+ "log",
  "powersync",
  "reqwest 0.13.5",
  "serde_json",
