@@ -14,11 +14,10 @@
 //! summed until a bounce adds nothing. It is smooth, since each bounce blurs
 //! the one before, so whole groups stand for far patches as in the links.
 
-use std::sync::atomic::AtomicBool;
-
 use glam::Vec3;
 
-use super::bake::{on_threads, pack_tint, unpack_tint, Disc, Group, Link, Patch, NODE_BITS};
+use super::bake::{pack_tint, unpack_tint, Disc, Group, Link, Patch, NODE_BITS};
+use super::task::Task;
 
 /// The most bounces that are summed: past them the whitest room has lost all
 /// but a hundredth of its light.
@@ -105,8 +104,7 @@ pub(crate) fn links(
     (discs, patches, groups): (&[Disc], &[Patch], &[Group]),
     (starts, links): (&[u32], &[Link]),
     error: f32,
-    threads: usize,
-    stop: &AtomicBool,
+    task: &Task,
 ) -> Option<(Vec<u32>, Vec<Link>)> {
     let side = patches.len();
     let one = single(discs, patches, starts, links);
@@ -118,7 +116,7 @@ pub(crate) fn links(
         let means = grouped(&table, patches, groups);
         // A patch's next row: what each node it sees sends of its own, and
         // of the bounces so far.
-        let rows = on_threads(side, threads, stop, |run, (): &mut ()| {
+        let rows = task.run(side, 0, |run, (): &mut ()| {
             let mut out = Vec::with_capacity(run.len() * side);
             for p in run {
                 let mut row = vec![Vec3::ZERO; side];
@@ -150,7 +148,7 @@ pub(crate) fn links(
             break;
         }
     }
-    let rows = on_threads(side, threads, stop, |run, (): &mut ()| {
+    let rows = task.run(side, 0, |run, (): &mut ()| {
         run.map(|p| gathered(table.row(p), patches, groups, discs.len(), error))
             .collect::<Vec<_>>()
     })?;

@@ -118,3 +118,26 @@ fn a_small_face_takes_no_bounce_from_the_floor_it_stands_on() -> anyhow::Result<
     );
     Ok(())
 }
+
+/// A stage on screen shows its quick bake first and the slow one after it; a
+/// still waits for the quick one alone, and a film for the slow one alone.
+#[test]
+fn each_kind_of_view_gets_the_bakes_it_waits_for() {
+    use crate::bounce::{BounceWait, Job};
+    let frame = slope_frame();
+    let budget = crate::quality::QualityBudget::of(frame.quality)
+        .bounce
+        .expect("this quality bounces light");
+    let rays = |wait| -> Vec<u32> {
+        let input = crate::bounce::stage::input(&frame, frame.draws.len(), budget)
+            .expect("the frame has surfaces");
+        let job = Job::start(input, wait);
+        job.done.iter().map(|stage| stage.sun_points).collect()
+    };
+    let [quick, slow] = rays(BounceWait::Live)[..] else {
+        panic!("a live view gets two");
+    };
+    assert!(slow > quick);
+    assert_eq!(rays(BounceWait::Quick), [quick]);
+    assert_eq!(rays(BounceWait::Fine), [slow]);
+}

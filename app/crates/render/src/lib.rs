@@ -73,6 +73,7 @@ mod visibility;
 pub mod warmup;
 pub mod waveform;
 
+pub use bounce::{bakes_landed, baking, keep_bakes_in, Baking, BounceWait};
 pub use frame::{
     build as build_frame, build_at as build_frame_at, build_with as build_frame_with, Frame,
     Moment, StateSource,

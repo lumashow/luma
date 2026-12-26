@@ -1,11 +1,10 @@
-use std::sync::atomic::AtomicBool;
-
 use glam::{UVec3, Vec2, Vec3, Vec4};
 use luma_scene::bvh::TriMesh;
 use luma_scene::mesh::Image;
 
 use super::bake::{self, Baked, Blockers, Face, Settings};
 use super::panes::{Colours, Pane, Panes};
+use super::task::Task;
 use crate::frame::{Draw, Frame};
 
 /// A triangle narrower than this, in metres, carries no discs: a tube's
@@ -22,6 +21,8 @@ pub(crate) const AIR_MAX: UVec3 = UVec3::new(32, 32, 16);
 pub(crate) const FOG_MAX: UVec3 = UVec3::new(64, 64, 32);
 /// Air points a stage gets when it is big enough to want more.
 const AIR_POINTS: f32 = 1500.0;
+/// Points for the haze, likewise.
+const FOG_POINTS: f32 = 48_000.0;
 /// Most cells in the grid that finds discs.
 const GRID_CELLS: f32 = 1_000_000.0;
 /// The share of a square `spacing` across that a disc stands for, on
@@ -260,7 +261,7 @@ pub(crate) fn input(frame: &Frame, opaque: usize, budget: Budget) -> Option<Inpu
                 .max((area / (PIECE_SHARE * budget.discs)).sqrt()),
             error: budget.error,
             daylight: frame.sky.is_some(),
-            threads: bake::all_threads(),
+            rays: 1,
         },
     })
 }
@@ -279,17 +280,19 @@ pub(crate) struct Stage {
     /// The ball round each [`BLOCK`] of discs: xyz its centre, w its radius.
     pub balls: Vec<[f32; 4]>,
     pub air: Lattice,
-    /// Finer points for the haze and what each sees of the sky; without
-    /// them it takes the air points'.
+    /// Finer points for the haze and what each sees of the sky, from the slow
+    /// bake; without them it takes the air points'.
     pub fog: Option<(Lattice, Vec<bake::AirSky>)>,
     /// Everything that stands in light's way, for the sun's ([`Self::sun`]).
     blockers: Blockers,
+    /// Points along each side of a disc that look at the sun.
+    pub sun_points: u32,
 }
 
 impl Stage {
     /// The share of the sun that reaches each disc ([`bake::sun_on_discs`]).
     pub(crate) fn sun(&self, to_sun: Vec3) -> Vec<[f32; 4]> {
-        bake::sun_on_discs(&self.baked.discs, &self.blockers, to_sun)
+        bake::sun_on_discs(&self.baked.discs, &self.blockers, to_sun, self.sun_points)
     }
 }
 
@@ -297,84 +300,195 @@ impl Stage {
 /// them would look along.
 const AIR_INSET_M: f32 = 0.1;
 
-fn air(lo: Vec3, hi: Vec3) -> Lattice {
-    let extent = (hi - lo - 2.0 * AIR_INSET_M).max(Vec3::splat(0.1));
-    let mut step = (extent.x * extent.y * extent.z / AIR_POINTS)
-        .cbrt()
-        .max(1.0);
-    step = step.max((extent / (AIR_MAX - 1).as_vec3()).max_element());
-    Lattice {
-        origin: lo + AIR_INSET_M,
-        step,
-        dims: ((extent / step).ceil().as_uvec3() + 1).min(AIR_MAX),
+impl Lattice {
+    /// About `points` between `lo` and `hi`, `least` metres apart or more and
+    /// no more than `most` along an axis.
+    fn between((lo, hi): (Vec3, Vec3), points: f32, least: f32, most: UVec3) -> Self {
+        let extent = (hi - lo - 2.0 * AIR_INSET_M).max(Vec3::splat(0.1));
+        let step = (extent.x * extent.y * extent.z / points)
+            .cbrt()
+            .max(least)
+            .max((extent / (most - 1).as_vec3()).max_element());
+        Self {
+            origin: lo + AIR_INSET_M,
+            step,
+            dims: ((extent / step).ceil().as_uvec3() + 1).min(most),
+        }
+    }
+
+    fn points(&self, hi: Vec3) -> Vec<Vec3> {
+        let dims = self.dims;
+        (0..dims.z)
+            .flat_map(|z| {
+                (0..dims.y).flat_map(move |y| (0..dims.x).map(move |x| UVec3::new(x, y, z)))
+            })
+            // The last of each row can lie past the end, on the far side of a
+            // wall or a roof: it stands in for the place just inside.
+            .map(|at| (self.origin + at.as_vec3() * self.step).min(hi - AIR_INSET_M))
+            .collect()
     }
 }
 
-pub(crate) fn build(input: Input, stop: &AtomicBool) -> Option<Stage> {
-    let Input {
-        mut faces,
-        positions,
-        triangles,
-        panes,
-        signs,
-        lo,
-        hi,
-        air: (air_lo, air_hi),
-        settings,
-    } = input;
-    for sign in &signs {
-        sign.light(&mut faces);
+/// How much work a bake is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Detail {
+    /// Seconds: a ray a pair of surfaces.
+    Quick,
+    /// Up to a minute or two: many rays a pair, and the sky's light in the
+    /// haze on a finer lattice.
+    Fine,
+}
+
+/// Rays from surface to surface in a fine bake.
+const FINE_RAYS: usize = 8;
+
+/// What a bake finds, and what is kept of it ([`super::keep`]).
+#[derive(Default)]
+pub(crate) struct Solved {
+    pub baked: Baked,
+    /// What each of the haze's points sees of the sky; none in a quick bake.
+    pub fog_sky: Vec<bake::AirSky>,
+}
+
+impl Input {
+    fn blockers(&self) -> Blockers {
+        Blockers {
+            solid: TriMesh::new(self.positions.clone(), self.triangles.clone()),
+            panes: Panes::new(&self.panes),
+        }
     }
-    let blockers = Blockers {
-        solid: TriMesh::new(positions, triangles),
-        panes: Panes::new(&panes),
-    };
-    let air = air(air_lo, air_hi);
-    let points: Vec<Vec3> = (0..air.dims.z)
-        .flat_map(|z| {
-            (0..air.dims.y).flat_map(move |y| (0..air.dims.x).map(move |x| UVec3::new(x, y, z)))
-        })
-        // The last of each row can lie past the end, on the far side of a
-        // wall or a roof: it stands in for the place just inside.
-        .map(|at| (air.origin + at.as_vec3() * air.step).min(air_hi - AIR_INSET_M))
-        .collect();
-    let baked = bake::bake(&faces, &blockers, (&points, air.dims), settings, stop)?;
-    let reach = baked
-        .discs
-        .iter()
-        .map(|disc| disc.reach)
-        .fold(0.0, f32::max);
-    let (lo, hi) = (lo - reach, hi + reach);
-    let extent = hi - lo;
-    let cell = settings
-        .spacing
-        .max((extent.x * extent.y * extent.z / GRID_CELLS).cbrt());
-    let cells = Lattice {
-        origin: lo,
-        step: cell,
-        dims: (extent / cell).ceil().as_uvec3().max(UVec3::ONE),
-    };
-    let cell_discs = bake::grid(&baked, cells.origin, cells.dims, cells.step);
-    let balls = baked
-        .discs
-        .chunks(BLOCK)
-        .map(|block| {
-            let centre =
-                block.iter().map(|disc| Vec3::from(disc.pos)).sum::<Vec3>() / block.len() as f32;
-            let radius = block
-                .iter()
-                .map(|disc| centre.distance(Vec3::from(disc.pos)) + disc.radius)
-                .fold(0.0, f32::max);
-            centre.extend(radius).to_array()
-        })
-        .collect();
-    Some(Stage {
-        baked,
-        cells,
-        cell_discs,
-        balls,
-        air,
-        fog: None,
-        blockers,
-    })
+
+    fn air(&self) -> Lattice {
+        Lattice::between(self.air, AIR_POINTS, 1.0, AIR_MAX)
+    }
+
+    fn fog(&self) -> Lattice {
+        Lattice::between(self.air, FOG_POINTS, 0.25, FOG_MAX)
+    }
+
+    pub(super) fn solve(&self, detail: Detail, task: &Task) -> Option<Solved> {
+        let fine = detail == Detail::Fine;
+        let mut faces = self.faces.clone();
+        for sign in &self.signs {
+            sign.light(&mut faces);
+        }
+        let settings = Settings {
+            rays: if fine { FINE_RAYS } else { 1 },
+            ..self.settings
+        };
+        let blockers = self.blockers();
+        let (air, fog) = (self.air(), self.fog());
+        let foggy = fine && settings.daylight;
+        if foggy {
+            task.expect(bake::air_cost(fog.dims));
+        }
+        let points = air.points(self.air.1);
+        let baked = bake::bake(&faces, &blockers, (&points, air.dims), settings, task)?;
+        let fog_sky = if foggy {
+            bake::sky_at((&fog.points(self.air.1), fog.dims), &blockers, 1, task)?.1
+        } else {
+            Vec::new()
+        };
+        Some(Solved { baked, fog_sky })
+    }
+
+    /// The stage `solved` was found for.
+    pub(super) fn stage(&self, solved: Solved, detail: Detail) -> Stage {
+        let Solved { baked, fog_sky } = solved;
+        let reach = baked
+            .discs
+            .iter()
+            .map(|disc| disc.reach)
+            .fold(0.0, f32::max);
+        let (lo, hi) = (self.lo - reach, self.hi + reach);
+        let extent = hi - lo;
+        let cell = self
+            .settings
+            .spacing
+            .max((extent.x * extent.y * extent.z / GRID_CELLS).cbrt());
+        let cells = Lattice {
+            origin: lo,
+            step: cell,
+            dims: (extent / cell).ceil().as_uvec3().max(UVec3::ONE),
+        };
+        let cell_discs = bake::grid(&baked, cells.origin, cells.dims, cells.step);
+        let balls = baked
+            .discs
+            .chunks(BLOCK)
+            .map(|block| {
+                let centre = block.iter().map(|disc| Vec3::from(disc.pos)).sum::<Vec3>()
+                    / block.len() as f32;
+                let radius = block
+                    .iter()
+                    .map(|disc| centre.distance(Vec3::from(disc.pos)) + disc.radius)
+                    .fold(0.0, f32::max);
+                centre.extend(radius).to_array()
+            })
+            .collect();
+        Stage {
+            baked,
+            cells,
+            cell_discs,
+            balls,
+            air: self.air(),
+            fog: (!fog_sky.is_empty()).then(|| (self.fog(), fog_sky)),
+            blockers: self.blockers(),
+            sun_points: match detail {
+                Detail::Quick => 2,
+                Detail::Fine => 4,
+            },
+        }
+    }
+
+    /// A name for everything a bake reads, and `salt`.
+    pub(super) fn digest(&self, salt: &[u8]) -> String {
+        use sha2::{Digest as _, Sha256};
+        fn vec3(hash: &mut Sha256, at: Vec3) {
+            hash.update(bytemuck::bytes_of(&at.to_array()));
+        }
+        let mut hash = Sha256::new();
+        hash.update(salt);
+        hash.update(format!("{:?}", self.settings));
+        for &at in [self.lo, self.hi, self.air.0, self.air.1]
+            .iter()
+            .chain(&self.positions)
+        {
+            vec3(&mut hash, at);
+        }
+        hash.update(bytemuck::cast_slice(&self.triangles));
+        for face in &self.faces {
+            for at in face.corners {
+                vec3(&mut hash, at);
+            }
+            vec3(&mut hash, face.matte);
+            vec3(&mut hash, face.f0);
+            vec3(&mut hash, face.glow);
+            hash.update(face.roughness.to_le_bytes());
+            hash.update([u8::from(face.ground)]);
+        }
+        let image = |hash: &mut Sha256, image: &Image| {
+            hash.update(image.width.to_le_bytes());
+            hash.update(&image.rgba);
+        };
+        for sign in &self.signs {
+            hash.update(sign.first.to_le_bytes());
+            for uv in sign.uvs.iter().flatten() {
+                hash.update(bytemuck::bytes_of(&uv.to_array()));
+            }
+            image(&mut hash, &sign.image);
+        }
+        for pane in &self.panes {
+            hash.update(bytemuck::bytes_of(&pane.model.to_cols_array()));
+            hash.update(format!("{:?}", pane.material));
+            for vertex in pane.vertices.iter() {
+                hash.update(bytemuck::bytes_of(&vertex.position));
+                hash.update(bytemuck::bytes_of(&vertex.uv));
+            }
+            hash.update(bytemuck::cast_slice(&pane.indices));
+            if let Some(of) = &pane.image {
+                image(&mut hash, of);
+            }
+        }
+        format!("{:x}", hash.finalize())
+    }
 }

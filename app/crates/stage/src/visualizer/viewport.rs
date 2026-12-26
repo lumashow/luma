@@ -23,6 +23,8 @@ pub(super) struct IdleKey {
     /// The window's luminance range: a switch between SDR and HDR must redraw
     /// a resting stage, whose last frame was made for the other one.
     pub(super) display: luma_render::DisplayRange,
+    /// A bake that came in shows with the next frame.
+    pub(super) bakes: u64,
 }
 
 /// Frames of unchanged inputs before the stage may rest: moved fixture
@@ -282,6 +284,7 @@ impl Visualizer {
                             gizmo_hover,
                             universe: universe.clone(),
                             display,
+                            bakes: luma_render::bakes_landed(),
                         };
                         match &mut stage.idle {
                             Some((held, settle)) if *held == key => *settle == 0,

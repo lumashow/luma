@@ -385,13 +385,9 @@ impl Renderer {
         self.geometry_shadows = enabled;
     }
 
-    #[must_use]
-    pub fn bounce_pending(&self) -> bool {
-        self.bounce.pending()
-    }
-
-    pub fn set_live_bounce(&mut self, live: bool) {
-        self.bounce.set_live_view(live);
+    /// Which bake of a stage's bounced light it draws with, and waits for.
+    pub fn set_bounce_wait(&mut self, wait: crate::BounceWait) {
+        self.bounce.set_wait(wait);
     }
 
     #[must_use]

@@ -321,7 +321,7 @@ impl Viewport {
     /// rather than a panic: a host with no viewport is still a host.
     pub fn new() -> anyhow::Result<Self> {
         let mut renderer = Renderer::new()?;
-        renderer.set_live_bounce(true);
+        renderer.set_bounce_wait(crate::BounceWait::Live);
         Ok(Self {
             renderer,
             pixels: Vec::new(),
@@ -390,8 +390,10 @@ impl Recorder {
     /// A renderer of its own on the process-wide device, so its temporal
     /// history is not the viewport's.
     pub fn new() -> anyhow::Result<Self> {
+        let mut renderer = Renderer::new()?;
+        renderer.set_bounce_wait(crate::BounceWait::Fine);
         Ok(Self {
-            renderer: Renderer::new()?,
+            renderer,
             in_flight: std::collections::VecDeque::new(),
             next_slot: 0,
         })
@@ -1335,7 +1337,7 @@ fn render_worker(shared: &Shared<FrameRequest, AsyncPresentation, anyhow::Error>
     let mut renderer = Gpu::shared()
         .map(|gpu| Renderer::profiling_on(Arc::clone(&gpu)).unwrap_or_else(|_| Renderer::on(gpu)))
         .map(|mut renderer| {
-            renderer.set_live_bounce(true);
+            renderer.set_bounce_wait(crate::BounceWait::Live);
             renderer
         })
         .map_err(|error| error.to_string());

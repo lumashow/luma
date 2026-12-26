@@ -4,8 +4,9 @@
 //! the lit deck under it. This keeps what the stage *is* and not how it is
 //! lit, so the light can change every frame at little cost:
 //!
-//! - **Bake** (`bake.rs`, on a thread, when the stage's geometry changes
-//!   ([`key`])): every big surface as discs, and for each disc and each
+//! - **Bake** (`bake.rs`, on threads, when the stage's geometry changes
+//!   ([`key`]); quickly first, then slowly and well, which is kept on disk
+//!   (`keep.rs`)): every big surface as discs, and for each disc and each
 //!   point in the air the share of every other surface's light that lands
 //!   on it.
 //! - **Relight** (`bounce_relight.wgsl`): the light landing on every disc
@@ -28,10 +29,11 @@
 
 pub(crate) mod bake;
 mod further;
+mod keep;
 mod panes;
 pub(crate) mod stage;
+mod task;
 
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::Arc;
 
@@ -41,7 +43,10 @@ use wgpu::util::DeviceExt;
 
 use crate::frame::{Draw, Frame};
 use crate::quality::QualityBudget;
-use stage::{Stage, AIR_MAX, BLOCK, FOG_MAX};
+pub use keep::keep_bakes_in;
+use stage::{Detail, Input, Stage, AIR_MAX, BLOCK, FOG_MAX};
+use task::Task;
+pub use task::{baking, landed as bakes_landed, Baking};
 
 /// The low pictures' size, texels: they are cut to the output's size over
 /// the level's step, and the step grows when that would not fit. 1080p
@@ -349,14 +354,77 @@ impl Pipelines {
     }
 }
 
-struct Job {
-    stop: Arc<AtomicBool>,
-    done: Receiver<Option<Stage>>,
+/// Which of a stage's bakes a renderer takes, and whether it waits.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BounceWait {
+    /// Waits for the quick one, as a still does. A slow one that was kept
+    /// takes its place.
+    #[default]
+    Quick,
+    /// Waits for the slow one, as a film does.
+    Fine,
+    /// Waits for none: each shows from when it is done, the slow one after the
+    /// quick one.
+    Live,
+}
+
+/// A stage being baked: the bakes come one after another, the best last.
+pub(crate) struct Job {
+    tasks: [Arc<Task>; 2],
+    pub(crate) done: Receiver<Stage>,
+}
+
+impl Job {
+    pub(crate) fn start(input: Input, wait: BounceWait) -> Self {
+        let slow = match wait {
+            BounceWait::Live => Task::slow(),
+            BounceWait::Quick | BounceWait::Fine => Task::quick(),
+        };
+        let tasks = [Arc::new(Task::quick()), Arc::new(slow)];
+        let (send, done) = mpsc::channel();
+        let [quick, slow] = tasks.clone();
+        let live = wait == BounceWait::Live;
+        if live {
+            quick.show();
+        }
+        std::thread::spawn(move || {
+            // The renderer may be gone by the time a bake ends.
+            let send = |solved, detail| {
+                let _ = send.send(input.stage(solved, detail));
+                if live {
+                    task::land();
+                }
+            };
+            if let Some(kept) = keep::load(&input) {
+                send(kept, Detail::Fine);
+                return quick.stop();
+            }
+            if wait != BounceWait::Fine {
+                let Some(solved) = input.solve(Detail::Quick, &quick) else {
+                    return;
+                };
+                send(solved, Detail::Quick);
+            }
+            if live {
+                slow.show();
+            }
+            quick.stop();
+            if wait == BounceWait::Quick {
+                return;
+            }
+            if let Some(solved) = input.solve(Detail::Fine, &slow) {
+                keep::save(&input, &solved);
+                send(solved, Detail::Fine);
+            }
+            slow.stop();
+        });
+        Self { tasks, done }
+    }
 }
 
 impl Drop for Job {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.tasks.iter().for_each(|task| task.stop());
     }
 }
 
@@ -432,9 +500,7 @@ pub(crate) struct Bounce {
     /// Output pixels per texel of the low pictures this frame.
     step: u32,
     search: bool,
-    /// Whether this is a live view, which takes the bake when it comes.
-    /// Otherwise the bake is waited for, as a still or a film frame must.
-    live_view: bool,
+    wait: BounceWait,
 }
 
 impl Bounce {
@@ -508,7 +574,7 @@ impl Bounce {
             stages: 0,
             step: 4,
             search: true,
-            live_view: false,
+            wait: BounceWait::default(),
         }
     }
 
@@ -589,23 +655,17 @@ impl Bounce {
         self.cones.as_ref().map(|(cores, rests, _)| (cores, rests))
     }
 
-    pub(crate) fn set_live_view(&mut self, live: bool) {
-        self.live_view = live;
+    pub(crate) fn set_wait(&mut self, wait: BounceWait) {
+        self.wait = wait;
     }
 
     pub(crate) fn live(&self) -> bool {
         self.enabled && self.stage.is_some()
     }
 
-    pub(crate) fn pending(&self) -> bool {
-        self.enabled && (self.job.is_some() || self.held.0 != self.key)
-    }
-
     fn finish(&mut self, pipelines: &Pipelines, device: &wgpu::Device, probe: &wgpu::Buffer) {
-        if let Some(job) = self.job.take() {
-            if let Ok(Some(stage)) = job.done.recv() {
-                self.install(pipelines, device, probe, stage);
-            }
+        if let Some(stage) = self.job.take().and_then(|job| job.done.iter().last()) {
+            self.install(pipelines, device, probe, stage);
         }
     }
 
@@ -630,11 +690,8 @@ impl Bounce {
         };
         if let Some(job) = &self.job {
             match job.done.try_recv() {
-                Ok(Some(stage)) => {
-                    self.install(pipelines, device, probe, stage);
-                    self.job = None;
-                }
-                Ok(None) | Err(TryRecvError::Disconnected) => self.job = None,
+                Ok(stage) => self.install(pipelines, device, probe, stage),
+                Err(TryRecvError::Disconnected) => self.job = None,
                 Err(TryRecvError::Empty) => {}
             }
         }
@@ -645,26 +702,19 @@ impl Bounce {
             (key, 0)
         };
         let first = self.stage.is_none() && self.job.is_none();
-        if key != self.key && (first || !self.live_view || self.held.1 >= SETTLE_FRAMES) {
+        if key != self.key
+            && (first || self.wait != BounceWait::Live || self.held.1 >= SETTLE_FRAMES)
+        {
             self.key = key;
             self.job = None;
             match stage::input(frame, opaque, budget) {
-                Some(input) => {
-                    let stop = Arc::new(AtomicBool::new(false));
-                    let (send, done) = mpsc::channel();
-                    let flag = stop.clone();
-                    std::thread::spawn(move || {
-                        // The renderer may be gone by the time this ends.
-                        let _ = send.send(stage::build(input, &flag));
-                    });
-                    self.job = Some(Job { stop, done });
-                }
+                Some(input) => self.job = Some(Job::start(input, self.wait)),
                 None => {
                     self.stage = None;
                     self.stages += 1;
                 }
             }
-            if !self.live_view {
+            if self.wait != BounceWait::Live {
                 self.finish(pipelines, device, probe);
             }
         }

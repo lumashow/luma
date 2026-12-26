@@ -814,6 +814,7 @@ mod tests {
             gizmo_hover: None,
             universe: None,
             display: luma_render::DisplayRange::Sdr,
+            bakes: 0,
         };
         view.stage.borrow_mut().scene = Some(deck_with_a_light());
         // Numeric scrubbing has neither a camera drag nor a gizmo drag to

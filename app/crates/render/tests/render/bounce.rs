@@ -374,7 +374,7 @@ fn a_light_turned_off_leaves_no_bounce_behind_in_a_live_view() {
         // A still bakes the hall at once; the live frames after it share it.
         let dark = render(&mut renderer, false, true);
         let unbounced = render(&mut renderer, true, false);
-        renderer.set_live_bounce(true);
+        renderer.set_bounce_wait(luma_render::BounceWait::Live);
         let mut lit = Vec::new();
         for _ in 0..4 {
             lit = render(&mut renderer, true, true);

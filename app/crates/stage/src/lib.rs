@@ -1,5 +1,6 @@
 #![recursion_limit = "256"]
 
+pub mod baking;
 mod compositor;
 pub mod display;
 mod fullscreen;
@@ -57,6 +58,7 @@ pub struct StageArea {
     /// What the "Compiling shaders…" plate was last drawn for: it is the
     /// view's, and nothing else wakes it when the renderer's pipelines finish.
     warming: luma_render::Warming,
+    baking: baking::Watch,
 }
 
 /// The renderer's worker must not be touching the device while the process
@@ -72,6 +74,9 @@ impl Drop for StageArea {
 
 pub const AREA: Area = Area::new("stage")
     .install(|s| {
+        if let Ok(cache) = luma_lib::storage::cache_dir() {
+            luma_render::keep_bakes_in(cache.join("bakes"));
+        }
         s.insert_area(StageArea {
             visualizer: None,
             saved_cameras: saved_cameras::empty(),
@@ -81,6 +86,7 @@ pub const AREA: Area = Area::new("stage")
             window_full_screen: Default::default(),
             refocus: false,
             warming: luma_render::Warming::Cold,
+            baking: baking::Watch::default(),
             builder: stage::Page::default(),
             saves: Default::default(),
         });
@@ -203,6 +209,7 @@ fn on_frame(s: &mut Luma, _clock: f64, tx: &mut Tx) -> bool {
     changed |= visualizer::tour::sync_camera_tour(s);
     changed |= fullscreen::sync(s, tx);
     changed |= sync_warming(s, tx);
+    changed |= baking::sync(s, tx);
     let presentation = fullscreen::presented(s);
     let camera = visualizer_mut(s).map(|state| {
         changed |= state.frame(presentation, tx);

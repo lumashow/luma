@@ -22,14 +22,13 @@
 //!   point on the other side of a barrier does not take the disc's light.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Mutex;
 
 use bytemuck::{Pod, Zeroable};
 use glam::{IVec3, UVec3, Vec3};
 use luma_scene::bvh::{Ray, TriMesh};
 
 use super::panes::Panes;
+use super::task::Task;
 
 /// How far off a surface a ray starts and ends, in metres.
 const LIFT: f32 = 0.02;
@@ -151,8 +150,10 @@ pub(crate) struct Settings {
     /// brighter than the room, and the faint links to it, left out, drew its
     /// edge across the walls: a stage in daylight keeps them.
     pub daylight: bool,
-    /// Threads the bake may take.
-    pub threads: usize,
+    /// Rays from each surface to each other one, and in proportion to the sky.
+    /// One says whether it is seen; more say how much of it, so an edge that
+    /// crosses a surface leaves no mottle on what it lights.
+    pub rays: usize,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -555,13 +556,14 @@ pub(crate) fn clips(discs: &mut [Disc], blockers: &TriMesh) {
 
 /// A place light is taken in: a point, and the face it is taken on, or
 /// none for a point in the air, which takes it from every side.
-struct Receiver {
-    at: Vec3,
+struct Receiver<'a> {
+    /// Its points ([`Emitters::points`]): one in the air.
+    at: &'a [Vec3],
     face: Option<Vec3>,
     /// The disc it is, which sends itself nothing.
     own: Option<usize>,
-    /// In a room under a sky: what it does not see may lie in the sun, and
-    /// be thousands of times brighter than what it does.
+    /// In a room under a sky: what it does not see out of doors may lie in
+    /// the sun, and be thousands of times brighter than what it does.
     shaded: bool,
 }
 
@@ -586,40 +588,89 @@ struct Emitters<'a> {
     error: f32,
     /// [`Settings::daylight`].
     daylight: bool,
+    /// [`Settings::rays`].
+    rays: usize,
+    /// Where on each disc its rays leave and land, `rays` to a disc.
+    points: &'a [Vec3],
+}
+
+/// `rays` points spread over each disc, off its surface. One that something
+/// parts from the disc's middle is another surface's: the middle stands in.
+fn spread(discs: &[Disc], blockers: &TriMesh, rays: usize, task: &Task) -> Option<Vec<Vec3>> {
+    let points = task.run(discs.len(), 0, |run, (): &mut ()| {
+        run.flat_map(|index| {
+            let disc = &discs[index];
+            let n = normal(disc);
+            let (t, b) = n.any_orthonormal_pair();
+            let middle = pos(disc) + n * LIFT;
+            (0..rays).map(move |i| {
+                if rays == 1 {
+                    return middle;
+                }
+                let (u, v) = even(i as u32, rays as u32, turn(index));
+                let (sin, cos) = (v * std::f32::consts::TAU).sin_cos();
+                let out = (t * cos + b * sin) * disc.radius * u.sqrt();
+                if blockers.blocked(Ray::new(middle, out), out.length()) {
+                    middle
+                } else {
+                    middle + out
+                }
+            })
+        })
+        .collect::<Vec<_>>()
+    })?;
+    Some(points.concat())
 }
 
 impl Emitters<'_> {
-    fn look(&self, receiver: &Receiver, seen: &mut Seen) {
+    fn points_of(&self, disc: usize) -> &[Vec3] {
+        &self.points[disc * self.rays..(disc + 1) * self.rays]
+    }
+
+    fn look(&self, receiver: &Receiver<'_>, seen: &mut Seen) {
         seen.size.clear();
         seen.dir.clear();
         seen.tint.clear();
         for (index, disc) in self.discs.iter().enumerate() {
             let mut size = 0.0;
             let mut dir = Vec3::ZERO;
-            let mut tint = Vec3::ONE;
+            let mut tint = Vec3::ZERO;
             if receiver.own != Some(index) {
                 let n = normal(disc);
-                let to = pos(disc) + n * LIFT - receiver.at;
-                let r2 = to.length_squared();
-                let far = r2.sqrt();
-                dir = to / far.max(1e-9);
-                let facing = -n.dot(dir);
-                if facing > 0.0
-                    && receiver.face.is_none_or(|face| face.dot(dir) > 0.0)
-                    && !self.blockers.solid.blocked(
-                        Ray {
-                            origin: receiver.at,
-                            dir,
-                        },
-                        far - 0.01,
-                    )
-                {
-                    // A disc's form factor, which stays finite close up.
-                    size = facing * disc.area / (std::f32::consts::PI * r2 + disc.area);
-                    if let Some(panes) = &self.blockers.panes {
-                        tint = panes.through(Ray::new(receiver.at, dir), far);
+                let part = disc.area / self.rays as f32;
+                for (k, &to) in self.points_of(index).iter().enumerate() {
+                    // Each point of the one with another of the other's.
+                    let from = receiver.at[(k * 5 + index) % receiver.at.len()];
+                    let to = to - from;
+                    let r2 = to.length_squared();
+                    let far = r2.sqrt();
+                    let way = to / far.max(1e-9);
+                    let facing = -n.dot(way);
+                    if facing <= 0.0
+                        || receiver.face.is_some_and(|face| face.dot(way) <= 0.0)
+                        || self.blockers.solid.blocked(
+                            Ray {
+                                origin: from,
+                                dir: way,
+                            },
+                            far - 0.01,
+                        )
+                    {
+                        continue;
                     }
+                    // A disc's form factor, which stays finite close up.
+                    let share = facing * part / (std::f32::consts::PI * r2 + part);
+                    size += share;
+                    dir += way * share;
+                    tint += share
+                        * self
+                            .blockers
+                            .panes
+                            .as_ref()
+                            .map_or(Vec3::ONE, |panes| panes.through(Ray::new(from, way), far));
                 }
+                dir /= f32::max(size, 1e-20);
+                tint /= f32::max(size, 1e-20);
             }
             seen.size.push(size);
             seen.dir.push(dir);
@@ -630,7 +681,7 @@ impl Emitters<'_> {
     /// A receiver's links, appended to `out`: those of a disc's `face`, or
     /// with none those of a point in the air, which weighs each emitter by
     /// its size and leaves the facing to each of its six faces.
-    fn links(&self, receiver: &Receiver, seen: &mut Seen, out: &mut Vec<Link>) {
+    fn links(&self, receiver: &Receiver<'_>, seen: &mut Seen, out: &mut Vec<Link>) {
         let face = receiver.face;
         seen.weight.clear();
         seen.weight.extend(
@@ -690,7 +741,11 @@ impl Emitters<'_> {
                 let toward: Vec3 = range.clone().map(|d| seen.dir[d] * seen.weight[d]).sum();
                 stray += weight - toward.length();
             }
-            if receiver.shaded && seen.weight[range].contains(&0.0) {
+            // A cluster is indoors or out as a whole ([`cluster`]).
+            if receiver.shaded
+                && self.discs[range.start].indoors <= 0.5
+                && seen.weight[range].contains(&0.0)
+            {
                 stray = f32::INFINITY;
             }
             (weight, stray)
@@ -731,60 +786,15 @@ impl Emitters<'_> {
 /// than a link to a disc.
 const AIR_ERROR: f32 = 2.0;
 
-const RUN: usize = 32;
-
-/// `work` over `0..count` in runs of [`RUN`], on `threads` threads. In order;
-/// `None` if stopped.
-pub(super) fn on_threads<T: Send, S: Default>(
-    count: usize,
-    threads: usize,
-    stop: &AtomicBool,
-    work: impl Fn(std::ops::Range<usize>, &mut S) -> T + Sync,
-) -> Option<Vec<T>> {
-    let runs = count.div_ceil(RUN);
-    let next = AtomicUsize::new(0);
-    let done: Mutex<Vec<Option<T>>> = Mutex::new((0..runs).map(|_| None).collect());
-    std::thread::scope(|scope| {
-        for _ in 0..threads {
-            scope.spawn(|| {
-                let mut scratch = S::default();
-                loop {
-                    let run = next.fetch_add(1, Ordering::Relaxed);
-                    if run >= runs || stop.load(Ordering::Relaxed) {
-                        return;
-                    }
-                    let out = work(run * RUN..((run + 1) * RUN).min(count), &mut scratch);
-                    done.lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)[run] = Some(out);
-                }
-            });
-        }
-    });
-    if stop.load(Ordering::Relaxed) {
-        return None;
-    }
-    done.into_inner()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .into_iter()
-        .collect()
-}
-
-/// Every core but one, which is left to the frames that go on meanwhile.
-pub(crate) fn all_threads() -> usize {
-    std::thread::available_parallelism().map_or(1, |cores| cores.get().saturating_sub(1).max(1))
-}
-
 fn links(
     emitters: &Emitters<'_>,
     (air, air_sky): (&[Vec3], &[AirSky]),
-    threads: usize,
-    stop: &AtomicBool,
+    task: &Task,
 ) -> Option<(Vec<u32>, Vec<Link>)> {
     let disc_count = emitters.discs.len();
-    let runs = on_threads(
+    let runs = task.run(
         disc_count + air.len(),
-        threads,
-        stop,
+        disc_count * emitters.rays,
         |run, seen: &mut Seen| {
             let mut counts = Vec::new();
             let mut out = Vec::new();
@@ -794,14 +804,14 @@ fn links(
                     let disc = &emitters.discs[index];
                     let face = normal(disc);
                     Receiver {
-                        at: pos(disc) + face * LIFT,
+                        at: emitters.points_of(index),
                         face: Some(face),
                         own: Some(index),
                         shaded: emitters.daylight && disc.indoors > 0.0,
                     }
                 } else {
                     Receiver {
-                        at: air[index - disc_count],
+                        at: std::slice::from_ref(&air[index - disc_count]),
                         face: None,
                         own: None,
                         shaded: emitters.daylight && air_sky[index - disc_count].faces[0][3] > 0.0,
@@ -899,17 +909,12 @@ fn buried(blockers: &TriMesh, at: Vec3) -> bool {
 
 /// Moves each buried air point to the nearest place beside it that is not:
 /// where it was it would lend black to the surfaces round it.
-fn unbury(
-    solid: &TriMesh,
-    air: &[Vec3],
-    dims: UVec3,
-    threads: usize,
-    stop: &AtomicBool,
-) -> Option<Vec<Vec3>> {
-    let buried = on_threads(air.len(), threads, stop, |run, (): &mut ()| {
-        run.map(|i| buried(solid, air[i])).collect::<Vec<_>>()
-    })?
-    .concat();
+fn unbury(solid: &TriMesh, air: &[Vec3], dims: UVec3, task: &Task) -> Option<Vec<Vec3>> {
+    let buried = task
+        .run(air.len(), 0, |run, (): &mut ()| {
+            run.map(|i| buried(solid, air[i])).collect::<Vec<_>>()
+        })?
+        .concat();
     let index = |at: UVec3| (at.x + dims.x * (at.y + dims.y * at.z)) as usize;
     let beside = |i: usize| {
         let at = UVec3::new(
@@ -940,6 +945,41 @@ fn unbury(
     )
 }
 
+/// What each of the points in the air, `dims` of them along each axis, sees of
+/// the sky, and where each looks from ([`unbury`]).
+pub(crate) fn sky_at(
+    (points, dims): (&[Vec3], UVec3),
+    blockers: &Blockers,
+    rays: usize,
+    task: &Task,
+) -> Option<(Vec<Vec3>, Vec<AirSky>)> {
+    let points = unbury(&blockers.solid, points, dims, task)?;
+    let sky = task.run(
+        points.len(),
+        INDOOR_SKY_RAYS as usize * rays,
+        |run, (): &mut ()| {
+            run.map(|i| sky_in_air(blockers, points[i], turn(i), rays))
+                .collect::<Vec<_>>()
+        },
+    )?;
+    Some((points, sky.concat()))
+}
+
+/// Turns each receiver's rays its own way, so neighbours do not miss alike.
+fn turn(i: usize) -> f32 {
+    (i as f32 * 0.754_877_7).fract()
+}
+
+/// About how many rays [`sky_at`] casts.
+pub(crate) fn air_cost(dims: UVec3) -> usize {
+    dims.element_product() as usize * INDOOR_SKY_RAYS as usize
+}
+
+/// About how many rays a disc sends to the sky.
+fn sky_cost(daylight: bool) -> usize {
+    (if daylight { INDOOR_SKY_RAYS } else { SKY_RAYS }) as usize
+}
+
 fn sky_rays(indoors: f32) -> u32 {
     if indoors > 0.0 {
         INDOOR_SKY_RAYS
@@ -968,7 +1008,7 @@ fn sky_along(blockers: &Blockers, at: Vec3, dir: Vec3) -> Vec3 {
         .map_or(Vec3::ONE, |panes| panes.through(ray, f32::INFINITY))
 }
 
-fn sky_on_disc(blockers: &Blockers, disc: &Disc, turn: f32) -> SkyView {
+fn sky_on_disc(blockers: &Blockers, disc: &Disc, turn: f32, rays: usize) -> SkyView {
     let n = normal(disc);
     let at = pos(disc) + n * LIFT;
     // Asked in the air in front of it: right under any surface, however
@@ -978,7 +1018,7 @@ fn sky_on_disc(blockers: &Blockers, disc: &Disc, turn: f32) -> SkyView {
         .raycast(Ray { origin: at, dir: n })
         .map_or(f32::INFINITY, |hit| hit.t);
     let indoors = indoors(&blockers.solid, at + n * (clear * 0.5).min(1.0), turn);
-    let rays = sky_rays(indoors);
+    let rays = sky_rays(indoors) * rays as u32;
     let (mut share, mut toward) = (Vec3::ZERO, Vec3::ZERO);
     for i in 0..rays {
         let (u, v) = even(i, rays, turn);
@@ -995,9 +1035,9 @@ fn sky_on_disc(blockers: &Blockers, disc: &Disc, turn: f32) -> SkyView {
     }
 }
 
-fn sky_in_air(blockers: &Blockers, at: Vec3, turn: f32) -> AirSky {
+fn sky_in_air(blockers: &Blockers, at: Vec3, turn: f32, rays: usize) -> AirSky {
     let indoors = indoors(&blockers.solid, at, turn);
-    let rays = sky_rays(indoors);
+    let rays = sky_rays(indoors) * rays as u32;
     let mut sum = [Vec3::ZERO; 6];
     let mut open = [0.0f32; 6];
     for i in 0..rays {
@@ -1019,17 +1059,19 @@ fn sky_in_air(blockers: &Blockers, at: Vec3, turn: f32) -> AirSky {
 }
 
 /// The share of the sun, `to_sun` away, that reaches each disc past
-/// everything on the stage: at four points across it, so an edge that
-/// crosses one lights part of it. A point of the four that something parts
+/// everything on the stage: at `side` by `side` points across it, so an edge
+/// that crosses one lights part of it. A point that something parts
 /// from the disc's middle is another's: ground under a wall's foot takes none
 /// of the sun beside it. One past a pane of glass sends the disc's middle
 /// what the glass leaves.
-pub(crate) fn sun_on_discs(discs: &[Disc], blockers: &Blockers, to_sun: Vec3) -> Vec<[f32; 4]> {
-    on_threads(
-        discs.len(),
-        all_threads(),
-        &AtomicBool::new(false),
-        |run, (): &mut ()| {
+pub(crate) fn sun_on_discs(
+    discs: &[Disc],
+    blockers: &Blockers,
+    to_sun: Vec3,
+    side: u32,
+) -> Vec<[f32; 4]> {
+    Task::quick()
+        .run(discs.len(), 0, |run, (): &mut ()| {
             run.map(|i| {
                 let n = normal(&discs[i]);
                 if n.dot(to_sun) <= 0.0 {
@@ -1038,9 +1080,10 @@ pub(crate) fn sun_on_discs(discs: &[Disc], blockers: &Blockers, to_sun: Vec3) ->
                 let (t, b) = n.any_orthonormal_pair();
                 let reach = discs[i].radius * 0.5;
                 let middle = pos(&discs[i]) + n * LIFT;
-                let light: Vec3 = [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)]
-                    .into_iter()
-                    .map(|(x, y)| {
+                let across = |i: u32| (i as f32 + 0.5) * 4.0 / side as f32 - 2.0;
+                let light: Vec3 = (0..side * side)
+                    .map(|i| {
+                        let (x, y) = (across(i % side), across(i / side));
                         let out = (t * x + b * y) * reach;
                         if blockers.solid.blocked(Ray::new(middle, out), out.length()) {
                             return Vec3::ZERO;
@@ -1051,13 +1094,12 @@ pub(crate) fn sun_on_discs(discs: &[Disc], blockers: &Blockers, to_sun: Vec3) ->
                         beside * sky_along(blockers, middle + out, to_sun)
                     })
                     .sum();
-                (light / 4.0).extend(0.0).to_array()
+                (light / (side * side) as f32).extend(0.0).to_array()
             })
             .collect::<Vec<_>>()
-        },
-    )
-    .unwrap_or_default()
-    .concat()
+        })
+        .unwrap_or_default()
+        .concat()
 }
 
 pub(crate) fn bake(
@@ -1065,16 +1107,22 @@ pub(crate) fn bake(
     blockers: &Blockers,
     (air, dims): (&[Vec3], UVec3),
     settings: Settings,
-    stop: &AtomicBool,
+    task: &Task,
 ) -> Option<Baked> {
-    let threads = settings.threads;
-    let air = &unbury(&blockers.solid, air, dims, threads, stop)?;
     let mut discs = discs(faces, settings.spacing);
-    let turn = |i: usize| (i as f32 * 0.754_877_7).fract();
-    let views = on_threads(discs.len(), threads, stop, |run, (): &mut ()| {
-        run.map(|i| sky_on_disc(blockers, &discs[i], turn(i)))
-            .collect::<Vec<_>>()
-    })?;
+    // Without a sky what is seen of it lights nothing.
+    let sky_rays = if settings.daylight { settings.rays } else { 1 };
+    task.expect((discs.len() + air.len()) * discs.len() * settings.rays);
+    task.expect(discs.len() * sky_cost(settings.daylight) * sky_rays);
+    task.expect(air_cost(dims) * sky_rays);
+    let views = task.run(
+        discs.len(),
+        sky_cost(settings.daylight) * sky_rays,
+        |run, (): &mut ()| {
+            run.map(|i| sky_on_disc(blockers, &discs[i], turn(i), sky_rays))
+                .collect::<Vec<_>>()
+        },
+    )?;
     for (disc, view) in discs.iter_mut().zip(views.concat()) {
         disc.sky = view.share.to_array();
         disc.sky_toward = pack_direction(view.toward);
@@ -1096,6 +1144,7 @@ pub(crate) fn bake(
     let surfaces = TriMesh::new(corners, triangles);
     let (patches, groups) = cluster(&mut discs, &surfaces, settings.spacing * 3.0);
     clips(&mut discs, &surfaces);
+    let points = spread(&discs, &surfaces, settings.rays, task)?;
     let emitters = Emitters {
         discs: &discs,
         patches: &patches,
@@ -1103,19 +1152,16 @@ pub(crate) fn bake(
         blockers,
         error: settings.error,
         daylight: settings.daylight,
+        rays: settings.rays,
+        points: &points,
     };
-    let air_sky = on_threads(air.len(), threads, stop, |run, (): &mut ()| {
-        run.map(|i| sky_in_air(blockers, air[i], turn(i)))
-            .collect::<Vec<_>>()
-    })?
-    .concat();
-    let (mut starts, mut links) = links(&emitters, (air, &air_sky), threads, stop)?;
+    let (air, air_sky) = sky_at((air, dims), blockers, sky_rays, task)?;
+    let (mut starts, mut links) = links(&emitters, (&air, &air_sky), task)?;
     let (further, more) = super::further::links(
         (&discs, &patches, &groups),
         (&starts, &links),
         settings.error,
-        threads,
-        stop,
+        task,
     )?;
     let before = links.len() as u32;
     starts.extend(further[1..].iter().map(|start| before + start));
@@ -1130,12 +1176,20 @@ pub(crate) fn bake(
     })
 }
 
-/// A disc that takes light from nowhere is buried
-/// (the floor under a flight case) and is left out: it would speak for the
-/// surface beside it, in black.
+/// The share of a surface's surroundings, seen, under which it is buried.
+const BURIED: f32 = 0.05;
+
+/// A disc that takes light from next to nowhere is buried (the floor under a
+/// flight case, the ground a hand's width under a floor) and is left out: it
+/// would speak for the surface beside it, in black.
 pub(crate) fn grid(baked: &Baked, lo: Vec3, dims: UVec3, cell: f32) -> Vec<u32> {
     let discs = &baked.discs;
-    let buried = |i: usize| baked.starts[i] == baked.starts[i + 1];
+    let buried = |i: usize| {
+        let links = &baked.links[baked.starts[i] as usize..baked.starts[i + 1] as usize];
+        let light: f32 = links.iter().map(|link| link.weight).sum();
+        let sky = discs[i].sky.iter().sum::<f32>() / 3.0;
+        links.is_empty() || light + sky < BURIED
+    };
     let cells = (dims.x * dims.y * dims.z) as usize;
     let touched = |disc: &Disc| {
         let p = pos(disc);
@@ -1281,9 +1335,9 @@ pub(super) mod tests {
                 spacing,
                 error: 0.01,
                 daylight: false,
-                threads: all_threads(),
+                rays: 1,
             },
-            &AtomicBool::new(false),
+            &Task::quick(),
         )
         .expect("not stopped")
     }
@@ -1444,9 +1498,9 @@ pub(super) mod tests {
                 spacing: 0.5,
                 error: 0.01,
                 daylight: false,
-                threads: all_threads(),
+                rays: 1,
             },
-            &AtomicBool::new(false),
+            &Task::quick(),
         )
         .expect("not stopped");
         assert!(
@@ -1476,9 +1530,50 @@ pub(super) mod tests {
         }
     }
 
+    /// Neither does the ground close under a floor, though a ray or two find
+    /// their way in at its edge.
+    #[test]
+    fn a_floor_laid_on_the_ground_hides_it() {
+        let mut faces = room(Vec3::ZERO, Vec3::new(8.0, 6.0, 4.0));
+        let floor = |z: f32, inset: f32| {
+            quad(
+                Vec3::new(inset, inset, z),
+                Vec3::new(8.0 - inset, inset, z),
+                Vec3::new(8.0 - inset, 6.0 - inset, z),
+                Vec3::new(inset, 6.0 - inset, z),
+            )
+        };
+        faces.extend(floor(0.03, 0.05));
+        let baked = bake(
+            &faces,
+            &mesh(&faces),
+            (&[], UVec3::ZERO),
+            Settings {
+                spacing: 0.5,
+                error: 0.01,
+                daylight: false,
+                rays: 32,
+            },
+            &Task::quick(),
+        )
+        .expect("not stopped");
+        let dims = UVec3::new(8, 6, 4);
+        let cells = grid(&baked, Vec3::ZERO, dims, 1.0);
+        for &i in &cells[(dims.x * dims.y * dims.z) as usize + 1..] {
+            let disc = &baked.discs[i as usize];
+            let covered = (disc.pos[0] - 4.0).abs() < 3.0 && (disc.pos[1] - 3.0).abs() < 2.0;
+            assert!(
+                disc.normal[2] < 0.9 || disc.pos[2] > 0.01 || !covered,
+                "the ground speaks through the floor"
+            );
+        }
+    }
+
     #[test]
     fn a_bake_can_be_stopped() {
         let faces = room(Vec3::ZERO, Vec3::splat(4.0));
+        let task = Task::quick();
+        task.stop();
         let stopped = bake(
             &faces,
             &mesh(&faces),
@@ -1487,9 +1582,9 @@ pub(super) mod tests {
                 spacing: 0.5,
                 error: 0.01,
                 daylight: false,
-                threads: all_threads(),
+                rays: 1,
             },
-            &AtomicBool::new(true),
+            &task,
         );
         assert!(stopped.is_none());
     }
