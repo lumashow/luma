@@ -213,6 +213,7 @@ impl Renderer {
         };
         let fixture_shadows = frame.fixture_shadows && budget.fixture_shadows;
         let fog_tile = budget.fog_tile;
+        let fog_cells = crate::fog_grid::columns([width, height], fog_tile);
         let caster_hash = fixture_shadow_caster_hash(frame, opaque);
         // Everything `draw_depth` rasterises, fixture bodies included: the
         // camera depth and the sun cascades draw the same opaque list.
@@ -2348,8 +2349,8 @@ impl Renderer {
                     pass.set_bind_group(1, &light_index_bg, &[]);
                     pass.set_bind_group(2, &grid_prepare, &[]);
                     pass.dispatch_workgroups(
-                        width.div_ceil(fog_tile).div_ceil(8),
-                        height.div_ceil(fog_tile).div_ceil(8),
+                        fog_cells[0].div_ceil(8),
+                        fog_cells[1].div_ceil(8),
                         1,
                     );
                     drop(pass);
@@ -2391,12 +2392,8 @@ impl Renderer {
                     pass.set_bind_group(1, &light_index_bg, &[]);
                     pass.set_bind_group(2, &grid_classify, &[]);
                     pass.dispatch_workgroups(
-                        width
-                            .div_ceil(fog_tile)
-                            .div_ceil(crate::fog_grid::BLOCK_SIDE),
-                        height
-                            .div_ceil(fog_tile)
-                            .div_ceil(crate::fog_grid::BLOCK_SIDE),
+                        fog_cells[0].div_ceil(crate::fog_grid::BLOCK_SIDE),
+                        fog_cells[1].div_ceil(crate::fog_grid::BLOCK_SIDE),
                         crate::fog_grid::SLICES.div_ceil(crate::fog_grid::BLOCK_SIDE),
                     );
                     drop(pass);
@@ -2418,12 +2415,8 @@ impl Renderer {
                     pass.set_bind_group(1, &light_index_bg, &[]);
                     pass.set_bind_group(2, &grid_write, &[]);
                     pass.dispatch_workgroups(
-                        width
-                            .div_ceil(fog_tile)
-                            .div_ceil(crate::fog_grid::BLOCK_SIDE),
-                        height
-                            .div_ceil(fog_tile)
-                            .div_ceil(crate::fog_grid::BLOCK_SIDE),
+                        fog_cells[0].div_ceil(crate::fog_grid::BLOCK_SIDE),
+                        fog_cells[1].div_ceil(crate::fog_grid::BLOCK_SIDE),
                         crate::fog_grid::SLICES.div_ceil(crate::fog_grid::BLOCK_SIDE),
                     );
                     drop(pass);

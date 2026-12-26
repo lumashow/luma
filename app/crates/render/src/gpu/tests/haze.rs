@@ -582,7 +582,8 @@ fn fog_block_stats_follow_frames_and_resizes() -> anyhow::Result<()> {
     let first = renderer.fog_block_stats()?.expect("classified frame");
     assert_eq!(first.image_size, [127, 97]);
     let tile = crate::fog_grid::TILE_SIZE;
-    let first_grid = [127_u32.div_ceil(tile), 97_u32.div_ceil(tile), 128];
+    let [columns, rows] = crate::fog_grid::columns([127, 97], tile);
+    let first_grid = [columns, rows, crate::fog_grid::SLICES];
     let first_blocks = first_grid.map(|n| n.div_ceil(4));
     assert_eq!(first.grid_size, first_grid);
     assert_eq!(first.blocks, first_blocks);
@@ -628,7 +629,8 @@ fn fog_block_stats_follow_frames_and_resizes() -> anyhow::Result<()> {
     assert_eq!(renderer.fog_block_stats()?.unwrap().counts, first.counts);
     renderer.render_next(&frame, 65, 49, crate::LIVE_SUBFRAMES)?;
     let resized = renderer.fog_block_stats()?.expect("resized frame");
-    let resized_grid = [65_u32.div_ceil(tile), 49_u32.div_ceil(tile), 128];
+    let [columns, rows] = crate::fog_grid::columns([65, 49], tile);
+    let resized_grid = [columns, rows, crate::fog_grid::SLICES];
     let resized_blocks = resized_grid.map(|n| n.div_ceil(4));
     assert_eq!(resized.grid_size, resized_grid);
     assert_eq!(resized.blocks, resized_blocks);
