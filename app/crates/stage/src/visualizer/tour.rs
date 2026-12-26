@@ -22,13 +22,13 @@ impl Move {
     const ALL: [Move; 5] = [Move::Orbit, Move::Zoom, Move::Pan, Move::Fly, Move::Lights];
 
     /// `indoor` is whether the room's dial is its house lights, or the sun.
-    fn says(self, indoor: bool) -> &'static str {
+    fn says(self, house: bool) -> &'static str {
         match self {
             Move::Orbit => "Drag to look around",
             Move::Zoom => "Scroll to zoom",
             Move::Pan => "Drag with the middle button to slide",
             Move::Fly => "Hold the right button and press W A S D to fly",
-            Move::Lights if indoor => "Turn the house lights down on the dial at the right",
+            Move::Lights if house => "Turn the house lights down on the dial at the right",
             Move::Lights => "Set the time of day on the dial at the right",
         }
     }
@@ -94,7 +94,7 @@ impl Visualizer {
     }
 
     pub(super) fn tour_lit(&self, room: VenueEnvironment) -> VenueEnvironment {
-        let dark = matches!(room, VenueEnvironment::Indoor { .. }) && room.house_level() < HOUSE;
+        let dark = room.has_house() && room.house_level() < HOUSE;
         if self.tour.as_ref().is_some_and(|tour| !tour.dialled) && dark {
             room.lit_at(HOUSE)
         } else {
@@ -165,10 +165,7 @@ pub(super) fn card(state: &Visualizer) -> Option<El> {
     let tour = state.tour.as_ref().filter(|_| !state.presentation)?;
     let asking = tour.asking()?;
     let made = tour.made.is_some();
-    let says = asking.says(matches!(
-        state.venue_environment,
-        VenueEnvironment::Indoor { .. }
-    ));
+    let says = asking.says(state.venue_environment.has_house());
     // Clear of the toolbar when it is up.
     let lift = if state.bottom_bar_visible { 48. } else { 0. };
     let icon = if made {

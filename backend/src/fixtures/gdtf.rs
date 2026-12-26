@@ -221,10 +221,15 @@ fn models(source: &mut File, key: &str, notes: &mut Vec<Note>) -> Vec<Model> {
         };
         draws -= mesh.draws;
         indices -= mesh.indices;
-        if !mesh.omitted.is_empty() && reported.insert(model.clone()) {
-            kept.extend(mesh.omitted.iter().map(|what| Note::Omitted {
+        // Light goes through a piece's glass and not through a fixture's.
+        let mut parts = mesh.glb.primitives.iter();
+        let glazed = parts.any(|part| part.material.glass.is_some());
+        let omitted = mesh.omitted.iter().map(ToString::to_string);
+        let omitted = omitted.chain(glazed.then(|| "transparency".into()));
+        if reported.insert(model.clone()) {
+            kept.extend(omitted.map(|what| Note::Omitted {
                 model: model.clone(),
-                what: what.to_string(),
+                what,
             }));
         }
         placed.push(Model {

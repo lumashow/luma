@@ -18,8 +18,8 @@ use crate::viewport::PRESENTATION_SLOTS;
 
 use super::buffers::{local_bounding_sphere, pad_at_least_one, ResidentGeometry};
 use super::camera::{
-    camera_matrices, cascade_cache_keys, cascade_matrices, opaque_depth_hash, sun_casters,
-    world_sphere, CameraMatrices,
+    camera_matrices, cascade_cache_keys, cascade_hash, cascade_matrices, opaque_depth_hash,
+    sun_casters, world_sphere, CameraMatrices,
 };
 use super::descriptors::{
     binding, depth_attachment, depth_attachment_load, depth_attachment_transient,
@@ -1270,7 +1270,11 @@ impl Renderer {
             // every frame was the sun path missing the check the fixture path
             // already had. People move every frame; a cascade twice as coarse
             // shows where they were half as often. A still has no later turn.
-            let mut cascade_keys = cascade_cache_keys(&light_view_proj, depth_hash, crowd_identity);
+            let mut cascade_keys = cascade_cache_keys(
+                &light_view_proj,
+                cascade_hash(frame, opaque),
+                crowd_identity,
+            );
             for (cascade, key) in cascade_keys.iter_mut().enumerate() {
                 let held = self.cascade_shadow_cache[cascade];
                 let waits = temporal && self.crowd_turn % (1 << cascade) != 0;
@@ -1332,9 +1336,10 @@ impl Renderer {
             // of one mesh can share a draw without changing primitive order,
             // including the order of coplanar receivers in the MSAA pass.
             //
-            // The sun cascades leave the ground out (`with_ground` false): it
+            // The sun cascades (`with_ground` false) leave the ground out: it
             // only receives, and its own depth in the map was what a grazing
-            // sun needed a large receiver offset against.
+            // sun needed a large receiver offset against. They take in the
+            // walls only the camera looks through.
             let white_material = self.gpu.white_material.clone();
             let draw_depth = |pass: &mut wgpu::RenderPass, with_ground: bool| {
                 pass.set_vertex_buffer(0, vertex_buf.slice(..));
@@ -1352,6 +1357,12 @@ impl Renderer {
                         pass.draw_indexed(first..last, base, start as u32..end as u32);
                     }
                     start = end;
+                }
+                if !with_ground {
+                    for i in frame.looked_through() {
+                        let (first, last, base) = ranges[frame.draws[i].mesh];
+                        pass.draw_indexed(first..last, base, i as u32..i as u32 + 1);
+                    }
                 }
             };
 
@@ -1846,6 +1857,7 @@ impl Renderer {
                         crate::frame::Transparent::Compass => &pipelines.compass,
                         crate::frame::Transparent::Cables => &pipelines.cables,
                         crate::frame::Transparent::FadingWall => &pipelines.fading_wall,
+                        crate::frame::Transparent::HiddenWall => continue,
                     });
                     draw_range(&mut pass, &transparent[slot..=slot]);
                 }

@@ -52,14 +52,15 @@ impl Frame {
     /// the camera sees it from the side it faces, or not at all. One it sees
     /// nearly edge-on from outside the room fades ([`Self::shown`]): it is
     /// painted last, blended over the room, and kept out of the depth every
-    /// other pass reads, as a hidden one is.
+    /// other pass reads, as a hidden one is. Both still stop the sun
+    /// ([`Self::looked_through`]).
     ///
     /// Run again whenever the camera is replaced after the frame was built.
     pub fn open_room_to_camera(&mut self) {
         let eye = self.camera.eye;
         let opaque = self.draws.len() - self.transparent.len();
         let tail = self.draws.split_off(opaque);
-        let mut fading = Vec::new();
+        let (mut fading, mut hidden) = (Vec::new(), Vec::new());
         for draw in std::mem::take(&mut self.draws) {
             if !self.meshes[draw.mesh].key.starts_with(ROOM_PANEL) {
                 self.draws.push(draw);
@@ -67,7 +68,7 @@ impl Frame {
                 .dot(draw.model.transform_vector3(Vec3::Z))
                 <= 0.0
             {
-                self.room_hidden.push(draw);
+                hidden.push(draw);
             } else if self.shown(&draw) < 1.0 {
                 fading.push(draw);
             } else {
@@ -77,7 +78,21 @@ impl Frame {
         self.draws.extend(tail);
         self.transparent
             .extend(fading.iter().map(|_| Transparent::FadingWall));
-        self.draws.extend(fading);
+        self.transparent
+            .extend(hidden.iter().map(|_| Transparent::HiddenWall));
+        self.draws.extend(fading.into_iter().chain(hidden));
+    }
+
+    /// Where in `draws` the room panels the camera looks through are, fading
+    /// or hidden: walls to the light, and none to the camera.
+    pub(crate) fn looked_through(&self) -> std::ops::Range<usize> {
+        let walls = self
+            .transparent
+            .iter()
+            .rev()
+            .take_while(|kind| matches!(kind, Transparent::FadingWall | Transparent::HiddenWall))
+            .count();
+        self.draws.len() - walls..self.draws.len()
     }
 
     /// How much of `draw` shows, from 0 to 1: all of it, unless it is a room
@@ -287,6 +302,8 @@ pub enum Transparent {
     /// A room panel the camera sees nearly edge-on from outside, fading
     /// ([`Frame::shown`]); in front of everything else in the room.
     FadingWall,
+    /// A room panel between the camera and the room: not painted at all.
+    HiddenWall,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -304,10 +321,6 @@ pub struct Frame {
     /// order. Depth-only passes take the opaque prefix; nothing in the tail
     /// writes depth.
     pub draws: Vec<Draw>,
-    /// The room's walls and ceiling that [`Frame::open_room_to_camera`] took
-    /// out of `draws`: not drawn, and still where light bounces
-    /// (`bounce.rs`).
-    pub room_hidden: Vec<Draw>,
     /// The pipeline each trailing transparent draw is painted with, in paint
     /// order. One list rather than a count per kind: a second count is a
     /// second definition of where the opaque prefix ends.
@@ -1555,10 +1568,7 @@ pub fn build_at(
             Some([_, _, height]) => crate::house::Ceiling::Flat(height),
             None => lib.modelled_ceiling(scene, bounds),
         };
-        if matches!(
-            environment,
-            luma_scene::environment::VenueEnvironment::Indoor { .. }
-        ) {
+        if environment.has_house() {
             let potential = crate::house::lamps(
                 luma_scene::environment::VenueEnvironment::indoor(1.0),
                 bounds,
@@ -1755,7 +1765,6 @@ pub fn build_at(
         meshes: bank.meshes,
         images: bank.images,
         draws,
-        room_hidden: Vec::new(),
         transparent,
         gizmo_pivot,
         fixture_cones,
@@ -2006,8 +2015,9 @@ mod tests {
             1.0,
         );
         let panels = |frame: &Frame| {
-            frame
-                .draws
+            let hidden = frame.transparent.iter();
+            let hidden = hidden.filter(|kind| **kind == Transparent::HiddenWall);
+            frame.draws[..frame.draws.len() - hidden.count()]
                 .iter()
                 .filter(|draw| frame.meshes[draw.mesh].key.starts_with(ROOM_PANEL))
                 .count()
@@ -2063,7 +2073,6 @@ mod tests {
             frame
                 .draws
                 .iter()
-                .chain(&frame.room_hidden)
                 .find(|draw| {
                     frame.meshes[draw.mesh].key.starts_with(ROOM_PANEL)
                         && draw.model.transform_vector3(Vec3::Z).x < -0.9
@@ -2101,9 +2110,9 @@ mod tests {
         frame.camera.eye = Vec3::new(0.0, -30.0, 3.0);
         let partial = wall(&frame);
         assert!(partial > 0.0 && partial < 1.0, "{partial}");
-        let before = frame.draws.len() + frame.room_hidden.len();
+        let before = frame.draws.len();
         frame.open_room_to_camera();
-        assert_eq!(frame.draws.len() + frame.room_hidden.len(), before);
+        assert_eq!(frame.draws.len(), before);
         let opaque = frame.draws.len() - frame.transparent.len();
         assert!(frame.draws[opaque..]
             .iter()

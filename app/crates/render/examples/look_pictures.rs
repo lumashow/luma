@@ -243,7 +243,7 @@ fn render(
     render.look.exposure = picture.exposure;
     render.geometry_shadows = true;
     render.quality = Quality::High;
-    if picture.show.is_some() && matches!(picture.environment, VenueEnvironment::Indoor { .. }) {
+    if picture.show.is_some() && !picture.environment.has_sky() {
         render.room = Some([26.0, 44.0, 9.0]);
     }
     let scene = Scene {

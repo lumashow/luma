@@ -821,9 +821,10 @@ impl RenderSettings {
     /// Indoors, the house downlights provide the direct light, with a small
     /// ambient approximation for room bounce. There is no directional key.
     ///
-    /// Its camera is fixed at the exposure for a lit room indoors. Open air it
-    /// meters ([`Metering::Camera`]): the sky is at its real brightness, and
-    /// from a starlit night to noon is more stops than one exposure holds.
+    /// Its camera is fixed at the exposure for a lit room under no sky. Under
+    /// one it meters ([`Metering::Camera`]): the sky is at its real
+    /// brightness, and from a starlit night to noon, or from a field into the
+    /// building on it, is more stops than one exposure holds.
     ///
     /// `haze` is the room's own atmosphere, for the same reason `environment`
     /// is: both are venue truth, and a venue is only ever drawn under this
@@ -857,15 +858,16 @@ impl RenderSettings {
             wall_shade: luma_scene::venue::WALL_SHADE,
             sky: fill.sky,
             debug_view: DebugView::Pbr,
-            look: match environment {
-                VenueEnvironment::Outdoor { .. } => Look {
+            look: if environment.has_sky() {
+                Look {
                     exposure: Exposure {
                         metering: Metering::Camera,
                         ..Look::NEUTRAL.exposure
                     },
                     ..Look::NEUTRAL
-                },
-                VenueEnvironment::Indoor { .. } => Look::NEUTRAL,
+                }
+            } else {
+                Look::NEUTRAL
             },
             fixture_surface_lighting: true,
             fixture_shadows: true,
@@ -938,13 +940,12 @@ fn is_default_wall_shade(shade: &f32) -> bool {
 }
 
 impl RenderSettings {
-    /// The room's size when it has walls to draw: an indoor room with a
-    /// size. Open air has no walls, whatever size the venue was given while
-    /// it was indoors.
+    /// The room's size when it has walls to draw: a house with a size. Open
+    /// air has no walls, whatever size the venue was given while it was one.
     #[must_use]
     pub fn walls(&self) -> Option<[f32; 3]> {
         self.room
-            .filter(|_| matches!(self.house, Some(VenueEnvironment::Indoor { .. })))
+            .filter(|_| self.house.is_some_and(VenueEnvironment::has_house))
     }
 }
 

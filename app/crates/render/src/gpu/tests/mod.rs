@@ -596,7 +596,6 @@ fn fixture_surface_frame(count: usize) -> Frame {
         })
         .collect();
     Frame {
-        room_hidden: Vec::new(),
         meshes: vec![mesh],
         images: Vec::new(),
         draws: vec![Draw {
@@ -706,7 +705,6 @@ fn overlay_test_frame(
         .into_iter()
         .collect();
     Frame {
-        room_hidden: Vec::new(),
         meshes: vec![mesh],
         images: Vec::new(),
         draws,

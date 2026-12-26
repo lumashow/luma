@@ -396,6 +396,13 @@ fn a_light_turned_off_leaves_no_bounce_behind_in_a_live_view() {
 /// the floor at its foot.
 #[test]
 fn a_wall_the_camera_looks_through_still_bounces_light() {
+    let hidden = |frame: &Frame| {
+        let opaque = frame.draws.len() - frame.transparent.len();
+        let kinds = frame.transparent.clone().into_iter().enumerate();
+        kinds
+            .filter(|(_, kind)| *kind == luma_render::frame::Transparent::HiddenWall)
+            .map(move |(slot, _)| opaque + slot)
+    };
     let mut renderer = Renderer::new().unwrap();
     let mut frame = frame_with(
         VenueEnvironment::indoor(0.0).with_floor(Floor::Concrete),
@@ -405,14 +412,10 @@ fn a_wall_the_camera_looks_through_still_bounces_light() {
         Quality::High,
         Vec::new(),
     );
-    assert_eq!(
-        frame.room_hidden.len(),
-        1,
-        "the near wall is looked through"
-    );
+    assert_eq!(hidden(&frame).count(), 1, "the near wall is looked through");
     // Painted pale, so its bounce shows.
-    for draw in &mut frame.room_hidden {
-        draw.material = MATTE;
+    for index in hidden(&frame).collect::<Vec<_>>() {
+        frame.draws[index].material = MATTE;
     }
     frame.fixture_cones.push(wash(
         Vec3::new(0.0, -3.0, 5.0),

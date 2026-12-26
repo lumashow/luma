@@ -44,7 +44,7 @@ use crate::stage_render::{self, Shot, VenueGeometry, MAX_DIMENSION};
 use crate::sync::triggers::TurnAttribution;
 use crate::sync::venue_files::VenueFiles;
 use luma_scene::audience::{DressCode, MOST_PEOPLE};
-use luma_scene::environment::{HazeAppearance, SkyParams, VenueEnvironment, VenueHaze};
+use luma_scene::environment::{HazeAppearance, VenueEnvironment, VenueHaze};
 use luma_scene::venue_tiles::TileMap;
 use luma_scene::View;
 
@@ -116,7 +116,6 @@ impl VenueHost {
         let width = checked_dimension("width", request.width)?;
         let height = checked_dimension("height", request.height)?;
         let time = self.checked_time(request.t).await?;
-        let lighting = dialed(request.house, request.sun)?;
         if let Some(count) = request.people.filter(|count| *count > MOST_PEOPLE) {
             return Err(HostCallError::new(
                 "invalid_people",
@@ -133,9 +132,7 @@ impl VenueHost {
         // A frame-local light, written over the room's own after it was read
         // and never written back: `venue.environment` is the edit, this is the
         // exposure.
-        if let Some(environment) = lighting {
-            geometry.environment = preview_light(geometry.environment, environment);
-        }
+        geometry.environment = preview_light(geometry.environment, request.house, request.sun)?;
         if geometry.is_empty() {
             return Err(HostCallError::new(
                 "invalid_venue",
@@ -307,30 +304,23 @@ impl VenueHost {
     /// room, here or in the editor, is taken under it. The frame-local
     /// override lives on `venue.render` instead.
     ///
-    /// The scalar picks the mode: `house` is an indoor room's rig, `sun` is the
-    /// sky, and a room is lit by one or the other. `mode` alone switches
-    /// without moving a dial — it keeps the scalar the room already had in that
-    /// mode, or takes that mode's default the first time it is entered.
+    /// Each dial sets its own light and leaves the other: `sun` puts a sky over
+    /// the venue, `house` hangs house lights in it, and `false` for either
+    /// takes that light away. This verb has no azimuth, cloud or floor dial, so
+    /// those stay as they are.
     async fn environment(&self, request: EnvironmentRequest) -> Result<Value, HostCallError> {
-        let dial = dialed(request.house, request.sun)?;
-        let mode = request.mode.as_deref().map(Mode::parse).transpose()?;
-        if let (Some(mode), Some(dial)) = (mode, dial) {
-            if mode != Mode::of(dial) {
-                return Err(HostCallError::new(
-                    "invalid_argument",
-                    format!(
-                        "{}= is the dial of an {} room, so it disagrees with mode={:?}",
-                        Mode::of(dial).dial(),
-                        Mode::of(dial).word(),
-                        mode.word(),
-                    ),
-                ));
-            }
-        }
+        let sun = request
+            .sun
+            .map(|dial| dial.read("sun", -90.0, 90.0))
+            .transpose()?;
+        let house = request
+            .house
+            .map(|dial| dial.read("house", 0.0, 1.0))
+            .transpose()?;
 
         // A pure read never opens a write transaction: an agent looking at the
         // room should not queue behind one that is building in it.
-        if mode.is_none() && dial.is_none() {
+        if sun.is_none() && house.is_none() {
             let mut access = self.read_access().await?;
             return Ok(described(self.current(&mut access).await?));
         }
@@ -341,31 +331,22 @@ impl VenueHost {
                 format!("the venue is not available: {error}"),
             )
         })?;
-        let current = self.current(&mut access).await?;
-        let wanted = match (dial, mode) {
-            (Some(dial), _) => dial,
-            // Mode alone: the room keeps the dial it had, if it had one in this
-            // mode, so switching out and back is not a way to lose a setting.
-            (None, Some(Mode::Indoor)) => VenueEnvironment::indoor(match current {
-                VenueEnvironment::Indoor { .. } => current.house_level(),
-                VenueEnvironment::Outdoor { .. } => VenueEnvironment::default().house_level(),
-            }),
-            (None, Some(Mode::Outdoor)) => VenueEnvironment::outdoor(match current {
-                VenueEnvironment::Outdoor { .. } => current.sun_elevation_deg(),
-                VenueEnvironment::Indoor { .. } => SkyParams::DUSK.sun_elevation_deg,
-            }),
-            (None, None) => unreachable!("a read returned above"),
-        };
-        // This verb has no azimuth, cloud or floor dial, so an outdoor room
-        // keeps the side its sun is on and the weather it has, and either
-        // keeps its floor while the other kind of room does not offer it.
-        let wanted = match current {
-            VenueEnvironment::Outdoor { .. } => wanted
-                .with_sun_azimuth(current.sun_azimuth_deg())
-                .with_clouds(current.clouds()),
-            VenueEnvironment::Indoor { .. } => wanted,
+        let mut wanted = self.current(&mut access).await?;
+        match sun {
+            Some(Some(deg)) => wanted = wanted.with_sun(deg),
+            Some(None) => wanted = wanted.without_sky(),
+            None => {}
         }
-        .with_floor(current.floor());
+        if let Some(level) = house {
+            if level.is_none() && !wanted.has_sky() {
+                return Err(HostCallError::new(
+                    "invalid_argument",
+                    "a venue with no sky keeps its house lights: pass house=0 for darkness, or \
+                     sun= for a sky",
+                ));
+            }
+            wanted = wanted.with_house(level);
+        }
         crate::database::local::venues::set_environment(&mut access, wanted)
             .await
             .map_err(|error| HostCallError::new("internal", error))?;
@@ -1668,88 +1649,51 @@ fn checked_dimension(name: &str, value: u32) -> Result<u32, HostCallError> {
     Ok(value)
 }
 
-/// The words are [`VenueEnvironment::mode`]'s, parsed back — the record, the
-/// verb and the editor's selector spell them once, in the renderer.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Mode {
-    Indoor,
-    Outdoor,
+/// A light's dial: how far it is up, or `false` for none of it.
+#[derive(Clone, Copy, Deserialize)]
+#[serde(untagged)]
+enum Dial {
+    Switch(bool),
+    At(f64),
 }
 
-impl Mode {
-    fn parse(word: &str) -> Result<Self, HostCallError> {
-        match word {
-            "indoor" => Ok(Self::Indoor),
-            "outdoor" => Ok(Self::Outdoor),
-            other => Err(HostCallError::new(
+impl Dial {
+    fn read(self, name: &str, min: f64, max: f64) -> Result<Option<f32>, HostCallError> {
+        match self {
+            Self::Switch(false) => Ok(None),
+            Self::At(value) => in_range(name, value, min, max).map(Some),
+            Self::Switch(true) => Err(HostCallError::new(
                 "invalid_argument",
-                format!("mode is \"indoor\" or \"outdoor\", not {other:?}"),
+                format!("{name} is a number from {min} to {max}, or False for none"),
             )),
         }
     }
-
-    fn of(environment: VenueEnvironment) -> Self {
-        match environment {
-            VenueEnvironment::Indoor { .. } => Self::Indoor,
-            VenueEnvironment::Outdoor { .. } => Self::Outdoor,
-        }
-    }
-
-    fn word(self) -> &'static str {
-        match self {
-            Self::Indoor => "indoor",
-            Self::Outdoor => "outdoor",
-        }
-    }
-
-    /// The one dial this mode has, by the name the caller passes it under.
-    fn dial(self) -> &'static str {
-        match self {
-            Self::Indoor => "house",
-            Self::Outdoor => "sun",
-        }
-    }
 }
 
-/// A saved environment takes its mode from the dial. For a temporary
-/// preview, `preview_light` maps the dial onto the venue's existing mode.
-fn dialed(house: Option<f64>, sun: Option<f64>) -> Result<Option<VenueEnvironment>, HostCallError> {
-    match (house, sun) {
-        (Some(_), Some(_)) => Err(HostCallError::new(
+/// `room` under this frame's own light: a house level, or a sun. A dial the
+/// room does not have moves the light it does have by as much of its travel,
+/// so either is a way to see any venue bright or dark.
+fn preview_light(
+    room: VenueEnvironment,
+    house: Option<f64>,
+    sun: Option<f64>,
+) -> Result<VenueEnvironment, HostCallError> {
+    let house = house
+        .map(|at| in_range("house", at, 0.0, 1.0))
+        .transpose()?;
+    let sun = sun.map(|at| in_range("sun", at, -90.0, 90.0)).transpose()?;
+    if house.is_some() && sun.is_some() && !(room.has_house() && room.has_sky()) {
+        return Err(HostCallError::new(
             "invalid_argument",
-            "a room is lit by its house rig or by the sky, not both: pass house= or sun=",
-        )),
-        (Some(level), None) => Ok(Some(VenueEnvironment::indoor(in_range(
-            "house", level, 0.0, 1.0,
-        )?))),
-        (None, Some(deg)) => Ok(Some(VenueEnvironment::outdoor(in_range(
-            "sun", deg, -90.0, 90.0,
-        )?))),
-        (None, None) => Ok(None),
+            "this venue has one light to set: pass house= or sun=",
+        ));
     }
-}
-
-/// Relight the existing venue without changing its walls, floor or sky.
-fn preview_light(room: VenueEnvironment, dial: VenueEnvironment) -> VenueEnvironment {
-    match dial {
-        VenueEnvironment::Indoor { house_level, .. } => room.lit_at(house_level),
-        VenueEnvironment::Outdoor {
-            sun_elevation_deg, ..
-        } => match room {
-            VenueEnvironment::Outdoor {
-                sun_azimuth_deg,
-                clouds,
-                floor,
-                ..
-            } => VenueEnvironment::Outdoor {
-                sun_elevation_deg,
-                sun_azimuth_deg,
-                clouds,
-                floor,
-            },
-            VenueEnvironment::Indoor { .. } => room.lit_at((sun_elevation_deg + 90.0) / 180.0),
-        },
-    }
+    let lit = house.map_or(room, |level| room.lit_at(level));
+    Ok(match sun {
+        Some(deg) if room.has_sky() => lit.with_sun(deg),
+        Some(deg) => lit.lit_at((deg + 90.0) / 180.0),
+        None => lit,
+    })
 }
 
 fn in_range(name: &str, value: f64, min: f64, max: f64) -> Result<f32, HostCallError> {
@@ -1763,16 +1707,13 @@ fn in_range(name: &str, value: f64, min: f64, max: f64) -> Result<f32, HostCallE
     }
 }
 
-/// One environment as the wire carries it: the mode, and the dial that mode
-/// has. The other mode's dial is `null` rather than zero — a room with no sun
-/// in it does not have a sun at the horizon.
+/// One environment as the wire carries it. The dial of a light the venue does
+/// not have is `null` rather than zero — a room with no sun in it does not have
+/// a sun at the horizon.
 pub(crate) fn environment_record(environment: VenueEnvironment) -> Value {
     json!({
-        "mode": environment.mode(),
-        "house": matches!(environment, VenueEnvironment::Indoor { .. })
-            .then(|| environment.house_level()),
-        "sun": matches!(environment, VenueEnvironment::Outdoor { .. })
-            .then(|| environment.sun_elevation_deg()),
+        "house": environment.has_house().then(|| environment.house_level()),
+        "sun": environment.has_sky().then(|| environment.sun_elevation_deg()),
     })
 }
 
@@ -1781,15 +1722,17 @@ pub(crate) fn environment_record(environment: VenueEnvironment) -> Value {
 /// two numbers itself.
 fn described(environment: VenueEnvironment) -> Value {
     let mut value = environment_record(environment);
-    value["describe"] = Value::String(match environment {
-        VenueEnvironment::Indoor { .. } => {
-            format!("indoor, house at {:.0}%", environment.house_level() * 100.0)
-        }
-        VenueEnvironment::Outdoor { .. } => {
-            let deg = environment.sun_elevation_deg();
-            let side = if deg < 0.0 { "below" } else { "above" };
-            format!("outdoor, sun {:.1}\u{00b0} {side} the horizon", deg.abs())
-        }
+    let sky = if environment.has_sky() {
+        let deg = environment.sun_elevation_deg();
+        let side = if deg < 0.0 { "below" } else { "above" };
+        format!("sun {:.1}\u{00b0} {side} the horizon", deg.abs())
+    } else {
+        String::from("no sky")
+    };
+    value["describe"] = Value::String(if environment.has_house() {
+        format!("{sky}, house at {:.0}%", environment.house_level() * 100.0)
+    } else {
+        sky
     });
     value
 }
@@ -1944,14 +1887,12 @@ struct RemoveGroupRequest {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct EnvironmentRequest {
-    /// `"indoor"` or `"outdoor"`. Alone, it switches without moving a dial.
-    mode: Option<String>,
-    /// How far up the house rig is, 0 to 1. Implies an indoor room.
-    /// Out of range is refused.
-    house: Option<f64>,
-    /// Degrees the sun stands above the horizon, -90 to 90. Implies an
-    /// open-air room. Out of range is refused.
-    sun: Option<f64>,
+    /// How far up the house lights are, 0 to 1, or `false` for none. Out of
+    /// range is refused.
+    house: Option<Dial>,
+    /// Degrees the sun stands above the horizon, -90 to 90, or `false` for no
+    /// sky. Out of range is refused.
+    sun: Option<Dial>,
 }
 
 /// The room's atmosphere. Every field absent is a read; any field present is a
@@ -2642,27 +2583,22 @@ mod tests {
 
     #[test]
     fn preview_changes_the_dial_without_rebuilding_the_room() {
+        let lit = |room, house, sun| preview_light(room, house, sun).unwrap();
         let field = VenueEnvironment::outdoor(-16.0)
             .with_floor(Floor::Grass)
             .with_clouds(CloudCover::Scattered)
             .with_sun_azimuth(110.0);
         let hall = VenueEnvironment::indoor(0.5).with_floor(Floor::Concrete);
-        let full = VenueEnvironment::indoor(1.0);
+        assert_eq!(lit(field, Some(1.0), None), field.with_sun(90.0));
+        assert_eq!(lit(field, None, Some(-16.0)), field);
+        assert_eq!(lit(hall, None, Some(90.0)), hall.with_house(Some(1.0)));
+        assert_eq!(lit(hall, Some(0.5), None), hall);
+        assert!(preview_light(hall, Some(0.5), Some(10.0)).is_err());
+
+        let chapel = field.with_house(Some(0.2));
         assert_eq!(
-            preview_light(field, full),
-            VenueEnvironment::outdoor(90.0)
-                .with_floor(Floor::Grass)
-                .with_clouds(CloudCover::Scattered)
-                .with_sun_azimuth(110.0)
+            lit(chapel, Some(0.6), Some(10.0)),
+            field.with_sun(10.0).with_house(Some(0.6))
         );
-        assert_eq!(
-            preview_light(field, VenueEnvironment::outdoor(-16.0)),
-            field
-        );
-        assert_eq!(
-            preview_light(hall, VenueEnvironment::outdoor(90.0)),
-            full.with_floor(Floor::Concrete)
-        );
-        assert_eq!(preview_light(hall, hall), hall);
     }
 }

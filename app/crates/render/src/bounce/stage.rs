@@ -92,17 +92,11 @@ pub(crate) struct Input {
 /// The draws light bounces among: every opaque one but the lights' own
 /// bodies, which move, and the room's panels the camera hides or fades.
 pub(crate) fn draws(frame: &Frame, opaque: usize) -> impl Iterator<Item = &Draw> {
-    let fading = frame.draws[opaque..]
-        .iter()
-        .zip(&frame.transparent)
-        .filter(|(_, kind)| **kind == crate::frame::Transparent::FadingWall)
-        .map(|(draw, _)| draw);
     frame
         .draws
         .iter()
         .take(opaque)
-        .chain(fading)
-        .chain(&frame.room_hidden)
+        .chain(&frame.draws[frame.looked_through()])
         .filter(|draw| !crate::frame::is_luminaire(frame, draw))
 }
 

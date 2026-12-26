@@ -8,7 +8,7 @@ use std::cell::OnceCell;
 use luma_scene::environment::{CloudCover, Floor};
 use luma_ui::node::{AgentNode as _, NodeFlags, Role};
 use luma_ui::{fonts, glass, ladder, radius};
-use rune::{Cursor, El, Pixels, SurfaceFit, col, el, row, text};
+use rune::{col, el, row, text, Cursor, El, Pixels, SurfaceFit};
 
 const WIDTH: f32 = 114.;
 const HEIGHT: f32 = 52.;
@@ -72,8 +72,8 @@ pictures! {
     CARPET = "floor_carpet",
 }
 
-pub(super) fn place(indoor: bool) -> Option<Pixels> {
-    if indoor { &INDOOR } else { &OUTDOOR }.with(Picture::pixels)
+pub(super) fn place(sky: bool) -> Option<Pixels> {
+    if sky { &OUTDOOR } else { &INDOOR }.with(Picture::pixels)
 }
 
 pub(super) fn sky(clouds: CloudCover) -> Option<Pixels> {
@@ -89,7 +89,7 @@ pub(super) fn sky(clouds: CloudCover) -> Option<Pixels> {
 }
 
 /// Concrete alone is both a room's floor and open ground.
-pub(super) fn floor(floor: Floor, indoor: bool) -> Option<Pixels> {
+pub(super) fn floor(floor: Floor, sky: bool) -> Option<Pixels> {
     match floor {
         Floor::Grass => &GRASS,
         Floor::Dirt => &DIRT,
@@ -97,8 +97,8 @@ pub(super) fn floor(floor: Floor, indoor: bool) -> Option<Pixels> {
         Floor::Beach => &BEACH,
         Floor::GravellySand => &GRAVELLY_SAND,
         Floor::Asphalt => &ASPHALT,
-        Floor::Concrete if indoor => &CONCRETE,
-        Floor::Concrete => &CONCRETE_OUTDOOR,
+        Floor::Concrete if sky => &CONCRETE_OUTDOOR,
+        Floor::Concrete => &CONCRETE,
         Floor::Gravel => &GRAVEL,
         Floor::StageDeck => &STAGE_DECK,
         Floor::HallFloor => &HALL_FLOOR,
@@ -157,10 +157,10 @@ mod tests {
 
     #[test]
     fn every_choice_has_a_picture() {
-        for indoor in [true, false] {
-            assert!(place(indoor).is_some());
-            for &kind in Floor::options(indoor) {
-                assert!(floor(kind, indoor).is_some(), "{kind:?}");
+        for sky in [true, false] {
+            assert!(place(sky).is_some());
+            for kind in Floor::all(sky) {
+                assert!(floor(kind, sky).is_some(), "{kind:?}");
             }
         }
         for clouds in CloudCover::ALL {

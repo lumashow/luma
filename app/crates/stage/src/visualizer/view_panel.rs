@@ -216,6 +216,15 @@ fn render_size_caption(state: &Visualizer) -> Option<El> {
 }
 
 pub(super) fn view_toggle(label: &'static str, checked: bool, control: ViewToggle) -> El {
+    toggle(label, checked, move |s| toggle_view_control(s, control))
+}
+
+/// A labelled switch the width of its column.
+pub(super) fn toggle(
+    label: &'static str,
+    checked: bool,
+    on_press: impl Fn(&mut Luma) + 'static,
+) -> El {
     // Under the shell's instant root the switch would jump: it slides on, on
     // the quick spring, and off on the snap.
     let spring = if checked {
@@ -237,7 +246,7 @@ pub(super) fn view_toggle(label: &'static str, checked: bool, control: ViewToggl
                 .instant_entrances()
                 .motion(spring),
         )
-        .on_press(move |s: &mut Luma| toggle_view_control(s, control))
+        .on_press(move |s: &mut Luma| on_press(s))
         .agent_node_with(Role::Toggle, label, NodeFlags::focused(checked))
 }
 

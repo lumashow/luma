@@ -75,7 +75,7 @@ fn inside(slabs: &[Slab], haze: f32, quality: Quality) -> Frame {
     room(sunny, slabs, haze, quality)
 }
 
-fn room(environment: VenueEnvironment, slabs: &[Slab], haze: f32, quality: Quality) -> Frame {
+fn scene(environment: VenueEnvironment, haze: f32, quality: Quality) -> Scene {
     let haze = VenueHaze {
         enabled: haze > 0.0,
         density: haze,
@@ -91,7 +91,7 @@ fn room(environment: VenueEnvironment, slabs: &[Slab], haze: f32, quality: Quali
         ev100: 4.0,
     };
     let three = |p: Vec3| [p.x, p.z, -p.y];
-    let scene = Scene {
+    Scene {
         id: "daylight".into(),
         times: vec![0.0],
         camera: CameraPose {
@@ -106,7 +106,11 @@ fn room(environment: VenueEnvironment, slabs: &[Slab], haze: f32, quality: Quali
         fixtures: Vec::new(),
         pieces: Vec::new(),
         state: BTreeMap::new(),
-    };
+    }
+}
+
+fn room(environment: VenueEnvironment, slabs: &[Slab], haze: f32, quality: Quality) -> Frame {
+    let scene = scene(environment, haze, quality);
     let mut frame = build_frame(&scene, &BTreeMap::new(), 0.0, &mut library()).unwrap();
     let mesh = frame.meshes.len();
     frame.meshes.push(cube("::daylight-slab"));
@@ -290,4 +294,66 @@ fn a_beam_through_red_glass_leaves_it_red() {
             );
         }
     }
+}
+
+/// A room drawn as six panels opens to a camera outside it. The panel the
+/// camera looks through still keeps the sun out.
+#[test]
+fn a_wall_the_camera_looks_through_still_keeps_the_sun_out() {
+    for quality in Quality::ALL {
+        let floor = |walled: bool| {
+            // The sun is on the camera's side, so it could only reach the
+            // floor by the panels the camera looks through.
+            let sunny = VenueEnvironment::outdoor(50.0)
+                .with_sun_azimuth(90.0)
+                .with_house(walled.then_some(0.0));
+            let mut scene = scene(sunny, 0.0, quality);
+            scene.render.room = Some([12.0, 20.0, 6.0]);
+            scene.render.look.exposure.ev100 = 12.0;
+            let three = |p: Vec3| [p.x, p.z, -p.y];
+            scene.camera = CameraPose {
+                position: three(Vec3::new(0.0, 14.0, 22.0)),
+                target: three(Vec3::ZERO),
+            };
+            let frame = build_frame(&scene, &BTreeMap::new(), 0.0, &mut library()).unwrap();
+            let pixels = picture(
+                &format!("looked-through-{}-{walled}", quality.as_str()),
+                &frame,
+            );
+            // The middle of the picture, which is the middle of the floor.
+            let row = |y: u32| ((y * SIZE.0 + SIZE.0 / 2 - 20) * 4) as usize;
+            let middle: Vec<u8> = (SIZE.1 / 2 - 10..SIZE.1 / 2 + 10)
+                .flat_map(|y| pixels[row(y)..row(y) + 160].to_vec())
+                .collect();
+            mean_rgb(&middle)
+        };
+        let (inside, open) = (floor(true), floor(false));
+        assert!(
+            open > 40.0,
+            "{quality:?}: the open floor is in the sun: {open}"
+        );
+        assert!(
+            inside < 0.05 * open,
+            "{quality:?}: the sun came in: {inside} against {open} in the open"
+        );
+    }
+}
+
+/// House lights light a closed building at midday as they do under no sky, but
+/// for the faint bounces the bake keeps only where daylight could need them.
+#[test]
+fn house_lights_are_the_same_with_a_sky_over_the_roof() {
+    let slabs = [three_walls_and_a_roof(), last_wall(false)].concat();
+    let house = VenueEnvironment::indoor(0.6);
+    let lit = |name: &str, environment: VenueEnvironment| {
+        // The same floor, or its bounce differs.
+        let environment = environment.with_floor(house.floor());
+        let frame = room(environment, &slabs, 0.0, Quality::High);
+        mean_rgb(&picture(&format!("house-{name}"), &frame))
+    };
+    let (none, noon) = (lit("no-sky", house), lit("noon", house.with_sun(60.0)));
+    let dark = lit("dark", house.with_sun(60.0).with_house(None));
+    assert!(dark < 0.05, "{dark}");
+    assert!(noon > 20.0, "{noon}");
+    assert!((noon / none - 1.0).abs() < 0.2, "{noon} against {none}");
 }

@@ -70,9 +70,9 @@ impl SkyParams {
         clouds: CloudCover::Clear,
     };
 
-    /// **This is the environment seam.** [`VenueEnvironment::Outdoor`] carries
-    /// the sun's two angles, and this is the function that turns them into a
-    /// sky: `luma_render::house::fill`'s outdoor arm returns it, and the atmosphere
+    /// **This is the environment seam.** A [`VenueEnvironment`]'s sky carries
+    /// the sun's two angles, and this is the function that turns them into
+    /// what is drawn: `luma_render::house::fill` returns it, and the atmosphere
     /// supplies the background, the ambient and the sun. The renderer prefers
     /// the sky's sun over an authored one whenever `luma_render::scene_desc::RenderSettings::sky` is
     /// set.
@@ -158,9 +158,7 @@ impl CloudCover {
 
 /// Venue truth, like [`CloudCover`]: it sits on the venue's environment
 /// record. Each is a scanned or procedural CC0 material set
-/// (`resources/meshes/floors`), drawn by `luma_render::floor`. An open-air venue
-/// offers the ground kinds and a room offers floor coverings; concrete is
-/// both.
+/// (`resources/meshes/floors`), drawn by `luma_render::floor`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Floor {
@@ -191,6 +189,7 @@ pub enum Floor {
 }
 
 impl Floor {
+    /// Ground.
     pub const OUTDOOR: [Self; 8] = [
         Self::Grass,
         Self::Dirt,
@@ -202,6 +201,7 @@ impl Floor {
         Self::Gravel,
     ];
 
+    /// What a building is floored with; concrete is both.
     pub const INDOOR: [Self; 5] = [
         Self::Concrete,
         Self::StageDeck,
@@ -210,41 +210,43 @@ impl Floor {
         Self::Carpet,
     ];
 
-    #[must_use]
-    pub fn options(indoor: bool) -> &'static [Self] {
-        if indoor {
-            &Self::INDOOR
+    /// Every floor, those that suit a venue under a sky first or last.
+    pub fn all(sky: bool) -> impl Iterator<Item = Self> {
+        let (first, last) = if sky {
+            (&Self::OUTDOOR[..], &Self::INDOOR[..])
         } else {
-            &Self::OUTDOOR
-        }
+            (&Self::INDOOR[..], &Self::OUTDOOR[..])
+        };
+        let rest = last.iter().filter(move |floor| !first.contains(floor));
+        first.iter().chain(rest).copied()
     }
 
-    /// What a venue of this kind stands on until someone chooses: the
-    /// nearest to the floor it had before floors existed. Indoors that was
-    /// black paint; outdoors a plain grey ground.
+    /// What a venue stands on until someone chooses, under a sky or none: the
+    /// nearest to the floor it had before floors existed. Under none that was
+    /// black paint, and under a sky a plain grey ground.
     #[must_use]
-    pub fn default_for(indoor: bool) -> Self {
-        if indoor {
-            Self::BlackStage
-        } else {
+    pub fn default_under(sky: bool) -> Self {
+        if sky {
             Self::Concrete
+        } else {
+            Self::BlackStage
         }
     }
 
     fn is_indoor_default(&self) -> bool {
-        *self == Self::default_for(true)
+        *self == Self::default_under(false)
     }
 
     fn is_outdoor_default(&self) -> bool {
-        *self == Self::default_for(false)
+        *self == Self::default_under(true)
     }
 
     fn indoor_default() -> Self {
-        Self::default_for(true)
+        Self::default_under(false)
     }
 
     fn outdoor_default() -> Self {
-        Self::default_for(false)
+        Self::default_under(true)
     }
 
     #[must_use]
@@ -291,46 +293,70 @@ impl Floor {
 /// agent's offscreen frame — is taken under it. `luma_render::house` is the one
 /// place it turns into light.
 ///
-/// A room is either lit by its own house rig or by the sky. Indoors the one
-/// question is "how far up?" — how bright the house is. Outdoors it is where
-/// the sun is: how high, and from which side. Everything else about either
-/// mode is derived, so there is nothing else to store and nothing that can
-/// disagree.
+/// A venue is a sky and what stands under it. Neither says whether a place is
+/// indoors: that is for its roof and walls to say, which keep the sky out. A
+/// venue may have no sky at all, a black nothing with a floor in it, which is
+/// what every venue without a building was called "indoor" for.
 ///
 /// The dials are read through [`Self::house_level`],
 /// [`Self::sun_elevation_deg`] and [`Self::sun_azimuth_deg`], which clamp or
 /// wrap: a value that arrived from a database column or an agent cannot put
 /// the renderer in a state it has no answer for.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(from = "Record", into = "Record")]
+pub struct VenueEnvironment {
+    sky: Option<Sky>,
+    house: Option<f32>,
+    floor: Floor,
+}
+
+/// The sun and the weather over a venue.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Sky {
+    /// The time of day: -90 (midnight) to 90 (overhead).
+    pub sun_elevation_deg: f32,
+    /// Degrees counter-clockwise from world +X, as
+    /// [`SkyParams::sun_azimuth_deg`].
+    pub sun_azimuth_deg: f32,
+    pub clouds: CloudCover,
+}
+
+/// How the record is written: as the two kinds of venue there used to be. A
+/// copy of the app from before a venue could have a sky and house lights both
+/// still reads every record, and shows one with both as open air.
+#[derive(Serialize, Deserialize)]
 #[serde(tag = "mode", rename_all = "camelCase")]
-pub enum VenueEnvironment {
-    /// A room with a house rig over it. `house_level` is 0 (dark) to 1 (full).
+enum Record {
+    /// A venue with no sky.
     Indoor {
         #[serde(rename = "houseLevel")]
         house_level: f32,
-        /// The floor. A record written before floors existed, or one on
-        /// the default, has no key.
+        /// A record written before floors existed, or one on the default,
+        /// has no key.
         #[serde(
             default = "Floor::indoor_default",
             skip_serializing_if = "Floor::is_indoor_default"
         )]
         floor: Floor,
     },
-    /// Open air. `sun_elevation_deg` is the time of day: -90 (midnight) to
-    /// 90 (overhead).
+    /// A venue under a sky.
     Outdoor {
         #[serde(rename = "sunElevationDeg")]
         sun_elevation_deg: f32,
-        /// Degrees counter-clockwise from world +X, as
-        /// [`SkyParams::sun_azimuth_deg`]. A record written before this dial
-        /// existed reads as [`SkyParams::DUSK`]'s.
+        /// A record written before this dial existed reads as
+        /// [`SkyParams::DUSK`]'s.
         #[serde(rename = "sunAzimuthDeg", default = "dusk_azimuth")]
         sun_azimuth_deg: f32,
-        /// The sky's cloud cover. A record written before clouds existed,
-        /// or one that is clear, has no key: clear is the sky it always had.
+        /// No key when clear: the sky every record had before clouds.
         #[serde(default, skip_serializing_if = "CloudCover::is_clear")]
         clouds: CloudCover,
-        /// The ground, as [`Self::Indoor`]'s floor.
+        /// No key without house lights.
+        #[serde(
+            rename = "houseLevel",
+            default,
+            skip_serializing_if = "Option::is_none"
+        )]
+        house_level: Option<f32>,
         #[serde(
             default = "Floor::outdoor_default",
             skip_serializing_if = "Floor::is_outdoor_default"
@@ -339,24 +365,71 @@ pub enum VenueEnvironment {
     },
 }
 
+impl From<Record> for VenueEnvironment {
+    fn from(record: Record) -> Self {
+        match record {
+            Record::Indoor { house_level, floor } => Self {
+                sky: None,
+                house: Some(house_level),
+                floor,
+            },
+            Record::Outdoor {
+                sun_elevation_deg,
+                sun_azimuth_deg,
+                clouds,
+                house_level,
+                floor,
+            } => Self {
+                sky: Some(Sky {
+                    sun_elevation_deg,
+                    sun_azimuth_deg,
+                    clouds,
+                }),
+                house: house_level,
+                floor,
+            },
+        }
+    }
+}
+
+impl From<VenueEnvironment> for Record {
+    fn from(environment: VenueEnvironment) -> Self {
+        let floor = environment.floor;
+        match environment.sky {
+            None => Self::Indoor {
+                house_level: environment.house_level(),
+                floor,
+            },
+            Some(sky) => Self::Outdoor {
+                sun_elevation_deg: sky.sun_elevation_deg,
+                sun_azimuth_deg: sky.sun_azimuth_deg,
+                clouds: sky.clouds,
+                house_level: environment.house,
+                floor,
+            },
+        }
+    }
+}
+
 /// Where a room's light dial starts while the room is being rigged, as a
 /// fraction of its travel.
 pub const WORK_LIGHT: f32 = 0.75;
 
 impl Default for VenueEnvironment {
-    /// Indoor, house at full: the picture this app has always drawn.
+    /// No sky, house at full: the picture this app has always drawn.
     fn default() -> Self {
         Self::indoor(1.0)
     }
 }
 
 impl VenueEnvironment {
-    /// An indoor room at `level`, clamped to 0..=1.
+    /// No sky, and the house lights at `level`, clamped to 0..=1.
     #[must_use]
     pub fn indoor(level: f32) -> Self {
-        Self::Indoor {
-            house_level: level.clamp(0.0, 1.0),
-            floor: Floor::default_for(true),
+        Self {
+            sky: None,
+            house: Some(level.clamp(0.0, 1.0)),
+            floor: Floor::default_under(false),
         }
     }
 
@@ -364,17 +437,20 @@ impl VenueEnvironment {
     /// at [`SkyParams::DUSK`]'s azimuth.
     #[must_use]
     pub fn outdoor(deg: f32) -> Self {
-        Self::Outdoor {
-            sun_elevation_deg: deg.clamp(-90.0, 90.0),
-            sun_azimuth_deg: SkyParams::DUSK.sun_azimuth_deg,
-            clouds: CloudCover::Clear,
-            floor: Floor::default_for(false),
+        Self {
+            sky: Some(Sky {
+                sun_elevation_deg: deg.clamp(-90.0, 90.0),
+                sun_azimuth_deg: SkyParams::DUSK.sun_azimuth_deg,
+                clouds: CloudCover::Clear,
+            }),
+            house: None,
+            floor: Floor::default_under(true),
         }
     }
 
-    /// The same room with its light dial at `fraction` of its travel: the
-    /// house that bright, or the sun that far up its climb from midnight to
-    /// noon.
+    /// The same venue with its light dial at `fraction` of its travel: its
+    /// house lights that bright, or without any the sun that far up its climb
+    /// from midnight to noon.
     #[must_use]
     pub fn lit_at(self, fraction: f32) -> Self {
         let fraction = if fraction.is_finite() {
@@ -382,165 +458,119 @@ impl VenueEnvironment {
         } else {
             WORK_LIGHT
         };
-        match self {
-            Self::Indoor { floor, .. } => Self::Indoor {
-                house_level: fraction,
-                floor,
-            },
-            Self::Outdoor {
-                sun_azimuth_deg,
-                clouds,
-                floor,
-                ..
-            } => Self::Outdoor {
-                sun_elevation_deg: fraction * 180.0 - 90.0,
-                sun_azimuth_deg,
-                clouds,
-                floor,
-            },
+        if self.has_house() {
+            self.with_house(Some(fraction))
+        } else {
+            self.with_sun(fraction * 180.0 - 90.0)
         }
     }
 
-    /// The same room with the sun at azimuth `deg`, wrapped into 0..=360.
+    /// The same venue with its house lights at `level`, or with none. One
+    /// under no sky keeps some: nothing else would light it.
+    #[must_use]
+    pub fn with_house(self, level: Option<f32>) -> Self {
+        let house = level.map(|level| level.clamp(0.0, 1.0));
+        Self {
+            house: house.or(self.sky.is_none().then_some(0.0)),
+            ..self
+        }
+    }
+
+    /// The same venue under a sky with the sun at `elevation_deg`, whatever
+    /// else its sky was, or clear if it had none.
+    #[must_use]
+    pub fn with_sun(self, elevation_deg: f32) -> Self {
+        let Self { sky, .. } = Self::outdoor(elevation_deg);
+        Self {
+            sky: sky.map(|new| Sky {
+                sun_elevation_deg: new.sun_elevation_deg,
+                ..self.sky.unwrap_or(new)
+            }),
+            ..self
+        }
+    }
+
+    /// The same venue with nothing over it.
+    #[must_use]
+    pub fn without_sky(self) -> Self {
+        Self { sky: None, ..self }.with_house(self.house)
+    }
+
+    /// The same venue with the sun at azimuth `deg`, wrapped into 0..=360.
     #[must_use]
     pub fn with_sun_azimuth(self, deg: f32) -> Self {
-        match self {
-            Self::Indoor { .. } => self,
-            Self::Outdoor {
-                sun_elevation_deg,
-                clouds,
-                floor,
-                ..
-            } => Self::Outdoor {
-                sun_elevation_deg,
+        Self {
+            sky: self.sky.map(|sky| Sky {
                 sun_azimuth_deg: wrap_azimuth(deg),
-                clouds,
-                floor,
-            },
+                ..sky
+            }),
+            ..self
         }
     }
 
     #[must_use]
     pub fn with_clouds(self, clouds: CloudCover) -> Self {
-        match self {
-            Self::Indoor { .. } => self,
-            Self::Outdoor {
-                sun_elevation_deg,
-                sun_azimuth_deg,
-                floor,
-                ..
-            } => Self::Outdoor {
-                sun_elevation_deg,
-                sun_azimuth_deg,
-                clouds,
-                floor,
-            },
+        Self {
+            sky: self.sky.map(|sky| Sky { clouds, ..sky }),
+            ..self
         }
     }
 
     #[must_use]
     pub fn with_floor(self, floor: Floor) -> Self {
-        if !Floor::options(self.is_indoor()).contains(&floor) {
-            return self;
-        }
-        match self {
-            Self::Indoor { house_level, .. } => Self::Indoor { house_level, floor },
-            Self::Outdoor {
-                sun_elevation_deg,
-                sun_azimuth_deg,
-                clouds,
-                ..
-            } => Self::Outdoor {
-                sun_elevation_deg,
-                sun_azimuth_deg,
-                clouds,
-                floor,
-            },
-        }
+        Self { floor, ..self }
     }
 
     #[must_use]
     pub fn floor(self) -> Floor {
-        let floor = match self {
-            Self::Indoor { floor, .. } | Self::Outdoor { floor, .. } => floor,
-        };
-        if Floor::options(self.is_indoor()).contains(&floor) {
-            floor
-        } else {
-            Floor::default_for(self.is_indoor())
-        }
+        self.floor
     }
 
-    fn is_indoor(self) -> bool {
-        matches!(self, Self::Indoor { .. })
+    #[must_use]
+    pub fn has_sky(self) -> bool {
+        self.sky.is_some()
+    }
+
+    /// Whether it is a house, with lights and walls of its own, however dim
+    /// they are now. Under no sky every venue is.
+    #[must_use]
+    pub fn has_house(self) -> bool {
+        self.house.is_some() || self.sky.is_none()
     }
 
     #[must_use]
     pub fn clouds(self) -> CloudCover {
-        match self {
-            Self::Indoor { .. } => CloudCover::Clear,
-            Self::Outdoor { clouds, .. } => clouds,
-        }
+        self.sky.map_or(CloudCover::Clear, |sky| sky.clouds)
     }
 
-    /// How far up the house is, or zero outdoors. Always in 0..=1.
+    /// How far up the house lights are, or zero without any. Always in 0..=1.
     #[must_use]
     pub fn house_level(self) -> f32 {
-        match self {
-            Self::Indoor { house_level, .. } => {
-                if house_level.is_finite() {
-                    house_level.clamp(0.0, 1.0)
-                } else {
-                    0.0
-                }
-            }
-            Self::Outdoor { .. } => 0.0,
-        }
+        self.house
+            .filter(|level| level.is_finite())
+            .map_or(0.0, |level| level.clamp(0.0, 1.0))
     }
 
-    /// The sun's elevation, or zero indoors. Always in -90..=90.
+    /// The sun's elevation, or zero without a sky. Always in -90..=90.
     #[must_use]
     pub fn sun_elevation_deg(self) -> f32 {
-        match self {
-            Self::Indoor { .. } => 0.0,
-            Self::Outdoor {
-                sun_elevation_deg: deg,
-                ..
-            } => {
-                if deg.is_finite() {
-                    deg.clamp(-90.0, 90.0)
-                } else {
-                    0.0
-                }
-            }
-        }
+        self.sky
+            .map(|sky| sky.sun_elevation_deg)
+            .filter(|deg| deg.is_finite())
+            .map_or(0.0, |deg| deg.clamp(-90.0, 90.0))
     }
 
-    /// The sun's azimuth, always in 0..=360. Indoors there is no sun, and
-    /// this is [`SkyParams::DUSK`]'s.
+    /// The sun's azimuth, always in 0..=360, and without a sky
+    /// [`SkyParams::DUSK`]'s.
     #[must_use]
     pub fn sun_azimuth_deg(self) -> f32 {
-        match self {
-            Self::Indoor { .. } => SkyParams::DUSK.sun_azimuth_deg,
-            Self::Outdoor {
-                sun_azimuth_deg, ..
-            } => wrap_azimuth(sun_azimuth_deg),
-        }
-    }
-
-    /// `"indoor"` or `"outdoor"` — the spelling the record, the agent verb and
-    /// the editor's mode selector all use.
-    #[must_use]
-    pub fn mode(self) -> &'static str {
-        match self {
-            Self::Indoor { .. } => "indoor",
-            Self::Outdoor { .. } => "outdoor",
-        }
+        self.sky.map_or(SkyParams::DUSK.sun_azimuth_deg, |sky| {
+            wrap_azimuth(sky.sun_azimuth_deg)
+        })
     }
 
     /// The record spelling and the wire spelling are the same string on
-    /// purpose: an agent reading `luma.venue.environment()`, the editor's mode
-    /// selector and the database column are all looking at one value, and a
+    /// purpose: the editor and the database column are looking at one value, and a
     /// second encoding would be a second place for them to disagree.
     #[must_use]
     pub fn to_record(self) -> String {
@@ -776,34 +806,59 @@ mod tests {
     }
 
     #[test]
-    fn floors_round_trip_per_kind_of_venue_and_the_default_writes_no_key() {
-        for indoor in [true, false] {
-            let room = if indoor {
-                VenueEnvironment::indoor(0.5)
-            } else {
+    fn floors_round_trip_and_the_default_writes_no_key() {
+        for sky in [true, false] {
+            let venue = if sky {
                 VenueEnvironment::outdoor(12.0).with_clouds(CloudCover::Storm)
+            } else {
+                VenueEnvironment::indoor(0.5)
             };
-            assert_eq!(room.floor(), Floor::default_for(indoor));
-            assert!(!room.to_record().contains("floor"), "{}", room.to_record());
-            for &floor in Floor::options(indoor) {
-                let chosen = room.with_floor(floor);
+            assert_eq!(venue.floor(), Floor::default_under(sky));
+            assert!(
+                !venue.to_record().contains("floor"),
+                "{}",
+                venue.to_record()
+            );
+            let floors: Vec<Floor> = Floor::all(sky).collect();
+            for &floor in &floors {
+                let chosen = venue.with_floor(floor);
                 assert_eq!(VenueEnvironment::from(chosen.to_record()), chosen);
                 assert_eq!(chosen.floor(), floor);
+                assert_eq!(floors.iter().filter(|&&other| other == floor).count(), 1);
             }
+            assert!(Floor::all(!sky).all(|floor| floors.contains(&floor)));
         }
-        // A room offers no grass, and an open-air venue no carpet.
-        let indoor = VenueEnvironment::indoor(0.5);
-        assert_eq!(indoor.with_floor(Floor::Grass), indoor);
-        let outdoor = VenueEnvironment::outdoor(12.0).with_floor(Floor::Gravel);
-        assert_eq!(outdoor.with_floor(Floor::Carpet), outdoor);
         // Moving the sun and changing the weather keep the ground.
-        let moved = outdoor
+        let moved = VenueEnvironment::outdoor(12.0)
+            .with_floor(Floor::Gravel)
             .with_sun_azimuth(10.0)
             .with_clouds(CloudCover::Storm);
         assert_eq!(moved.floor(), Floor::Gravel);
         // Records from before floors existed read as the default.
         let old = VenueEnvironment::from(String::from(r#"{"mode":"indoor","houseLevel":0.3}"#));
         assert_eq!(old.floor(), Floor::BlackStage);
+    }
+
+    /// A venue with a sky and house lights both is a record older copies of
+    /// the app read as open air, and one they wrote comes back as it was.
+    #[test]
+    fn a_house_under_a_sky_is_written_as_open_air_with_one_key_more() {
+        let field = VenueEnvironment::outdoor(20.0).with_clouds(CloudCover::Wispy);
+        let hall = field.with_house(Some(0.4));
+        assert!(!field.has_house() && !field.to_record().contains("houseLevel"));
+        assert!(hall.has_house() && hall.has_sky());
+        assert_eq!(VenueEnvironment::from(hall.to_record()), hall);
+        assert!(hall.to_record().contains(r#""mode":"outdoor""#));
+        assert_eq!(hall.with_house(None), field);
+        assert_eq!(hall.house_level(), 0.4);
+        // Its light dial is its house lights', and its sky stays.
+        assert_eq!(hall.lit_at(1.0), field.with_house(Some(1.0)));
+
+        let room = VenueEnvironment::indoor(0.4).with_floor(Floor::Carpet);
+        assert_eq!(VenueEnvironment::from(room.to_record()), room);
+        assert!(room.with_house(None).has_house(), "nothing else lights it");
+        assert_eq!(room.with_sun(20.0).without_sky(), room);
+        assert_eq!(hall.without_sky().house_level(), 0.4);
     }
 
     #[test]
@@ -830,12 +885,9 @@ mod tests {
         assert_eq!(at(-30.0), 330.0);
         assert_eq!(at(f32::NAN), SkyParams::DUSK.sun_azimuth_deg);
         // Stored past the range by another writer, read back in range.
-        let stored = VenueEnvironment::Outdoor {
-            sun_elevation_deg: 10.0,
-            sun_azimuth_deg: 725.0,
-            clouds: CloudCover::Clear,
-            floor: Floor::Concrete,
-        };
+        let stored = VenueEnvironment::from(String::from(
+            r#"{"mode":"outdoor","sunElevationDeg":10.0,"sunAzimuthDeg":725.0}"#,
+        ));
         assert_eq!(stored.sun_azimuth_deg(), 5.0);
         // Indoors there is no sun to turn.
         let indoor = VenueEnvironment::indoor(0.5);

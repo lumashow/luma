@@ -131,10 +131,7 @@ async fn a_member_edits_the_room_its_rig_and_its_set() {
     let (services, venue, stage) = shared(directory.path()).await;
 
     // The visualizer's environment, floor and haze.
-    let environment = VenueEnvironment::Indoor {
-        house_level: 0.25,
-        floor: Floor::Concrete,
-    };
+    let environment = VenueEnvironment::indoor(0.25).with_floor(Floor::Concrete);
     let haze = VenueHaze {
         enabled: false,
         ..VenueHaze::default()
