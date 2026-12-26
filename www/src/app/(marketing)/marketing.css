@@ -141,7 +141,7 @@ a:focus-visible {
   font-family: var(--font-sans);
   font-size: 0.9375rem;
 }
-.download {
+.discord {
   cursor: pointer;
   display: inline-flex;
   align-items: center;
@@ -153,16 +153,8 @@ a:focus-visible {
   font-weight: 500;
   transition: background-color 0.15s;
 }
-.download:hover {
+.discord:hover {
   background: #fff;
-}
-.quiet {
-  text-decoration: underline;
-  text-decoration-color: rgb(251 250 247 / 0.4);
-  text-underline-offset: 5px;
-}
-.quiet:hover {
-  text-decoration-color: currentColor;
 }
 .fineprint {
   margin-top: 14px;
@@ -171,19 +163,6 @@ a:focus-visible {
   color: rgb(251 250 247 / 0.75);
   text-shadow: 0 1px 10px rgb(14 14 14 / 0.6);
 }
-.fineprint .quiet {
-  color: var(--color-paper);
-  text-underline-offset: 3px;
-}
-.fineprint code {
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-  font-size: 0.9em;
-  color: var(--color-paper);
-  user-select: all;
-  /* On a narrow screen the command moves to a line of its own, whole. */
-  display: inline-block;
-}
-
 /* ------------------------------------------------------------- the window */
 
 .window {
