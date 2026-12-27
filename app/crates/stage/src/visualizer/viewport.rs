@@ -32,15 +32,34 @@ pub(super) struct IdleKey {
 /// behind them.
 const SETTLE_FRAMES: u32 = 16;
 
-/// A stage whose inputs hold still, and what it draws before it may rest.
-pub(super) struct Idle {
-    pub(super) key: IdleKey,
-    /// Frames still to submit.
-    pub(super) frames: u32,
-    /// The stage's clock when the exposure and the focus have got to where
-    /// they go ([`luma_render::settles_s`]): a rest before that freezes them
-    /// half way.
-    pub(super) until: f64,
+/// What a stage whose inputs hold still draws before it may rest. Only what
+/// is drawn counts: behind another window nothing settles.
+#[derive(Debug, Default, PartialEq)]
+pub(super) struct Settle {
+    frames: u32,
+    /// Until the exposure and the focus are where they go
+    /// ([`luma_render::settles_s`]): a rest before that freezes them half way.
+    seconds: f64,
+}
+
+impl Settle {
+    /// From the frame that shows a change on.
+    fn after_change(look: &scene_desc::Look) -> Self {
+        Self {
+            frames: SETTLE_FRAMES + 1,
+            seconds: f64::from(luma_render::settles_s(look)),
+        }
+    }
+
+    /// A frame of `interval` seconds was submitted.
+    fn drew(&mut self, interval: f64) {
+        self.frames = self.frames.saturating_sub(1);
+        self.seconds = (self.seconds - interval).max(0.0);
+    }
+
+    fn done(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 impl Visualizer {
@@ -270,7 +289,6 @@ impl Visualizer {
                     // Whether the inputs are the last frame's.
                     let mut still = false;
                     let rest = if interacting
-                        || moving_haze
                         || strobing
                         // Nobody holds still for long.
                         || people > 0
@@ -279,8 +297,6 @@ impl Visualizer {
                         stage.idle = None;
                         false
                     } else {
-                        // Built only here: a stage that cannot rest has no
-                        // use for a copy of the whole universe.
                         let key = IdleKey {
                             time_bits: time.to_bits(),
                             camera,
@@ -295,20 +311,13 @@ impl Visualizer {
                             bakes: luma_render::bakes_landed(),
                         };
                         match &mut stage.idle {
-                            Some(idle) if idle.key == key => {
+                            Some((held, settle)) if *held == key => {
                                 still = true;
-                                idle.frames == 0 && clock >= idle.until
+                                settle.done() && !moving_haze
                             }
                             slot => {
-                                let settles = luma_render::settles_s(&key_controls.look);
-                                *slot = Some(Idle {
-                                    key,
-                                    // The frame that shows the change, and
-                                    // then the frames it settles over: each
-                                    // one submitted counts one off.
-                                    frames: SETTLE_FRAMES + 1,
-                                    until: clock + f64::from(settles),
-                                });
+                                let settle = Settle::after_change(&key_controls.look);
+                                *slot = Some((key, settle));
                                 false
                             }
                         }
@@ -364,8 +373,8 @@ impl Visualizer {
                                 return Ok(completed);
                             }
                             stage.clock.submitted(clock);
-                            if let Some(idle) = &mut stage.idle {
-                                idle.frames = idle.frames.saturating_sub(1);
+                            if let Some((_, settle)) = &mut stage.idle {
+                                settle.drew(interval);
                             }
                             gpu.submit(LiveFrameInputs {
                                 scene,
@@ -887,4 +896,34 @@ fn plate(message: String) -> El {
         .center()
         .child(luma_ui::caption(message.clone()))
         .agent_node(Role::Text, message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A slow stage settles for as long as a fast one, and neither rests
+    /// before its shadow maps are drawn.
+    #[test]
+    fn a_stage_rests_when_it_has_drawn_both_the_frames_and_the_time() {
+        let mut look = scene_desc::Look::STAGE;
+        look.exposure.metering = scene_desc::Metering::Eye;
+        let settles = f64::from(luma_render::settles_s(&look));
+        let drawn = |look: &scene_desc::Look, interval: f64| {
+            let mut settle = Settle::after_change(look);
+            let mut frames = 0;
+            while !settle.done() {
+                settle.drew(interval);
+                frames += 1;
+            }
+            frames
+        };
+        for interval in [1.0 / 120.0, 1.0 / 15.0] {
+            let shown = f64::from(drawn(&look, interval)) * interval;
+            assert!((settles..settles + 2.0 * interval).contains(&shown));
+        }
+        look.exposure.metering = scene_desc::Metering::Manual;
+        look.optics.focus = scene_desc::Focus::Everything;
+        assert!(drawn(&look, 1.0) > SETTLE_FRAMES);
+    }
 }

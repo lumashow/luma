@@ -291,6 +291,7 @@ fn a_model_that_cannot_be_drawn_keeps_its_note_and_the_lens() {
 fn modes_share_the_mesh_and_each_reports_its_omissions() {
     let mut glass = grey(0.1);
     glass["alphaMode"] = json!("BLEND");
+    glass["pbrMetallicRoughness"]["baseColorFactor"][3] = json!(0.5);
     let mut file = moving_file(SIZED, &[("models/gltf/base.glb", glb(&glass, 1))]);
     let [a, b] = ["Standard", "Extended"].map(|mode| {
         let def = definition(&mut file, "models", mode).unwrap();

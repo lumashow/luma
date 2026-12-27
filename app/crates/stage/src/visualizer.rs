@@ -263,7 +263,7 @@ struct Stage {
     told: usage::Told,
     /// The inputs of the last submitted frame, with what the renderer still
     /// needs to settle on them; `None` while inputs keep changing.
-    idle: Option<Idle>,
+    idle: Option<(IdleKey, Settle)>,
     resting: bool,
     /// Recorded by a measuring element that is mounted whether or not there is
     /// a renderer, because the builder's own layer projects sockets into these
