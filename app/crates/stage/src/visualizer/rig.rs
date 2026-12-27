@@ -63,12 +63,13 @@ impl Visualizer {
                 return;
             };
             state.composite_landed(installed);
+            // First: the lens decides how far back the view of the rig is.
+            state.render_controls.apply_settings(&settings);
             let wanted = if state.rig_generation == 0 {
                 state.rig_loaded(loaded, sockets)
             } else {
                 Default::default()
             };
-            state.render_controls.apply_settings(&settings);
             let warm = state.warm_assets();
             load_models(s, venue.clone(), wanted);
             let Some(warm) = warm else {

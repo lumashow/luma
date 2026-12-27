@@ -411,6 +411,10 @@ pub(super) fn set_view_value(s: &mut Luma, control: ViewValue, value: f32) {
         return;
     };
     state.render_controls.set(control, value);
+    if matches!(control, ViewValue::FocalLength) {
+        // Zoomed where it stands, as a lens is.
+        state.camera.fov_y_deg = state.render_controls.look.optics.fov_y_deg();
+    }
     match control {
         ViewValue::RenderScale => {
             let percent = state.render_controls.render_scale_percent;
@@ -456,6 +460,20 @@ pub(super) fn set_view_metering(s: &mut Luma, metering: scene_desc::Metering) {
     };
     let metered = state.stage.borrow().exposure_ev;
     state.render_controls.set_metering(metering, metered);
+    save_look(s);
+}
+
+pub(super) fn set_view_focus(s: &mut Luma, focus: scene_desc::Focus) {
+    let Some(state) = crate::visualizer_mut(s) else {
+        return;
+    };
+    let optics = &mut state.render_controls.look.optics;
+    if focus == scene_desc::Focus::Manual && optics.focus != focus {
+        // It starts on what the view turns about.
+        optics.focus_m = state.camera.radius;
+    }
+    optics.focus = focus;
+    *optics = optics.sanitized();
     save_look(s);
 }
 

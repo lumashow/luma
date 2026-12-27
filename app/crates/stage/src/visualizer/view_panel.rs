@@ -1,6 +1,6 @@
 use super::settings::{
-    set_debug_view, set_view_lens, set_view_metering, set_view_quality, set_view_tone,
-    set_view_value, toggle_view_control, toggle_view_menu,
+    set_debug_view, set_view_focus, set_view_lens, set_view_metering, set_view_quality,
+    set_view_tone, set_view_value, toggle_view_control, toggle_view_menu,
 };
 use super::*;
 use luma_lib::settings::RENDER_SCALE_RANGE;
@@ -65,7 +65,7 @@ pub(super) fn view_page(state: &Visualizer) -> El {
 pub(super) fn camera_page(state: &Visualizer) -> El {
     page([
         exposure_controls(state),
-        glare_controls(state),
+        lens_controls(state),
         footage_controls(state),
     ])
 }
@@ -143,9 +143,10 @@ fn exposure_controls(state: &Visualizer) -> El {
         })
 }
 
-/// The lens the stage is seen through, which sets the glare round every
-/// light at its physical strength.
-fn glare_controls(state: &Visualizer) -> El {
+/// The lens the stage is seen through: how wide it sees, the glare round every
+/// light at its physical strength, and what of the stage is in focus.
+fn lens_controls(state: &Visualizer) -> El {
+    let optics = state.render_controls.look.optics;
     let lens = state.render_controls.look.glare;
     let mut choices = luma_ui::float::segmented();
     for choice in scene_desc::Lens::ALL {
@@ -160,9 +161,52 @@ fn glare_controls(state: &Visualizer) -> El {
                 .agent_node(Role::Toggle, name),
         );
     }
-    col()
+    let mut focus = luma_ui::float::segmented();
+    for choice in scene_desc::Focus::ALL {
+        let name = match choice {
+            scene_desc::Focus::Everything => "All",
+            scene_desc::Focus::Auto => "Auto",
+            scene_desc::Focus::Manual => "Manual",
+        };
+        focus = focus.child(
+            luma_ui::float::segment(name, optics.focus == choice, format!("focus-{name}"))
+                .on_press(move |s: &mut Luma| set_view_focus(s, choice))
+                .agent_node(Role::Toggle, name),
+        );
+    }
+    let range = |range: std::ops::RangeInclusive<f32>| (*range.start(), *range.end());
+    let (shortest, longest) = range(scene_desc::Optics::FOCAL_MM);
+    let (widest, narrowest) = range(scene_desc::Optics::F_STOP);
+    let (nearest, farthest) = range(scene_desc::Optics::FOCUS_M);
+    let rows = col()
         .gap(8.)
         .child(choice_row("Lens", choices.agent_node(Role::Card, "Lens")))
+        // The camera's own, which a view of a small room widens.
+        .child(view_value(
+            "Focal length (mm)",
+            scene_desc::Optics::focal_mm_for(state.camera.fov_y_deg),
+            shortest,
+            longest,
+            ViewValue::FocalLength,
+        ))
+        .child(view_value(
+            "Aperture (f/)",
+            optics.f_stop,
+            widest,
+            narrowest,
+            ViewValue::Aperture,
+        ))
+        .child(choice_row("Focus", focus.agent_node(Role::Card, "Focus")));
+    if optics.focus != scene_desc::Focus::Manual {
+        return rows;
+    }
+    rows.child(view_value(
+        "Focus distance (m)",
+        optics.focus_m,
+        nearest,
+        farthest,
+        ViewValue::FocusDistance,
+    ))
 }
 
 fn footage_controls(state: &Visualizer) -> El {
@@ -265,6 +309,8 @@ pub(super) fn view_value(
         // A tenth of a stop: finer than anyone can see, coarse enough that a
         // drag does not stop on 0.37.
         ViewValue::Compensation | ViewValue::Ev100 => (0.1, 1.0),
+        ViewValue::FocalLength => (1.0, 2.0),
+        ViewValue::Aperture | ViewValue::FocusDistance => (0.1, 2.0),
         _ => (0.01, 1.0),
     };
     scrub_row(
