@@ -20,7 +20,7 @@ use gltf::json::validation::Validate;
 use gltf::mesh::{Mode, Semantic};
 use gltf::texture::WrappingMode;
 
-use super::{read_primitive, reversed, Glb, Image, Maps, Node, Primitive};
+use super::{read_primitive, reversed, solidify, Glb, Image, Maps, Node, Primitive};
 
 /// The largest file read.
 pub const MAX_FILE_BYTES: u64 = 256 * 1024 * 1024;
@@ -234,6 +234,7 @@ pub fn import_within(bytes: &[u8], siblings: &Siblings, budget: &mut Budget) -> 
         nodes.iter().any(|node| !node.primitives.is_empty()),
         "the model has nothing to draw"
     );
+    solidify(&mut importer.primitives, &importer.images);
     let glb = Glb {
         nodes,
         primitives: importer.primitives,
@@ -1113,6 +1114,36 @@ pub(super) mod tests {
                 assert!((area(mode, corners, indexed) - 1.0).abs() < 1e-6);
             }
         }
+    }
+
+    /// Exporters set solid walls to blend. What covers everything hides what
+    /// is behind it, whatever the file calls it.
+    #[test]
+    fn a_blended_material_is_glass_only_where_something_shows_through() {
+        let see_through = |alpha: f32, texel: Option<u8>| {
+            let mut model = Model::triangle();
+            let mut pbr = json!({ "baseColorFactor": [0.5, 0.5, 0.5, alpha] });
+            if let Some(texel) = texel {
+                let mut picture = image::RgbaImage::from_pixel(2, 2, image::Rgba([9, 9, 9, 255]));
+                picture.put_pixel(1, 1, image::Rgba([9, 9, 9, texel]));
+                let view = model.view(&png(picture));
+                model.add(
+                    "images",
+                    json!({ "bufferView": view, "mimeType": "image/png" }),
+                );
+                model.json["textures"] = json!([{ "source": 0 }]);
+                pbr["baseColorTexture"] = json!({ "index": 0 });
+            }
+            model.json["materials"] =
+                json!([{ "alphaMode": "BLEND", "pbrMetallicRoughness": pbr }]);
+            model.json["meshes"][0]["primitives"][0]["material"] = json!(0);
+            model.import().glb.primitives[0].material.glass.is_some()
+        };
+        assert!(!see_through(1.0, None));
+        assert!(!see_through(1.0, Some(255)));
+        assert!(see_through(0.4, None));
+        assert!(see_through(0.4, Some(255)));
+        assert!(see_through(1.0, Some(128)));
     }
 
     #[test]

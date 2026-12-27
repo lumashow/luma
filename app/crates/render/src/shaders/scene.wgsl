@@ -678,7 +678,9 @@ fn glass_through(base: vec3<f32>, glass: vec4<f32>, texel: vec4<f32>) -> vec3<f3
     let color = base * texel.rgb;
     var tint = color * glass.y;
     if glass.x > 1.5 {
-        tint = color / max(max(color.r, max(color.g, color.b)), 1e-4) * (1.0 - (1.0 - glass.y) * texel.a);
+        let most = max(color.r, max(color.g, color.b));
+        let hue = select(vec3<f32>(1.0), color / max(most, 1e-20), most > 0.0);
+        tint = hue * (1.0 - (1.0 - glass.y) * texel.a);
     }
     return pow(tint, vec3<f32>(glass.z));
 }

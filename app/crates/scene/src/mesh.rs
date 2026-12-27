@@ -103,7 +103,10 @@ impl Material {
         };
         let color = self.base_color * texel.truncate();
         let tint = if glass.blended {
-            color / color.max_element().max(1e-4) * (1.0 - (1.0 - glass.share) * texel.w)
+            // Black has no hue: it lets through less of every colour.
+            let most = color.max_element();
+            let hue = if most > 0.0 { color / most } else { Vec3::ONE };
+            hue * (1.0 - (1.0 - glass.share) * texel.w)
         } else {
             color * glass.share
         };
@@ -483,7 +486,8 @@ pub fn load(path: &Path) -> anyhow::Result<Glb> {
             walk(&node, None, &buffers, &mut nodes, &mut primitives);
         }
     }
-    let images = images.iter().map(to_rgba8).collect();
+    let images: Vec<Image> = images.iter().map(to_rgba8).collect();
+    solidify(&mut primitives, &images);
     Ok(Glb {
         nodes,
         primitives,
@@ -827,6 +831,27 @@ fn read_primitive(
     })
 }
 
+/// Make solid what is only exported as see-through: a material set to blend
+/// whose colour and texture leave nothing uncovered.
+fn solidify(primitives: &mut [Primitive], images: &[Image]) {
+    let mut covers: HashMap<usize, bool> = HashMap::new();
+    for primitive in primitives {
+        let material = &mut primitive.material;
+        let covered = material
+            .glass
+            .is_some_and(|glass| glass.blended && glass.share == 0.0)
+            && primitive.base_color_image.is_none_or(|at| {
+                *covers.entry(at).or_insert_with(|| {
+                    let (texels, _) = images[at].rgba.as_chunks::<4>();
+                    texels.iter().all(|texel| texel[3] == u8::MAX)
+                })
+            });
+        if covered {
+            material.glass = None;
+        }
+    }
+}
+
 /// What `material` lets light through, if it does. A cut-out (`MASK`) is
 /// solid here.
 fn see_through(material: &gltf::Material, closed: impl Fn() -> bool) -> Option<Glass> {
@@ -923,6 +948,18 @@ mod tests {
             assert!(sheet.x > sheet.y && sheet.y > sheet.z && sheet.x <= 0.6 + 1e-6);
         }
         assert_eq!(Material::default().through(Vec4::ONE), Vec3::ZERO);
+
+        // Smoked glass: black, and as clear as its alpha says.
+        let smoked = Material {
+            base_color: Vec3::ZERO,
+            glass: Some(Glass {
+                share: 0.6,
+                blended: true,
+                closed: false,
+            }),
+            ..Material::default()
+        };
+        assert_eq!(smoked.through(Vec4::ONE), Vec3::splat(0.6));
     }
 
     use super::Glb;
