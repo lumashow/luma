@@ -1,4 +1,4 @@
--- Every synced row names the venues it is synced with.
+-- Every synced row names whom it is synced with.
 --
 -- PowerSync makes one bucket for each value a sync rule filters by, and stops
 -- syncing an account that needs more than 1000. A clip was filtered by its
@@ -6,9 +6,13 @@
 -- track in its venues, and importing a big library into a venue cut its
 -- members off. With the venue on the row, an account needs one per venue.
 --
---   clips.venue_id      the venue of its score
---   tracks.venue_ids    every venue with a live score of the track
+--   clips.venue_id         the venue of its score
+--   clips.private_to       who owns its score, when that is in no venue
+--   tracks.venue_ids       every venue with a live score of the track
 --   <analysis>.venue_ids   its track's
+--
+-- A row whose parent is deleted names nobody: a device that is sent a row
+-- without its parent cannot apply the download, and hears nothing more.
 --
 -- Only the server writes them. A trigger works each out from the rows it
 -- follows on every write, whatever the write said, so a client can neither
@@ -16,8 +20,11 @@
 
 begin;
 
-alter table public.clips add column venue_id text;
+alter table public.clips add column venue_id text, add column private_to uuid;
 alter table public.tracks add column venue_ids text[] not null default '{}';
+-- A track finds its analysis by its id. This is the one such table indexed
+-- for live rows alone, and each track would read all of it.
+create index track_beat_validations_track on public.track_beat_validations (track_id);
 
 -- ---------------------------------------------------------------------------
 -- A change to these columns follows another row's change. It is not an edit:
@@ -36,8 +43,9 @@ declare
     claimed text;
     scope text;
     venue text;
-    -- The venues the server copies onto a row from the rows it follows.
-    followed constant text := case tg_table_name when 'clips' then 'venue_id' else 'venue_ids' end;
+    -- What the server copies onto a row from the rows it follows.
+    followed constant text[] := case tg_table_name
+        when 'clips' then array['venue_id', 'private_to'] else array['venue_ids'] end;
 begin
     if tg_op <> 'INSERT' then
         before_row := to_jsonb(old) - followed;
@@ -117,7 +125,11 @@ end
 $$;
 
 -- ---------------------------------------------------------------------------
--- What a row's venues are.
+-- Whom a row is for.
+--
+-- A parent that changes finds the children that are there and waits for any
+-- being written, so those need no more. One that is new to it holds it first,
+-- or each would miss the other's change.
 -- ---------------------------------------------------------------------------
 
 create function public.clip_follows_score() returns trigger
@@ -126,7 +138,13 @@ security definer
 set search_path = ''
 as $$
 begin
-    new.venue_id := (select score.venue_id from public.scores score where score.id = new.score_id);
+    if tg_op = 'INSERT' or new.score_id <> old.score_id then
+        perform 1 from public.scores score where score.id = new.score_id for no key update;
+    end if;
+    select score.venue_id, case when score.venue_id is null then score.uid end
+    into new.venue_id, new.private_to
+    from public.scores score
+    where score.id = new.score_id and score.deleted_at is null;
     return new;
 end
 $$;
@@ -140,6 +158,7 @@ begin
     new.venue_ids := array(
         select distinct score.venue_id from public.scores score
         where score.track_id = new.id
+          and new.deleted_at is null
           and score.venue_id is not null
           and score.deleted_at is null
         order by score.venue_id);
@@ -153,6 +172,9 @@ security definer
 set search_path = ''
 as $$
 begin
+    if tg_op = 'INSERT' or new.track_id <> old.track_id then
+        perform 1 from public.tracks track where track.id = new.track_id for no key update;
+    end if;
     new.venue_ids := coalesce(
         (select track.venue_ids from public.tracks track where track.id = new.track_id), '{}');
     return new;
@@ -173,8 +195,12 @@ declare
     followed text;
 begin
     if tg_op <> 'DELETE' then
-        update public.clips set venue_id = new.venue_id
-        where score_id = new.id and venue_id is distinct from new.venue_id;
+        -- Each clip's own trigger reads what it now is.
+        update public.clips set venue_id = venue_id
+        where score_id = new.id
+          and (venue_id, private_to) is distinct from (
+              case when new.deleted_at is null then new.venue_id end,
+              case when new.deleted_at is null and new.venue_id is null then new.uid end);
     end if;
     for followed in
         select distinct id from unnest(array[
@@ -210,6 +236,11 @@ begin
 end
 $$;
 
+revoke all on function
+    public.clip_follows_score(), public.track_follows_scores(), public.analysis_follows_track(),
+    public.score_leads(), public.track_leads()
+from public, anon, authenticated;
+
 create trigger clips_venue before insert or update on public.clips
     for each row execute function public.clip_follows_score();
 create trigger tracks_venues before insert or update on public.tracks
@@ -237,8 +268,8 @@ create trigger scores_lead_new after insert or delete on public.scores
     for each row execute function public.score_leads();
 create trigger scores_lead after update on public.scores
     for each row
-    when ((old.track_id, old.venue_id, old.deleted_at)
-          is distinct from (new.track_id, new.venue_id, new.deleted_at))
+    when ((old.uid, old.track_id, old.venue_id, old.deleted_at)
+          is distinct from (new.uid, new.track_id, new.venue_id, new.deleted_at))
     execute function public.score_leads();
 create trigger tracks_lead_new after insert on public.tracks
     for each row when (new.venue_ids <> '{}') execute function public.track_leads();

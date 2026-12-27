@@ -357,8 +357,8 @@ after it. A new migration adds its line here.
   sees the build replaying the edit. Refuse incompatible edits as a unit
   and verify the output skips any blocks whose widths disagree with the mode.
 - `20261226230000_rows_name_their_venues.sql` — then redeploy
-  `powersync/sync-config.yaml`, which filters by the `venue_id` and
-  `venue_ids` it adds. The deploy replaces every bucket, so each device
+  `powersync/sync-config.yaml`, which filters by the `venue_id`,
+  `private_to` and `venue_ids` it adds. The deploy replaces every bucket, so each device
   downloads its library again once. Older clients are unaffected: the columns
   are the server's, and no client reads or writes them. Server only; there is
   no local migration

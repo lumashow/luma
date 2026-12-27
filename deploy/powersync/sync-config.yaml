@@ -10,10 +10,14 @@
 # an account past 1000 of them, or past 1000 rows from its parameter queries
 # (PSYNC_S2305). So a rule filters by the user or by a venue and by nothing
 # else, and an account costs one bucket for each venue it can open, however
-# much is in them. A row that is not a venue's child names its venues in a
-# column the server keeps: `clips.venue_id`, and `venue_ids` on a track and
-# its analysis (20261226230000_rows_name_their_venues.sql).
+# much is in them. A row that is not a venue's child names whom it is for in
+# columns the server keeps: `clips.venue_id` and `private_to`, and `venue_ids`
+# on a track and its analysis (20261226230000_rows_name_their_venues.sql).
 # `a_big_venue_costs_its_members_no_more_buckets` holds this.
+#
+# A device that is sent a row without its parent cannot apply the download and
+# hears nothing more, so a child is sent to whom its parent is, never by what
+# its writer put on it.
 #
 # A device holds live rows only (docs/design/data-layer.md). The server never
 # deletes a source row, it sets `deleted_at`, so every rule on a source table
@@ -46,7 +50,8 @@ streams:
       - SELECT * FROM drafts WHERE uid = auth.user_id()
       # A score with no venue is private authoring; it still needs its rows.
       - SELECT * FROM scores WHERE uid = auth.user_id() AND venue_id IS NULL AND deleted_at IS NULL
-      - SELECT * FROM clips WHERE uid = auth.user_id() AND venue_id IS NULL AND deleted_at IS NULL
+      # A clip's own `uid` is whatever its writer said. Whose it is, its score says.
+      - SELECT * FROM clips WHERE private_to = auth.user_id() AND deleted_at IS NULL
 
   venue:
     auto_subscribe: true
