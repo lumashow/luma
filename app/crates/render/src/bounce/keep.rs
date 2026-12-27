@@ -122,7 +122,8 @@ fn prune(dir: &Path) -> io::Result<()> {
         let path = entry?.path();
         if path
             .extension()
-            .is_some_and(|extension| extension == EXTENSION)
+            // And what a save that never ended left behind.
+            .is_some_and(|extension| extension == EXTENSION || extension == "part")
         {
             let meta = fs::metadata(&path)?;
             kept.push((meta.modified()?, meta.len(), path));

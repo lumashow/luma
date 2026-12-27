@@ -13,6 +13,11 @@
 //! bounce between them, `B = D + K B`, and what is kept is `K + K² + K³ …`,
 //! summed until a bounce adds nothing. It is smooth, since each bounce blurs
 //! the one before, so whole groups stand for far patches as in the links.
+//!
+//! One patch's row of that sum is `k + k K + k K² …`, with `k` its own row of
+//! `K`: it needs no other patch's. So each is found alone and turned to links
+//! at once, and the whole table, which for a big stage is gigabytes, is never
+//! held.
 
 use glam::Vec3;
 
@@ -24,18 +29,6 @@ use super::task::Task;
 const MOST: usize = 48;
 /// A bounce that adds less than this share of what is there is the last.
 const DONE: f32 = 0.002;
-
-/// One row a patch of a square table of colours.
-struct Table {
-    side: usize,
-    cells: Vec<Vec3>,
-}
-
-impl Table {
-    fn row(&self, p: usize) -> &[Vec3] {
-        &self.cells[p * self.side..(p + 1) * self.side]
-    }
-}
 
 /// Each patch's links to nodes, one per node: what its own discs' links to it
 /// bring, times what they send on.
@@ -75,24 +68,63 @@ fn single(
         .collect()
 }
 
-/// `table`'s rows averaged over each group's patches.
-fn grouped(table: &Table, patches: &[Patch], groups: &[Group]) -> Table {
-    let cells = groups
-        .iter()
-        .flat_map(|group| {
-            let mut mean = vec![Vec3::ZERO; table.side];
-            for p in group.start as usize..(group.start + group.count) as usize {
-                let share = patches[p].area / group.area.max(1e-9);
-                for (sum, cell) in mean.iter_mut().zip(table.row(p)) {
-                    *sum += *cell * share;
+/// A row being summed, and room to work in.
+#[derive(Default)]
+struct Row {
+    /// What each patch is worth to it after the bounces so far.
+    sum: Vec<Vec3>,
+    /// The last bounce's part of that, and the next one's.
+    last: Vec<Vec3>,
+    next: Vec<Vec3>,
+    /// What whole groups are worth to it, until it is shared out.
+    whole: Vec<Vec3>,
+}
+
+impl Row {
+    /// Sum patch `p`'s, over the links `one` of a single bounce.
+    fn find(&mut self, p: usize, one: &[Vec<(u32, Vec3)>], patches: &[Patch], groups: &[Group]) {
+        let side = patches.len();
+        self.sum.clear();
+        self.sum.resize(side, Vec3::ZERO);
+        self.last.clear();
+        self.last.resize(side, Vec3::ZERO);
+        self.last[p] = Vec3::ONE;
+        for bounce in 0..=MOST {
+            self.next.clear();
+            self.next.resize(side, Vec3::ZERO);
+            self.whole.clear();
+            self.whole.resize(groups.len(), Vec3::ZERO);
+            for (sent, links) in self.last.iter().zip(one) {
+                if *sent == Vec3::ZERO {
+                    continue;
+                }
+                for &(node, weight) in links {
+                    match (node as usize).checked_sub(side) {
+                        None => self.next[node as usize] += *sent * weight,
+                        Some(group) => self.whole[group] += *sent * weight,
+                    }
                 }
             }
-            mean
-        })
-        .collect();
-    Table {
-        side: table.side,
-        cells,
+            for (group, whole) in groups.iter().zip(&self.whole) {
+                if *whole == Vec3::ZERO {
+                    continue;
+                }
+                for q in group.start as usize..(group.start + group.count) as usize {
+                    self.next[q] += *whole * patches[q].area / group.area.max(1e-9);
+                }
+            }
+            let mut added = 0.0;
+            let mut all = 0.0;
+            for (sum, next) in self.sum.iter_mut().zip(&self.next) {
+                *sum += *next;
+                added += next.element_sum();
+                all += sum.element_sum();
+            }
+            std::mem::swap(&mut self.last, &mut self.next);
+            if bounce > 0 && added <= DONE * all {
+                break;
+            }
+        }
     }
 }
 
@@ -106,51 +138,13 @@ pub(crate) fn links(
     error: f32,
     task: &Task,
 ) -> Option<(Vec<u32>, Vec<Link>)> {
-    let side = patches.len();
     let one = single(discs, patches, starts, links);
-    let mut table = Table {
-        side,
-        cells: vec![Vec3::ZERO; side * side],
-    };
-    for _ in 0..MOST {
-        let means = grouped(&table, patches, groups);
-        // A patch's next row: what each node it sees sends of its own, and
-        // of the bounces so far.
-        let rows = task.run(side, 0, |run, (): &mut ()| {
-            let mut out = Vec::with_capacity(run.len() * side);
-            for p in run {
-                let mut row = vec![Vec3::ZERO; side];
-                for &(node, weight) in &one[p] {
-                    let node = node as usize;
-                    let sent = if node < side {
-                        row[node] += weight;
-                        table.row(node)
-                    } else {
-                        let group = &groups[node - side];
-                        for q in group.start as usize..(group.start + group.count) as usize {
-                            row[q] += weight * patches[q].area / group.area.max(1e-9);
-                        }
-                        means.row(node - side)
-                    };
-                    for (cell, sent) in row.iter_mut().zip(sent) {
-                        *cell += weight * *sent;
-                    }
-                }
-                out.extend(row);
-            }
-            out
-        })?;
-        let next: Vec<Vec3> = rows.concat();
-        let sum = |cells: &[Vec3]| cells.iter().map(|cell| cell.element_sum()).sum::<f32>();
-        let (before, after) = (sum(&table.cells), sum(&next));
-        table.cells = next;
-        if after - before <= DONE * after {
-            break;
-        }
-    }
-    let rows = task.run(side, 0, |run, (): &mut ()| {
-        run.map(|p| gathered(table.row(p), patches, groups, discs.len(), error))
-            .collect::<Vec<_>>()
+    let rows = task.run(patches.len(), 0, |run, row: &mut Row| {
+        run.map(|p| {
+            row.find(p, &one, patches, groups);
+            gathered(&row.sum, patches, groups, discs.len(), error)
+        })
+        .collect::<Vec<_>>()
     })?;
     let mut out_starts = vec![0u32];
     let mut out = Vec::new();
