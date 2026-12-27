@@ -404,7 +404,8 @@ pub struct Frame {
     /// flashes run on it, not on transport time, so both keep moving while
     /// playback is paused. A golden pins it.
     pub time: f32,
-    /// Whether it shows what the last one did. The meter remembers a show
+    /// Whether it shows what the ones before it did, for longer than a show
+    /// holds a look between its flashes. The meter remembers a show
     /// over its flashes; a picture that holds still is metered as it is, or
     /// a bright one before it would keep it dark for a minute.
     pub still: bool,
