@@ -14,7 +14,8 @@
 # the target directory of both workspaces. Deleting it costs one cold build.
 #
 # LUMA_*, CARGO_TERM_COLOR and CARGO_INCREMENTAL pass into the box; nothing
-# else of the caller's environment does.
+# else of the caller's environment does. LUMA_BOX_NETWORK=host lets it reach
+# servers on this machine's loopback.
 set -euo pipefail
 
 repo=$(cd "$(dirname "$0")/../.." && pwd)
@@ -52,9 +53,12 @@ fi
 if [[ -t 0 && -t 1 ]]; then
     options+=(--interactive --tty)
 fi
+if [[ -n ${LUMA_BOX_NETWORK:-} ]]; then
+    options+=(--network "$LUMA_BOX_NETWORK")
+fi
 for name in $(compgen -e); do
     case $name in
-        LUMA_BOX_CACHE) ;;
+        LUMA_BOX_*) ;;
         LUMA_* | CARGO_TERM_COLOR | CARGO_INCREMENTAL) options+=(--env "$name") ;;
     esac
 done

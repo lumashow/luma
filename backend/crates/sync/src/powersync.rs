@@ -1,13 +1,14 @@
 use std::{collections::HashSet, future::Future, path::Path, pin::Pin, time::Duration};
 
 pub use ::powersync as sdk;
-pub use powersync_http::Client as HttpClient;
 use sdk::{env::PowerSyncEnvironment, schema::Schema, ConnectionPool, PowerSyncDatabase};
 use sqlx::{
     sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions},
     SqliteConnection, SqlitePool,
 };
+mod http;
 mod tasks;
+pub use http::HttpClient;
 use tasks::Task;
 
 #[derive(Debug, thiserror::Error)]

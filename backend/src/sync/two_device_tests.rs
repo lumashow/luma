@@ -1875,6 +1875,373 @@ async fn every_venue_child_shape_reaches_a_member() {
     a.close().await;
     b.close().await;
 }
+/// PowerSync stops syncing an account that needs more than 1000 buckets, or
+/// whose parameter queries return more than 1000 rows. What an account costs
+/// may grow with the venues it opens, never with what is in them.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the PowerSync test containers; see deploy/test-stack/run.py"]
+async fn a_big_venue_costs_its_members_no_more_buckets() {
+    let Some(containers) = Containers::from_env() else {
+        eprintln!("skipping: LUMA_TEST_POWERSYNC_URL / _POSTGREST_URL / _JWT_SECRET unset");
+        return;
+    };
+    let directory = tempfile::tempdir().expect("temp dir");
+    let a = device(&directory.path().join("a"), &containers, USER).await;
+    let b = device(&directory.path().join("b"), &containers, OTHER).await;
+
+    let (venue, score, code) = (unique("venue"), unique("score"), unique("code"));
+    seed(&a.sql, USER, &venue, &score, &[("one", 0.0)]).await;
+    sqlx::query("UPDATE venues SET share_code = ? WHERE id = ?")
+        .bind(&code)
+        .bind(&venue)
+        .execute(&a.sql)
+        .await
+        .expect("share code");
+    wait_for_upload(&a.sql).await;
+    assert_eq!(rpc_join(&containers, OTHER, &code).await, venue);
+    settles(
+        &b.sql,
+        &count("clips", "score_id", &score),
+        "1",
+        "the venue",
+    )
+    .await;
+
+    // Past both limits, with a clip on every score: an import of a library.
+    let admin = admin(&containers).await;
+    for statement in [
+        "INSERT INTO tracks (id, uid, track_hash, title)
+         SELECT $1 || '-' || n, $2::uuid, $1 || '-' || n, 'Song' FROM generate_series(1, 1100) n",
+        "INSERT INTO scores (id, uid, track_id, venue_id)
+         SELECT $1 || '-s' || n, $2::uuid, $1 || '-' || n, $1 FROM generate_series(1, 1100) n",
+        "INSERT INTO clips (id, uid, score_id, label, name, graph_json, graph, start, duration,
+             seed, selection_json, z_index, blend_mode)
+         SELECT $1 || '-c' || n, $2::uuid, $1 || '-s' || n, 'c', 'Strobe',
+                '{\"version\":1,\"nodes\":{}}', '', 0, 4, '1', '{\"all\":true}', 0, 'replace'
+         FROM generate_series(1, 1100) n",
+    ] {
+        sqlx::query(statement)
+            .bind(&venue)
+            .bind(USER)
+            .execute(&admin)
+            .await
+            .unwrap_or_else(|error| panic!("{statement}: {error}"));
+    }
+
+    for device in [&a, &b] {
+        for (table, column) in [("tracks", "id"), ("scores", "id"), ("clips", "id")] {
+            settles(
+                &device.sql,
+                &format!(
+                    "SELECT CAST(COUNT(*) AS TEXT) FROM {table} WHERE {column} LIKE '{venue}-%'"
+                ),
+                if table == "tracks" { "1101" } else { "1100" },
+                &format!("the venue's {table}"),
+            )
+            .await;
+        }
+    }
+    // One for each venue the account opens, one for the account, and the one
+    // the SDK keeps for itself. Other tests share the accounts, so the venues
+    // are counted here and not assumed.
+    for device in [&a, &b] {
+        settles(
+            &device.sql,
+            "SELECT CAST((SELECT COUNT(*) FROM ps_buckets)
+                 <= (SELECT COUNT(*) FROM venues) + 2 AS TEXT)",
+            "1",
+            "a bucket for each venue",
+        )
+        .await;
+    }
+
+    a.close().await;
+    b.close().await;
+}
+
+/// A song is a member's to see while a score of it stands in a venue they can
+/// open, with its beat grid and clips, and is theirs in no other way: the
+/// venues a row names are the server's to write.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the PowerSync test containers; see deploy/test-stack/run.py"]
+async fn a_song_follows_its_scores_between_venues() {
+    use serde_json::json;
+    let Some(containers) = Containers::from_env() else {
+        eprintln!("skipping: LUMA_TEST_POWERSYNC_URL / _POSTGREST_URL / _JWT_SECRET unset");
+        return;
+    };
+    let directory = tempfile::tempdir().expect("temp dir");
+    let a = device(&directory.path().join("a"), &containers, USER).await;
+    let b = device(&directory.path().join("b"), &containers, OTHER).await;
+
+    let (private, shared) = (unique("private"), unique("shared"));
+    let (score, code) = (unique("score"), unique("code"));
+    seed(&a.sql, USER, &private, &score, &[("one", 0.0)]).await;
+    let track = format!("{private}-track");
+    for statement in [
+        format!(
+            "INSERT INTO venues (id, uid, name, role, share_code)
+             VALUES ('{shared}', '{USER}', 'Shared', 'owner', '{code}')"
+        ),
+        format!(
+            "INSERT INTO track_beats (id, track_id, uid, beats_json, downbeats_json)
+             VALUES ('{}', '{track}', '{USER}', '[]', '[]')",
+            id()
+        ),
+    ] {
+        sqlx::query(sqlx::AssertSqlSafe(statement.clone()))
+            .execute(&a.sql)
+            .await
+            .unwrap_or_else(|error| panic!("{statement}: {error}"));
+    }
+    wait_for_upload(&a.sql).await;
+    assert_eq!(rpc_join(&containers, OTHER, &code).await, shared);
+    settles(
+        &b.sql,
+        &count("venues", "id", &shared),
+        "1",
+        "the shared venue",
+    )
+    .await;
+
+    // Naming the venue on the row is not a way in.
+    let (status, _) = try_rest(
+        &containers,
+        USER,
+        reqwest::Method::PATCH,
+        &format!("/tracks?id=eq.{track}"),
+        Some(&json!({ "venue_ids": [shared], "title": "Borealis" })),
+    )
+    .await;
+    assert!(status.is_success(), "renaming the track: {status}");
+    let named: Vec<String> = sqlx::query_scalar("SELECT venue_ids FROM tracks WHERE id = $1")
+        .bind(&track)
+        .fetch_one(&admin(&containers).await)
+        .await
+        .expect("the track's venues");
+    assert_eq!(named, [private.clone()]);
+
+    let move_to = |venue: String| {
+        let (pool, score) = (a.sql.clone(), score.clone());
+        async move {
+            sqlx::query("UPDATE scores SET venue_id = ? WHERE id = ?")
+                .bind(venue)
+                .bind(score)
+                .execute(&pool)
+                .await
+                .expect("move the score");
+            wait_for_upload(&pool).await;
+        }
+    };
+    let shapes = [
+        ("scores", "id", score.as_str()),
+        ("clips", "score_id", score.as_str()),
+        ("tracks", "id", track.as_str()),
+        ("track_beats", "track_id", track.as_str()),
+    ];
+    for (venue, held) in [(&shared, "1"), (&private, "0")] {
+        move_to(venue.clone()).await;
+        for (table, column, scope) in shapes {
+            settles(
+                &b.sql,
+                &count(table, column, scope),
+                held,
+                &format!("{table} with the score in {venue}"),
+            )
+            .await;
+        }
+    }
+    for (table, column, scope) in shapes {
+        settles(&a.sql, &count(table, column, scope), "1", "the owner's own").await;
+    }
+
+    a.close().await;
+    b.close().await;
+}
+
+/// The server renames `venue`, and `device` hears of it: a device that was
+/// sent a row it cannot apply hears nothing more, and says nothing.
+async fn still_hears(admin: &sqlx::PgPool, device: &Database, venue: &str, who: &str) {
+    let name = unique("renamed");
+    sqlx::query("UPDATE venues SET name = $1 WHERE id = $2")
+        .bind(&name)
+        .bind(venue)
+        .execute(admin)
+        .await
+        .expect("rename the venue");
+    settles(
+        &device.sql,
+        &format!("SELECT ifnull((SELECT name FROM venues WHERE id = '{venue}'), '')"),
+        &name,
+        &format!("what {who} hears"),
+    )
+    .await;
+}
+
+const CLIP: &str = "INSERT INTO clips
+        (id, uid, score_id, label, name, graph_json, graph, start, duration, seed,
+         selection_json, z_index, blend_mode)
+     VALUES ($1, $2::uuid, $3, 'c', 'Strobe', '{\"version\":1,\"nodes\":{}}', '', 0, 4, '1',
+             '{\"all\":true}', 0, 'replace')";
+
+/// A clip says who wrote it in a column its writer fills in. It goes where its
+/// score goes, whatever that says.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the PowerSync test containers; see deploy/test-stack/run.py"]
+async fn a_clip_goes_to_whom_its_score_does_and_not_to_whom_it_names() {
+    let Some(containers) = Containers::from_env() else {
+        eprintln!("skipping: LUMA_TEST_POWERSYNC_URL / _POSTGREST_URL / _JWT_SECRET unset");
+        return;
+    };
+    let directory = tempfile::tempdir().expect("temp dir");
+    let a = device(&directory.path().join("a"), &containers, USER).await;
+    let b = device(&directory.path().join("b"), &containers, OTHER).await;
+    let admin = admin(&containers).await;
+    let (venue, keep) = (unique("venue"), unique("keep"));
+    let (score, code) = (unique("score"), unique("code"));
+    seed(&a.sql, USER, &venue, &score, &[("one", 0.0)]).await;
+    seed(&a.sql, USER, &keep, &unique("score"), &[]).await;
+    sqlx::query("UPDATE venues SET share_code = ? WHERE id = ?")
+        .bind(&code)
+        .bind(&venue)
+        .execute(&a.sql)
+        .await
+        .expect("share the venue");
+    wait_for_upload(&a.sql).await;
+    rpc_join(&containers, OTHER, &code).await;
+
+    // A stranger's private score, with a clip in the owner's name.
+    let (track, theirs, forged) = (unique("track"), unique("theirs"), unique("forged"));
+    let (status, body) = try_rest(
+        &containers,
+        STRANGER,
+        reqwest::Method::POST,
+        "/rpc/upload_transaction",
+        Some(&serde_json::json!({ "operations": [
+            { "table": "tracks", "id": track, "op": "PUT",
+              "data": { "uid": STRANGER, "track_hash": track, "title": "x" } },
+            { "table": "scores", "id": theirs, "op": "PUT",
+              "data": { "uid": STRANGER, "track_id": track, "name": "p" } },
+            { "table": "clips", "id": forged, "op": "PUT",
+              "data": { "uid": USER, "score_id": theirs, "name": "x", "label": "c",
+                        "graph_json": "{\"version\":1,\"nodes\":{}}", "graph": "",
+                        "start": 0, "duration": 4, "seed": "1",
+                        "selection_json": "{\"all\":true}", "z_index": 0,
+                        "blend_mode": "replace" } },
+        ]})),
+    )
+    .await;
+    assert!(
+        status.is_success(),
+        "a clip in another's name: {status} {body}"
+    );
+
+    // And one from before the write rules: a member's clip on the owner's
+    // score, which then leaves the venue.
+    sqlx::query(CLIP)
+        .bind(unique("clip"))
+        .bind(OTHER)
+        .bind(&score)
+        .execute(&admin)
+        .await
+        .expect("a member's clip");
+    let clips = count("clips", "score_id", &score);
+    settles(&b.sql, &clips, "2", "the member's view of the score").await;
+    sqlx::query("UPDATE scores SET venue_id = NULL WHERE id = ?")
+        .bind(&score)
+        .execute(&a.sql)
+        .await
+        .expect("take the score out of the venue");
+    wait_for_upload(&a.sql).await;
+    settles(&b.sql, &clips, "0", "the member's view once it left").await;
+    settles(&a.sql, &clips, "2", "the owner's private score").await;
+
+    let fresh = device(&directory.path().join("fresh"), &containers, USER).await;
+    still_hears(&admin, &a, &keep, "the owner").await;
+    still_hears(&admin, &b, &venue, "the member").await;
+    still_hears(&admin, &fresh, &keep, "the owner's new device").await;
+    settles(
+        &fresh.sql,
+        &count("clips", "id", &forged),
+        "0",
+        "the stranger's clip",
+    )
+    .await;
+    for device in [a, b, fresh] {
+        device.close().await;
+    }
+}
+
+/// Two devices at once: one changes a score while the other adds a clip to it.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the PowerSync test containers; see deploy/test-stack/run.py"]
+async fn a_clip_written_while_its_score_changes_goes_where_the_score_went() {
+    let Some(containers) = Containers::from_env() else {
+        eprintln!("skipping: LUMA_TEST_POWERSYNC_URL / _POSTGREST_URL / _JWT_SECRET unset");
+        return;
+    };
+    let directory = tempfile::tempdir().expect("temp dir");
+    let a = device(&directory.path().join("a"), &containers, USER).await;
+    let admin = admin(&containers).await;
+    let (venue, other) = (unique("venue"), unique("other"));
+    let (deleted, moved) = (unique("deleted"), unique("moved"));
+    seed(&a.sql, USER, &venue, &deleted, &[]).await;
+    seed(&a.sql, USER, &other, &moved, &[]).await;
+    wait_for_upload(&a.sql).await;
+
+    for (score, change, goes) in [
+        (&deleted, "deleted_at = now()".to_owned(), None),
+        (&moved, format!("venue_id = '{venue}'"), Some(venue.clone())),
+    ] {
+        let mut first = admin.begin().await.expect("a transaction");
+        let mut second = admin.begin().await.expect("a transaction");
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE scores SET {change} WHERE id = '{score}'"
+        )))
+        .execute(&mut *first)
+        .await
+        .expect("change the score");
+        let clip = unique("clip");
+        let writes = tokio::spawn({
+            let (clip, score) = (clip.clone(), score.clone());
+            async move {
+                sqlx::query(CLIP)
+                    .bind(clip)
+                    .bind(USER)
+                    .bind(score)
+                    .execute(&mut *second)
+                    .await
+                    .expect("add a clip");
+                second.commit().await.expect("commit the clip");
+            }
+        });
+        // It waits for the change it would have missed.
+        let waiting = "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+             WHERE wait_event_type = 'Lock' AND query LIKE 'INSERT INTO clips%')";
+        while !writes.is_finished()
+            && !sqlx::query_scalar::<_, bool>(waiting)
+                .fetch_one(&admin)
+                .await
+                .expect("who waits")
+        {
+            tokio::task::yield_now().await;
+        }
+        first.commit().await.expect("commit the change");
+        writes.await.expect("the clip");
+        let (named, private): (Option<String>, bool) =
+            sqlx::query_as("SELECT venue_id, private_to IS NOT NULL FROM clips WHERE id = $1")
+                .bind(&clip)
+                .fetch_one(&admin)
+                .await
+                .expect("whom the clip is for");
+        assert_eq!((named, private), (goes, false), "after {change}");
+    }
+    still_hears(&admin, &a, &venue, "the owner").await;
+    let fresh = device(&directory.path().join("fresh"), &containers, USER).await;
+    still_hears(&admin, &fresh, &venue, "a new device").await;
+    a.close().await;
+    fresh.close().await;
+}
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs the PowerSync test containers; see deploy/test-stack/run.py"]
@@ -3721,7 +4088,10 @@ async fn rows_sent_to_a_build_without_their_table_are_there_after_it_updates() {
         )
         .await
         .expect("import");
-    let parked = "SELECT COUNT(*) || '' FROM ps_untyped WHERE type = 'venue_files'";
+    // This venue's: the account holds other tests' files too.
+    let parked = &format!(
+        "SELECT COUNT(*) || '' FROM ps_untyped WHERE type = 'venue_files' AND id LIKE '{venue}:%'"
+    );
     settles(&b.sql, parked, "1", "the row the older build cannot place").await;
     b.close().await;
 
