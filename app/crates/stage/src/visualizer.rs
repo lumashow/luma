@@ -261,9 +261,9 @@ struct Stage {
     /// runs every frame, so it drains this.
     pending_hitch: Option<Vec<FrameSample>>,
     told: usage::Told,
-    /// The inputs of the last submitted frame, with the settle countdown the
-    /// renderer still needs on them; `None` while inputs keep changing.
-    idle: Option<(IdleKey, u32)>,
+    /// The inputs of the last submitted frame, with what the renderer still
+    /// needs to settle on them; `None` while inputs keep changing.
+    idle: Option<(IdleKey, Settle)>,
     resting: bool,
     /// Recorded by a measuring element that is mounted whether or not there is
     /// a renderer, because the builder's own layer projects sockets into these

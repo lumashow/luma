@@ -14,8 +14,9 @@ pub(crate) const UNCLEARED: wgpu::PipelineCompilationOptions<'static> =
 /// see `scene_bindings.wgsl`.
 pub(super) fn scene_bindings_wgsl() -> String {
     format!(
-        "{}{}{}{}{}{}{}{}{}{}{}",
+        "{}{}{}{}{}{}{}{}{}{}{}{}",
         scene_max(),
+        include_str!("../shaders/glass_map.wgsl"),
         crate::haze_field::prelude(),
         include_str!("../shaders/medium.wgsl"),
         include_str!("../shaders/scene_bindings.wgsl"),
@@ -39,20 +40,22 @@ pub(crate) fn scene_max() -> String {
 /// group-0 layout) that both volumetric passes prepend.
 pub(super) fn beam_transport_wgsl() -> String {
     format!(
-        "{}{}{}{}const CACHE_K: u32 = {}u;\n{}{}",
+        "{}{}{}{}const CACHE_K: u32 = {}u;\n{}{}{}{}",
         include_str!("../shaders/medium.wgsl"),
         crate::haze_phase::prelude(),
         crate::fog_grid::prelude(),
         crate::panel_volume::prelude(),
         crate::interval_cache::CACHE_K,
         include_str!("../shaders/beam_transport.wgsl"),
+        include_str!("../shaders/glass_map.wgsl"),
+        include_str!("../shaders/glass.wgsl").replace("GLASS_GROUP", "0"),
         include_str!("../shaders/panel.wgsl")
     )
 }
 
 pub(super) fn composite_wgsl() -> String {
     format!(
-        "{}{}{}{}{}{}{}{}{}{}",
+        "{}{}{}{}{}{}{}{}{}{}{}",
         scene_max(),
         crate::haze_field::prelude(),
         include_str!("../shaders/medium.wgsl"),
@@ -62,6 +65,7 @@ pub(super) fn composite_wgsl() -> String {
         include_str!("../shaders/shaft_upsample.wgsl"),
         include_str!("../shaders/tone.wgsl"),
         include_str!("../shaders/haze_glow_sample.wgsl"),
+        crate::bounce::prelude(),
         include_str!("../shaders/composite.wgsl")
     )
 }
@@ -73,8 +77,9 @@ pub(super) fn composite_wgsl() -> String {
 /// group 3, so its copy is rebound by this one documented replace.
 pub(super) fn scene_wgsl() -> String {
     format!(
-        "{}{}{}{}{}{}{}{}{}{}{}",
+        "{}{}{}{}{}{}{}{}{}{}{}{}",
         scene_bindings_wgsl(),
+        include_str!("../shaders/glass.wgsl").replace("GLASS_GROUP", "3"),
         crate::bounce::prelude(),
         include_str!("../shaders/bounce_sample.wgsl"),
         include_str!("../shaders/bounce_lookup.wgsl"),

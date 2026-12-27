@@ -149,18 +149,14 @@ fn export_camera() -> El {
 /// Rig page, the work light the room is built under, which is not.
 fn light_slider(state: &Visualizer) -> El {
     let environment = state.environment();
-    let indoor = matches!(environment, VenueEnvironment::Indoor { .. });
-    let fraction = if indoor {
+    let house = environment.has_house();
+    let fraction = if house {
         environment.house_level()
     } else {
         (environment.sun_elevation_deg() + 90.) / 180.
     };
-    let label = if indoor {
-        "House lights"
-    } else {
-        "Time of day"
-    };
-    let value = if indoor {
+    let label = if house { "House lights" } else { "Time of day" };
+    let value = if house {
         format!("{:.0}%", fraction * 100.)
     } else {
         // Elevation describes the rising half of a solar cycle: midnight,
@@ -254,16 +250,8 @@ fn dial_light(s: &mut Luma, fraction: f32) {
         return;
     }
     state.toured(tour::Move::Lights);
-    let environment = state.environment();
-    let chosen = if matches!(environment, VenueEnvironment::Indoor { .. }) {
-        VenueEnvironment::indoor(fraction)
-    } else {
-        // The dial moves the sun up and down, not round.
-        VenueEnvironment::outdoor(fraction * 180. - 90.)
-            .with_sun_azimuth(environment.sun_azimuth_deg())
-            .with_clouds(environment.clouds())
-    };
-    set_visualizer_environment(s, chosen.with_floor(environment.floor()));
+    let chosen = state.environment().lit_at(fraction);
+    set_visualizer_environment(s, chosen);
 }
 
 /// The panels' writes, kept by the stage's area rather than by a stage: a
@@ -423,6 +411,10 @@ pub(super) fn set_view_value(s: &mut Luma, control: ViewValue, value: f32) {
         return;
     };
     state.render_controls.set(control, value);
+    if matches!(control, ViewValue::FocalLength) {
+        // Zoomed where it stands, as a lens is.
+        state.camera.fov_y_deg = state.render_controls.look.optics.fov_y_deg();
+    }
     match control {
         ViewValue::RenderScale => {
             let percent = state.render_controls.render_scale_percent;
@@ -468,6 +460,20 @@ pub(super) fn set_view_metering(s: &mut Luma, metering: scene_desc::Metering) {
     };
     let metered = state.stage.borrow().exposure_ev;
     state.render_controls.set_metering(metering, metered);
+    save_look(s);
+}
+
+pub(super) fn set_view_focus(s: &mut Luma, focus: scene_desc::Focus) {
+    let Some(state) = crate::visualizer_mut(s) else {
+        return;
+    };
+    let optics = &mut state.render_controls.look.optics;
+    if focus == scene_desc::Focus::Manual && optics.focus != focus {
+        // It starts on what the view turns about.
+        optics.focus_m = state.camera.radius;
+    }
+    optics.focus = focus;
+    *optics = optics.sanitized();
     save_look(s);
 }
 

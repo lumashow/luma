@@ -374,7 +374,7 @@ fn a_light_turned_off_leaves_no_bounce_behind_in_a_live_view() {
         // A still bakes the hall at once; the live frames after it share it.
         let dark = render(&mut renderer, false, true);
         let unbounced = render(&mut renderer, true, false);
-        renderer.set_live_bounce(true);
+        renderer.set_bounce_wait(luma_render::BounceWait::Live);
         let mut lit = Vec::new();
         for _ in 0..4 {
             lit = render(&mut renderer, true, true);
@@ -396,6 +396,13 @@ fn a_light_turned_off_leaves_no_bounce_behind_in_a_live_view() {
 /// the floor at its foot.
 #[test]
 fn a_wall_the_camera_looks_through_still_bounces_light() {
+    let hidden = |frame: &Frame| {
+        let opaque = frame.draws.len() - frame.transparent.len();
+        let kinds = frame.transparent.clone().into_iter().enumerate();
+        kinds
+            .filter(|(_, kind)| *kind == luma_render::frame::Transparent::HiddenWall)
+            .map(move |(slot, _)| opaque + slot)
+    };
     let mut renderer = Renderer::new().unwrap();
     let mut frame = frame_with(
         VenueEnvironment::indoor(0.0).with_floor(Floor::Concrete),
@@ -405,14 +412,10 @@ fn a_wall_the_camera_looks_through_still_bounces_light() {
         Quality::High,
         Vec::new(),
     );
-    assert_eq!(
-        frame.room_hidden.len(),
-        1,
-        "the near wall is looked through"
-    );
+    assert_eq!(hidden(&frame).count(), 1, "the near wall is looked through");
     // Painted pale, so its bounce shows.
-    for draw in &mut frame.room_hidden {
-        draw.material = MATTE;
+    for index in hidden(&frame).collect::<Vec<_>>() {
+        frame.draws[index].material = MATTE;
     }
     frame.fixture_cones.push(wash(
         Vec3::new(0.0, -3.0, 5.0),
@@ -697,4 +700,36 @@ fn a_laser_line_on_a_deck_colours_the_wall_behind_it() {
         "the wall is no brighter: {on} against {off}"
     );
     assert!(redness(on) > 1.5, "the wall took no red: {on}");
+}
+
+/// A glowing panel in a dark hall lights the wall across from it in its own
+/// colour.
+#[test]
+fn a_glowing_panel_lights_the_room() {
+    let mut renderer = Renderer::new().unwrap();
+    for quality in [Quality::High, Quality::Low] {
+        let mut lit = |emissive: Vec3| {
+            let mut frame = bare_hall(
+                Vec3::new(3.0, -5.5, 2.2),
+                Vec3::new(-1.0, 1.5, 1.2),
+                quality,
+            );
+            let panel = Material { emissive, ..MATTE };
+            add_boxes(
+                &mut frame,
+                &[
+                    (Vec3::new(-1.0, 3.0, 2.0), Vec3::new(8.0, 0.2, 4.0), MATTE),
+                    (Vec3::new(-1.0, -1.0, 0.3), Vec3::new(6.0, 2.0, 0.6), panel),
+                ],
+            );
+            let at = project(&frame, Vec3::new(-1.0, 2.9, 1.6));
+            let pixels = renderer.render(&frame, WIDTH, HEIGHT, 1).unwrap();
+            mean(&pixels, at, 12)
+        };
+        let (dark, green) = (lit(Vec3::ZERO), lit(Vec3::new(0.0, 1.0, 0.0)));
+        assert!(
+            green.y > dark.y + 0.02 && green.y > 1.5 * green.x.max(green.z),
+            "{quality:?}: the wall took no green: {green} against {dark}"
+        );
+    }
 }

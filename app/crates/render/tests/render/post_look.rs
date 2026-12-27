@@ -8,7 +8,7 @@ use glam::Vec3;
 use luma_render::assets::Library;
 use luma_render::frame::FixtureCone;
 use luma_render::scene_desc::{
-    CameraPose, DebugView, Environment, Exposure, Lens, Look, Metering, Piece, Quality,
+    CameraPose, DebugView, Environment, Exposure, Lens, Look, Metering, Optics, Piece, Quality,
     RenderSettings, Scene, ToneCurve,
 };
 use luma_render::{build_frame_with, Frame, Renderer};
@@ -25,9 +25,7 @@ fn frame(intensity: f32, aim: f32, look: Look) -> Frame {
     hazy_frame(intensity, aim, 0.05, look)
 }
 
-fn hazy_frame(intensity: f32, aim: f32, haze: f32, look: Look) -> Frame {
-    let meshes = luma_scene::meshes_root();
-    let mut library = Library::new(meshes);
+fn empty_scene(haze: f32, look: Look) -> Scene {
     let mut render = RenderSettings::dark_stage(40.0, 1.0);
     render.environment = Environment::DARK;
     render.sun = None;
@@ -39,7 +37,7 @@ fn hazy_frame(intensity: f32, aim: f32, haze: f32, look: Look) -> Frame {
     render.haze.enabled = haze > 0.0;
     render.debug_view = DebugView::Pbr;
     render.look = look;
-    let scene = Scene {
+    Scene {
         id: "post-look".into(),
         times: vec![0.0],
         // Three-space: y is up.
@@ -55,9 +53,16 @@ fn hazy_frame(intensity: f32, aim: f32, haze: f32, look: Look) -> Frame {
         fixtures: Vec::new(),
         pieces: Vec::<Piece>::new(),
         state: BTreeMap::new(),
-    };
-    let mut frame =
-        build_frame_with(&scene, &BTreeMap::new(), &|_, _| None, 0.0, &mut library).unwrap();
+    }
+}
+
+fn build(scene: &Scene) -> Frame {
+    let mut library = Library::new(luma_scene::meshes_root());
+    build_frame_with(scene, &BTreeMap::new(), &|_, _| None, 0.0, &mut library).unwrap()
+}
+
+fn hazy_frame(intensity: f32, aim: f32, haze: f32, look: Look) -> Frame {
+    let mut frame = build(&empty_scene(haze, look));
     let position = Vec3::new(0.0, 0.0, 1.6);
     let to_eye = (frame.camera.eye - position).normalize();
     frame.fixture_cones = vec![FixtureCone {
@@ -132,6 +137,7 @@ fn manual(glare: Option<Lens>) -> Look {
             ..Exposure::STAGE
         },
         glare,
+        optics: Optics::DEFAULT,
     }
 }
 
@@ -309,93 +315,234 @@ fn auto_exposure_meters_the_lit_part_of_the_frame() {
     assert!((metered(4.0, 0.3, half_stop) - 0.5).abs() < 1e-4);
 }
 
+/// A bright scene that arrives and stays is exposed for in a moment, but not
+/// in a jump.
 #[test]
 fn live_exposure_adapts_rather_than_jumps() {
-    let mut renderer = Renderer::new().unwrap();
-    let auto = Look {
+    for metering in [Metering::Eye, Metering::Camera] {
+        let look = metered_by(metering);
+        let mut scenes = [4.0, 400.0].map(|light| hazy_frame(light, 0.4, 0.3, look));
+        let (dim, bright) = (alone(&scenes[0]), alone(&scenes[1]));
+        let apart = dim - bright;
+        assert!(apart > 3.0, "the scenes meter {apart} stops apart");
+        let mut renderer = Renderer::new().unwrap();
+        play(&mut renderer, 0.0, 300, &mut scenes, |_| 0);
+        let after = play(&mut renderer, 10.0, 60, &mut scenes, |_| 1);
+        assert!(
+            dim - after[0] < 0.25 * apart,
+            "{metering:?} jumps {} of {apart} stops",
+            dim - after[0]
+        );
+        assert!(
+            after[59] - bright < 0.25 * apart,
+            "{metering:?} is still {} of {apart} stops too bright after two seconds",
+            after[59] - bright
+        );
+    }
+}
+
+/// A view that holds still has its exposure when it is said to have settled:
+/// a stage that rests then does not freeze half way.
+#[test]
+fn a_still_view_has_settled_when_it_says() {
+    for metering in [Metering::Eye, Metering::Camera] {
+        let look = metered_by(metering);
+        let mut scenes = [400.0, 4.0].map(|light| hazy_frame(light, 0.4, 0.3, look));
+        let mut renderer = Renderer::new().unwrap();
+        let mut time = 0.0;
+        // Ten frames a second: the exposure takes no longer step.
+        let mut hold = |scene: usize, seconds: f32, still: bool| {
+            for _ in 0..(seconds * 10.0).ceil() as u32 {
+                time += 0.1;
+                scenes[scene].time = time;
+                scenes[scene].still = still;
+                renderer
+                    .render_next(&scenes[scene], WIDTH, HEIGHT, 1)
+                    .unwrap();
+            }
+            renderer.metered_exposure().unwrap()[0]
+        };
+        let bright = hold(0, 10.0, false);
+        let rest = hold(1, luma_render::settles_s(&look), true);
+        let end = hold(1, 15.0, true);
+        assert!(end - bright > 2.0, "the cue is no darker");
+        assert!(
+            (end - rest).abs() < 0.1 * (end - bright),
+            "{metering:?} rests at {rest}, and goes on from {bright} to {end}"
+        );
+    }
+}
+
+/// Live frames, thirty a second from `from`, each the one of `pictures` that
+/// `which` says, and the exposure after each.
+fn play(
+    renderer: &mut Renderer,
+    from: f32,
+    frames: u32,
+    pictures: &mut [Frame],
+    which: impl Fn(u32) -> usize,
+) -> Vec<f32> {
+    (0..frames)
+        .map(|i| {
+            let frame = &mut pictures[which(i)];
+            frame.time = from + i as f32 / 30.0;
+            renderer.render_next(frame, WIDTH, HEIGHT, 1).unwrap();
+            renderer.metered_exposure().unwrap()[0]
+        })
+        .collect()
+}
+
+fn metered_by(metering: Metering) -> Look {
+    Look {
         glare: None,
-        exposure: Exposure::STAGE,
+        exposure: Exposure {
+            metering,
+            ..Exposure::STAGE
+        },
         ..Look::STAGE
+    }
+}
+
+/// A frame metered on its own.
+fn alone(frame: &Frame) -> f32 {
+    let mut renderer = Renderer::new().unwrap();
+    render(&mut renderer, frame);
+    renderer.metered_exposure().unwrap()[0]
+}
+
+fn swing(exposures: &[f32]) -> f32 {
+    let most = exposures.iter().copied().fold(f32::MIN, f32::max);
+    most - exposures.iter().copied().fold(f32::MAX, f32::min)
+}
+
+/// The floor's grid is drawn for whoever is building, not lit: the exposure
+/// neither changes it nor reads it.
+#[test]
+fn the_grid_looks_the_same_at_any_exposure() {
+    let mut renderer = Renderer::new().unwrap();
+    let floor = |look, grid| {
+        let mut scene = empty_scene(0.0, look);
+        scene.render.show_grid = grid;
+        build(&scene)
     };
-    // A standalone frame snaps.
-    let _ = render(&mut renderer, &hazy_frame(1.0, 0.4, 0.3, auto));
-    let [dim, _] = renderer.metered_exposure().unwrap();
-    let _ = renderer
-        .render_next(&hazy_frame(4.0, 0.4, 0.3, auto), WIDTH, HEIGHT, 1)
-        .unwrap();
-    let [current, target] = renderer.metered_exposure().unwrap();
+    let mut lines = |stops: f32| {
+        let look = Look {
+            exposure: Exposure {
+                metering: Metering::Manual,
+                ev100: luma_render::photometry::ev100_for_stops(stops),
+                ..Exposure::STAGE
+            },
+            ..metered_by(Metering::Manual)
+        };
+        render(&mut renderer, &floor(look, true))
+    };
+    let (closed, open) = (lines(0.0), lines(8.0));
+    assert!(closed.chunks(4).any(|p| p[0] > 10), "the grid shows");
+    let worst = closed.iter().zip(&open).map(|(a, b)| a.abs_diff(*b)).max();
+    assert!(worst <= Some(2), "eight stops change the grid by {worst:?}");
+
+    let look = metered_by(Metering::Camera);
+    let mut lit = hazy_frame(4.0, 0.4, 0.3, look);
+    let without = alone(&lit);
+    lit.overlays = floor(look, true).overlays;
+    assert_eq!(without, alone(&lit), "the meter reads the grid");
+}
+
+#[test]
+fn a_flashing_show_does_not_pump_the_exposure() {
+    for metering in [Metering::Eye, Metering::Camera] {
+        let look = metered_by(metering);
+        let mut looks = [100.0, 4.0].map(|light| hazy_frame(light, 0.4, 0.3, look));
+        let apart = (alone(&looks[0]) - alone(&looks[1])).abs();
+        assert!(apart > 2.0, "the two looks meter {apart} stops apart");
+        let mut renderer = Renderer::new().unwrap();
+        // Four flashes a second, a quarter of the time each.
+        let exposures = play(&mut renderer, 0.0, 240, &mut looks, |i| {
+            usize::from(i % 8 >= 2)
+        });
+        let pumped = swing(&exposures[180..]);
+        assert!(
+            pumped < 0.1 * apart,
+            "{metering:?} moves {pumped} of {apart} stops with the flashes"
+        );
+    }
+}
+
+#[test]
+fn a_blackout_leaves_the_exposure_where_the_show_had_it() {
+    let look = metered_by(Metering::Camera);
+    let mut renderer = Renderer::new().unwrap();
+    let mut shown = [hazy_frame(400.0, 0.4, 0.3, look)];
+    let show = play(&mut renderer, 0.0, 60, &mut shown, |_| 0);
+    let mut dark = [hazy_frame(4.0, 0.4, 0.3, look)];
+    let shown = *show.last().unwrap();
+    let asked = alone(&dark[0]) - shown;
+    assert!(asked > 3.0, "the dark asks for {asked} stops more");
+    let held = play(&mut renderer, 2.0, 30, &mut dark, |_| 0);
     assert!(
-        target < dim - 1.0,
-        "the bright frame meters lower: {target} against {dim}"
+        swing(&held) < 0.25 * asked,
+        "a second of dark opens it {} of {asked} stops",
+        swing(&held)
     );
+    // The dark that stays is a scene of its own.
+    let stayed = play(&mut renderer, 3.0, 900, &mut dark, |_| 0);
     assert!(
-        current > (dim + target) / 2.0 && current <= dim,
-        "one live frame later the exposure is still on its way: {current}, from {dim} to {target}"
+        *stayed.last().unwrap() > shown + 0.9 * asked,
+        "half a minute of dark is exposed for: {:?} from {shown}, for {asked} more",
+        stayed.last()
     );
 }
 
-/// A light that arrives in an eye used to the dark shuts its pupil and, for
-/// a while, no more: the exposure closes by the pupil's stops where the meter
-/// asks for far more, and goes on closing slowly. The dark opens it again
-/// all the way.
 #[test]
-fn a_sudden_light_closes_the_exposure_only_as_far_as_a_pupil() {
-    let pupil = luma_render::photometry::PUPIL_STOPS;
-    let auto = Look {
-        glare: None,
-        exposure: Exposure::STAGE,
-        ..Look::STAGE
-    };
-    // The pupil is under test, not the haze: Low draws it even and still, so
-    // the room meters the same after the half minute these play as before.
-    // Simulated haze moves over it, and how bright the room meters with it.
-    let dark = |time: f32| Frame {
-        time,
-        quality: Quality::Low,
-        ..hazy_frame(0.01, 0.4, 0.05, auto)
-    };
-    // The same beam many thousand times brighter, down the camera's throat.
-    let blinding = |time: f32| Frame {
-        time,
-        quality: Quality::Low,
-        ..hazy_frame(4000.0, 1.0, 0.3, auto)
-    };
-    let mut still = Renderer::new().unwrap();
-    let _ = render(&mut still, &blinding(0.0));
-    let [asked, _] = still.metered_exposure().unwrap();
+fn another_view_or_other_house_lights_are_exposed_for_at_once() {
+    let look = metered_by(Metering::Eye);
+    let mut show = [hazy_frame(0.1, 0.4, 0.3, look)];
+    let mut elsewhere = hazy_frame(4.0, 0.4, 0.3, look);
+    elsewhere.camera.eye += Vec3::new(0.0, 5.0, 0.0);
+    let mut lit = hazy_frame(4.0, 0.4, 0.3, look);
+    lit.ambient += Vec3::splat(0.2);
+    for (mut cut, name) in [(elsewhere, "another view"), (lit, "the house lights")] {
+        let mut renderer = Renderer::new().unwrap();
+        play(&mut renderer, 0.0, 30, &mut show, |_| 0);
+        let after = play(&mut renderer, 1.0, 1, std::slice::from_mut(&mut cut), |_| 0)[0];
+        let own = alone(&cut);
+        assert!((after - own).abs() < 0.1, "{name}: {after}, not {own}");
+    }
+}
 
+#[test]
+fn a_view_that_opens_on_the_dark_takes_the_first_light_as_it_comes() {
+    let look = metered_by(Metering::Camera);
     let mut renderer = Renderer::new().unwrap();
-    let _ = render(&mut renderer, &dark(0.0));
-    let [used_to, _] = renderer.metered_exposure().unwrap();
-    assert!(
-        asked < used_to - pupil - 2.0,
-        "the light asks for much more than a pupil closes: {asked} from {used_to}"
+    let mut lit = [hazy_frame(4.0, 0.4, 0.3, look)];
+    play(
+        &mut renderer,
+        0.0,
+        10,
+        &mut [hazy_frame(0.0, 0.4, 0.0, look)],
+        |_| 0,
     );
-    // Ten frames a second, the longest step one adaptation takes.
-    let mut live = |frame: &dyn Fn(f32) -> Frame, seconds: std::ops::Range<u32>| {
-        for tick in seconds.start * 10..seconds.end * 10 {
-            let _ = renderer
-                .render_next(&frame((tick + 1) as f32 / 10.0), WIDTH, HEIGHT, 1)
-                .unwrap();
-        }
-        renderer.metered_exposure().unwrap()[0]
+    let first = play(&mut renderer, 0.5, 1, &mut lit, |_| 0)[0];
+    let own = alone(&lit[0]);
+    assert!((first - own).abs() < 0.1, "{first}, not {own}");
+}
+
+#[test]
+fn a_stopped_down_camera_sees_less_far_into_the_dark() {
+    let dark = |f_stop| {
+        let look = Look {
+            optics: Optics {
+                f_stop,
+                ..Optics::DEFAULT
+            },
+            ..metered_by(Metering::Camera)
+        };
+        alone(&hazy_frame(0.03, 0.4, 0.3, look))
     };
-    let at_once = live(&blinding, 0..5);
-    let closed = used_to - at_once;
+    let (wide, stopped) = (dark(2.0), dark(4.0));
     assert!(
-        closed > pupil - 0.1 && closed < pupil + 0.25 * (used_to - asked - pupil),
-        "after five seconds the pupil has closed and little else: {closed} of {} stops",
-        used_to - asked
-    );
-    let later = live(&blinding, 5..15);
-    assert!(
-        later < at_once && later > asked,
-        "it goes on closing, slowly: {at_once} then {later}, toward {asked}"
-    );
-    let reopened = live(&dark, 15..25);
-    assert!(
-        (reopened - used_to).abs() < 0.1,
-        "the dark opens it all the way: {reopened}, as before the light {used_to}"
+        (wide - stopped - 2.0).abs() < 0.05,
+        "two stops of aperture: {wide} and {stopped}"
     );
 }
 
@@ -536,6 +683,7 @@ fn a_sun_off_the_frame_still_glares() {
         tone: ToneCurve::Agx,
         exposure: Exposure::STAGE,
         glare,
+        optics: Optics::DEFAULT,
     };
     // The frame spans about ±32° across; the sun is 40° to one side.
     let glaring = render(&mut renderer, &sun_frame(40.0, look(eye)));
@@ -567,8 +715,8 @@ fn a_camera_meters_all_the_way_and_an_eye_part_way() {
         render(&mut renderer, &hazy_frame(intensity, 0.4, 0.3, look));
         renderer.metered_exposure().unwrap()[0]
     };
-    let camera = metered(1.0, look(Metering::Camera)) - metered(4.0, look(Metering::Camera));
-    let eye = metered(1.0, look(Metering::Eye)) - metered(4.0, look(Metering::Eye));
+    let camera = metered(4.0, look(Metering::Camera)) - metered(16.0, look(Metering::Camera));
+    let eye = metered(4.0, look(Metering::Eye)) - metered(16.0, look(Metering::Eye));
     assert!(
         (camera - 2.0).abs() < 0.25,
         "the camera meters {camera} stops down"

@@ -11,21 +11,29 @@ fn panel_brick_extent(reach: vec2<f32>, widen: f32, depth: f32, h: f32) -> vec2<
     return min(reach + vec2<f32>(widen * h), vec2<f32>(depth));
 }
 
-// The slices' spacing: even for the first `PANEL_NEAR_SHARE` of the depth,
-// growing in proportion past it.
-fn panel_brick_growth() -> f32 {
-    return log2(1.0 + 1.0 / PANEL_NEAR_SHARE);
+/// How far in front of the face the slices are even; past it they grow in
+/// proportion. No more than `PANEL_NEAR_SHARE` of the depth, nor than where
+/// the light has opened by half the face's narrower side: beside the face the
+/// first slice is lit and the next is not, so a wider step between them would
+/// light the haze beside the face.
+fn panel_brick_near(reach: vec2<f32>, widen: f32, depth: f32) -> f32 {
+    return min(PANEL_NEAR_SHARE * depth, 0.5 * min(reach.x, reach.y) / max(widen, 1e-3));
+}
+
+// Doublings of `near` from the face to the back.
+fn panel_brick_growth(depth: f32, near: f32) -> f32 {
+    return log2(1.0 + depth / near);
 }
 
 /// The slice, 0 at the face and 1 at the back, `h` metres in front of a face
-/// whose brick is `depth` metres deep.
-fn panel_brick_slice(h: f32, depth: f32) -> f32 {
-    return log2(1.0 + h / (PANEL_NEAR_SHARE * depth)) / panel_brick_growth();
+/// whose brick is `depth` metres deep and even for the first `near`.
+fn panel_brick_slice(h: f32, depth: f32, near: f32) -> f32 {
+    return log2(1.0 + h / near) / panel_brick_growth(depth, near);
 }
 
 /// How far in front of the face slice `w` lies: `panel_brick_slice` undone.
-fn panel_brick_height(w: f32, depth: f32) -> f32 {
-    return PANEL_NEAR_SHARE * depth * (exp2(w * panel_brick_growth()) - 1.0);
+fn panel_brick_height(w: f32, depth: f32, near: f32) -> f32 {
+    return near * (exp2(w * panel_brick_growth(depth, near)) - 1.0);
 }
 
 /// The atlas texel at the corner of brick `slot`.

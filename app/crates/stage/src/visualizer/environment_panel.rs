@@ -1,17 +1,17 @@
-//! The venue's environment: indoors or out, and one line for each of its
+//! The venue's environment: a sky over it or none, and one line for each of its
 //! light, floor, walls, haze and crowd, saying what it is now. One line is
 //! open at a time, so the panel stays short, and the stage shows what is open:
 //! the venue's own light, the crowd's areas.
 
 use luma_scene::audience::{
-    DRESS_PARAM, DressCode, MOST_PEOPLE, PEOPLE_PARAM, PHONES_PARAM, size_m2,
+    size_m2, DressCode, DRESS_PARAM, MOST_PEOPLE, PEOPLE_PARAM, PHONES_PARAM,
 };
 use luma_scene::environment::{CloudCover, Floor, VenueHaze};
-use luma_ui::Borders as _;
 use luma_ui::float;
 use luma_ui::icons::IconName;
 use luma_ui::node::NodeFlags;
-use luma_ui::slider::{Axis, luma_fader};
+use luma_ui::slider::{luma_fader, Axis};
+use luma_ui::Borders as _;
 use rune::{Cursor, ScrollSpec};
 
 use super::settings::{set_view_value, set_visualizer_environment};
@@ -19,7 +19,7 @@ use super::*;
 
 pub(crate) const ENVIRONMENT_PANEL_WIDTH: f32 = 260.;
 
-/// Where the sun starts when a venue is moved outdoors: mid-morning.
+/// Where the sun starts when a venue is given a sky: mid-morning.
 const DEFAULT_SUN_DEG: f32 = 40.;
 
 /// A part of the panel that opens.
@@ -78,7 +78,7 @@ pub(crate) fn environment_panel(s: &Luma, state: &Visualizer) -> El {
         .min_h(0.)
         .scroll(ScrollSpec::default())
         .pb(12.)
-        .child(col().px(12.).pt(4.).pb(12.).child(place_tiles(environment)));
+        .child(col().px(12.).pt(4.).pb(12.).child(sky_tiles(state)));
     let haze = match state.section {
         Some(Section::Haze { fine }) => Section::Haze { fine },
         _ => Section::Haze { fine: false },
@@ -217,41 +217,50 @@ fn change(s: &mut Luma, to: impl FnOnce(VenueEnvironment) -> VenueEnvironment) {
     }
 }
 
-fn is_indoor(environment: VenueEnvironment) -> bool {
-    matches!(environment, VenueEnvironment::Indoor { .. })
-}
-
-fn place_tiles(environment: VenueEnvironment) -> El {
-    tile::grid(
-        [("Indoor", true), ("Outdoor", false)].map(|(label, indoor)| {
-            let chosen = is_indoor(environment) == indoor;
-            let key = format!("environment-{label}");
-            tile::tile(label, tile::place(indoor), chosen, key).on_press(move |s: &mut Luma| {
-                // Switching keeps neither light: a house level read as a sun's
-                // height is a sunset at one degree. Each opens at its own default.
-                if !chosen {
-                    let to = if indoor {
-                        VenueEnvironment::default()
-                    } else {
-                        VenueEnvironment::outdoor(DEFAULT_SUN_DEG)
-                    };
-                    set_visualizer_environment(s, to);
+fn sky_tiles(state: &Visualizer) -> El {
+    let environment = state.venue_environment();
+    let walled = state
+        .build
+        .as_ref()
+        .is_some_and(|build| build.room().1.is_some());
+    tile::grid([("No sky", false), ("Sky", true)].map(|(label, sky)| {
+        let chosen = environment.has_sky() == sky;
+        let key = format!("environment-{label}");
+        tile::tile(label, tile::place(sky), chosen, key).on_press(move |s: &mut Luma| {
+            if chosen {
+                return;
+            }
+            change(s, |now| {
+                let floor = Floor::default_under(sky);
+                let now = if now.floor() == Floor::default_under(!sky) {
+                    now.with_floor(floor)
+                } else {
+                    now
+                };
+                if !sky {
+                    // Nothing else would light it.
+                    let level = now.has_house().then(|| now.house_level());
+                    return now.without_sky().with_house(Some(level.unwrap_or(1.0)));
                 }
-            })
-        }),
-    )
-    .agent_node(Role::Card, "Environment")
+                // Lamps with no walls under them would hang in the open air.
+                now.with_sun(DEFAULT_SUN_DEG)
+                    .with_house(walled.then(|| now.house_level()))
+            });
+        })
+    }))
+    .agent_node(Role::Card, "Sky")
 }
 
 fn light_words(environment: VenueEnvironment) -> String {
-    if is_indoor(environment) {
-        format!("{:.0}%", environment.house_level() * 100.)
+    let house = format!("{:.0}%", environment.house_level() * 100.);
+    if !environment.has_sky() {
+        return house;
+    }
+    let sun = sun_word(environment.sun_elevation_deg());
+    if environment.has_house() {
+        format!("{sun} · House {house}")
     } else {
-        format!(
-            "{} · {}",
-            sun_word(environment.sun_elevation_deg()),
-            environment.clouds().label()
-        )
+        format!("{sun} · {}", environment.clouds().label())
     }
 }
 
@@ -285,14 +294,17 @@ fn sun_from(azimuth_deg: f32) -> &'static str {
 }
 
 fn light_rows(environment: VenueEnvironment) -> El {
-    if is_indoor(environment) {
-        let house = environment.house_level();
-        return level(
+    let house = environment.house_level();
+    let house = environment.has_house().then(|| {
+        level(
             "House lights",
             format!("{:.0}%", house * 100.),
             house,
-            |s: &mut Luma, at: f32, _: &mut Tx| change(s, |now| now.lit_at(at)),
-        );
+            |s: &mut Luma, at: f32, _: &mut Tx| change(s, |now| now.with_house(Some(at))),
+        )
+    });
+    if !environment.has_sky() {
+        return col().children(house);
     }
     let (elevation, azimuth) = (
         environment.sun_elevation_deg(),
@@ -305,7 +317,7 @@ fn light_rows(environment: VenueEnvironment) -> El {
             "Time of day",
             sun_word(elevation),
             (elevation + 90.) / 180.,
-            |s: &mut Luma, at: f32, _: &mut Tx| change(s, |now| now.lit_at(at)),
+            |s: &mut Luma, at: f32, _: &mut Tx| change(s, |now| now.with_sun(at * 180. - 90.)),
         ))
         .child(level(
             "Sun from",
@@ -319,16 +331,26 @@ fn light_rows(environment: VenueEnvironment) -> El {
             tile::tile(label, tile::sky(clouds), clouds == chosen, key)
                 .on_press(move |s: &mut Luma| change(s, |now| now.with_clouds(clouds)))
         })))
+        .child(super::view_panel::toggle(
+            "House lights",
+            house.is_some(),
+            |s: &mut Luma| {
+                change(s, |now| {
+                    let on = (!now.has_house()).then_some(luma_scene::environment::WORK_LIGHT);
+                    now.with_house(on)
+                });
+            },
+        ))
+        .children(house)
 }
 
 fn floor_tiles(environment: VenueEnvironment) -> El {
     let chosen = environment.floor();
-    let indoor = is_indoor(environment);
-    let floors = Floor::options(indoor).iter();
-    tile::grid(floors.map(|&floor| {
+    let sky = environment.has_sky();
+    tile::grid(Floor::all(sky).map(|floor| {
         let label = floor.label();
         let key = format!("floor-{label}");
-        tile::tile(label, tile::floor(floor, indoor), floor == chosen, key)
+        tile::tile(label, tile::floor(floor, sky), floor == chosen, key)
             .on_press(move |s: &mut Luma| change(s, |now| now.with_floor(floor)))
     }))
 }
@@ -336,7 +358,7 @@ fn floor_tiles(environment: VenueEnvironment) -> El {
 /// `None` in a venue without them. A room is a model the agent makes, so
 /// walls are only here to change or remove where a venue has them.
 fn wall_words(state: &Visualizer) -> Option<String> {
-    if !is_indoor(state.venue_environment()) {
+    if !state.venue_environment().has_house() {
         return None;
     }
     let (_, size, _) = state.build.as_ref()?.room();
@@ -452,7 +474,7 @@ fn haze_rows(state: &Visualizer) -> El {
     if !fine {
         return rows;
     }
-    let dials: &[(&'static str, f32, f32, f32, ViewValue)] = if is_indoor(state.venue_environment())
+    let dials: &[(&'static str, f32, f32, f32, ViewValue)] = if !state.venue_environment().has_sky()
     {
         &[
             (

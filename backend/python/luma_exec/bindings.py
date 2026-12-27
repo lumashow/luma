@@ -828,14 +828,12 @@ def _environment_line(namespace: "LumaNamespace") -> str | None:
         return None
     if not isinstance(environment, LumaRecord):
         return None
-    mode = environment.get("mode")
     house = environment.get("house")
     sun = environment.get("sun")
-    if mode == "indoor" and isinstance(house, (int, float)):
-        return f"  environment: indoor, house {float(house):.2f}"
-    if mode == "outdoor" and isinstance(sun, (int, float)):
-        return f"  environment: outdoor, sun {float(sun):.1f}°"
-    return f"  environment: {mode}" if isinstance(mode, str) else None
+    lights = [f"sun {float(sun):.1f}°" if isinstance(sun, (int, float)) else "no sky"]
+    if isinstance(house, (int, float)):
+        lights.append(f"house {float(house):.2f}")
+    return f"  environment: {', '.join(lights)}"
 
 
 def _record_items(record: "LumaRecord") -> dict[str, Any]:

@@ -20,7 +20,7 @@ use gltf::json::validation::Validate;
 use gltf::mesh::{Mode, Semantic};
 use gltf::texture::WrappingMode;
 
-use super::{read_primitive, reversed, Glb, Image, Maps, Node, Primitive};
+use super::{read_primitive, reversed, solidify, Glb, Image, Maps, Node, Primitive};
 
 /// The largest file read.
 pub const MAX_FILE_BYTES: u64 = 256 * 1024 * 1024;
@@ -65,8 +65,8 @@ pub enum Omission {
     Animations,
     Cameras,
     VertexColors,
-    /// Blended and cut-out materials are drawn solid.
-    Transparency,
+    /// Cut-out materials are drawn solid.
+    CutOuts,
     /// A texture that stops or mirrors at its edge repeats instead.
     TextureWrapping,
     /// Maps laid out on other coordinates than the base colour's, or on none.
@@ -86,7 +86,7 @@ impl fmt::Display for Omission {
             Self::Animations => "animations",
             Self::Cameras => "cameras",
             Self::VertexColors => "vertex colors",
-            Self::Transparency => "transparency",
+            Self::CutOuts => "cut-out transparency",
             Self::TextureWrapping => "texture edge modes",
             Self::TextureCoordinates => "textures on a second set of coordinates",
             Self::Extension(name) => return write!(f, "the {name} extension"),
@@ -234,6 +234,7 @@ pub fn import_within(bytes: &[u8], siblings: &Siblings, budget: &mut Budget) -> 
         nodes.iter().any(|node| !node.primitives.is_empty()),
         "the model has nothing to draw"
     );
+    solidify(&mut importer.primitives, &importer.images);
     let glb = Glb {
         nodes,
         primitives: importer.primitives,
@@ -431,7 +432,10 @@ impl<'a> Importer<'a> {
         omit(document.scenes().len() > 1, Omission::OtherScenes);
         omit(document.animations().len() > 0, Omission::Animations);
         for name in document.extensions_used() {
-            omit(true, Omission::Extension(shown(name)));
+            omit(
+                name != "KHR_materials_transmission",
+                Omission::Extension(shown(name)),
+            );
         }
 
         let mut nodes = Vec::new();
@@ -687,8 +691,8 @@ impl<'a> Importer<'a> {
             ),
             (primitive.morph_targets().len() > 0, Omission::MorphTargets),
             (
-                material.alpha_mode() != gltf::material::AlphaMode::Opaque,
-                Omission::Transparency,
+                material.alpha_mode() == gltf::material::AlphaMode::Mask,
+                Omission::CutOuts,
             ),
             (
                 maps.iter().any(|&(set, _)| set != uv_set || !has_uvs),
@@ -1112,6 +1116,36 @@ pub(super) mod tests {
         }
     }
 
+    /// Exporters set solid walls to blend. What covers everything hides what
+    /// is behind it, whatever the file calls it.
+    #[test]
+    fn a_blended_material_is_glass_only_where_something_shows_through() {
+        let see_through = |alpha: f32, texel: Option<u8>| {
+            let mut model = Model::triangle();
+            let mut pbr = json!({ "baseColorFactor": [0.5, 0.5, 0.5, alpha] });
+            if let Some(texel) = texel {
+                let mut picture = image::RgbaImage::from_pixel(2, 2, image::Rgba([9, 9, 9, 255]));
+                picture.put_pixel(1, 1, image::Rgba([9, 9, 9, texel]));
+                let view = model.view(&png(picture));
+                model.add(
+                    "images",
+                    json!({ "bufferView": view, "mimeType": "image/png" }),
+                );
+                model.json["textures"] = json!([{ "source": 0 }]);
+                pbr["baseColorTexture"] = json!({ "index": 0 });
+            }
+            model.json["materials"] =
+                json!([{ "alphaMode": "BLEND", "pbrMetallicRoughness": pbr }]);
+            model.json["meshes"][0]["primitives"][0]["material"] = json!(0);
+            model.import().glb.primitives[0].material.glass.is_some()
+        };
+        assert!(!see_through(1.0, None));
+        assert!(!see_through(1.0, Some(255)));
+        assert!(see_through(0.4, None));
+        assert!(see_through(0.4, Some(255)));
+        assert!(see_through(1.0, Some(128)));
+    }
+
     #[test]
     fn materials_and_embedded_textures_come_through() {
         let mut model = Model::triangle();
@@ -1330,7 +1364,7 @@ pub(super) mod tests {
             { "attributes": colored, "material": 0, "targets": [{ "POSITION": 0 }] },
             { "attributes": attributes, "mode": 1 },
         ]);
-        model.json["materials"] = json!([{ "alphaMode": "BLEND" }]);
+        model.json["materials"] = json!([{ "alphaMode": "MASK" }]);
         model.json["cameras"] =
             json!([{ "type": "perspective", "perspective": { "yfov": 1, "znear": 1 } }]);
         model.json["skins"] = json!([{ "joints": [0] }]);
@@ -1350,7 +1384,7 @@ pub(super) mod tests {
                 Omission::MorphTargets,
                 Omission::Cameras,
                 Omission::VertexColors,
-                Omission::Transparency,
+                Omission::CutOuts,
                 Omission::Extension("KHR_lights_punctual".into()),
             ])
         );

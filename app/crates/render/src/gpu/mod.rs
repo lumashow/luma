@@ -297,6 +297,7 @@ pub struct Renderer {
     target_memory: target_memory::TargetMemory,
     medium_cache: crate::medium::Cache,
     panel_volume: crate::panel_volume::Atlas,
+    glass: crate::glass::Glass,
     shadow_hierarchy: crate::shadow_hierarchy::Targets,
     /// The previous live frame's eye, target and field of view, to tell a
     /// moving camera from a still one.
@@ -415,10 +416,14 @@ pub struct Gpu {
     /// Indexed by [`overlay_pipeline_index`]: the four output formats
     /// crossed with two topologies and two depth behaviours.
     overlay_pipelines: [wgpu::RenderPipeline; 16],
+    /// By [`Channels::index`], then [`crate::overlay::FloorMark`].
+    floor_mark_pipelines: [[wgpu::RenderPipeline; 2]; 4],
     hard_shadow_sampler: wgpu::Sampler,
     shadow_sampler: wgpu::Sampler,
     /// A 1x1 depth array bound where a pass has no real shadow map to offer.
     dummy_shadow: wgpu::TextureView,
+    /// Draws tinted glass as a light sees it (`glass.rs`).
+    glass_light_pipeline: wgpu::RenderPipeline,
     linear_sampler: wgpu::Sampler,
     texture_sampler: wgpu::Sampler,
     /// The floor material's sampler: [`Self::texture_sampler`] with 16x

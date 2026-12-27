@@ -73,6 +73,49 @@ pub struct Material {
     /// and to the side the face is as bright as the light its beam throws
     /// there.
     pub beam: Option<Beam>,
+    /// Set on glass: light passes through it.
+    pub glass: Option<Glass>,
+}
+
+/// What a see-through material lets past: glTF's transmission, or its alpha
+/// blending.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Glass {
+    /// The share of the light that is not reflected: the transmission factor
+    /// of tinted glass, or how much an alpha-blended colour leaves uncovered
+    /// at a texture alpha of 1.
+    pub share: f32,
+    /// Whether it is an alpha-blended colour. Its alpha says how much light
+    /// passes and its colour's hue which; tinted glass's colour says both.
+    pub blended: bool,
+    /// Whether light crosses it twice on its way through: a pane modelled as
+    /// a closed box, whose two faces share the tint between them.
+    pub closed: bool,
+}
+
+impl Material {
+    /// What one crossing of this material's surface leaves of light, where
+    /// its base colour texture reads `texel` (linear). The shader's copy is
+    /// `glass_through` (`scene.wgsl`).
+    pub fn through(&self, texel: Vec4) -> Vec3 {
+        let Some(glass) = self.glass else {
+            return Vec3::ZERO;
+        };
+        let color = self.base_color * texel.truncate();
+        let tint = if glass.blended {
+            // Black has no hue: it lets through less of every colour.
+            let most = color.max_element();
+            let hue = if most > 0.0 { color / most } else { Vec3::ONE };
+            hue * (1.0 - (1.0 - glass.share) * texel.w)
+        } else {
+            color * glass.share
+        };
+        if glass.closed {
+            tint.powf(0.5)
+        } else {
+            tint
+        }
+    }
 }
 
 /// The beam a lamp's lit face throws. What faces along `axis` is the face;
@@ -113,6 +156,7 @@ impl Default for Material {
             occlusion_strength: 1.0,
             led: None,
             beam: None,
+            glass: None,
         }
     }
 }
@@ -206,6 +250,41 @@ impl Glb {
             .map(|p| size_of_val(&*p.vertices) + size_of_val(&*p.indices));
         let images = self.images.iter().map(|image| image.rgba.len());
         meshes.chain(images).sum()
+    }
+
+    /// Ordinary surfaces that give off light: the area of them, square metres,
+    /// when it is too much of the model to be lamps, signs or screens. A
+    /// model's maker sets this to keep its pictures from being dark, and here
+    /// it lights the room for good.
+    #[must_use]
+    pub fn plain_glow(&self) -> Option<f32> {
+        const LAMPS_M2: f32 = 20.0;
+        const LAMPS_SHARE: f32 = 0.25;
+        let (mut all, mut glowing) = (0.0, 0.0);
+        for (node, world) in self
+            .nodes
+            .iter()
+            .zip(self.world_matrices(Mat4::IDENTITY, &HashMap::new()))
+        {
+            for primitive in node.primitives.iter().map(|&p| &self.primitives[p]) {
+                let at =
+                    |i: u32| world.transform_point3(primitive.vertices[i as usize].position.into());
+                let area: f32 = primitive
+                    .indices
+                    .chunks_exact(3)
+                    .map(|t| (at(t[1]) - at(t[0])).cross(at(t[2]) - at(t[0])).length() / 2.0)
+                    .sum();
+                // A screen has a picture of its own to show. One that is the
+                // surface's paint again is that same trick.
+                let picture = primitive.emissive_image.is_some()
+                    && primitive.emissive_image != primitive.base_color_image;
+                all += area;
+                if primitive.material.emissive.max_element() > 0.01 && !picture {
+                    glowing += area;
+                }
+            }
+        }
+        (glowing > LAMPS_M2 && glowing > LAMPS_SHARE * all).then_some(glowing)
     }
 
     /// World matrices for every node, parents before children.
@@ -407,7 +486,8 @@ pub fn load(path: &Path) -> anyhow::Result<Glb> {
             walk(&node, None, &buffers, &mut nodes, &mut primitives);
         }
     }
-    let images = images.iter().map(to_rgba8).collect();
+    let images: Vec<Image> = images.iter().map(to_rgba8).collect();
+    solidify(&mut primitives, &images);
     Ok(Glb {
         nodes,
         primitives,
@@ -709,6 +789,7 @@ fn read_primitive(
         .unwrap_or_else(|| generated_tangents(&positions, &normals, &uvs, &indices));
 
     let pbr = material.pbr_metallic_roughness();
+    let glass = see_through(&material, || closed(&positions, &indices));
     let image = |map: Option<(u32, gltf::Texture)>| {
         map.filter(|&(set, _)| set == uv_set)
             .map(|(_, texture)| texture.source().index())
@@ -745,13 +826,143 @@ fn read_primitive(
                 .map_or(1.0, |map| map.strength()),
             led: None,
             beam: None,
+            glass,
         },
     })
 }
 
+/// Make solid what is only exported as see-through: a material set to blend
+/// whose colour and texture leave nothing uncovered.
+fn solidify(primitives: &mut [Primitive], images: &[Image]) {
+    let mut covers: HashMap<usize, bool> = HashMap::new();
+    for primitive in primitives {
+        let material = &mut primitive.material;
+        let covered = material
+            .glass
+            .is_some_and(|glass| glass.blended && glass.share == 0.0)
+            && primitive.base_color_image.is_none_or(|at| {
+                *covers.entry(at).or_insert_with(|| {
+                    let (texels, _) = images[at].rgba.as_chunks::<4>();
+                    texels.iter().all(|texel| texel[3] == u8::MAX)
+                })
+            });
+        if covered {
+            material.glass = None;
+        }
+    }
+}
+
+/// What `material` lets light through, if it does. A cut-out (`MASK`) is
+/// solid here.
+fn see_through(material: &gltf::Material, closed: impl Fn() -> bool) -> Option<Glass> {
+    let transmission = material
+        .transmission()
+        .map_or(0.0, |glass| glass.transmission_factor());
+    if transmission > 0.0 {
+        return Some(Glass {
+            share: transmission.min(1.0),
+            blended: false,
+            closed: closed(),
+        });
+    }
+    let alpha = material.pbr_metallic_roughness().base_color_factor()[3];
+    (material.alpha_mode() == gltf::material::AlphaMode::Blend).then(|| Glass {
+        share: (1.0 - alpha).clamp(0.0, 1.0),
+        blended: true,
+        closed: closed(),
+    })
+}
+
+/// Whether triangles enclose a volume: every edge is walked once each way.
+fn closed(positions: &[[f32; 3]], indices: &[u32]) -> bool {
+    let mut open: HashMap<[[u32; 3]; 2], i32> = HashMap::new();
+    let corner = |i: u32| positions[i as usize].map(|x| (x + 0.0).to_bits());
+    for tri in indices.chunks_exact(3) {
+        for k in 0..3 {
+            let (a, b) = (corner(tri[k]), corner(tri[(k + 1) % 3]));
+            if a == b {
+                continue;
+            }
+            let (edge, way) = if a < b { ([a, b], 1) } else { ([b, a], -1) };
+            *open.entry(edge).or_default() += way;
+        }
+    }
+    !open.is_empty() && open.values().all(|&walked| walked == 0)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{creased_normals, generated_tangents};
+    use glam::{Vec3, Vec4};
+
+    use super::{closed, creased_normals, generated_tangents, Glass, Material};
+
+    #[test]
+    fn glowing_walls_are_told_from_a_lamp() {
+        let model = |size: f32, emissive: Vec3| {
+            let material = Material {
+                emissive,
+                ..Material::default()
+            };
+            Glb::solid(super::box_mesh(Vec3::splat(size)), material)
+        };
+        assert!(model(8.0, Vec3::splat(0.1)).plain_glow().is_some());
+        assert_eq!(model(8.0, Vec3::ZERO).plain_glow(), None);
+        assert_eq!(model(0.5, Vec3::ONE).plain_glow(), None);
+    }
+
+    /// A pane modelled as a sheet and one modelled as a box tint light alike.
+    #[test]
+    fn a_boxed_pane_tints_as_a_sheet_does() {
+        let corner = |i: u32| [i & 1, i >> 1 & 1, i >> 2].map(|x| x as f32);
+        let corners: Vec<[f32; 3]> = (0..8).map(corner).collect();
+        let quads: [[u32; 4]; 6] = [
+            [0, 2, 3, 1],
+            [4, 5, 7, 6],
+            [0, 1, 5, 4],
+            [2, 6, 7, 3],
+            [0, 4, 6, 2],
+            [1, 3, 7, 5],
+        ];
+        let triangles: Vec<u32> = quads
+            .iter()
+            .flat_map(|&[a, b, c, d]| [a, b, c, a, c, d])
+            .collect();
+        assert!(closed(&corners, &triangles));
+        assert!(!closed(&corners, &triangles[..30]));
+
+        for blended in [false, true] {
+            let pane = |closed: bool| Material {
+                base_color: Vec3::new(0.8, 0.2, 0.05),
+                glass: Some(Glass {
+                    share: 0.6,
+                    blended,
+                    closed,
+                }),
+                ..Material::default()
+            };
+            let (sheet, face) = (
+                pane(false).through(Vec4::ONE),
+                pane(true).through(Vec4::ONE),
+            );
+            assert!((face * face - sheet).length() < 1e-5);
+            assert!(sheet.x > sheet.y && sheet.y > sheet.z && sheet.x <= 0.6 + 1e-6);
+        }
+        assert_eq!(Material::default().through(Vec4::ONE), Vec3::ZERO);
+
+        // Smoked glass: black, and as clear as its alpha says.
+        let smoked = Material {
+            base_color: Vec3::ZERO,
+            glass: Some(Glass {
+                share: 0.6,
+                blended: true,
+                closed: false,
+            }),
+            ..Material::default()
+        };
+        assert_eq!(smoked.through(Vec4::ONE), Vec3::splat(0.6));
+    }
+
+    use super::Glb;
 
     #[test]
     fn creased_normals_smooth_shallow_folds_and_keep_hard_edges() {

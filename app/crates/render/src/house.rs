@@ -174,7 +174,7 @@ pub struct Fill {
     pub sky: Option<SkyParams>,
 }
 
-/// # Indoor
+/// # Without a sky
 ///
 /// The ambient term is the house's first bounce off the floor: the floor,
 /// lit to [`FLOOR_LUX`] times the level, reflects its albedo of that, and a
@@ -187,42 +187,22 @@ pub struct Fill {
 /// follows source output linearly; changing a dimmer does not change the
 /// room's reflectance. At zero the environment is [`Environment::DARK`].
 ///
-/// # Outdoor
+/// # Under a sky
 ///
 /// One line: the elevation becomes a [`SkyParams`], and the atmosphere supplies
 /// the background, the ambient and the sun together. There is no ambient term
 /// and no directional light of our own to blend with it — a sky that computed
 /// its own sunlight next to a hand-authored key would be two suns.
 ///
-/// This is the whole of the environment's outdoor half. Everything else about
-/// an open-air venue — the dome, the scattering, the exposure — belongs to
-/// [`SkyParams`] and `crate::atmosphere`.
+/// House lights under a sky are lamps like any other: what they light comes
+/// back in the bounce (`bounce.rs`), and a roof over them keeps the sky's
+/// light out the same way. Everything else about open air — the dome, the
+/// scattering — belongs to [`SkyParams`] and `crate::atmosphere`.
 #[must_use]
 pub fn fill(env: VenueEnvironment) -> Fill {
-    match env {
-        VenueEnvironment::Indoor { .. } if env.house_level() <= 0.0 => Fill {
-            environment: Environment::DARK,
-            sun: None,
-            sky: None,
-        },
-        VenueEnvironment::Indoor { .. } => {
-            let level = env.house_level();
-            let floor = crate::floor::mean_color(env.floor());
-            Fill {
-                environment: Environment {
-                    background: Environment::DARK.background,
-                    ambient_color: (white() * floor).to_array(),
-                    ambient_intensity: FLOOR_VIEW
-                        * FLOOR_LUX
-                        * crate::photometry::SCENE_PER_NIT
-                        * level,
-                    probe: None,
-                },
-                sun: None,
-                sky: None,
-            }
-        }
-        VenueEnvironment::Outdoor { .. } => Fill {
+    let floor = crate::floor::mean_color(env.floor());
+    if env.has_sky() {
+        return Fill {
             // Under a sky none of this is read: the atmosphere is the
             // background and the ambient probe both. Left at DARK rather than
             // at a guess, so a frame that somehow loses its sky goes black
@@ -232,10 +212,26 @@ pub fn fill(env: VenueEnvironment) -> Fill {
             // The sky's ground is the venue's floor, run out to the horizon.
             sky: Some(SkyParams {
                 clouds: env.clouds(),
-                ground_albedo: crate::floor::mean_color(env.floor()).to_array(),
+                ground_albedo: floor.to_array(),
                 ..SkyParams::outdoor(env.sun_elevation_deg(), env.sun_azimuth_deg())
             }),
-        },
+        };
+    }
+    let level = env.house_level();
+    let environment = if level <= 0.0 {
+        Environment::DARK
+    } else {
+        Environment {
+            background: Environment::DARK.background,
+            ambient_color: (white() * floor).to_array(),
+            ambient_intensity: FLOOR_VIEW * FLOOR_LUX * crate::photometry::SCENE_PER_NIT * level,
+            probe: None,
+        }
+    };
+    Fill {
+        environment,
+        sun: None,
+        sky: None,
     }
 }
 
@@ -331,12 +327,12 @@ fn height_at(at: Vec2, [a, b, c]: [Vec3; 3]) -> Option<f32> {
 /// Direct and indirect light both follow the dial linearly and reach zero
 /// together at blackout.
 ///
-/// Outdoors there is no house rig, so there are no lamps.
+/// Open air has no house rig, so there are no lamps.
 #[must_use]
 pub fn lamps(env: VenueEnvironment, room: Aabb, ceiling: &Ceiling) -> Vec<Lamp> {
     let level = env.house_level();
     // A dimmer this far down is a lamp the picture cannot resolve.
-    if !matches!(env, VenueEnvironment::Indoor { .. }) || level < 0.01 {
+    if level < 0.01 {
         return Vec::new();
     }
 
@@ -373,7 +369,7 @@ pub fn lamps(env: VenueEnvironment, room: Aabb, ceiling: &Ceiling) -> Vec<Lamp> 
 /// blackout. In the order [`lamps`] gives them.
 #[must_use]
 pub(crate) fn rig(env: VenueEnvironment, room: Aabb, ceiling: &Ceiling) -> Vec<Vec3> {
-    if !matches!(env, VenueEnvironment::Indoor { .. }) {
+    if !env.has_house() {
         return Vec::new();
     }
     lamps(VenueEnvironment::indoor(1.0), room, ceiling)
@@ -418,13 +414,13 @@ pub struct Glow {
     pub margin: f32,
 }
 
-/// `None` outdoors — an atmosphere lights the world because the world is what
+/// `None` under a sky — an atmosphere lights the world because the world is what
 /// it is lighting — and `None` with the house off, where there is no fill to
 /// contain. Both cases leave every shaded point at full, which is also what a
 /// scene with no house at all (a thumbnail, the dark stage) gets.
 #[must_use]
 pub fn glow(env: VenueEnvironment, room: Aabb) -> Option<Glow> {
-    if !matches!(env, VenueEnvironment::Indoor { .. }) || env.house_level() <= 0.0 {
+    if env.has_sky() || env.house_level() <= 0.0 {
         return None;
     }
     let (centre, size) = footprint(room);
@@ -602,15 +598,12 @@ mod tests {
     fn bounce_is_the_floors_reflection_of_the_house() {
         use luma_scene::environment::Floor;
         let bounce = |floor| {
-            let env = VenueEnvironment::Indoor {
-                house_level: 1.0,
-                floor,
-            };
+            let env = VenueEnvironment::indoor(1.0).with_floor(floor);
             let e = fill(env).environment;
             luminance(Vec3::from(e.ambient_color)) * e.ambient_intensity
                 / crate::photometry::SCENE_PER_NIT
         };
-        let floors = Floor::options(true);
+        let floors = Floor::INDOOR;
         let lux: Vec<f32> = floors.iter().map(|&f| bounce(f)).collect();
         for (floor, lux) in floors.iter().zip(&lux) {
             let albedo = luminance(crate::floor::mean_color(*floor));
@@ -820,19 +813,15 @@ mod tests {
     #[test]
     fn a_level_out_of_range_is_read_back_in_range() {
         assert_eq!(
-            VenueEnvironment::Indoor {
-                house_level: 9.0,
-                floor: luma_scene::environment::Floor::BlackStage,
-            }
-            .house_level(),
+            VenueEnvironment::indoor(9.0)
+                .with_floor(luma_scene::environment::Floor::BlackStage)
+                .house_level(),
             1.0
         );
         assert_eq!(
-            VenueEnvironment::Indoor {
-                house_level: f32::NAN,
-                floor: luma_scene::environment::Floor::BlackStage,
-            }
-            .house_level(),
+            VenueEnvironment::indoor(f32::NAN)
+                .with_floor(luma_scene::environment::Floor::BlackStage)
+                .house_level(),
             0.0
         );
     }

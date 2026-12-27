@@ -6,7 +6,9 @@
 // past the clouds through the cloud shadow map. The scene pass (for each
 // surface's haze) and the composite (for the sky's) scale the closed form's
 // sun term by the answer, so a roof casts a dark shaft into the haze and a
-// gap in the clouds a bright one.
+// gap in the clouds a bright one. Indoors the sky's light is scaled the
+// same way, by how much of it reaches the air there (`light_fog` in
+// `bounce_spread.wgsl`).
 //
 // Samples are placed where the scattered light comes from, not evenly in
 // distance: each takes an equal share of `1 - T`, the fraction of the view
@@ -20,18 +22,47 @@ struct Shafts {
 };
 
 @group(1) @binding(0) var shaft_depth: texture_depth_2d;
-@group(1) @binding(1) var shaft_out: texture_storage_2d<rgba16float, write>;
+@group(1) @binding(1) var shaft_out: texture_storage_2d<rgba32uint, write>;
 @group(1) @binding(2) var<uniform> shafts: Shafts;
+@group(1) @binding(3) var<uniform> bounce_field: BounceField;
+// At each of the haze's points, rgb the share of the sky's light in the air
+// there and a whether it is indoors.
+@group(1) @binding(4) var air_sky: texture_3d<f32>;
 
-/// Whether the sun reaches `p` past the stage: one tap of the cascade that
+/// `shaft_unpack`'s other half (`shaft_upsample.wgsl`).
+fn shaft_pack(light: Shaft, depth: f32) -> vec4<u32> {
+    return vec4<u32>(
+        pack2x16float(light.sun.rg),
+        pack2x16float(vec2<f32>(light.sun.b, depth)),
+        pack2x16float(light.sky.rg),
+        pack2x16float(vec2<f32>(light.sky.b, 0.0)),
+    );
+}
+
+/// How much of the sky's light is in the air at `p`: all of it in the open.
+fn shaft_sky(p: vec3<f32>) -> vec3<f32> {
+    if bounce_field.dims.w < 0.5 {
+        return vec3<f32>(1.0);
+    }
+    let g = (p - bounce_field.fog_origin.xyz) / bounce_field.fog_origin.w;
+    let last = bounce_field.fog_dims.xyz - 1.0;
+    if any(g < vec3<f32>(-0.5)) || any(g > last + 0.5) {
+        return vec3<f32>(1.0);
+    }
+    let uv = (clamp(g, vec3<f32>(0.0), last) + 0.5) / vec3<f32>(textureDimensions(air_sky));
+    let seen = textureSampleLevel(air_sky, haze_noise_sampler, uv, 0.0);
+    return mix(vec3<f32>(1.0), seen.rgb, seen.a);
+}
+
+/// What of the sun reaches `p` past the stage: one tap of the cascade that
 /// covers it. The haze between here and the eye blurs the edge anyway.
-fn shaft_stage_sun(p: vec3<f32>) -> f32 {
+fn shaft_stage_sun(p: vec3<f32>) -> vec3<f32> {
     if globals.params.z < 0.5 || globals.dir_to_light.w < 0.5 {
-        return 1.0;
+        return vec3<f32>(1.0);
     }
     let view_depth = dot(p - globals.camera_pos.xyz, globals.camera_forward.xyz);
     if view_depth < 0.0 || view_depth > globals.cascade_splits.z {
-        return 1.0;
+        return vec3<f32>(1.0);
     }
     var cascade = 0u;
     if view_depth > globals.cascade_splits.x {
@@ -45,11 +76,16 @@ fn shaft_stage_sun(p: vec3<f32>) -> f32 {
     let ndc = clip.xyz / clip.w;
     let uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
     if ndc.z > 1.0 || ndc.z < 0.0 || any(uv < vec2<f32>(0.0)) || any(uv > vec2<f32>(1.0)) {
-        return 1.0;
+        return vec3<f32>(1.0);
     }
     // Five centimetres along the light: the air has no surface to acne.
     let depth_per_metre = length(vec3<f32>(matrix[0].z, matrix[1].z, matrix[2].z));
-    return textureSampleCompareLevel(shadow_map, shadow_sampler, uv, i32(cascade), ndc.z + 0.05 * depth_per_metre);
+    let lit = textureSampleCompareLevel(shadow_map, shadow_sampler, uv, i32(cascade), ndc.z + 0.05 * depth_per_metre);
+    // Behind tinted glass (`glass.rs`) it is the glass's colour.
+    if textureDimensions(sun_glass).x <= 1u {
+        return vec3<f32>(lit);
+    }
+    return lit * glass_past(sun_glass, uv, i32(cascade), ndc.z);
 }
 
 /// Jimenez's interleaved gradient noise: a different offset for each of a
@@ -89,18 +125,26 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     // the distance at which a given optical depth is reached. The noise in
     // the field is left out; it moves the samples by a few metres.
     let m = globals.medium;
-    var visible = 1.0;
-    if m.min.w > 0.0 && m.max.w > 0.0 {
+    var visible = Shaft(vec3<f32>(1.0), vec3<f32>(1.0));
+    let samples = u32(shafts.params.x);
+    let jitter = shaft_jitter(id.xy, shafts.params.y);
+    if m.min.w <= 0.0 {
+        // No haze, and still the clear air's own glow to keep out of a room:
+        // even steps over the room.
+        var sum = vec3<f32>(0.0);
+        for (var i = 0u; i < samples; i = i + 1u) {
+            sum += shaft_sky(origin + direction * min(distance, 100.0) * (f32(i) + jitter) / f32(samples));
+        }
+        visible.sky = sum / f32(samples);
+    } else if m.max.w > 0.0 {
         let span = medium_detail_span(m, origin, direction, medium_span(m, origin, direction, distance));
         let total = medium_height_depth(m, origin, direction, span);
         if total > 1e-5 && span.y > span.x {
             let scattered = 1.0 - exp(-total);
-            let samples = u32(shafts.params.x);
-            let jitter = shaft_jitter(id.xy, shafts.params.y);
             let slope = direction.z / m.max.w;
             let h0 = max(origin.z + direction.z * span.x, 0.0) / m.max.w;
             let length = span.y - span.x;
-            var sum = 0.0;
+            var sum = Shaft(vec3<f32>(0.0), vec3<f32>(0.0));
             for (var i = 0u; i < samples; i = i + 1u) {
                 // Optical depth at which this sample's share of `1 - T` ends.
                 let u = (f32(i) + jitter) / f32(samples) * scattered;
@@ -115,11 +159,12 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
                     }
                 }
                 let p = origin + direction * clamp(t, span.x, span.y);
-                sum += shaft_stage_sun(p)
+                sum.sky += shaft_sky(p);
+                sum.sun += shaft_stage_sun(p)
                     * cloud_shadow_in_air(aerial_cloud_shadow, aerial_sampler, aerial_sky.shadow, aerial_sky.clouds.xw, aerial_sky.sun.xyz, p);
             }
-            visible = sum / f32(samples);
+            visible = Shaft(sum.sun / f32(samples), sum.sky / f32(samples));
         }
     }
-    textureStore(shaft_out, vec2<i32>(id.xy), vec4<f32>(visible, view_depth, 0.0, 1.0));
+    textureStore(shaft_out, vec2<i32>(id.xy), shaft_pack(visible, view_depth));
 }

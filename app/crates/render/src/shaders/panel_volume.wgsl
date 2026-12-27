@@ -14,7 +14,7 @@
 fn brick_point(view: PanelBrickView, direction: vec3<f32>, voxel: vec3<f32>) -> vec3<f32> {
     // The face itself sends nothing in front of it (`panel_lit`): the first
     // slice takes the light just off it.
-    let h = max(panel_brick_height(voxel.z / (PANEL_BRICK.z - 1.0), view.depth), 1e-4 * view.depth);
+    let h = max(panel_brick_height(voxel.z / (PANEL_BRICK.z - 1.0), view.depth, view.near), 0.01 * view.near);
     let across = voxel.xy / (PANEL_BRICK.xy - 1.0) * 2.0 - 1.0;
     let at = across * panel_brick_extent(view.reach, view.widen, view.depth, h);
     return view.right * at.x + view.up * at.y + direction * h;

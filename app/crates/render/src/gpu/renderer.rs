@@ -94,6 +94,7 @@ impl Renderer {
 
         let medium_cache = crate::medium::Cache::new(&gpu.device);
         let panel_volume = crate::panel_volume::Atlas::new(&gpu.device);
+        let glass = crate::glass::Glass::new(&gpu.device);
         let shadow_hierarchy = crate::shadow_hierarchy::Targets::new(
             &gpu.device,
             FIXTURE_SHADOW_SIZE,
@@ -147,6 +148,7 @@ impl Renderer {
             target_memory: super::target_memory::TargetMemory::new(),
             medium_cache,
             panel_volume,
+            glass,
             shadow_hierarchy,
             last_live_camera: None,
             profiler,
@@ -383,13 +385,14 @@ impl Renderer {
         self.geometry_shadows = enabled;
     }
 
-    #[must_use]
-    pub fn bounce_pending(&self) -> bool {
-        self.bounce.pending()
+    /// Which bake of a stage's bounced light it draws with, and waits for.
+    pub fn set_bounce_wait(&mut self, wait: crate::BounceWait) {
+        self.bounce.set_wait(wait);
     }
 
-    pub fn set_live_bounce(&mut self, live: bool) {
-        self.bounce.set_live_view(live);
+    /// Once `cancel` is set, a frame waits for no bake.
+    pub fn set_cancel(&mut self, cancel: std::sync::Arc<std::sync::atomic::AtomicBool>) {
+        self.bounce.set_cancel(cancel);
     }
 
     #[must_use]

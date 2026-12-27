@@ -23,17 +23,49 @@ pub(super) struct IdleKey {
     /// The window's luminance range: a switch between SDR and HDR must redraw
     /// a resting stage, whose last frame was made for the other one.
     pub(super) display: luma_render::DisplayRange,
+    /// A bake that came in shows with the next frame.
+    pub(super) bakes: u64,
 }
 
 /// Frames of unchanged inputs before the stage may rest: moved fixture
 /// shadow maps are redrawn a budget a frame, and the haze caches settle
 /// behind them.
 const SETTLE_FRAMES: u32 = 16;
-/// The same with auto exposure on: the exposure adapts over a few seconds
-/// (`post.rs`), and a stage that rested sooner would freeze it half way.
-/// What an eye adapts behind its pupil takes a minute, and a stage at rest
-/// does not wait for it: that part goes on when the stage draws again.
-const EXPOSURE_SETTLE_FRAMES: u32 = 180;
+
+/// Seconds a stage's inputs hold before it counts as one that holds still. A
+/// live show repeats a look between its beats, and the meter must remember the
+/// flashes there.
+const HOLD_S: f64 = 2.0;
+
+/// What a stage has drawn since its inputs last changed. Only what is drawn
+/// counts: behind another window nothing settles.
+#[derive(Debug, Default)]
+pub(super) struct Settle {
+    pub(super) frames: u32,
+    pub(super) seconds: f64,
+}
+
+impl Settle {
+    /// A frame of `interval` seconds was submitted.
+    fn drew(&mut self, interval: f64) {
+        self.frames = self.frames.saturating_add(1);
+        self.seconds += interval;
+    }
+
+    /// Whether it holds still ([`luma_render::Frame::still`]).
+    fn holds(&self) -> bool {
+        self.seconds >= HOLD_S
+    }
+
+    /// Whether the exposure and the focus are where `look` sends them
+    /// ([`luma_render::settles_s`]), and the maps are drawn: a rest before
+    /// that freezes them half way.
+    fn done(&self, look: &scene_desc::Look) -> bool {
+        // The first shows the change.
+        self.frames > SETTLE_FRAMES
+            && self.seconds >= HOLD_S + f64::from(luma_render::settles_s(look))
+    }
+}
 
 impl Visualizer {
     pub(crate) fn prepaint(&mut self, library: &Library, slot: crate::Slot) -> crate::Shown {
@@ -259,8 +291,9 @@ impl Visualizer {
                             .values()
                             .any(|head| head.strobe > 0.0 && head.dimmer > 0.0)
                     });
+                    // Whether the inputs have been the same for a while.
+                    let mut still = false;
                     let rest = if interacting
-                        || moving_haze
                         || strobing
                         // Nobody holds still for long.
                         || people > 0
@@ -269,8 +302,6 @@ impl Visualizer {
                         stage.idle = None;
                         false
                     } else {
-                        // Built only here: a stage that cannot rest has no
-                        // use for a copy of the whole universe.
                         let key = IdleKey {
                             time_bits: time.to_bits(),
                             camera,
@@ -282,21 +313,15 @@ impl Visualizer {
                             gizmo_hover,
                             universe: universe.clone(),
                             display,
+                            bakes: luma_render::bakes_landed(),
                         };
                         match &mut stage.idle {
-                            Some((held, settle)) if *held == key => *settle == 0,
+                            Some((held, settle)) if *held == key => {
+                                still = settle.holds();
+                                settle.done(&key_controls.look) && !moving_haze
+                            }
                             slot => {
-                                let settle = if key_controls.look.exposure.metering
-                                    != scene_desc::Metering::Manual
-                                {
-                                    EXPOSURE_SETTLE_FRAMES
-                                } else {
-                                    SETTLE_FRAMES
-                                };
-                                // The frame that shows the change, and
-                                // then the frames it settles over: each
-                                // one submitted counts one off.
-                                *slot = Some((key, settle + 1));
+                                *slot = Some((key, Settle::default()));
                                 false
                             }
                         }
@@ -353,7 +378,7 @@ impl Visualizer {
                             }
                             stage.clock.submitted(clock);
                             if let Some((_, settle)) = &mut stage.idle {
-                                *settle = settle.saturating_sub(1);
+                                settle.drew(interval);
                             }
                             gpu.submit(LiveFrameInputs {
                                 scene,
@@ -361,6 +386,7 @@ impl Visualizer {
                                 lights: &stage.lights,
                                 strobes: &mut stage.strobes,
                                 moment,
+                                still,
                                 state: universe.as_ref(),
                                 lasers: &stage.lasers,
                                 laser_test: stage.laser_test.as_deref(),
@@ -874,4 +900,45 @@ fn plate(message: String) -> El {
         .center()
         .child(luma_ui::caption(message.clone()))
         .agent_node(Role::Text, message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A slow stage settles for as long as a fast one, and neither rests
+    /// before its shadow maps are drawn.
+    #[test]
+    fn a_stage_rests_when_it_has_drawn_both_the_frames_and_the_time() {
+        let mut look = scene_desc::Look::STAGE;
+        look.exposure.metering = scene_desc::Metering::Eye;
+        let drawn = |look: &scene_desc::Look, interval: f64| {
+            let mut settle = Settle::default();
+            let mut metered_alone = 0.0;
+            while !settle.done(look) {
+                metered_alone += if settle.holds() { interval } else { 0.0 };
+                settle.drew(interval);
+            }
+            (settle.frames, metered_alone)
+        };
+        let settles = f64::from(luma_render::settles_s(&look));
+        for interval in [1.0 / 120.0, 1.0 / 15.0] {
+            let (_, alone) = drawn(&look, interval);
+            assert!((settles - interval..settles + 2.0 * interval).contains(&alone));
+        }
+        look.exposure.metering = scene_desc::Metering::Manual;
+        look.optics.focus = scene_desc::Focus::Everything;
+        assert!(drawn(&look, 1.0).0 > SETTLE_FRAMES);
+    }
+
+    /// A look held between the beats of a live show is not a stage that holds
+    /// still.
+    #[test]
+    fn a_look_held_for_a_beat_does_not_hold_still() {
+        let mut settle = Settle::default();
+        for _ in 0..60 {
+            settle.drew(1.0 / 60.0);
+            assert!(!settle.holds());
+        }
+    }
 }

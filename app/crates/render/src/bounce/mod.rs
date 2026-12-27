@@ -4,8 +4,9 @@
 //! the lit deck under it. This keeps what the stage *is* and not how it is
 //! lit, so the light can change every frame at little cost:
 //!
-//! - **Bake** (`bake.rs`, on a thread, when the stage's geometry changes
-//!   ([`key`])): every big surface as discs, and for each disc and each
+//! - **Bake** (`bake.rs`, on threads, when the stage's geometry changes
+//!   ([`key`]); quickly first, then slowly and well, which is kept on disk
+//!   (`keep.rs`)): every big surface as discs, and for each disc and each
 //!   point in the air the share of every other surface's light that lands
 //!   on it.
 //! - **Relight** (`bounce_relight.wgsl`): the light landing on every disc
@@ -13,8 +14,9 @@
 //!   pass's own functions. A fixture that turns red sends red off the floor
 //!   that frame.
 //! - **Spread** (`bounce_spread.wgsl`): each receiver adds up what its
-//!   links bring it: one bounce of this frame's direct light. Nothing of
-//!   one frame's light is left in the next, so a blackout is black at once.
+//!   links bring it, every bounce of this frame's light (`further.rs`).
+//!   Nothing of one frame's light is left in the next, so a blackout is
+//!   black at once.
 //! - **Low pictures** (`bounce_low.wgsl`): at every few pixels of the depth
 //!   prepass, the bounce of the discs on the surface there, and of the air
 //!   where they are thin.
@@ -26,19 +28,27 @@
 //! the frame after them.
 
 pub(crate) mod bake;
+mod further;
+mod keep;
+mod panes;
 pub(crate) mod stage;
+mod task;
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError};
 use std::sync::Arc;
+use std::time::Duration;
 
 use bytemuck::{Pod, Zeroable};
 use glam::Vec3;
 use wgpu::util::DeviceExt;
 
-use crate::frame::{Draw, Frame};
+use crate::frame::Frame;
 use crate::quality::QualityBudget;
-use stage::{Stage, AIR_MAX, BLOCK};
+pub use keep::keep_bakes_in;
+use stage::{Detail, Input, Stage, AIR_MAX, BLOCK, FOG_MAX};
+use task::Task;
+pub use task::{baking, landed as bakes_landed, Baking};
 
 /// The low pictures' size, texels: they are cut to the output's size over
 /// the level's step, and the step grows when that would not fit. 1080p
@@ -74,19 +84,21 @@ struct Field {
     air_dims: [f32; 4],
     counts: [u32; 4],
     eye: [f32; 4],
+    fog_origin: [f32; 4],
+    fog_dims: [f32; 4],
 }
 
 /// Fixture light, the sun and the clouds are the relight's, and change
 /// nothing here. A wall hidden from the camera is still a wall.
-fn key(frame: &Frame, opaque: usize, budget: stage::Budget) -> u64 {
+pub(crate) fn key(frame: &Frame, opaque: usize, budget: stage::Budget) -> u64 {
     let mut hash = 0xcbf2_9ce4_8422_2325_u64;
     let mut push = |bytes: &[u8]| {
         for byte in bytes {
             hash = (hash ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01b3);
         }
     };
-    let draw_bytes = |draw: &Draw| {
-        let mut bytes = frame.meshes[draw.mesh].key.as_bytes().to_vec();
+    for draw in stage::draws(frame, opaque).chain(crate::glass::steady(frame)) {
+        push(frame.meshes[draw.mesh].key.as_bytes());
         let m = &draw.material;
         for value in draw.model.to_cols_array().into_iter().chain([
             m.base_color.x,
@@ -94,29 +106,19 @@ fn key(frame: &Frame, opaque: usize, budget: stage::Budget) -> u64 {
             m.base_color.z,
             m.metallic,
             m.roughness,
+            m.emissive.x,
+            m.emissive.y,
+            m.emissive.z,
         ]) {
-            bytes.extend(value.to_bits().to_le_bytes());
+            push(&value.to_bits().to_le_bytes());
         }
-        bytes
-    };
-    // The room's panels in one order, whichever of them the camera hides.
-    let mut panels = Vec::new();
-    for draw in stage::draws(frame, opaque) {
-        if frame.meshes[draw.mesh]
-            .key
-            .starts_with(crate::frame::ROOM_PANEL)
-        {
-            panels.push(draw_bytes(draw));
-        } else {
-            push(&draw_bytes(draw));
+        if let Some(glass) = m.glass {
+            push(format!("{glass:?}").as_bytes());
         }
-    }
-    panels.sort();
-    for panel in panels {
-        push(&panel);
     }
     push(format!("{:?}", frame.floor.map(|floor| floor.floor)).as_bytes());
-    for value in [budget.spacing, budget.discs, budget.error] {
+    push(&[u8::from(frame.sky.is_some())]);
+    for value in [budget.spacing, budget.discs, budget.finer, budget.error] {
         push(&value.to_bits().to_le_bytes());
     }
     hash
@@ -170,8 +172,10 @@ pub(crate) struct Pipelines {
     relight_layout: wgpu::BindGroupLayout,
     relight: wgpu::ComputePipeline,
     spread_layout: wgpu::BindGroupLayout,
-    /// `pull_patches`, `pull_groups`, `gather_discs`, `gather_air`.
-    spread: [wgpu::ComputePipeline; 4],
+    /// `pull_patches`, `pull_groups`, `gather_further`, `take_further`,
+    /// `gather_discs`, `gather_air`.
+    spread: [wgpu::ComputePipeline; 6],
+    fog: wgpu::ComputePipeline,
     low_layout: wgpu::BindGroupLayout,
     low: wgpu::ComputePipeline,
 }
@@ -218,6 +222,8 @@ impl Pipelines {
                 layout_entry(20, uniform()),
                 layout_entry(21, storage(true)),
                 layout_entry(22, uniform()),
+                layout_entry(23, storage(false)),
+                layout_entry(24, storage(true)),
             ],
         );
         let relight = pipeline(
@@ -244,6 +250,11 @@ impl Pipelines {
                 layout_entry(6, storage(true)),
                 layout_entry(7, storage(false)),
                 layout_entry(8, storage_texture(wgpu::TextureViewDimension::D3)),
+                layout_entry(9, storage(true)),
+                layout_entry(10, storage(true)),
+                layout_entry(11, uniform()),
+                layout_entry(12, storage(true)),
+                layout_entry(13, storage_texture(wgpu::TextureViewDimension::D3)),
             ],
         );
         let spread_module = shader(
@@ -254,15 +265,24 @@ impl Pipelines {
                 include_str!("../shaders/bounce_spread.wgsl")
             ),
         );
-        let spread =
-            ["pull_patches", "pull_groups", "gather_discs", "gather_air"].map(|entry_point| {
-                pipeline(
-                    "bounce-spread",
-                    &[Some(&spread_layout)],
-                    &spread_module,
-                    entry_point,
-                )
-            });
+        let spreading = |entry_point: &str| {
+            pipeline(
+                "bounce-spread",
+                &[Some(&spread_layout)],
+                &spread_module,
+                entry_point,
+            )
+        };
+        let spread = [
+            "pull_patches",
+            "pull_groups",
+            "gather_further",
+            "take_further",
+            "gather_discs",
+            "gather_air",
+        ]
+        .map(spreading);
+        let fog = spreading("light_fog");
 
         let low_layout = layout(
             "bounce-low",
@@ -311,30 +331,99 @@ impl Pipelines {
             relight,
             spread_layout,
             spread,
+            fog,
             low_layout,
             low,
         }
     }
 }
 
-struct Job {
-    stop: Arc<AtomicBool>,
-    done: Receiver<Option<Stage>>,
+/// Which of a stage's bakes a renderer takes, and whether it waits.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BounceWait {
+    /// Waits for the quick one, as a still does. A slow one that was kept
+    /// takes its place.
+    #[default]
+    Quick,
+    /// Waits for the slow one, as a film does.
+    Fine,
+    /// Waits for none: each shows from when it is done, the slow one after the
+    /// quick one.
+    Live,
+}
+
+/// A stage being baked: the bakes come one after another, the best last.
+pub(crate) struct Job {
+    tasks: [Arc<Task>; 2],
+    pub(crate) done: Receiver<Stage>,
+}
+
+impl Job {
+    pub(crate) fn start(input: Input, wait: BounceWait) -> Self {
+        let slow = match wait {
+            BounceWait::Live => Task::slow(),
+            BounceWait::Quick | BounceWait::Fine => Task::quick(),
+        };
+        let tasks = [Arc::new(Task::quick()), Arc::new(slow)];
+        let (send, done) = mpsc::channel();
+        let [quick, slow] = tasks.clone();
+        let live = wait == BounceWait::Live;
+        if live {
+            quick.show();
+        }
+        std::thread::spawn(move || {
+            // The renderer may be gone by the time a bake ends.
+            let send = |solved, detail| {
+                let _ = send.send(input.stage(solved, detail));
+                if live {
+                    task::land();
+                }
+            };
+            if let Some(kept) = keep::load(&input) {
+                send(kept, Detail::Fine);
+                return quick.stop();
+            }
+            if wait != BounceWait::Fine {
+                let Some(solved) = input.solve(Detail::Quick, &quick) else {
+                    return;
+                };
+                send(solved, Detail::Quick);
+            }
+            if live {
+                slow.show();
+            }
+            quick.stop();
+            if wait == BounceWait::Quick {
+                return;
+            }
+            if let Some(solved) = input.solve(Detail::Fine, &slow) {
+                keep::save(&input, &solved);
+                send(solved, Detail::Fine);
+            }
+            slow.stop();
+        });
+        Self { tasks, done }
+    }
 }
 
 impl Drop for Job {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.tasks.iter().for_each(|task| task.stop());
     }
 }
 
 struct Resident {
+    stage: Stage,
+    /// The share of the sun that reaches each disc, and the sun it is of.
+    sun: wgpu::Buffer,
+    sun_from: Option<Vec3>,
     /// The field uniform, but for the eye, the step and whether it is live.
     field: Field,
     discs: u32,
     patches: u32,
     groups: u32,
     air_points: u32,
+    fog_points: u32,
     relight: wgpu::BindGroup,
     spread: wgpu::BindGroup,
     lookup: Lookup,
@@ -369,6 +458,9 @@ pub(crate) struct Bounce {
     matte: wgpu::TextureView,
     mirror: wgpu::TextureView,
     air: wgpu::TextureView,
+    /// How much of the sky's light reaches each of the haze's points
+    /// (`sun_shafts.wgsl`).
+    fog: wgpu::TextureView,
     field: wgpu::Buffer,
     written: Option<Field>,
     /// Every fixture cone of the frame in source order, for the relight's
@@ -392,9 +484,8 @@ pub(crate) struct Bounce {
     /// Output pixels per texel of the low pictures this frame.
     step: u32,
     search: bool,
-    /// Whether this is a live view, which takes the bake when it comes.
-    /// Otherwise the bake is waited for, as a still or a film frame must.
-    live_view: bool,
+    wait: BounceWait,
+    cancel: Arc<AtomicBool>,
 }
 
 impl Bounce {
@@ -428,6 +519,15 @@ impl Bounce {
             })
         };
         Self {
+            fog: texture(
+                "bounce-fog",
+                wgpu::Extent3d {
+                    width: FOG_MAX.x,
+                    height: FOG_MAX.y,
+                    depth_or_array_layers: FOG_MAX.z,
+                },
+                wgpu::TextureDimension::D3,
+            ),
             matte: texture("bounce-matte", low, wgpu::TextureDimension::D2),
             mirror: texture("bounce-mirror", low, wgpu::TextureDimension::D2),
             air: texture(
@@ -435,7 +535,7 @@ impl Bounce {
                 wgpu::Extent3d {
                     width: AIR_MAX.x,
                     height: AIR_MAX.y,
-                    depth_or_array_layers: AIR_MAX.z * 6,
+                    depth_or_array_layers: AIR_MAX.z * 7,
                 },
                 wgpu::TextureDimension::D3,
             ),
@@ -459,8 +559,15 @@ impl Bounce {
             stages: 0,
             step: 4,
             search: true,
-            live_view: false,
+            wait: BounceWait::default(),
+            cancel: Arc::default(),
         }
+    }
+
+    /// The field, and the share of the sky's light at each of the haze's
+    /// points in it.
+    pub(crate) fn fog_sky(&self) -> (&wgpu::Buffer, &wgpu::TextureView) {
+        (&self.field, &self.fog)
     }
 
     pub(crate) fn bindings(&self) -> crate::environment::LocalBounce<'_> {
@@ -534,24 +641,39 @@ impl Bounce {
         self.cones.as_ref().map(|(cores, rests, _)| (cores, rests))
     }
 
-    pub(crate) fn set_live_view(&mut self, live: bool) {
-        self.live_view = live;
+    pub(crate) fn set_wait(&mut self, wait: BounceWait) {
+        self.wait = wait;
     }
 
     pub(crate) fn live(&self) -> bool {
         self.enabled && self.stage.is_some()
     }
 
-    pub(crate) fn pending(&self) -> bool {
-        self.enabled && (self.job.is_some() || self.held.0 != self.key)
-    }
-
-    pub(crate) fn finish(&mut self, pipelines: &Pipelines, device: &wgpu::Device) {
-        if let Some(job) = self.job.take() {
-            if let Ok(Some(stage)) = job.done.recv() {
-                self.install(pipelines, device, &stage);
+    fn finish(&mut self, pipelines: &Pipelines, device: &wgpu::Device, probe: &wgpu::Buffer) {
+        const LOOK_UP: Duration = Duration::from_millis(100);
+        let Some(job) = self.job.take() else { return };
+        let mut best = None;
+        loop {
+            match job.done.recv_timeout(LOOK_UP) {
+                Ok(stage) => best = Some(stage),
+                Err(RecvTimeoutError::Timeout) if self.cancel.load(Ordering::Relaxed) => break,
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => break,
             }
         }
+        if let Some(stage) = best {
+            self.install(pipelines, device, probe, stage);
+        }
+    }
+
+    /// Wait for no bake once `cancel` is set.
+    pub(crate) fn set_cancel(&mut self, cancel: Arc<AtomicBool>) {
+        self.cancel = cancel;
+    }
+
+    /// Whether this is a view that waits for nothing.
+    pub(crate) fn live_view(&self) -> bool {
+        self.wait == BounceWait::Live
     }
 
     /// A live view's first stage is baked at once. A stage that replaces
@@ -562,6 +684,7 @@ impl Bounce {
         pipelines: &Pipelines,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
+        probe: &wgpu::Buffer,
         frame: &Frame,
         opaque: usize,
         size: (u32, u32),
@@ -574,11 +697,8 @@ impl Bounce {
         };
         if let Some(job) = &self.job {
             match job.done.try_recv() {
-                Ok(Some(stage)) => {
-                    self.install(pipelines, device, &stage);
-                    self.job = None;
-                }
-                Ok(None) | Err(TryRecvError::Disconnected) => self.job = None,
+                Ok(stage) => self.install(pipelines, device, probe, stage),
+                Err(TryRecvError::Disconnected) => self.job = None,
                 Err(TryRecvError::Empty) => {}
             }
         }
@@ -589,27 +709,31 @@ impl Bounce {
             (key, 0)
         };
         let first = self.stage.is_none() && self.job.is_none();
-        if key != self.key && (first || !self.live_view || self.held.1 >= SETTLE_FRAMES) {
+        if key != self.key
+            && (first || self.wait != BounceWait::Live || self.held.1 >= SETTLE_FRAMES)
+        {
             self.key = key;
             self.job = None;
             match stage::input(frame, opaque, budget) {
-                Some(input) => {
-                    let stop = Arc::new(AtomicBool::new(false));
-                    let (send, done) = mpsc::channel();
-                    let flag = stop.clone();
-                    std::thread::spawn(move || {
-                        // The renderer may be gone by the time this ends.
-                        let _ = send.send(stage::build(input, &flag));
-                    });
-                    self.job = Some(Job { stop, done });
-                }
+                Some(input) => self.job = Some(Job::start(input, self.wait)),
                 None => {
                     self.stage = None;
                     self.stages += 1;
                 }
             }
-            if !self.live_view {
-                self.finish(pipelines, device);
+            if self.wait != BounceWait::Live {
+                self.finish(pipelines, device, probe);
+            }
+        }
+        if let Some((stage, sun)) = self.stage.as_mut().zip(frame.directional) {
+            let to_sun = sun.direction.normalize_or_zero();
+            if stage.sun_from != Some(to_sun) {
+                stage.sun_from = Some(to_sun);
+                queue.write_buffer(
+                    &stage.sun,
+                    0,
+                    bytemuck::cast_slice(&stage.stage.sun(to_sun)),
+                );
             }
         }
         self.search = budget.search;
@@ -643,7 +767,14 @@ impl Bounce {
         }
     }
 
-    fn install(&mut self, pipelines: &Pipelines, device: &wgpu::Device, stage: &Stage) {
+    /// `probe` is the sky probe's lobes (`environment_ambient.wgsl`).
+    fn install(
+        &mut self,
+        pipelines: &Pipelines,
+        device: &wgpu::Device,
+        probe: &wgpu::Buffer,
+        stage: Stage,
+    ) {
         let baked = &stage.baked;
         // A buffer cannot be empty; a spare element is never read.
         let storage_init = |label: &str, bytes: &[u8]| {
@@ -669,8 +800,23 @@ impl Bounce {
         let links = storage_init("bounce-links", bytemuck::cast_slice(&baked.links));
         let balls = storage_init("bounce-balls", bytemuck::cast_slice(&stage.balls));
         let cells = storage_init("bounce-cells", bytemuck::cast_slice(&stage.cell_discs));
-        let radiosity = zeroed("bounce-radiosity", discs + patches + groups);
+        let radiosity = zeroed("bounce-radiosity", discs + 2 * patches + groups);
+        let sun = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("bounce-sun"),
+            size: (discs.max(1) * 16) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
         let landed = zeroed("bounce-landed", discs * 2);
+        let daylight = zeroed("bounce-daylight", discs);
+        let air_sky = storage_init("bounce-air-sky", bytemuck::cast_slice(&baked.air_sky));
+        let (fog, fog_sky) = match &stage.fog {
+            Some((fog, sky)) => (
+                *fog,
+                storage_init("bounce-fog-sky", bytemuck::cast_slice(sky)),
+            ),
+            None => (stage.air, air_sky.clone()),
+        };
         let air_points = stage.air.dims.x * stage.air.dims.y * stage.air.dims.z;
         let field = Field {
             origin: stage.cells.origin.extend(stage.cells.step).to_array(),
@@ -679,6 +825,8 @@ impl Bounce {
             air_dims: stage.air.dims.as_vec3().extend(0.0).to_array(),
             counts: [discs as u32, patches as u32, groups as u32, air_points],
             eye: [0.0; 4],
+            fog_origin: fog.origin.extend(fog.step).to_array(),
+            fog_dims: fog.dims.as_vec3().extend(0.0).to_array(),
         };
         let relight = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("bounce-relight"),
@@ -689,6 +837,8 @@ impl Bounce {
                 entry(20, self.total.as_entire_binding()),
                 entry(21, self.crowd.as_entire_binding()),
                 entry(22, self.crowd_ground.as_entire_binding()),
+                entry(23, daylight.as_entire_binding()),
+                entry(24, sun.as_entire_binding()),
             ],
         });
         let spread = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -704,14 +854,23 @@ impl Bounce {
                 entry(6, links.as_entire_binding()),
                 entry(7, landed.as_entire_binding()),
                 entry(8, wgpu::BindingResource::TextureView(&self.air)),
+                entry(9, daylight.as_entire_binding()),
+                entry(10, air_sky.as_entire_binding()),
+                entry(11, probe.as_entire_binding()),
+                entry(12, fog_sky.as_entire_binding()),
+                entry(13, wgpu::BindingResource::TextureView(&self.fog)),
             ],
         });
         self.stage = Some(Resident {
+            stage,
+            sun,
+            sun_from: None,
             field,
             discs: discs as u32,
             patches: patches as u32,
             groups: groups as u32,
             air_points,
+            fog_points: fog.dims.element_product(),
             relight,
             spread,
             lookup: Lookup {
@@ -721,6 +880,21 @@ impl Bounce {
             },
         });
         self.stages += 1;
+    }
+
+    /// The sky's light at the haze's points: before the pass that marches the
+    /// haze ([`crate::sun_shafts`]) reads it.
+    pub(crate) fn encode_fog(&self, pipelines: &Pipelines, encoder: &mut wgpu::CommandEncoder) {
+        let Some(stage) = self.stage.as_ref().filter(|_| self.enabled) else {
+            return;
+        };
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("bounce-fog"),
+            timestamp_writes: None,
+        });
+        pass.set_pipeline(&pipelines.fog);
+        pass.set_bind_group(0, &stage.spread, &[]);
+        pass.dispatch_workgroups(stage.fog_points.div_ceil(64), 1, 1);
     }
 
     /// Light the discs by this frame's light, then spread it: before the
@@ -758,6 +932,8 @@ impl Bounce {
         for (pipeline, count) in pipelines.spread.iter().zip([
             stage.patches,
             stage.groups,
+            stage.patches,
+            stage.discs + stage.patches + stage.groups,
             stage.discs,
             stage.air_points,
         ]) {

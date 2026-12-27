@@ -626,7 +626,7 @@ impl Session {
 
     fn run(
         self,
-        cancel: &AtomicBool,
+        cancel: &CancelFlag,
         progress: &(dyn Fn(Progress) + Send),
     ) -> Result<Recorded, RecordError> {
         let (width, height) = self.size;
@@ -661,7 +661,7 @@ impl Session {
             audio: Some((&self.audio, self.axis.start, self.axis.seconds())),
             output: &self.output,
         })?;
-        let mut recorder = Recorder::new()
+        let mut recorder = Recorder::new(cancel.clone())
             .map_err(|error| RecordError::Library(format!("no GPU for the recording: {error}")))?;
         let mut assets = assets::Library::new(self.meshes_root.clone());
         let mut motors = Motors::default();

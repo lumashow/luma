@@ -70,16 +70,17 @@ impl Visualizer {
     /// default stands in and [`Visualizer::owes_opening_pose`] re-fits once
     /// there is one.
     pub(super) fn view_finder(&self) -> Viewfinder {
+        let lens = self.render_controls.look.optics.fov_y_deg();
         let (w, h) = (self.size.x, self.size.y);
         if w <= 0.0 || h <= 0.0 {
-            return Viewfinder::new(FOV_Y_DEG, DEFAULT_ASPECT);
+            return Viewfinder::new(lens, DEFAULT_ASPECT);
         }
         let toolbar = if self.bottom_bar_visible {
             (TOOLBAR_OVERLAY_BOTTOM + OVERLAY_BAND) / h
         } else {
             0.
         };
-        Viewfinder::new(FOV_Y_DEG, w / h).inset(Insets::vertical(0.0, toolbar))
+        Viewfinder::new(lens, w / h).inset(Insets::vertical(0.0, toolbar))
     }
 
     /// Frame the selection, or the whole rig when [`Self::selection_to_frame`]

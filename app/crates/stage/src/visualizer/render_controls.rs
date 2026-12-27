@@ -257,6 +257,11 @@ pub(super) enum ViewValue {
     RenderScale,
     Compensation,
     Ev100,
+    /// Millimetres on full frame: the stage camera's field of view.
+    FocalLength,
+    Aperture,
+    /// Where manual focus is, metres.
+    FocusDistance,
     Noise,
     Handheld,
     BassShake,
@@ -266,7 +271,14 @@ impl ViewValue {
     pub(super) fn is_look(self) -> bool {
         matches!(
             self,
-            Self::Compensation | Self::Ev100 | Self::Noise | Self::Handheld | Self::BassShake
+            Self::Compensation
+                | Self::Ev100
+                | Self::FocalLength
+                | Self::Aperture
+                | Self::FocusDistance
+                | Self::Noise
+                | Self::Handheld
+                | Self::BassShake
         )
     }
 }
@@ -305,12 +317,16 @@ impl RenderControls {
                     let range = scene_desc::Exposure::EV100;
                     look.exposure.ev100 = value.clamp(*range.start(), *range.end());
                 }
+                ViewValue::FocalLength => look.optics.focal_mm = value,
+                ViewValue::Aperture => look.optics.f_stop = value,
+                ViewValue::FocusDistance => look.optics.focus_m = value,
                 ViewValue::Noise => look.footage.noise = value,
                 ViewValue::Handheld => look.footage.handheld = value,
                 ViewValue::BassShake => look.footage.bass = value,
                 _ => unreachable!(),
             }
             look.footage = look.footage.sanitized();
+            look.optics = look.optics.sanitized();
             return;
         }
         match control {
@@ -331,6 +347,9 @@ impl RenderControls {
             ViewValue::RenderScale
             | ViewValue::Compensation
             | ViewValue::Ev100
+            | ViewValue::FocalLength
+            | ViewValue::Aperture
+            | ViewValue::FocusDistance
             | ViewValue::Noise
             | ViewValue::Handheld
             | ViewValue::BassShake => unreachable!(),

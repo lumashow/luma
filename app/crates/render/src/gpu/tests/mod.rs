@@ -2,6 +2,7 @@ mod bounce;
 mod crowd;
 mod haze;
 mod haze_sim;
+mod lens_blur;
 mod quality;
 mod resize;
 mod shadows;
@@ -596,7 +597,6 @@ fn fixture_surface_frame(count: usize) -> Frame {
         })
         .collect();
     Frame {
-        room_hidden: Vec::new(),
         meshes: vec![mesh],
         images: Vec::new(),
         draws: vec![Draw {
@@ -639,6 +639,7 @@ fn fixture_surface_frame(count: usize) -> Frame {
         haze_resolution: 0.5,
         quality: Default::default(),
         time: 0.0,
+        still: false,
         debug_view: DebugView::Pbr,
         look: crate::scene_desc::Look::NEUTRAL,
         camera: Camera {
@@ -706,7 +707,6 @@ fn overlay_test_frame(
         .into_iter()
         .collect();
     Frame {
-        room_hidden: Vec::new(),
         meshes: vec![mesh],
         images: Vec::new(),
         draws,
@@ -752,6 +752,7 @@ fn overlay_test_frame(
         haze_resolution: 1.0,
         quality: Default::default(),
         time: 0.0,
+        still: false,
         debug_view: DebugView::Pbr,
         look: crate::scene_desc::Look::NEUTRAL,
         camera: Camera {

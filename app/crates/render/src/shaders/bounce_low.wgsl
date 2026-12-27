@@ -7,7 +7,8 @@
 //   distance along the camera's forward axis, or less than nothing where no
 //   disc speaks for the surface (a thin thing, the sky).
 // mirror: rgb the bounced light the surface mirrors toward the eye; a the
-//   way the surface faces (`bounce_pack_facing`).
+//   way the surface faces, and how much of the sky's light is in both
+//   (`bounce_pack_facing`).
 
 // `AoParams` in `ambient_occlusion.wgsl`: the camera the depth was drawn
 // from.
@@ -74,10 +75,12 @@ fn bounce_low(@builtin(global_invocation_id) id: vec3<u32>) {
         if found.weight > 0.0 {
             var landing = found.matte;
             if found.weight < 1.0 {
-                landing = mix(bounce_air_light(bounce_air_place(p), n), landing, found.weight);
+                // The surface's discs know if it is indoors; the air beside
+                // it may be the other side's.
+                landing = vec4<f32>(mix(bounce_air_light(bounce_air_place(p), n).rgb, landing.rgb, found.weight), landing.a);
             }
-            matte = vec4<f32>(landing, dot(p - view.camera.xyz, view.forward.xyz));
-            mirror = vec4<f32>(found.mirror * found.weight, bounce_pack_facing(n));
+            matte = vec4<f32>(landing.rgb, dot(p - view.camera.xyz, view.forward.xyz));
+            mirror = vec4<f32>(found.mirror * found.weight, bounce_pack_facing(n, landing.a));
         }
     }
     textureStore(matte_out, texel, matte);

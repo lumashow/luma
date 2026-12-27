@@ -18,8 +18,8 @@ use crate::viewport::PRESENTATION_SLOTS;
 
 use super::buffers::{local_bounding_sphere, pad_at_least_one, ResidentGeometry};
 use super::camera::{
-    camera_matrices, cascade_cache_keys, cascade_matrices, opaque_depth_hash, sun_casters,
-    world_sphere, CameraMatrices,
+    camera_matrices, cascade_cache_keys, cascade_hash, cascade_matrices, opaque_depth_hash,
+    sun_casters, world_sphere, CameraMatrices,
 };
 use super::descriptors::{
     binding, depth_attachment, depth_attachment_load, depth_attachment_transient,
@@ -39,6 +39,7 @@ use super::{
     Destination, Gpu, Renderer, Transport, CAMERA_NEAR, CASCADE_BLEND, CASCADE_COUNT,
     CASCADE_SPLITS, QUERY_COUNT, SCENE_FORMAT, SHADOW_SIZE,
 };
+use crate::overlay::OverlayDepth;
 
 /// Haze march samples per light for a light the software visibility
 /// reference (`visibility_reference`, which only tests turn on) traces.
@@ -96,6 +97,7 @@ impl Renderer {
             &self.gpu.haze_field,
             &mut encoder,
             frame,
+            temporal && self.bounce.live_view(),
             &mut pass_queries,
         );
         let haze_sim_view = self.haze_sim.view(&self.gpu.haze_sim.idle).clone();
@@ -212,6 +214,7 @@ impl Renderer {
         };
         let fixture_shadows = frame.fixture_shadows && budget.fixture_shadows;
         let fog_tile = budget.fog_tile;
+        let fog_cells = crate::fog_grid::columns([width, height], fog_tile);
         let caster_hash = fixture_shadow_caster_hash(frame, opaque);
         // Everything `draw_depth` rasterises, fixture bodies included: the
         // camera depth and the sun cascades draw the same opaque list.
@@ -286,6 +289,25 @@ impl Renderer {
                 slot_of[*index] = slot as f32;
             }
         }
+        // The fixtures that shine through glass, each with its layer
+        // (`glass.rs`).
+        let glass = crate::glass::draws(frame);
+        let panes = crate::glass::spheres(frame, |draw| {
+            let geometry = self.geometry.as_ref().expect("frame geometry uploaded");
+            world_sphere(draw, geometry.bounds[draw.mesh])
+        });
+        let glass_layers = crate::glass::layers(
+            shadow_slots
+                .iter()
+                .map(|resident| resident.map(|index| &fixture_cones[index])),
+            &panes,
+        );
+        let mut glass_of = vec![0.0_f32; fixture_cones.len()];
+        for (resident, layer) in shadow_slots.iter().zip(&glass_layers) {
+            if let (Some(index), Some(layer)) = (resident, layer) {
+                glass_of[*index] = (layer + 1) as f32;
+            }
+        }
         let rests: Vec<LightRest> = fixture_cones
             .iter()
             .enumerate()
@@ -317,7 +339,8 @@ impl Renderer {
                     field_tangent: (1.0 - field * field).max(0.0).sqrt() / field.max(0.05),
                     lens_distance: light.lens_distance(),
                     panel: panel_of[index],
-                    lens_reserved: [0.0; 2],
+                    glass: glass_of[index],
+                    lens_reserved: 0.0,
                 }
             })
             .collect();
@@ -435,6 +458,11 @@ impl Renderer {
                 }
             }
         }
+        self.glass.ensure(
+            &self.gpu.device,
+            !glass.is_empty() && frame.directional.is_some_and(|light| light.shadows),
+            glass_layers.iter().flatten().count(),
+        );
         // Build the unified light index for this frame: sanitise + depth-sort +
         // Z-bins on the CPU, tile masks in two compute dispatches, and the
         // reordered light SoA upload. Rebuilt every frame — no cache, no key:
@@ -513,19 +541,23 @@ impl Renderer {
         self.panel_volume
             .ensure(&self.gpu.device, panel_bricks.len());
         // The far-field grid's radial extent: the haze uniform's `shadow.w`,
-        // and the surface pass's `surface_fog.x` when it reads that grid.
+        // and the surface pass's `surface_fog.x` when it reads that grid. A
+        // cone that adds no haze would only stretch its slices.
         let fog_far = fixture_cones
             .iter()
+            .filter(|c| c.haze_gain > 0.0)
             .map(|c| frame.camera.eye.distance(c.position) + c.range)
             .fold(1.0_f32, f32::max)
             .min(camera_far);
         // The bounced light (`bounce.rs`) takes this frame's stage. Where it
         // is live the house's flat fill, which stands in for the house
         // lamps' bounce off the floor, gives way to the bounce itself.
+        let ambient_buf = self.environment.ambient(&self.gpu.device);
         self.bounce.prepare(
             &self.gpu.bounce,
             &self.gpu.device,
             &self.gpu.queue,
+            &ambient_buf,
             frame,
             opaque,
             (width, height),
@@ -588,7 +620,6 @@ impl Renderer {
         ) {
             self.upload_stats.environments += 1;
         }
-        let ambient_buf = self.environment.ambient(&self.gpu.device);
         let mut ambient_probe = self.environment.irradiance(&self.gpu.environment).clone();
         let local_bounce = self.bounce.bindings();
         let (_environment_uniform, environment_groups) = self.environment.bind_group(
@@ -1006,10 +1037,10 @@ impl Renderer {
         let ambient_visibility =
             self.sky_visibility
                 .output(&self.gpu.device, width, height, budget.ambient_divisor);
-        // Outdoor haze with a sun: the sun-shaft target, which the scene pass
-        // reads per fragment through binding 16. A texel of full sun stands
+        // The air under a sky: the sun-shaft target, which the scene pass reads
+        // per fragment through binding 16. A texel of full daylight stands
         // in when the pass does not run.
-        let shafts = (budget.marched && frame.sky.is_some() && medium.min[3] > 0.0).then(|| {
+        let shafts = frame.sky.is_some().then(|| {
             self.sun_shafts
                 .target(&self.gpu.device, t_width, t_height, frame.quality)
         });
@@ -1085,6 +1116,10 @@ impl Renderer {
                         binding(15, wgpu::BindingResource::TextureView(&ambient_visibility)),
                         binding(16, wgpu::BindingResource::TextureView(&shaft_view)),
                         binding(20, panel_buf.as_entire_binding()),
+                        binding(
+                            crate::glass::BINDING,
+                            wgpu::BindingResource::TextureView(self.glass.fixtures()),
+                        ),
                     ],
                 })
         };
@@ -1240,7 +1275,11 @@ impl Renderer {
             // every frame was the sun path missing the check the fixture path
             // already had. People move every frame; a cascade twice as coarse
             // shows where they were half as often. A still has no later turn.
-            let mut cascade_keys = cascade_cache_keys(&light_view_proj, depth_hash, crowd_identity);
+            let mut cascade_keys = cascade_cache_keys(
+                &light_view_proj,
+                cascade_hash(frame, opaque),
+                crowd_identity,
+            );
             for (cascade, key) in cascade_keys.iter_mut().enumerate() {
                 let held = self.cascade_shadow_cache[cascade];
                 let waits = temporal && self.crowd_turn % (1 << cascade) != 0;
@@ -1302,9 +1341,10 @@ impl Renderer {
             // of one mesh can share a draw without changing primitive order,
             // including the order of coplanar receivers in the MSAA pass.
             //
-            // The sun cascades leave the ground out (`with_ground` false): it
+            // The sun cascades (`with_ground` false) leave the ground out: it
             // only receives, and its own depth in the map was what a grazing
-            // sun needed a large receiver offset against.
+            // sun needed a large receiver offset against. They take in the
+            // walls only the camera looks through.
             let white_material = self.gpu.white_material.clone();
             let draw_depth = |pass: &mut wgpu::RenderPass, with_ground: bool| {
                 pass.set_vertex_buffer(0, vertex_buf.slice(..));
@@ -1322,6 +1362,12 @@ impl Renderer {
                         pass.draw_indexed(first..last, base, start as u32..end as u32);
                     }
                     start = end;
+                }
+                if !with_ground {
+                    for i in frame.looked_through() {
+                        let (first, last, base) = ranges[frame.draws[i].mesh];
+                        pass.draw_indexed(first..last, base, i as u32..i as u32 + 1);
+                    }
                 }
             };
 
@@ -1414,6 +1460,52 @@ impl Renderer {
                             .crowd()
                             .draw_shadow(&mut pass, crowd, &list, people);
                     }
+                }
+            }
+
+            if !glass.is_empty() {
+                let panes: Vec<usize> = glass.clone().collect();
+                let identity =
+                    crate::shadow::draws_identity(frame, crate::glass::steady(frame).into_iter());
+                let key = |view_proj: &[[f32; 4]; 4]| ShadowCacheKey {
+                    matrix_bits: shadow_matrix_bits(view_proj),
+                    caster_hash: identity,
+                    crowd: 0,
+                };
+                let mut stale = Vec::new();
+                if sunlit {
+                    for (cascade, matrix) in light_view_proj.iter().enumerate() {
+                        let matrix = matrix.to_cols_array_2d();
+                        if let Some(layer) = self.glass.stale_cascade(cascade, key(&matrix)) {
+                            stale.push((layer, matrix));
+                        }
+                    }
+                }
+                for (matrix, layer) in fixture_shadow_matrices.iter().zip(&glass_layers) {
+                    let Some(layer) = *layer else { continue };
+                    let matrix = matrix.view_proj;
+                    if let Some(layer) = self.glass.stale_fixture(layer, key(&matrix)) {
+                        stale.push((layer, matrix));
+                    }
+                }
+                for (index, (layer, matrix)) in stale.iter().enumerate() {
+                    let mut seen = globals;
+                    seen.light_view_proj[0] = *matrix;
+                    let buffer = self.storage(
+                        &mut encoder,
+                        &[seen],
+                        wgpu::BufferUsages::UNIFORM,
+                        &format!("glass-globals-{index}"),
+                    );
+                    let mut pass = crate::glass::pass(
+                        &mut encoder,
+                        layer,
+                        pass_queries
+                            .render("glass-light", claim_start_timestamp(&mut pending_start)),
+                    );
+                    pass.set_pipeline(&self.gpu.glass_light_pipeline);
+                    pass.set_bind_group(0, &shadow_list(&buffer), &[]);
+                    draw_range(&mut pass, &panes);
                 }
             }
 
@@ -1600,6 +1692,7 @@ impl Renderer {
             // the cloud shadow map, all drawn above; the scene pass reads it.
             let inv_view_proj = view_proj.inverse();
             if shafts.is_some() {
+                self.bounce.encode_fog(&self.gpu.bounce, &mut encoder);
                 self.sun_shafts.encode(
                     &self.gpu.sun_shafts,
                     &self.gpu.device,
@@ -1608,9 +1701,11 @@ impl Renderer {
                         globals: &globals_buf,
                         shadow_map: &self.shadow_map,
                         shadow_sampler: &self.gpu.hard_shadow_sampler,
+                        glass: self.glass.sun(),
                         haze_field: (&self.gpu.haze_field.view, &self.gpu.haze_field.sampler),
                         aerial: &aerial,
                         depth: &depth_view,
+                        fog_sky: self.bounce.fog_sky(),
                         inv_view_proj,
                         quality: frame.quality,
                     },
@@ -1758,10 +1853,16 @@ impl Renderer {
                 }
                 for (slot, kind) in frame.transparent.iter().enumerate() {
                     pass.set_pipeline(match kind {
-                        crate::frame::Transparent::Grid => &pipelines.grid,
-                        crate::frame::Transparent::Compass => &pipelines.compass,
+                        crate::frame::Transparent::Glass => {
+                            for pipeline in &pipelines.glass {
+                                pass.set_pipeline(pipeline);
+                                draw_range(&mut pass, &transparent[slot..=slot]);
+                            }
+                            continue;
+                        }
                         crate::frame::Transparent::Cables => &pipelines.cables,
                         crate::frame::Transparent::FadingWall => &pipelines.fading_wall,
+                        crate::frame::Transparent::HiddenWall => continue,
                     });
                     draw_range(&mut pass, &transparent[slot..=slot]);
                 }
@@ -1930,9 +2031,8 @@ impl Renderer {
                     &fixture_cones,
                     &rests,
                 );
-            // Residual compaction needs a settled cache (some slot reading or
-            // writing; a moving camera traverses every pair, which the fused
-            // kernel does as fast), and list entries carry a 22-bit pixel
+            // Residual compaction classifies the cache's slots, so some slot
+            // must read or write, and list entries carry a 22-bit pixel
             // index.
             let cache = self.interval_cache.stats();
             let compact_plan = if grid_fog {
@@ -2103,6 +2203,10 @@ impl Renderer {
                                     ),
                                     binding(6, fixture_shadow_matrix_buf.as_entire_binding()),
                                     binding(13, panel_buf.as_entire_binding()),
+                                    binding(
+                                        crate::glass::BINDING,
+                                        wgpu::BindingResource::TextureView(self.glass.fixtures()),
+                                    ),
                                     binding(14, wgpu::BindingResource::TextureView(bricks)),
                                     binding(
                                         7,
@@ -2245,11 +2349,7 @@ impl Renderer {
                     pass.set_bind_group(0, prefix_group, &[]);
                     pass.set_bind_group(1, &light_index_bg, &[]);
                     pass.set_bind_group(2, &grid_prepare, &[]);
-                    pass.dispatch_workgroups(
-                        width.div_ceil(fog_tile).div_ceil(8),
-                        height.div_ceil(fog_tile).div_ceil(8),
-                        1,
-                    );
+                    pass.dispatch_workgroups(fog_cells[0].div_ceil(8), fog_cells[1].div_ceil(8), 1);
                     drop(pass);
                     // The surfaces' transmittance is the camera volume's, so
                     // the scene pass follows it here and overlaps the lit grid.
@@ -2289,12 +2389,8 @@ impl Renderer {
                     pass.set_bind_group(1, &light_index_bg, &[]);
                     pass.set_bind_group(2, &grid_classify, &[]);
                     pass.dispatch_workgroups(
-                        width
-                            .div_ceil(fog_tile)
-                            .div_ceil(crate::fog_grid::BLOCK_SIDE),
-                        height
-                            .div_ceil(fog_tile)
-                            .div_ceil(crate::fog_grid::BLOCK_SIDE),
+                        fog_cells[0].div_ceil(crate::fog_grid::BLOCK_SIDE),
+                        fog_cells[1].div_ceil(crate::fog_grid::BLOCK_SIDE),
                         crate::fog_grid::SLICES.div_ceil(crate::fog_grid::BLOCK_SIDE),
                     );
                     drop(pass);
@@ -2316,12 +2412,8 @@ impl Renderer {
                     pass.set_bind_group(1, &light_index_bg, &[]);
                     pass.set_bind_group(2, &grid_write, &[]);
                     pass.dispatch_workgroups(
-                        width
-                            .div_ceil(fog_tile)
-                            .div_ceil(crate::fog_grid::BLOCK_SIDE),
-                        height
-                            .div_ceil(fog_tile)
-                            .div_ceil(crate::fog_grid::BLOCK_SIDE),
+                        fog_cells[0].div_ceil(crate::fog_grid::BLOCK_SIDE),
+                        fog_cells[1].div_ceil(crate::fog_grid::BLOCK_SIDE),
                         crate::fog_grid::SLICES.div_ceil(crate::fog_grid::BLOCK_SIDE),
                     );
                     drop(pass);
@@ -2482,6 +2574,7 @@ impl Renderer {
                 "composite",
             );
             let composite_glow = self.haze_glow.bindings(8);
+            let bounced = self.bounce.bindings();
             let bind_group = self
                 .gpu
                 .device
@@ -2510,6 +2603,8 @@ impl Renderer {
                         composite_glow[0].clone(),
                         composite_glow[1].clone(),
                         composite_glow[2].clone(),
+                        binding(11, wgpu::BindingResource::TextureView(bounced.air)),
+                        binding(12, bounced.field.as_entire_binding()),
                     ],
                 });
             {
@@ -2613,6 +2708,7 @@ impl Renderer {
                             headroom: destination.headroom(),
                             output: channels.index(),
                             temporal,
+                            still: frame.still,
                             time: frame.time,
                             // The lens's veil from a sun off the frame is
                             // the sun's light through the clouds, or under
@@ -2626,6 +2722,9 @@ impl Renderer {
                                 );
                                 (sky.sun_direction, sky.sun_radiance * through)
                             }),
+                            room: frame.ambient,
+                            depth: depth_view.clone(),
+                            planes: [CAMERA_NEAR, camera_far],
                         },
                         &output_view,
                         &mut pass_queries,
@@ -2636,7 +2735,8 @@ impl Renderer {
                 // Editor affordances are display UI, not scene radiance. Drawing
                 // into the final sRGB target after AgX makes authored colours
                 // independent of stage lighting and exposure. Cages load the
-                // full-resolution reverse-Z prepass depth; free gizmos use Always.
+                // full-resolution reverse-Z prepass depth, and so do the
+                // floor's markings; free gizmos use Always.
                 if !frame.overlays.is_empty() {
                     let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                         label: Some("editor-overlays"),
@@ -2657,9 +2757,15 @@ impl Renderer {
                     pass.set_vertex_buffer(0, vertex_buf.slice(..));
                     pass.set_index_buffer(index_buf.slice(..), wgpu::IndexFormat::Uint32);
                     for (i, overlay) in frame.overlays.iter().enumerate() {
-                        pass.set_pipeline(
-                            &self.gpu.overlay_pipelines[overlay_pipeline_index(overlay, channels)],
-                        );
+                        pass.set_pipeline(match overlay.depth {
+                            OverlayDepth::Floor(mark) => {
+                                &self.gpu.floor_mark_pipelines[channels.index()][mark as usize]
+                            }
+                            _ => {
+                                &self.gpu.overlay_pipelines
+                                    [overlay_pipeline_index(overlay, channels)]
+                            }
+                        });
                         let (first, last, base) = ranges[overlay.mesh];
                         pass.draw_indexed(first..last, base, i as u32..i as u32 + 1);
                     }
@@ -2844,6 +2950,14 @@ impl Renderer {
             binding(
                 crate::haze_sim::BINDING,
                 wgpu::BindingResource::TextureView(self.haze_sim.view(&self.gpu.haze_sim.idle)),
+            ),
+            binding(
+                crate::glass::BINDING,
+                wgpu::BindingResource::TextureView(if shadows {
+                    self.glass.sun()
+                } else {
+                    self.glass.none()
+                }),
             ),
         ]);
         self.gpu

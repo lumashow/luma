@@ -24,6 +24,15 @@ fn play(
     frame: &mut Frame,
     times: impl Iterator<Item = f32>,
 ) -> (Grid, Vec<f32>) {
+    play_as(renderer, frame, times, false)
+}
+
+fn play_as(
+    renderer: &mut Renderer,
+    frame: &mut Frame,
+    times: impl Iterator<Item = f32>,
+    live: bool,
+) -> (Grid, Vec<f32>) {
     for time in times {
         frame.time = time;
         let mut encoder = renderer
@@ -40,6 +49,7 @@ fn play(
                 &renderer.gpu.haze_field,
                 &mut encoder,
                 frame,
+                live,
                 &mut queries,
             )
             .expect("the room simulates its haze");
@@ -126,5 +136,99 @@ fn a_seek_leaves_what_a_fresh_start_does_and_a_history_repeats() -> anyhow::Resu
     let (_, again) = play(&mut Renderer::new()?, &mut frame, seconds(0.0, 3.0));
     assert_eq!(before, again, "the same times gave different haze");
     assert_ne!(before, sought);
+    Ok(())
+}
+
+/// A building of slabs 0.2 m thick, 12 m by 12 m and 6 m high, about the
+/// middle of the floor, with the wall at −x missing a doorway 1.6 m wide.
+fn building(frame: &mut Frame, door: bool) {
+    let mesh = frame.meshes.len();
+    frame.meshes.push(luma_scene::mesh::box_mesh(Vec3::ONE));
+    let mut slab = |lo: Vec3, hi: Vec3| {
+        frame.draws.push(crate::frame::Draw {
+            mesh,
+            model: glam::Mat4::from_translation(0.5 * (lo + hi)) * glam::Mat4::from_scale(hi - lo),
+            material: Default::default(),
+            textures: Default::default(),
+            editor_object: None,
+        });
+    };
+    let at = |x: f32, y: f32, z: f32| Vec3::new(x, y, z);
+    slab(at(6.0, -6.2, 0.0), at(6.2, 6.2, 6.0));
+    slab(at(-6.2, 6.0, 0.0), at(6.2, 6.2, 6.0));
+    slab(at(-6.2, -6.2, 0.0), at(6.2, -6.0, 6.0));
+    slab(at(-6.2, -6.2, 6.0), at(6.2, 6.2, 6.2));
+    if door {
+        slab(at(-6.2, -6.2, 0.0), at(-6.0, -0.8, 6.0));
+        slab(at(-6.2, 0.8, 0.0), at(-6.0, 6.2, 6.0));
+        slab(at(-6.2, -0.8, 2.2), at(-6.0, 0.8, 6.0));
+    } else {
+        slab(at(-6.2, -6.2, 0.0), at(-6.0, 6.2, 6.0));
+    }
+}
+
+/// A closed building holds its haze at the Haze control's level and leaves
+/// the air round it clear; a doorway lets some out, by the doorway.
+#[test]
+fn walls_hold_the_haze_and_a_doorway_lets_it_out() -> anyhow::Result<()> {
+    let mean = |door: bool| -> anyhow::Result<[f32; 3]> {
+        let mut renderer = Renderer::new()?;
+        let mut frame = room();
+        building(&mut frame, door);
+        // Blowing at the doorway, or at the wall where it would be.
+        frame.hazers[0].direction = Vec3::NEG_X;
+        let (grid, field) = play(&mut renderer, &mut frame, seconds(0.0, 20.0));
+        let over = |lo: Vec3, hi: Vec3| {
+            let inside = field.iter().enumerate().filter(|(i, _)| {
+                let at = place(&grid, *i);
+                at.cmpge(lo).all() && at.cmple(hi).all()
+            });
+            let (sum, count) = inside.fold((0.0, 0.0), |(s, n), (_, d)| (s + d, n + 1.0));
+            sum / count
+        };
+        Ok([
+            over(Vec3::new(-5.5, -5.5, 0.3), Vec3::new(5.5, 5.5, 5.5)),
+            // Against the far wall, and in front of the doorway.
+            over(Vec3::new(6.5, -5.0, 0.0), Vec3::new(8.0, 5.0, 5.0)),
+            over(Vec3::new(-8.0, -1.0, 0.0), Vec3::new(-6.5, 1.0, 2.5)),
+        ])
+    };
+    let (closed, open) = (mean(false)?, mean(true)?);
+    assert!((0.7..1.3).contains(&closed[0]), "{closed:?}");
+    assert!(
+        closed[1] < 0.01 && closed[2] < 0.01,
+        "a wall leaked: {closed:?}"
+    );
+    assert!((0.7..1.3).contains(&open[0]), "{open:?}");
+    assert!(open[1] < 0.01, "a wall leaked: {open:?}");
+    assert!(open[2] > 0.05, "nothing came out by the door: {open:?}");
+    Ok(())
+}
+
+/// A live view draws before its walls are found. Once they are, no haze is
+/// left outside a closed building from before.
+#[test]
+fn haze_from_before_the_walls_were_known_does_not_stay_outside() -> anyhow::Result<()> {
+    let mut frame = room();
+    building(&mut frame, false);
+    let mut renderer = Renderer::new()?;
+    let outside = |(grid, field): (Grid, Vec<f32>)| {
+        field
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| place(&grid, *i).x > 6.5)
+            .map(|(_, density)| *density)
+            .fold(0.0, f32::max)
+    };
+    let mut time = 0.0;
+    let before = play_as(&mut renderer, &mut frame, std::iter::once(time), true);
+    assert!(outside(before) > 0.1, "no haze to begin with");
+    while renderer.haze_sim.searching() {
+        std::thread::yield_now();
+        time += 1.0 / 30.0;
+        play_as(&mut renderer, &mut frame, std::iter::once(time), true);
+    }
+    let after = play_as(&mut renderer, &mut frame, std::iter::once(time), true);
+    assert!(outside(after) < 0.01, "haze stayed outside the walls");
     Ok(())
 }

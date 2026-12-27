@@ -1,15 +1,15 @@
-use glam::Vec3;
+use glam::{Mat4, Vec3};
 use luma_render::{
+    Frame, Renderer,
     assets::Library,
     build_frame_with,
-    frame::FixtureCone,
+    frame::{Draw, FixtureCone, MaterialTextures},
     scene_desc::{CameraPose, RenderSettings, Scene},
-    Frame, Renderer,
 };
 use luma_scene::environment::{HazeAppearance, SkyParams};
 use std::{collections::BTreeMap, path::PathBuf};
 
-use crate::common::capture;
+use crate::common::{capture, cube, mean_rgb};
 
 fn frame() -> Frame {
     framed(None)
@@ -103,6 +103,53 @@ fn unlit_haze_does_not_glow_and_density_attenuates_the_background() {
     assert!(brightness(&clear) > brightness(&thin));
     assert!(brightness(&thin) > brightness(&thick));
 }
+/// The haze over a shed no taller than a few of the glow's cells, lit by the
+/// lamps inside it: the haze in there glows, and with a roof on, only what
+/// leaves by the windows lights the haze above.
+#[test]
+fn a_roof_keeps_the_glow_of_the_haze_under_it() {
+    const SIZE: (u32, u32) = (640, 360);
+    let mut renderer = Renderer::new().unwrap();
+    let mut over = |roof: bool| {
+        let mut frame = frame();
+        lights(&mut frame, 4);
+        frame.geometry_shadows = true;
+        frame.fixture_shadows = true;
+        for (i, cone) in frame.fixture_cones.iter_mut().enumerate() {
+            cone.position = Vec3::new(0.0, i as f32 * 2.5 - 3.75, 2.8);
+            cone.intensity = 4.0;
+        }
+        let mesh = frame.meshes.len();
+        frame.meshes.push(cube("::shed"));
+        let mut wall = |centre: Vec3, size: Vec3| {
+            frame.draws.push(Draw {
+                mesh,
+                model: Mat4::from_translation(centre) * Mat4::from_scale(size),
+                material: luma_render::materials::VENUE_WALL,
+                textures: MaterialTextures::default(),
+                editor_object: None,
+            });
+        };
+        for side in [-1.0, 1.0] {
+            // A window all along each side, from 1.2 m to 2.4 m up.
+            wall(Vec3::new(1.6 * side, 0.0, 0.6), Vec3::new(0.1, 12.0, 1.2));
+            wall(Vec3::new(1.6 * side, 0.0, 2.7), Vec3::new(0.1, 12.0, 0.6));
+            wall(Vec3::new(0.0, 6.0 * side, 1.5), Vec3::new(3.2, 0.1, 3.0));
+        }
+        if roof {
+            wall(Vec3::new(0.0, 0.0, 3.0), Vec3::new(3.3, 12.1, 0.1));
+        }
+        let pixels = renderer.render(&frame, SIZE.0, SIZE.1, 1).unwrap();
+        let name = if roof { "shed-roof" } else { "shed-open" };
+        capture(name, &pixels, SIZE.0, SIZE.1);
+        let above = (SIZE.0 * SIZE.1 / 4 * 4) as usize;
+        mean_rgb(&pixels[..above])
+    };
+    let (shut, open) = (over(true), over(false));
+    assert!(open > 1.0, "the lamps light the haze over them: {open}");
+    assert!(shut < 0.3 * open, "through the roof: {shut} against {open}");
+}
+
 #[test]
 fn outdoor_appearance_changes_are_shared_deterministic_and_wind_moves_the_field() {
     let mut renderer = Renderer::new().unwrap();

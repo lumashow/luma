@@ -39,9 +39,10 @@ pub(crate) fn sun_casters<'a>(
     frame: &'a Frame,
     mesh_bounds: &'a [(Vec3, f32)],
 ) -> impl Iterator<Item = (&'a Draw, (Vec3, f32))> + 'a {
-    let opaque = frame.draws.len() - frame.transparent.len();
-    frame.draws[..opaque]
+    // Glass is in the sun's way too, and its cascades have to reach it.
+    frame.draws[..crate::glass::draws(frame).end]
         .iter()
+        .chain(&frame.draws[frame.looked_through()])
         .filter(|draw| !crate::frame::is_ground(&frame.meshes[draw.mesh].key))
         .map(|draw| (draw, world_sphere(draw, mesh_bounds[draw.mesh])))
 }
@@ -216,18 +217,23 @@ pub(super) fn opaque_depth_hash(frame: &Frame, opaque: usize) -> u64 {
     crate::shadow::draws_identity(frame, frame.draws.iter().take(opaque))
 }
 
-/// The cascades rasterise the whole opaque
-/// list — moving heads cast sun shadows — so their caster identity is
-/// [`opaque_depth_hash`], not the fixture maps' caster hash, which leaves
-/// fixture bodies out and would keep a moved head's old shadow.
+/// The cascades rasterise the whole opaque list — moving heads cast sun
+/// shadows — and the walls the camera looks through. So their caster identity
+/// is not the fixture maps' caster hash, which leaves fixture bodies out and
+/// would keep a moved head's old shadow.
+pub(super) fn cascade_hash(frame: &Frame, opaque: usize) -> u64 {
+    let walls = &frame.draws[frame.looked_through()];
+    crate::shadow::draws_identity(frame, frame.draws[..opaque].iter().chain(walls))
+}
+
 pub(super) fn cascade_cache_keys(
     light_view_proj: &[Mat4; CASCADE_COUNT],
-    depth_hash: u64,
+    caster_hash: u64,
     crowd: u64,
 ) -> [ShadowCacheKey; CASCADE_COUNT] {
     light_view_proj.map(|matrix| ShadowCacheKey {
         matrix_bits: shadow_matrix_bits(&matrix.to_cols_array_2d()),
-        caster_hash: depth_hash,
+        caster_hash,
         crowd,
     })
 }

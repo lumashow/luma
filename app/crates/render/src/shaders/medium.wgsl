@@ -12,13 +12,14 @@ struct ProceduralMedium {
     min: vec4<f32>,
     max: vec4<f32>,
     // The simulated haze's grid (`haze_sim.rs`): xyz its corners; sim_min.w
-    // 1 where the haze is simulated (indoors), 0 where it is procedural;
+    // 1 where there is one, 0 where all the haze is procedural;
     // sim_max.w how far inside the grid a read stays, metres.
     sim_min: vec4<f32>,
     sim_max: vec4<f32>,
 };
 
-// The simulated haze, in units of the room's mean (`haze_sim.wgsl`).
+// The simulated haze: x in units of the room's mean (`haze_sim.wgsl`), y 1 in
+// the open air round the room, where it scales the procedural field.
 @group(0) @binding(30) var haze_sim_field: texture_3d<f32>;
 
 // Keep a full-density interior, then dissolve over several metres. The box
@@ -96,16 +97,30 @@ fn medium_turning(turns: f32) -> Turning {
 
 // The simulated haze at `p`, held inside the grid so the filter never
 // wraps (the sampler repeats, for the noise field).
-fn medium_simulated(m: ProceduralMedium, p: vec3<f32>) -> f32 {
+fn medium_simulated(m: ProceduralMedium, p: vec3<f32>) -> vec2<f32> {
     let inset = vec3<f32>(m.sim_max.w);
     let q = clamp(p, m.sim_min.xyz + inset, m.sim_max.xyz - inset);
     let uvw = (q - m.sim_min.xyz) / (m.sim_max.xyz - m.sim_min.xyz);
-    return textureSampleLevel(haze_sim_field, haze_noise_sampler, uvw, 0.0).x;
+    return textureSampleLevel(haze_sim_field, haze_noise_sampler, uvw, 0.0).xy;
 }
 
+// The room's haze at `p` and how far `p` is in the open air. Under a sky
+// everything off the grid is open air; under none the grid is all there is.
+fn medium_room(m: ProceduralMedium, p: vec3<f32>) -> vec2<f32> {
+    if m.max.w > 0.0 && !(all(p >= m.sim_min.xyz) && all(p <= m.sim_max.xyz)) {
+        return vec2<f32>(1.0, 1.0);
+    }
+    return medium_simulated(m, p);
+}
 
 fn medium_cloud(m: ProceduralMedium, p: vec3<f32>) -> f32 {
-    if m.sim_min.w > 0.0 { return medium_simulated(m, p); }
+    if m.sim_min.w <= 0.0 { return medium_procedural(m, p); }
+    let room = medium_room(m, p);
+    if m.max.w <= 0.0 || room.y <= 0.0 { return room.x; }
+    return room.x * mix(1.0, medium_procedural(m, p), room.y);
+}
+
+fn medium_procedural(m: ProceduralMedium, p: vec3<f32>) -> f32 {
     let q = (p - vec3<f32>(m.wind.xy, 0.0) * m.wind.w) / m.shape.y * 2.0;
     // Four octaves are already baked into this field. Wind and turnover
     // move the shared field without rebuilding it or fetching each octave.
@@ -175,7 +190,12 @@ fn medium_strand(w: f32) -> f32 {
 fn medium_wisps(m: ProceduralMedium, world: vec3<f32>, footprint: f32) -> f32 {
     // Simulated haze resolves eddies this size itself: its grid is a fifth
     // of a wisp.
-    if m.sim_min.w > 0.0 { return 1.0; }
+    var share = 1.0;
+    if m.sim_min.w > 0.0 {
+        if m.max.w <= 0.0 { return 1.0; }
+        share = medium_room(m, world).y;
+        if share <= 0.0 { return 1.0; }
+    }
     let largest = m.shape.y;
     let carried = world - vec3<f32>(m.wind.xy, 0.0) * m.wind.w;
     // The largest eddies, carrying the wisps: their field moves at their
@@ -193,16 +213,21 @@ fn medium_wisps(m: ProceduralMedium, world: vec3<f32>, footprint: f32) -> f32 {
     let churning = smoothstep(-0.25, 0.15, behind.y);
     let resolved = 1.0 - smoothstep(0.25 * WISP_M, WISP_M, footprint);
     let contrast = (strands - STRAND_MEAN) / STRAND_MEAN;
-    let strength = m.shape.x * medium_contrast_at(m, WISP_M);
+    let strength = share * m.shape.x * medium_contrast_at(m, WISP_M);
     return 1.0 + strength * resolved * churning * contrast;
 }
 
 // Finite support for expensive fixture lighting, never an outdoor density edge.
 fn medium_lighting_span(m: ProceduralMedium, origin: vec3<f32>, direction: vec3<f32>, distance: f32) -> vec2<f32> {
+    return box_span(m.min.xyz, m.max.xyz, origin, direction, distance);
+}
+
+// Where a ray `distance` long is inside the box from `low` to `high`.
+fn box_span(low: vec3<f32>, high: vec3<f32>, origin: vec3<f32>, direction: vec3<f32>, distance: f32) -> vec2<f32> {
     let safe = select(vec3<f32>(-1e-6), vec3<f32>(1e-6), direction >= vec3<f32>(0.0));
     let inverse = 1.0 / select(safe, direction, abs(direction) > vec3<f32>(1e-6));
-    let a = (m.min.xyz - origin) * inverse;
-    let b = (m.max.xyz - origin) * inverse;
+    let a = (low - origin) * inverse;
+    let b = (high - origin) * inverse;
     let lo = min(a, b);
     let hi = max(a, b);
     let start = max(0.0, max(lo.x, max(lo.y, lo.z)));
@@ -276,10 +301,28 @@ const MEDIUM_PIECES: u32 = 64u;
 // moves; points stepped along the ray would slide through the haze's eddies
 // and flicker with them. Procedural haze, whose clouds are metres across, is
 // read at the middle.
-fn medium_integral(m: ProceduralMedium, origin: vec3<f32>, direction: vec3<f32>, a: f32, b: f32) -> f32 {
+fn medium_integral(m: ProceduralMedium, origin: vec3<f32>, direction: vec3<f32>, a_in: f32, b_in: f32) -> f32 {
+    var a = a_in;
+    var b = b_in;
     if b <= a { return 0.0; }
     if m.sim_min.w <= 0.0 {
         return (b - a) * medium_density(m, origin + direction * (0.5 * (a + b)));
+    }
+    var sum = 0.0;
+    if m.max.w > 0.0 {
+        // Under a sky the grid is only the building on the ray's way.
+        let safe = select(direction, vec3<f32>(1e-6), abs(direction) < vec3<f32>(1e-6));
+        let low = (m.sim_min.xyz - origin) / safe;
+        let high = (m.sim_max.xyz - origin) / safe;
+        let entry = min(low, high);
+        let exit = max(low, high);
+        let from_t = clamp(max(entry.x, max(entry.y, entry.z)), a, b);
+        let to_t = clamp(min(exit.x, min(exit.y, exit.z)), from_t, b);
+        sum = (from_t - a) * medium_density(m, origin + direction * (0.5 * (a + from_t)))
+            + (b - to_t) * medium_density(m, origin + direction * (0.5 * (to_t + b)));
+        a = from_t;
+        b = to_t;
+        if b <= a { return sum; }
     }
     let cells = vec3<f32>(textureDimensions(haze_sim_field));
     let cell = (m.sim_max.xyz - m.sim_min.xyz) / cells;
@@ -296,7 +339,6 @@ fn medium_integral(m: ProceduralMedium, origin: vec3<f32>, direction: vec3<f32>,
     // A plane the ray starts on is behind it.
     next = select(next, next + gap, next <= vec3<f32>(a));
     var t = a;
-    var sum = 0.0;
     for (var i = 0u; i < MEDIUM_PIECES && t < b; i += 1u) {
         let stop = min(min(next.x, min(next.y, next.z)), b);
         let half = 0.5 * (stop - t);

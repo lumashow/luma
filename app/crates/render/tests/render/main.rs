@@ -11,6 +11,7 @@ mod bounce;
 mod cable_horizon;
 mod camera_export;
 mod contract_scenes;
+mod daylight;
 mod environment_controls;
 mod fixture_kinematics_contract;
 mod floor_lighting;

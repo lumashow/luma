@@ -116,14 +116,19 @@ fn failure(s: &Luma) -> Option<Item> {
 /// While an import runs, the bar says where it stands: its analysis is most
 /// of what is running.
 fn background(s: &Luma) -> Option<Item> {
-    let label =
-        luma_library::import_status(s).or_else(|| s.area::<Status>().background.shown.clone())?;
+    let label = luma_library::import_status(s)
+        .or_else(|| s.area::<Status>().background.shown.clone())
+        .or_else(|| baking(s))?;
     let mut item = Item::new("background-work", label);
     item.press = Some(|s, _| {
         let open = &mut s.area_mut::<Status>().work_open;
         *open = !*open;
     });
     Some(item)
+}
+
+fn baking(s: &Luma) -> Option<String> {
+    luma_stage::baking::percent(s).map(|percent| format!("Baking light · {percent}%"))
 }
 
 fn popover(id: &'static str, card: El) {
@@ -216,6 +221,10 @@ fn work(s: &Luma) -> El {
             .filter(|job| job.kind != JobKind::Analysis)
             .map(|job| work_row(&job.what, false)),
     );
+    if let Some(baking) = baking(s) {
+        rows.push(work_row(&baking, false));
+        rows.push(work_row("Once for each layout of a venue", true));
+    }
     let running: Vec<&BackgroundJob> = analysis(|state| *state == JobState::Running).collect();
     let queued: Vec<&BackgroundJob> = analysis(|state| *state == JobState::Queued).collect();
     rows.extend(running.iter().map(|job| work_row(&with_track(job), false)));

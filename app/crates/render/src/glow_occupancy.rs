@@ -1,14 +1,16 @@
 //! What blocks the haze's glow (`haze_glow.rs`): the stage's geometry in
-//! the glow's grid, as the share of straight lines along each axis that it
-//! stops in each cell.
+//! the glow's grid.
 //!
 //! A cell is cut into [`SUB`]³ sub-cells, and every opaque surface but the
-//! fixtures' marks the sub-cells it passes through. Along x, a cell blocks
-//! the share of its [`SUB`]² lines along x that cross a marked sub-cell: a
-//! wall across x blocks all of them, a deck lying along x none. A coarser
-//! level joins each pair of cells along an axis, a line stopped by either,
-//! and averages the pairs beside each other, so a thin wall still blocks
-//! all of a coarse cell's lines across it.
+//! fixtures' marks the sub-cells it passes through. The way between the
+//! middles of two cells side by side is open for the share of its [`SUB`]²
+//! straight lines that cross no marked sub-cell: a wall across it stops all
+//! of them, a deck lying along it none.
+//!
+//! The glow reads that as the optical depth along each axis from the grid's
+//! low side, so two reads say what stands between any two cells of a row, and
+//! beside it how far each cell is from a wall, so a wide read can be kept out
+//! of the next room.
 //!
 //! Built on the CPU, only when the geometry or the grid changes, like the
 //! fixtures' shadow maps. A show moves the grid between a few places, as
@@ -21,8 +23,20 @@ use glam::{UVec3, Vec3};
 use crate::frame::Frame;
 
 const SUB: u32 = 4;
-/// The format: the share blocked along x, y and z; alpha unused.
-const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+/// The optical depth of what blocks every line. A read between two cells
+/// averages them: half of a wall's share would let half the light through,
+/// half of its depth lets none.
+const SOLID: f32 = 8.0;
+/// The share of a cell's lines a surface must stop to count as a wall. Less
+/// is a truss or a cable, which hides no room.
+const WALL: f32 = 0.5;
+/// The furthest a wall is looked for, cells: the widest read of the glow, 8
+/// cells at 1.4 a cell, narrows to nothing further.
+const FAR: f32 = 6.0;
+
+fn depth(open: f32) -> f32 {
+    (-open.ln()).clamp(0.0, SOLID)
+}
 
 pub(crate) struct Occupancy {
     built: Recent<Built>,
@@ -79,11 +93,10 @@ pub(crate) struct Solid {
 
 impl Occupancy {
     pub(crate) fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
-        let (_, view) = upload(device, queue, &[vec![[0; 4]]], [1, 1, 1]);
         Self {
             built: Recent::new(),
             nothing: Built {
-                view,
+                view: upload(device, queue, &[[0.0, 0.0, 0.0, FAR]], [1; 3]),
                 solid: Solid::empty(),
             },
         }
@@ -93,6 +106,8 @@ impl Occupancy {
         self.built.in_use().unwrap_or(&self.nothing)
     }
 
+    /// Per cell, xyz: the optical depth along each axis from the grid's low
+    /// side to its middle; w: cells to the nearest wall.
     pub(crate) fn view(&self) -> &wgpu::TextureView {
         &self.in_use().view
     }
@@ -108,7 +123,6 @@ impl Occupancy {
         frame: &Frame,
         (min, max): (Vec3, Vec3),
         size: [u32; 3],
-        levels: u32,
     ) {
         let casters = || {
             frame
@@ -130,63 +144,90 @@ impl Occupancy {
         }
         self.built.put_in_use(hash.finish(), || {
             profiling::scope!("glow occupancy");
-            let mut solid = Solid::new((min, max), size);
+            let mut solid = Solid::over((min, max), size);
             for draw in casters() {
-                let mesh = &frame.meshes[draw.mesh];
-                for ids in mesh.indices.chunks_exact(3) {
-                    let corner = |i: usize| {
-                        draw.model.transform_point3(Vec3::from_array(
-                            mesh.vertices[ids[i] as usize].position,
-                        ))
-                    };
-                    solid.mark([corner(0), corner(1), corner(2)]);
-                }
+                solid.mark_mesh(&frame.meshes[draw.mesh], &draw.model);
             }
-            let view = levels_view(device, queue, &solid, size, levels);
+            let openness = solid.openness(size);
+            let walls = walls(&openness, size);
+            let texels: Vec<[f32; 4]> = along(openness, size)
+                .into_iter()
+                .zip(walls)
+                .map(|([x, y, z], wall)| [x, y, z, wall])
+                .collect();
+            let view = upload(device, queue, &texels, size);
             Built { view, solid }
         });
     }
 }
 
-fn levels_view(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    solid: &Solid,
-    size: [u32; 3],
-    levels: u32,
-) -> wgpu::TextureView {
-    let mut level = solid.blocking(size);
-    let mut sizes = vec![size];
-    let mut chain = Vec::new();
-    for _ in 1..levels {
-        let finer = *sizes.last().unwrap_or(&size);
-        let coarser = finer.map(|n| (n / 2).max(1));
-        let next = join(&level, finer, coarser);
-        chain.push(std::mem::replace(&mut level, next));
-        sizes.push(coarser);
+/// Steps from a cell to the one before it along each axis.
+fn steps(size: [u32; 3]) -> [usize; 3] {
+    [1, size[0] as usize, (size[0] * size[1]) as usize]
+}
+
+/// The optical depth from the middle of each row's first cell to each cell's
+/// middle, along each axis, from how open the way between each two is.
+fn along(mut openness: Vec<[f32; 3]>, size: [u32; 3]) -> Vec<[f32; 3]> {
+    let steps = steps(size);
+    for i in 0..openness.len() {
+        for axis in 0..3 {
+            openness[i][axis] = if i / steps[axis] % size[axis] as usize == 0 {
+                0.0
+            } else {
+                openness[i - steps[axis]][axis] + depth(openness[i][axis])
+            };
+        }
     }
-    chain.push(level);
-    let texels: Vec<Vec<[u8; 4]>> = chain
-        .iter()
-        .map(|level| {
-            level
-                .iter()
-                .map(|b| {
-                    let byte = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
-                    [byte(b[0]), byte(b[1]), byte(b[2]), 0]
-                })
-                .collect()
-        })
-        .collect();
-    upload(device, queue, &texels, size).1
+    openness
+}
+
+/// Cells from each cell to the nearest wall, the most along any one axis, up
+/// to [`FAR`]: half a cell for the cells on both sides of one.
+fn walls(openness: &[[f32; 3]], size: [u32; 3]) -> Vec<f32> {
+    let steps = steps(size);
+    let along = |i: usize, axis: usize| i / steps[axis] % size[axis] as usize;
+    let mut walls = vec![FAR; openness.len()];
+    for (i, open) in openness.iter().enumerate() {
+        for axis in 0..3 {
+            if along(i, axis) > 0 && open[axis] <= 1.0 - WALL {
+                walls[i] = 0.5;
+                walls[i - steps[axis]] = 0.5;
+            }
+        }
+    }
+    // The nearest over a box is the nearest along each axis in turn.
+    for axis in 0..3 {
+        let (step, count) = (steps[axis], size[axis] as usize);
+        let mut row = vec![FAR; count];
+        for first in (0..walls.len()).filter(|i| along(*i, axis) == 0) {
+            for (at, wall) in row.iter_mut().enumerate() {
+                *wall = walls[first + at * step];
+            }
+            if row.iter().all(|wall| *wall >= FAR) {
+                continue;
+            }
+            for at in 0..count {
+                let near = at.saturating_sub(FAR as usize)..(at + FAR as usize).min(count);
+                walls[first + at * step] = near
+                    .map(|k| match k.abs_diff(at) {
+                        0 => row[k],
+                        off => row[k].max(off as f32 + 0.5),
+                    })
+                    .fold(FAR, f32::min);
+            }
+        }
+    }
+    walls
 }
 
 impl Solid {
     pub(crate) fn empty() -> Self {
-        Self::new((Vec3::ZERO, Vec3::ONE), [0; 3])
+        Self::over((Vec3::ZERO, Vec3::ONE), [0; 3])
     }
 
-    fn new((min, max): (Vec3, Vec3), size: [u32; 3]) -> Self {
+    /// Nothing yet, between the two corners, in `size` cells.
+    pub(crate) fn over((min, max): (Vec3, Vec3), size: [u32; 3]) -> Self {
         let dims = UVec3::from_array(size) * SUB;
         Self {
             dims,
@@ -194,6 +235,15 @@ impl Solid {
             sub: (max - min) / dims.max(UVec3::ONE).as_vec3(),
             marks: vec![false; dims.element_product() as usize],
             touched: vec![false; size.iter().product::<u32>() as usize],
+        }
+    }
+
+    pub(crate) fn mark_mesh(&mut self, mesh: &luma_scene::mesh::MeshData, model: &glam::Mat4) {
+        for ids in mesh.indices.chunks_exact(3) {
+            let corner = |i: usize| {
+                model.transform_point3(Vec3::from_array(mesh.vertices[ids[i] as usize].position))
+            };
+            self.mark([corner(0), corner(1), corner(2)]);
         }
     }
 
@@ -208,7 +258,7 @@ impl Solid {
     /// faces most, each column of sub-cells it overlaps takes the depths
     /// its plane spans across the column, so the work is its area in
     /// sub-cells, clipped to the grid, however large it is.
-    fn mark(&mut self, [a, b, c]: [Vec3; 3]) {
+    pub(crate) fn mark(&mut self, [a, b, c]: [Vec3; 3]) {
         if ![a, b, c].iter().all(|p| p.is_finite()) {
             return;
         }
@@ -302,35 +352,58 @@ impl Solid {
         Some((at.x + self.dims.x * (at.y + self.dims.y * at.z)) as usize)
     }
 
-    fn blocking(&self, size: [u32; 3]) -> Vec<[f32; 3]> {
-        let [nx, ny, nz] = size;
-        let mut out = Vec::with_capacity((nx * ny * nz) as usize);
-        for z in 0..nz {
-            for y in 0..ny {
-                for x in 0..nx {
-                    if !self.touched[(x + nx * (y + ny * z)) as usize] {
-                        out.push([0.0; 3]);
-                        continue;
-                    }
-                    // The lines each axis's marked sub-cells stop, one bit
-                    // per line across the other two.
-                    let mut stopped = [0u16; 3];
-                    for k in 0..SUB {
-                        for j in 0..SUB {
-                            for i in 0..SUB {
-                                let at = UVec3::new(x, y, z) * SUB + UVec3::new(i, j, k);
-                                let index = at.x + self.dims.x * (at.y + self.dims.y * at.z);
-                                if self.marks[index as usize] {
-                                    stopped[0] |= 1 << (j + SUB * k);
-                                    stopped[1] |= 1 << (i + SUB * k);
-                                    stopped[2] |= 1 << (i + SUB * j);
-                                }
-                            }
-                        }
-                    }
-                    out.push(stopped.map(|lines| lines.count_ones() as f32 / (SUB * SUB) as f32));
+    /// [`Self::openness`] of a grid with nothing in it.
+    pub(crate) fn clear(size: [u32; 3]) -> Vec<[f32; 3]> {
+        let cells = UVec3::from_array(size);
+        (0..cells.element_product())
+            .map(|i| {
+                let at = [
+                    i % cells.x,
+                    (i / cells.x) % cells.y,
+                    i / (cells.x * cells.y),
+                ];
+                at.map(|along| if along == 0 { 0.0 } else { 1.0 })
+            })
+            .collect()
+    }
+
+    /// How open the way from each cell's middle to the middles of the cells
+    /// at −x, −y and −z is: the share of its [`SUB`]² straight lines that meet
+    /// nothing. The grid's own low sides are closed.
+    pub(crate) fn openness(&self, size: [u32; 3]) -> Vec<[f32; 3]> {
+        const HALF: u32 = SUB / 2;
+        let cells = UVec3::from_array(size);
+        let index = |at: UVec3| (at.x + self.dims.x * (at.y + self.dims.y * at.z)) as usize;
+        let touched = |c: UVec3| self.touched[(c.x + cells.x * (c.y + cells.y * c.z)) as usize];
+        let mut out = Vec::with_capacity(cells.element_product() as usize);
+        for i in 0..cells.element_product() {
+            let c = UVec3::new(
+                i % cells.x,
+                (i / cells.x) % cells.y,
+                i / (cells.x * cells.y),
+            );
+            out.push([0, 1, 2].map(|axis| {
+                if c[axis] == 0 {
+                    return 0.0;
                 }
-            }
+                let mut before = c;
+                before[axis] -= 1;
+                if !touched(c) && !touched(before) {
+                    return 1.0;
+                }
+                let mut stopped = 0;
+                for line in 0..SUB * SUB {
+                    let mut at = c * SUB;
+                    at[(axis + 1) % 3] += line % SUB;
+                    at[(axis + 2) % 3] += line / SUB;
+                    let first = at[axis] - HALF;
+                    stopped += u32::from((first..first + SUB).any(|k| {
+                        at[axis] = k;
+                        self.marks[index(at)]
+                    }));
+                }
+                1.0 - stopped as f32 / (SUB * SUB) as f32
+            }));
         }
         out
     }
@@ -359,80 +432,37 @@ impl Solid {
     }
 }
 
-fn join(finer: &[[f32; 3]], size: [u32; 3], coarser: [u32; 3]) -> Vec<[f32; 3]> {
-    let at = |x: u32, y: u32, z: u32| {
-        let [x, y, z] = [x.min(size[0] - 1), y.min(size[1] - 1), z.min(size[2] - 1)];
-        finer[(x + size[0] * (y + size[1] * z)) as usize]
-    };
-    let mut out = Vec::with_capacity(coarser.iter().product::<u32>() as usize);
-    for z in 0..coarser[2] {
-        for y in 0..coarser[1] {
-            for x in 0..coarser[0] {
-                let mut blocked = [0.0; 3];
-                for axis in 0..3 {
-                    for side in 0..4u32 {
-                        let mut pair = [1.0f32; 2];
-                        for (along, through) in pair.iter_mut().enumerate() {
-                            let mut child = [2 * x, 2 * y, 2 * z];
-                            child[axis] += along as u32;
-                            child[(axis + 1) % 3] += side & 1;
-                            child[(axis + 2) % 3] += side >> 1;
-                            *through = 1.0 - at(child[0], child[1], child[2])[axis];
-                        }
-                        blocked[axis] += 0.25 * (1.0 - pair[0] * pair[1]);
-                    }
-                }
-                out.push(blocked);
-            }
-        }
-    }
-    out
-}
-
 fn upload(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
-    levels: &[Vec<[u8; 4]>],
+    texels: &[[f32; 4]],
     size: [u32; 3],
-) -> (wgpu::Texture, wgpu::TextureView) {
-    let texture = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("glow-occupancy"),
-        size: wgpu::Extent3d {
-            width: size[0],
-            height: size[1],
-            depth_or_array_layers: size[2],
+) -> wgpu::TextureView {
+    use wgpu::util::DeviceExt;
+    let texels: Vec<[half::f16; 4]> = texels
+        .iter()
+        .map(|texel| texel.map(half::f16::from_f32))
+        .collect();
+    let texture = device.create_texture_with_data(
+        queue,
+        &wgpu::TextureDescriptor {
+            label: Some("glow-occupancy"),
+            size: wgpu::Extent3d {
+                width: size[0],
+                height: size[1],
+                depth_or_array_layers: size[2],
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D3,
+            format: wgpu::TextureFormat::Rgba16Float,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
         },
-        mip_level_count: levels.len() as u32,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D3,
-        format: FORMAT,
-        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-        view_formats: &[],
-    });
-    for (level, texels) in levels.iter().enumerate() {
-        let [w, h, d] = size.map(|n| (n >> level).max(1));
-        queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &texture,
-                mip_level: level as u32,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            bytemuck::cast_slice(texels),
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(4 * w),
-                rows_per_image: Some(h),
-            },
-            wgpu::Extent3d {
-                width: w,
-                height: h,
-                depth_or_array_layers: d,
-            },
-        );
-    }
-    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-    (texture, view)
+        wgpu::util::TextureDataOrder::LayerMajor,
+        bytemuck::cast_slice(&texels),
+    );
+    texture.create_view(&wgpu::TextureViewDescriptor::default())
 }
 
 #[cfg(test)]
@@ -440,7 +470,7 @@ mod tests {
     use super::*;
 
     fn walled() -> Solid {
-        let mut solid = Solid::new((Vec3::ZERO, Vec3::splat(2.0)), [2; 3]);
+        let mut solid = Solid::over((Vec3::ZERO, Vec3::splat(2.0)), [2; 3]);
         for k in 0..2 * SUB {
             for j in 0..2 * SUB {
                 let at = Vec3::new(0.4, j as f32, k as f32) * solid.sub + 0.5 * solid.sub;
@@ -451,50 +481,60 @@ mod tests {
         solid
     }
 
-    #[test]
-    fn triangles_mark_what_they_pass_through() {
-        let mut solid = Solid::new((Vec3::ZERO, Vec3::splat(2.0)), [2; 3]);
+    /// A wall across x at `x`, over a grid of `size` one-metre cells.
+    fn across(x: f32, size: [u32; 3]) -> Vec<[f32; 3]> {
+        let top = UVec3::from_array(size).as_vec3();
+        let mut solid = Solid::over((Vec3::ZERO, top), size);
         let corners = [
-            Vec3::new(0.3, -1.0, -1.0),
-            Vec3::new(0.4, 3.0, -1.0),
-            Vec3::new(0.4, 3.0, 3.0),
-            Vec3::new(0.3, -1.0, 3.0),
+            Vec3::new(x, -1.0, -1.0),
+            Vec3::new(x + 0.05, top.y + 1.0, -1.0),
+            Vec3::new(x + 0.05, top.y + 1.0, top.z + 1.0),
+            Vec3::new(x, -1.0, top.z + 1.0),
         ];
         solid.mark([corners[0], corners[1], corners[2]]);
         solid.mark([corners[0], corners[2], corners[3]]);
-        let blocking = solid.blocking([2; 3]);
-        for (i, cell) in blocking.iter().enumerate() {
-            if i % 2 == 0 {
-                assert_eq!(cell[0], 1.0, "{i}: {cell:?}");
-            } else {
-                assert_eq!(*cell, [0.0; 3], "{i}");
+        solid.openness(size)
+    }
+
+    #[test]
+    fn a_wall_closes_the_way_across_it_and_no_other() {
+        let open = across(1.6, [3; 3]);
+        for (i, cell) in open.iter().enumerate() {
+            let (x, y, z) = (i % 3, i / 3 % 3, i / 9);
+            assert_eq!(cell[0], f32::from(x == 1), "{i}: {cell:?}");
+            if y > 0 {
+                assert!(cell[1] > 0.5, "{i}: {cell:?}");
+            }
+            if z > 0 {
+                assert!(cell[2] > 0.5, "{i}: {cell:?}");
             }
         }
     }
 
     #[test]
-    fn a_wall_blocks_the_lines_across_it() {
-        let blocking = walled().blocking([2; 3]);
-        assert_eq!(blocking[0][0], 1.0);
-        assert!(
-            blocking[0][1] < 0.5 && blocking[0][2] < 0.5,
-            "{:?}",
-            blocking[0]
-        );
-        assert_eq!(blocking[1], [0.0; 3], "the cell beside it is open");
+    fn a_wall_stands_between_the_cells_on_its_two_sides() {
+        let size = [8, 2, 2];
+        let depths = along(across(3.6, size), size);
+        let between = |a: usize, b: usize| (depths[a][0] - depths[b][0]).abs();
+        assert_eq!(between(0, 3), 0.0);
+        assert_eq!(between(4, 7), 0.0);
+        assert_eq!(between(3, 4), SOLID);
+        assert_eq!(between(0, 7), SOLID);
     }
 
     #[test]
-    fn a_coarse_cell_keeps_a_thin_wall() {
-        let coarse = join(&walled().blocking([2; 3]), [2; 3], [1; 3]);
-        assert_eq!(coarse[0][0], 1.0);
-        assert!(coarse[0][1] < 0.5 && coarse[0][2] < 0.5, "{:?}", coarse[0]);
+    fn cells_know_how_far_the_nearest_wall_is() {
+        let size = [8, 2, 2];
+        let walls = walls(&across(3.6, size), size);
+        assert_eq!(walls[..8], [3.5, 2.5, 1.5, 0.5, 0.5, 1.5, 2.5, 3.5]);
+        let clear = super::walls(&Solid::clear(size), size);
+        assert!(clear.iter().all(|wall| *wall == FAR), "{clear:?}");
     }
 
     #[test]
     fn a_small_triangle_marks_its_sub_cell() {
-        let mut solid = Solid::new((Vec3::ZERO, Vec3::splat(2.0)), [2; 3]);
-        let at = Vec3::new(0.3, 0.3, 0.3);
+        let mut solid = Solid::over((Vec3::ZERO, Vec3::splat(2.0)), [2; 3]);
+        let at = Vec3::new(0.6, 0.3, 0.3);
         solid.mark([
             at,
             at + Vec3::new(0.02, 0.0, 0.01),
@@ -502,10 +542,8 @@ mod tests {
         ]);
         assert!(solid.marks[solid.index(at).unwrap()]);
         assert_eq!(solid.marks.iter().filter(|mark| **mark).count(), 1);
-        let blocking = solid.blocking([2; 3]);
         let line = 1.0 / (SUB * SUB) as f32;
-        assert_eq!(blocking[0], [line; 3]);
-        assert_eq!(blocking[1], [0.0; 3]);
+        assert_eq!(solid.openness([2; 3])[1][0], 1.0 - line);
         let outside = Vec3::splat(-1.0);
         solid.mark([
             outside,

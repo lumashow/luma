@@ -59,7 +59,8 @@ fn native_lights(frag: vec2<f32>) -> LightCursor {
 // by the camera prefix in front of it.
 fn grid_slices(uv_at: vec2<f32>, ray: SceneRay, near: f32, first: u32, step: u32) -> vec3<f32> {
     let size = vec3<f32>(textureDimensions(fog_grid));
-    let uv = clamp(uv_at, 0.5 / size.xy, 1.0 - 0.5 / size.xy);
+    // The columns stand on the picture's edges (`prepare_columns`).
+    let uv = (uv_at * (size.xy - 1.0) + 0.5) / size.xy;
     let span = ray.fog_span;
     let end = min(ray.hit_dist, span.y);
     let near_t = max(span.x, near);

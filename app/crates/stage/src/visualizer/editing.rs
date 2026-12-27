@@ -814,12 +814,19 @@ mod tests {
             gizmo_hover: None,
             universe: None,
             display: luma_render::DisplayRange::Sdr,
+            bakes: 0,
         };
         view.stage.borrow_mut().scene = Some(deck_with_a_light());
         // Numeric scrubbing has neither a camera drag nor a gizmo drag to
         // hold the idle gate open. Each intermediate position must owe a frame.
         for height in [0.1, 0.2, 0.3] {
-            view.stage.borrow_mut().idle = Some((key(), 0));
+            view.stage.borrow_mut().idle = Some((
+                key(),
+                Settle {
+                    frames: u32::MAX,
+                    seconds: f64::MAX,
+                },
+            ));
             assert!(view.editor_drag.is_none() && view.drag.is_none());
             let pose = |z| coords::three_pose_from_data_d([0.0, 0.0, z], [0.0, 0.0, 0.5]);
             view.preview_stage_poses(&std::collections::HashMap::from([

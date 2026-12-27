@@ -8,7 +8,8 @@ use glam::Vec3;
 use luma_render::assets::Library;
 use luma_render::laser::{LaserPoint, LaserScan};
 use luma_render::scene_desc::{
-    CameraPose, DebugView, Environment, Lens, Look, Piece, RenderSettings, Scene,
+    CameraPose, DebugView, Environment, Exposure, Lens, Look, Metering, Piece, RenderSettings,
+    Scene,
 };
 use luma_render::{build_frame_with, Frame, Renderer};
 use luma_scene::environment::HazeAppearance;
@@ -474,6 +475,16 @@ fn floor_light(pixels: &[u8]) -> f64 {
 #[test]
 fn haze_lit_by_lasers_lights_the_room() {
     let mut renderer = Renderer::new().unwrap();
+    // One exposure for both, or the meter evens them out.
+    let room = |haze, lasers| {
+        let mut frame = room(haze, lasers);
+        frame.look.exposure = Exposure {
+            metering: Metering::Manual,
+            ev100: luma_render::photometry::ev100_for_stops(3.0),
+            ..Exposure::STAGE
+        };
+        frame
+    };
     let mut floor = Vec::new();
     for (haze, name) in [(0.4, "thin"), (1.2, "thick")] {
         let dark = render(

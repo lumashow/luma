@@ -67,6 +67,7 @@ impl Gpu {
                 count: None,
             },
             crate::haze_sim::layout_entry(wgpu::ShaderStages::FRAGMENT),
+            crate::glass::layout_entry(wgpu::ShaderStages::FRAGMENT),
         ]);
         // The bounce relight (`bounce.rs`) lights its discs with the scene
         // pass's own functions, in compute, so groups 0 and 3 are visible there.
@@ -85,6 +86,7 @@ impl Gpu {
         // draw counts. Profiler accumulation is a separate compute pass now;
         // never bind a read-write buffer here.)
         let mut cluster_entries = vec![
+            crate::glass::layout_entry(wgpu::ShaderStages::FRAGMENT),
             storage_entry(0, wgpu::ShaderStages::FRAGMENT),
             storage_entry(1, wgpu::ShaderStages::FRAGMENT),
             uniform_entry(4, wgpu::ShaderStages::FRAGMENT),
@@ -131,7 +133,7 @@ impl Gpu {
                 binding: 16,
                 visibility: wgpu::ShaderStages::FRAGMENT,
                 ty: wgpu::BindingType::Texture {
-                    sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                    sample_type: wgpu::TextureSampleType::Uint,
                     view_dimension: wgpu::TextureViewDimension::D2,
                     multisampled: false,
                 },
@@ -181,6 +183,9 @@ impl Gpu {
         let haze_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("haze"),
             entries: &[
+                crate::glass::layout_entry(
+                    wgpu::ShaderStages::FRAGMENT | wgpu::ShaderStages::COMPUTE,
+                ),
                 uniform_entry(
                     0,
                     wgpu::ShaderStages::FRAGMENT | wgpu::ShaderStages::COMPUTE,
@@ -484,12 +489,25 @@ impl Gpu {
                     count: None,
                 },
                 // The sun-shaft fraction (`sun_shafts.rs`).
-                texture_entry(7),
+                wgpu::BindGroupLayoutEntry {
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Uint,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    ..texture_entry(7)
+                },
                 // The haze's glow (`haze_glow.rs`).
                 glow_entries[0],
                 glow_entries[1],
                 glow_entries[2],
                 crate::haze_sim::layout_entry(wgpu::ShaderStages::FRAGMENT),
+                // The light surfaces bounce into the haze (`bounce`).
+                wgpu::BindGroupLayoutEntry {
+                    binding: 11,
+                    ..crate::haze_sim::layout_entry(wgpu::ShaderStages::FRAGMENT)
+                },
+                uniform_entry(12, wgpu::ShaderStages::FRAGMENT),
             ],
         });
 
@@ -499,7 +517,11 @@ impl Gpu {
         let sun_shafts = crate::sun_shafts::Pipelines::new(
             &device,
             &queue,
-            &format!("{bindings}{}", include_str!("../shaders/sun_shafts.wgsl")),
+            &format!(
+                "{bindings}{}{}",
+                crate::bounce::prelude(),
+                include_str!("../shaders/sun_shafts.wgsl")
+            ),
         );
         let laser = crate::laser::Pipelines::new(&device, SCENE_FORMAT);
         let haze_glow = crate::haze_glow::Pipelines::new(&device);
@@ -568,11 +590,6 @@ impl Gpu {
                 cache: None,
             });
         let composite_module = shader(&device, "composite", &composite_wgsl());
-        let grid_module = shader(
-            &device,
-            "grid",
-            &format!("{bindings}{}", include_str!("../shaders/grid.wgsl")),
-        );
         let cable_module = shader(
             &device,
             "cables",
@@ -606,7 +623,6 @@ impl Gpu {
         let scene_source = ScenePipelineSource {
             layout: scene_pipeline_layout.clone(),
             scene: scene_module.clone(),
-            grid: grid_module.clone(),
             cables: cable_module.clone(),
         };
         let scene_pipelines = scene_source.build(&device, MSAA_SAMPLES);
@@ -664,6 +680,14 @@ impl Gpu {
                 multiview_mask: None,
                 cache: None,
             });
+
+        let glass_light_pipeline = crate::glass::pipeline(
+            &device,
+            &scene_module,
+            &fixture_shadow_layout,
+            &material_layout,
+            mesh_vertex_layout(),
+        );
 
         let shadow_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("shadow"),
@@ -1057,9 +1081,10 @@ impl Gpu {
             &device,
             "overlay",
             &format!(
-                "{}{}",
+                "{}{}{}",
                 include_str!("../shaders/tone.wgsl"),
-                include_str!("../shaders/overlay.wgsl")
+                include_str!("../shaders/overlay.wgsl"),
+                include_str!("../shaders/grid.wgsl"),
             ),
         );
         let overlay_pipeline_layout =
@@ -1077,11 +1102,11 @@ impl Gpu {
                 shader_location: 0,
             }],
         };
-        let overlay_pipelines = std::array::from_fn(|i| {
-            let channels = Channels::ALL[i / 4];
-            let variant = i % 4;
-            let lines = variant & 1 == 1;
-            let free = variant & 2 == 2;
+        let overlay_pipeline = |channels: Channels,
+                                fragment: &str,
+                                blend: Option<wgpu::BlendState>,
+                                primitive: wgpu::PrimitiveState,
+                                depth: wgpu::DepthStencilState| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("overlay"),
                 layout: Some(&overlay_pipeline_layout),
@@ -1093,10 +1118,10 @@ impl Gpu {
                 },
                 fragment: Some(wgpu::FragmentState {
                     module: &overlay_module,
-                    entry_point: Some("fs_main"),
+                    entry_point: Some(fragment),
                     targets: &[Some(wgpu::ColorTargetState {
                         format: channels.format(),
-                        blend: free.then_some(wgpu::BlendState::ALPHA_BLENDING),
+                        blend,
                         write_mask: wgpu::ColorWrites::ALL,
                     })],
                     compilation_options: wgpu::PipelineCompilationOptions {
@@ -1108,7 +1133,22 @@ impl Gpu {
                         ..Default::default()
                     },
                 }),
-                primitive: wgpu::PrimitiveState {
+                primitive,
+                depth_stencil: Some(depth),
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let overlay_pipelines = std::array::from_fn(|i| {
+            let variant = i % 4;
+            let lines = variant & 1 == 1;
+            let free = variant & 2 == 2;
+            overlay_pipeline(
+                Channels::ALL[i / 4],
+                "fs_main",
+                free.then_some(wgpu::BlendState::ALPHA_BLENDING),
+                wgpu::PrimitiveState {
                     topology: if lines {
                         wgpu::PrimitiveTopology::LineList
                     } else {
@@ -1119,17 +1159,26 @@ impl Gpu {
                     cull_mode: (!lines).then_some(wgpu::Face::Back),
                     ..Default::default()
                 },
-                depth_stencil: Some(if free {
+                if free {
                     wgpu::DepthStencilState {
                         depth_compare: Some(wgpu::CompareFunction::Always),
                         ..depth_state(false)
                     }
                 } else {
                     depth_state(true)
-                }),
-                multisample: wgpu::MultisampleState::default(),
-                multiview_mask: None,
-                cache: None,
+                },
+            )
+        });
+        // In `FloorMark`'s order.
+        let floor_mark_pipelines = Channels::ALL.map(|channels| {
+            ["fs_grid", "fs_compass"].map(|mark| {
+                overlay_pipeline(
+                    channels,
+                    mark,
+                    Some(wgpu::BlendState::ALPHA_BLENDING),
+                    wgpu::PrimitiveState::default(),
+                    depth_state(false),
+                )
             })
         });
 
@@ -1265,6 +1314,7 @@ impl Gpu {
             depth_pipeline,
             shadow_pipeline,
             fixture_shadow_layout,
+            glass_light_pipeline,
             fixture_shadow_pipeline,
             haze_pipeline,
             haze_compute_pipeline,
@@ -1284,6 +1334,7 @@ impl Gpu {
             fog_grid_read_layout,
             composite_pipelines,
             overlay_pipelines,
+            floor_mark_pipelines,
             hard_shadow_sampler,
             shadow_sampler,
             dummy_shadow,

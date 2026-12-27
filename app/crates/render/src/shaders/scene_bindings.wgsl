@@ -63,6 +63,10 @@ struct Instance {
     beam_axis: vec4<f32>,
     // The cosines of that beam's half angle (x) and of its field's (y).
     beam: vec4<f32>,
+    // What it lets light through (`luma_scene::mesh::Glass`): x: 0 nothing, 1
+    // tinted glass, 2 an alpha-blended colour; y: its share; z: the power
+    // that splits its tint over the faces light crosses.
+    glass: vec4<f32>,
     // How much of it shows (`Frame::shown`), as a share of its coverage.
     shown: f32,
 };
@@ -71,6 +75,8 @@ struct Instance {
 @group(0) @binding(1) var<storage, read> instances: array<Instance>;
 @group(0) @binding(3) var shadow_map: texture_depth_2d_array;
 @group(0) @binding(4) var shadow_sampler: sampler_comparison;
+// The sun's light through tinted glass, a layer per cascade (`glass.rs`).
+@group(0) @binding(31) var sun_glass: texture_2d_array<f32>;
 @group(0) @binding(10) var haze_noise_field: texture_3d<f32>;
 @group(0) @binding(11) var haze_noise_sampler: sampler;
 // Fixture-shadow pass only: draw indices bucketed by mesh, so one instanced
@@ -122,7 +128,8 @@ struct FixtureLightRest {
     // Where this cone's cells start in `panel_data`, or zero (`panel.wgsl`).
     panel: f32,
     // Tail padding to the 80-byte stride; a beam-waist profile would take it.
-    lens_reserved1: f32,
+    // One more than the layer of the glass in front of it (`glass.wgsl`).
+    glass: f32,
     lens_reserved2: f32,
 };
 
@@ -168,10 +175,9 @@ struct FixtureShadowMatrix {
 // Per-pixel ambient visibility (`ambient_occlusion.wgsl`): r GTAO, g sky
 // visibility, b/a sun and sky visibility of the ground below.
 @group(3) @binding(15) var ambient_visibility: texture_2d<f32>;
-// The sun-shaft fraction (`sun_shafts.wgsl`): r the share of the haze's
-// sunlight the sun reaches past the stage and the clouds, g the view depth
-// it stands for. One texel of full sun when the pass does not run.
-@group(3) @binding(16) var sun_shaft_fraction: texture_2d<f32>;
+// How much of the haze's daylight reaches it (`sun_shafts.wgsl`). One texel
+// of all of it when the pass does not run.
+@group(3) @binding(16) var sun_shafts: texture_2d<u32>;
 // The haze's glow (`haze_glow.rs`, `haze_glow_sample.wgsl`).
 @group(3) @binding(17) var haze_glow_volume: texture_3d<f32>;
 @group(3) @binding(18) var haze_glow_sampler: sampler;

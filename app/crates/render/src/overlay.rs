@@ -27,10 +27,45 @@ use luma_scene::mesh::{MeshData, Vertex};
 pub enum OverlayDepth {
     /// Tested and written like scene geometry, drawn opaque.
     Tested,
+    /// A marking on the floor (`grid.wgsl`): tested, never written, and
+    /// blended over the floor it lies on.
+    Floor(FloorMark),
     /// Ignores depth entirely and alpha-blends over whatever is there. Three's
     /// `renderOrder = Infinity` puts these last; so does their position in
     /// [`crate::Frame::overlays`].
     Free,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FloorMark {
+    /// The half-metre ruler, a stronger line every three metres.
+    Grid,
+    /// The arrow toward the house. Its own draw, because a room can want the
+    /// ruler and not the sign.
+    Compass,
+}
+
+/// The grid and the compass `render` asks for, on `quad`, a floor square at
+/// `model`.
+pub(crate) fn floor_marks(
+    render: &crate::scene_desc::RenderSettings,
+    quad: usize,
+    model: Mat4,
+) -> impl Iterator<Item = Overlay> {
+    [
+        (render.show_grid, FloorMark::Grid, 0.03),
+        (render.show_gizmos, FloorMark::Compass, 0.1),
+    ]
+    .into_iter()
+    .filter(|(shown, ..)| *shown)
+    .map(move |(_, mark, opacity)| Overlay {
+        mesh: quad,
+        model,
+        lines: false,
+        color: Vec3::ONE,
+        opacity,
+        depth: OverlayDepth::Floor(mark),
+    })
 }
 
 /// `mesh` indexes [`crate::Frame::meshes`], the same bank the

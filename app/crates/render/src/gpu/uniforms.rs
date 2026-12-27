@@ -53,6 +53,10 @@ pub(super) struct Instance {
     pub(super) beam_axis: [f32; 4],
     /// The cosines of that beam's half angle (x) and of its field's (y).
     pub(super) beam: [f32; 4],
+    /// What it lets light through ([`luma_scene::mesh::Glass`]): x: 0
+    /// nothing, 1 tinted glass, 2 an alpha-blended colour; y: its share; z:
+    /// the power that splits its tint over the faces light crosses.
+    pub(super) glass: [f32; 4],
     /// How much of it shows ([`Frame::shown`]), as a share of its coverage.
     pub(super) shown: f32,
     pub(super) _pad: [f32; 3],
@@ -187,6 +191,14 @@ pub(super) fn instance_of(frame: &Frame, draw: &Draw) -> Instance {
             .material
             .beam
             .map_or([0.0; 4], |beam| [beam.cos_beam, beam.cos_field, 0.0, 0.0]),
+        glass: draw.material.glass.map_or([0.0; 4], |glass| {
+            [
+                if glass.blended { 2.0 } else { 1.0 },
+                glass.share,
+                if glass.closed { 0.5 } else { 1.0 },
+                0.0,
+            ]
+        }),
         shown: frame.shown(draw),
         _pad: [0.0; 3],
     }

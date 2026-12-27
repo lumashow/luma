@@ -583,7 +583,7 @@ fn beam_scatter_cached(li: u32, ray: SceneRay) -> vec3<f32> {
             if live && !direct && !walked && cache_count <= CACHE_K { _ = cache_store(cache_block, lookup.key, lookup.gen); }
         }
         if share {
-            let whole = (direct || walked) && light_rest[li].gobo < 0.5 && light_rest[li].panel < 0.5 && quad_clear(li, ray, 0.0, QUAD_APEX_PX);
+            let whole = (direct || walked) && light_rest[li].gobo < 0.5 && light_rest[li].panel < 0.5 && light_rest[li].glass < 0.5 && quad_clear(li, ray, 0.0, QUAD_APEX_PX);
             if subgroupBallot(whole).x == 0xFFFFFFFFu { return quad_scatter(li, ray, span); }
         }
         if !live { return vec3<f32>(0.0); }

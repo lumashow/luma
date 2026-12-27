@@ -52,14 +52,15 @@ impl Frame {
     /// the camera sees it from the side it faces, or not at all. One it sees
     /// nearly edge-on from outside the room fades ([`Self::shown`]): it is
     /// painted last, blended over the room, and kept out of the depth every
-    /// other pass reads, as a hidden one is.
+    /// other pass reads, as a hidden one is. Both still stop the sun
+    /// ([`Self::looked_through`]).
     ///
     /// Run again whenever the camera is replaced after the frame was built.
     pub fn open_room_to_camera(&mut self) {
         let eye = self.camera.eye;
         let opaque = self.draws.len() - self.transparent.len();
         let tail = self.draws.split_off(opaque);
-        let mut fading = Vec::new();
+        let (mut fading, mut hidden) = (Vec::new(), Vec::new());
         for draw in std::mem::take(&mut self.draws) {
             if !self.meshes[draw.mesh].key.starts_with(ROOM_PANEL) {
                 self.draws.push(draw);
@@ -67,7 +68,7 @@ impl Frame {
                 .dot(draw.model.transform_vector3(Vec3::Z))
                 <= 0.0
             {
-                self.room_hidden.push(draw);
+                hidden.push(draw);
             } else if self.shown(&draw) < 1.0 {
                 fading.push(draw);
             } else {
@@ -77,7 +78,34 @@ impl Frame {
         self.draws.extend(tail);
         self.transparent
             .extend(fading.iter().map(|_| Transparent::FadingWall));
-        self.draws.extend(fading);
+        self.transparent
+            .extend(hidden.iter().map(|_| Transparent::HiddenWall));
+        self.draws.extend(fading.into_iter().chain(hidden));
+    }
+
+    /// Where in `draws` the room panels the camera looks through are, fading
+    /// or hidden: walls to the light, and none to the camera.
+    pub(crate) fn looked_through(&self) -> std::ops::Range<usize> {
+        let walls = self
+            .transparent
+            .iter()
+            .rev()
+            .take_while(|kind| matches!(kind, Transparent::FadingWall | Transparent::HiddenWall))
+            .count();
+        self.draws.len() - walls..self.draws.len()
+    }
+
+    /// `draws` in an order that is theirs, not the camera's: glass and a room's
+    /// panels stand in the frame by how they are seen.
+    pub(crate) fn steady<'a>(&self, draws: impl Iterator<Item = &'a Draw>) -> Vec<&'a Draw> {
+        let mut draws: Vec<&Draw> = draws.collect();
+        draws.sort_by_cached_key(|draw| {
+            (
+                &self.meshes[draw.mesh].key,
+                draw.model.to_cols_array().map(f32::to_bits),
+            )
+        });
+        draws
     }
 
     /// How much of `draw` shows, from 0 to 1: all of it, unless it is a room
@@ -269,20 +297,19 @@ pub struct EnvironmentImage {
     pub visible: bool,
 }
 
-/// Declared in paint order: the grid and the compass lie on the floor and the
-/// cables hang in the room over them, so a cable blends over a grid line
-/// rather than under it.
+/// Declared in paint order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Transparent {
-    Grid,
-    /// Its own draw rather than a branch inside the grid's,
-    /// because it is gated by its own setting: a room can want the ruler and
-    /// not the sign, or the sign and not the ruler.
-    Compass,
+    /// A piece's see-through part ([`luma_scene::mesh::Glass`]), the farthest
+    /// first: it tints what is behind it, and the light it lets past
+    /// (`glass.rs`).
+    Glass,
     Cables,
     /// A room panel the camera sees nearly edge-on from outside, fading
     /// ([`Frame::shown`]); in front of everything else in the room.
     FadingWall,
+    /// A room panel between the camera and the room: not painted at all.
+    HiddenWall,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -300,10 +327,6 @@ pub struct Frame {
     /// order. Depth-only passes take the opaque prefix; nothing in the tail
     /// writes depth.
     pub draws: Vec<Draw>,
-    /// The room's walls and ceiling that [`Frame::open_room_to_camera`] took
-    /// out of `draws`: not drawn, and still where light bounces
-    /// (`bounce.rs`).
-    pub room_hidden: Vec<Draw>,
     /// The pipeline each trailing transparent draw is painted with, in paint
     /// order. One list rather than a count per kind: a second count is a
     /// second definition of where the opaque prefix ends.
@@ -381,6 +404,11 @@ pub struct Frame {
     /// flashes run on it, not on transport time, so both keep moving while
     /// playback is paused. A golden pins it.
     pub time: f32,
+    /// Whether it shows what the ones before it did, for longer than a show
+    /// holds a look between its flashes. The meter remembers a show
+    /// over its flashes; a picture that holds still is metered as it is, or
+    /// a bright one before it would keep it dark for a minute.
+    pub still: bool,
     /// Diagnostic output. `Pbr` is the display path.
     pub debug_view: crate::scene_desc::DebugView,
     pub look: crate::scene_desc::Look,
@@ -745,6 +773,16 @@ pub(crate) fn glb_draw(
         textures,
         editor_object,
     }
+}
+
+/// The middle of a draw's box, world space.
+fn draw_middle(draw: &Draw, meshes: &[MeshData]) -> Vec3 {
+    let (mut lo, mut hi) = (Vec3::INFINITY, Vec3::NEG_INFINITY);
+    for vertex in meshes[draw.mesh].vertices.iter() {
+        lo = lo.min(Vec3::from(vertex.position));
+        hi = hi.max(Vec3::from(vertex.position));
+    }
+    draw.model.transform_point3((lo + hi) * 0.5)
 }
 
 fn intern<T>(
@@ -1541,10 +1579,7 @@ pub fn build_at(
             Some([_, _, height]) => crate::house::Ceiling::Flat(height),
             None => lib.modelled_ceiling(scene, bounds),
         };
-        if matches!(
-            environment,
-            luma_scene::environment::VenueEnvironment::Indoor { .. }
-        ) {
+        if environment.has_house() {
             let potential = crate::house::lamps(
                 luma_scene::environment::VenueEnvironment::indoor(1.0),
                 bounds,
@@ -1600,6 +1635,7 @@ pub fn build_at(
     });
 
     let mut bodies = crate::cables::Bodies::default();
+    let first_piece = draws.len();
     for piece in &scene.pieces {
         // Attached pieces arrive already flattened into world poses (see
         // `flatten_pieces` app-side), so a piece's pose here is never relative
@@ -1641,31 +1677,18 @@ pub fn build_at(
         crate::footage::shake(&scene.render.look.footage, &moment),
     );
 
-    // The grid and the cables are transparent, so they trail every opaque
-    // draw, in the paint order `Transparent` declares.
-    let mut transparent = Vec::new();
-    // The grid and the compass are painted on the same lifted quad — the
-    // floor, a couple of millimetres up so it never fights the ground it lies
-    // on. One closure, so a second floor affordance cannot end up at a
-    // different height than the first.
-    let mut floor_decal = |kind: Transparent| {
-        transparent.push(kind);
-        draws.push(Draw {
-            mesh: floor,
-            textures: MaterialTextures::default(),
-            model: to_world
-                * Mat4::from_translation(Vec3::new(0.0, 0.002, 0.0))
-                * Mat4::from_rotation_x(-std::f32::consts::FRAC_PI_2),
-            material: Material::default(),
-            editor_object: None,
-        });
-    };
-    if scene.render.show_grid {
-        floor_decal(Transparent::Grid);
-    }
-    if scene.render.show_gizmos {
-        floor_decal(Transparent::Compass);
-    }
+    // The glass and the cables are transparent, so they trail every
+    // opaque draw, in the paint order `Transparent` declares. A fixture's own
+    // lens stays opaque: its lit face is painted on it.
+    let mut glass: Vec<Draw> = draws
+        .extract_if(first_piece.., |draw| draw.material.glass.is_some())
+        .collect();
+    glass.sort_by_key(|draw| {
+        let far = (draw_middle(draw, bank.meshes()) - camera.eye).length();
+        std::cmp::Reverse((far * 1e3) as u64)
+    });
+    let mut transparent = vec![Transparent::Glass; glass.len()];
+    draws.extend(glass);
     if let Some(cables) = bodies.mesh() {
         transparent.push(Transparent::Cables);
         // World space, hence the identity model: the drops were solved from
@@ -1688,7 +1711,17 @@ pub fn build_at(
         .editing
         .then(|| crate::overlay::pivot(scene, lib, to_world))
         .flatten();
-    let overlays = crate::overlay::build(
+    // The floor's markings are painted first, on a quad lifted a couple of
+    // millimetres so it never fights the ground it lies on.
+    let mut overlays: Vec<Overlay> = crate::overlay::floor_marks(
+        &scene.render,
+        floor,
+        to_world
+            * Mat4::from_translation(Vec3::new(0.0, 0.002, 0.0))
+            * Mat4::from_rotation_x(-std::f32::consts::FRAC_PI_2),
+    )
+    .collect();
+    overlays.extend(crate::overlay::build(
         scene,
         definitions,
         &camera,
@@ -1696,7 +1729,7 @@ pub fn build_at(
         gizmo_pivot,
         lib,
         &mut bank,
-    );
+    ));
 
     let environment = scene
         .render
@@ -1731,7 +1764,6 @@ pub fn build_at(
         meshes: bank.meshes,
         images: bank.images,
         draws,
-        room_hidden: Vec::new(),
         transparent,
         gizmo_pivot,
         fixture_cones,
@@ -1805,6 +1837,7 @@ pub fn build_at(
         haze_resolution: scene.render.haze.resolution,
         quality: scene.render.quality,
         time,
+        still: false,
         debug_view: scene.render.debug_view,
         look: scene.render.look,
         camera,
@@ -1982,8 +2015,9 @@ mod tests {
             1.0,
         );
         let panels = |frame: &Frame| {
-            frame
-                .draws
+            let hidden = frame.transparent.iter();
+            let hidden = hidden.filter(|kind| **kind == Transparent::HiddenWall);
+            frame.draws[..frame.draws.len() - hidden.count()]
                 .iter()
                 .filter(|draw| frame.meshes[draw.mesh].key.starts_with(ROOM_PANEL))
                 .count()
@@ -2039,7 +2073,6 @@ mod tests {
             frame
                 .draws
                 .iter()
-                .chain(&frame.room_hidden)
                 .find(|draw| {
                     frame.meshes[draw.mesh].key.starts_with(ROOM_PANEL)
                         && draw.model.transform_vector3(Vec3::Z).x < -0.9
@@ -2077,9 +2110,9 @@ mod tests {
         frame.camera.eye = Vec3::new(0.0, -30.0, 3.0);
         let partial = wall(&frame);
         assert!(partial > 0.0 && partial < 1.0, "{partial}");
-        let before = frame.draws.len() + frame.room_hidden.len();
+        let before = frame.draws.len();
         frame.open_room_to_camera();
-        assert_eq!(frame.draws.len() + frame.room_hidden.len(), before);
+        assert_eq!(frame.draws.len(), before);
         let opaque = frame.draws.len() - frame.transparent.len();
         assert!(frame.draws[opaque..]
             .iter()

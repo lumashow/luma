@@ -11,13 +11,14 @@
 //!   cell's width, keeping its power, so no beam falls between cells.
 //! - **Spread**: the grid's mips. The fluence a point gets from scattering
 //!   haze falls as `e^(−σr) / r²`. Each cell gathers it along six cones,
-//!   shell by shell out to the room, each shell read from the level as wide
-//!   as it is deep, and each cone stopped by the geometry it passes
+//!   shell by shell out to the room, each shell by four reads half as wide as
+//!   it is, and each read stopped by the geometry on the way to it
 //!   (`glow_occupancy.rs`), so a wall or a deck shades the glow from the far
-//!   side of it.
+//!   side of it. A read near a wall is narrower still, not through it.
 //! - **Use**: a surface takes a quarter of the fluence as irradiance (the
 //!   haze's light comes from every side); the composite adds the haze's
-//!   own second scattering of it along each camera ray.
+//!   own second scattering of it along each camera ray. Neither blends
+//!   cells a wall parts, so a lit room is dark from outside its walls.
 //!
 //! Scattering rises with density and so does the light it lights the room
 //! with; the glow the camera sees rises with its square, until the haze is
@@ -280,7 +281,8 @@ pub(crate) struct Glow {
     /// One view per level, for the passes that write and read them.
     levels: Vec<wgpu::TextureView>,
     sampler: wgpu::Sampler,
-    /// The gathered fluence, the one level the samplers read.
+    /// What the samplers read, two slabs along z: the gathered fluence, and
+    /// how open the way from each cell to the ones before it is.
     fluence: wgpu::TextureView,
     /// What the samplers read this frame: `HazeGlow`.
     sample: wgpu::Buffer,
@@ -296,13 +298,13 @@ impl Glow {
     fn with_size(device: &wgpu::Device, queue: &wgpu::Queue, size: [u32; 3]) -> Self {
         use wgpu::util::DeviceExt;
         let count = levels(size);
-        let grid = |label, mip_level_count| {
+        let grid = |label, slabs, mip_level_count| {
             device.create_texture(&wgpu::TextureDescriptor {
                 label: Some(label),
                 size: wgpu::Extent3d {
                     width: size[0],
                     height: size[1],
-                    depth_or_array_layers: size[2],
+                    depth_or_array_layers: slabs * size[2],
                 },
                 mip_level_count,
                 sample_count: 1,
@@ -312,7 +314,7 @@ impl Glow {
                 view_formats: &[],
             })
         };
-        let texture = grid("haze-glow", count);
+        let texture = grid("haze-glow", 1, count);
         let levels = (0..count)
             .map(|level| {
                 texture.create_view(&wgpu::TextureViewDescriptor {
@@ -322,7 +324,7 @@ impl Glow {
                 })
             })
             .collect();
-        let fluence = grid("haze-glow-fluence", 1);
+        let fluence = grid("haze-glow-fluence", 2, 1);
         Self {
             size,
             view: texture.create_view(&wgpu::TextureViewDescriptor::default()),
@@ -374,14 +376,8 @@ impl Glow {
         let max = Vec3::from_slice(&medium.max[..3]);
         self.on = budget.marched && sigma > 0.0 && (max - min).min_element() > 0.0;
         let sample = if self.on {
-            self.occupancy.update(
-                device,
-                queue,
-                frame,
-                (min, max),
-                size,
-                self.levels.len() as u32,
-            );
+            self.occupancy
+                .update(device, queue, frame, (min, max), size);
             Sample {
                 min: medium.min,
                 max: max.extend(1.0).to_array(),

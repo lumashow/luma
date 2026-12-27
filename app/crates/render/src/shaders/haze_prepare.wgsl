@@ -1,4 +1,7 @@
-// Each column is sampled by fragments within one grid cell of its centre.
+// The columns stand on the picture's edges and evenly between them, so every
+// pixel lies between columns and none past the last: light read past it would
+// be the last column's, a bright strip along a side the light falls toward.
+// Each column is sampled by fragments within one step of it.
 // Retain the farthest prefix they can request, including both sides of thin
 // foreground geometry. The lighting pass may then omit only unused slices.
 @group(2) @binding(0) var columns: texture_storage_2d<rgba32float, write>;
@@ -7,8 +10,8 @@ fn prepare_columns(@builtin(global_invocation_id) column: vec3<u32>) {
     let size = textureDimensions(columns);
     if any(column.xy >= size) { return; }
     let viewport = vec2<f32>(haze.transport.w, haze.transport.z);
-    let step = viewport / vec2<f32>(size);
-    let center = (vec2<f32>(column.xy) + 0.5) * step;
+    let step = viewport / vec2<f32>(size - 1u);
+    let center = vec2<f32>(column.xy) * step;
     let first = max(vec2<i32>(floor(center - step - 0.5)), vec2<i32>(0));
     let last = min(vec2<i32>(ceil(center + step - 0.5)), vec2<i32>(viewport) - 1);
     var last_prefix = 0.0;
@@ -20,5 +23,5 @@ fn prepare_columns(@builtin(global_invocation_id) column: vec3<u32>) {
             last_prefix = max(last_prefix, radial);
         }
     }
-    textureStore(columns, vec2<i32>(column.xy), vec4<f32>(scene_ray(center).dir, last_prefix));
+    textureStore(columns, vec2<i32>(column.xy), vec4<f32>(view_direction(center / viewport), last_prefix));
 }

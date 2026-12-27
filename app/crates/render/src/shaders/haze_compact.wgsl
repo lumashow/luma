@@ -179,7 +179,7 @@ fn classify_light(li: u32, pixel_index: u32) {
         }
     }
     if block_one_subgroup {
-        let whole = (direct || walked) && light_rest[li].gobo < 0.5 && light_rest[li].panel < 0.5 && quad_clear(li, ray, 0.0, QUAD_APEX_PX);
+        let whole = (direct || walked) && light_rest[li].gobo < 0.5 && light_rest[li].panel < 0.5 && light_rest[li].glass < 0.5 && quad_clear(li, ray, 0.0, QUAD_APEX_PX);
         if subgroupBallot(whole).x == 0xFFFFFFFFu {
             if cache_lane == 0u {
                 resid_planes[plane] = 0u;

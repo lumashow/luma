@@ -3,25 +3,24 @@
 //! scene-linear light into [`Post::scene_target`] instead of the output, and
 //! this chain finishes the frame:
 //!
+//! 0. **Focus** (`lens_blur.rs`), when the look has one: what is out of focus
+//!    is blurred before anything else reads the picture.
 //! 1. **Metering** (`post_exposure.wgsl`), by [`Metering`]. A 128-bin
-//!    log-luminance histogram of a quarter of the pixels, centre-weighted.
-//!    The mean of the band between two percentiles of the lit pixels sets
-//!    the target exposure; near-black pixels are not metered, so a dark
-//!    room with a few beams is exposed for what is lit, and a frame with
-//!    almost nothing lit holds the last exposure. The compensation is added
-//!    after. It snaps on a standalone frame so a capture is a function of
-//!    its frame alone, and when the sun moves, a cut to another hour.
+//!    log-luminance histogram of a quarter of the pixels, centre-weighted,
+//!    joined to those of the last [`METER_S`] seconds: a show's flashes and
+//!    blackouts are metered as the one scene they are. The mean of the band
+//!    between two percentiles of what is lit sets the target exposure, so a
+//!    dark room with a few beams is exposed for what is lit, and with
+//!    nothing lit the exposure holds. The compensation is added after. It
+//!    snaps on a standalone frame, so a capture is a function of its frame
+//!    alone, and on a cut: another view, another hour, other house lights.
 //!    - **Eye.** The target is clamped to [`crate::photometry::ADAPT_EV`]
 //!      and goes [`crate::photometry::ADAPTATION`] of the way, so a brighter
 //!      room is still a brighter picture, but all of the way past
-//!      [`crate::photometry::DAYLIGHT_EV`], so daylight looks like day. It
-//!      opens for a darker scene at one speed and closes for a brighter one
-//!      at another, but closes fast only as far as a pupil does
-//!      ([`crate::photometry::PUPIL_STOPS`]) and adapts the rest of the way
-//!      over about a minute, so a light in the face is blinding until then.
-//!    - **Camera.** The target goes all the way, within the exposures a
-//!      camera reaches ([`crate::scene_desc::Exposure::EV100`]), and the
-//!      exposure follows it both ways in about half a second.
+//!      [`crate::photometry::DAYLIGHT_EV`], so daylight looks like day.
+//!    - **Camera.** The target goes all the way, as far as the lens's
+//!      aperture and the camera's shutter and sensitivity reach
+//!      ([`crate::photometry::darkest_ev100`]).
 //!    - **Manual.** A fixed exposure value; nothing is metered.
 //! 2. **Glare** (`post_glare.wgsl`, `psf.rs`). All of the exposed frame's
 //!    light, averaged into a padded FFT grid (1024 × 512 at High,
@@ -44,7 +43,7 @@ use glam::{Mat4, Vec3};
 
 use crate::gpu::{SCENE_FORMAT, UNCLEARED};
 use crate::psf;
-use crate::scene_desc::{Lens, Look, Metering, Quality};
+use crate::scene_desc::{Focus, Lens, Look, Metering, Quality};
 
 const GLARE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 /// The glare's FFT grid, texels across and down, by quality. The frame is
@@ -64,20 +63,39 @@ const HISTOGRAM_SLOTS: u64 = 129;
 /// The metered band: the lit pixels between these two percentiles. The
 /// lower one ignores the dim majority of a dark room, the upper one the
 /// lenses and beam cores.
-const METER_LOW: f32 = 0.60;
-const METER_HIGH: f32 = 0.98;
-/// Stops per second of the eye's approach to its target, per stop of
+const METER_LOW: f32 = 0.40;
+const METER_HIGH: f32 = 0.95;
+/// How long the meter remembers, seconds: past a bar's break before a drop,
+/// short of a scene.
+const METER_S: f32 = 4.0;
+/// Stops per second of the exposure's approach to its target, per stop of
 /// difference: opening up (a darker scene) and closing down (a brighter one).
-const ADAPT_UP: f32 = 1.2;
+/// What is too bright hides the show, and what is too dark is only dark.
+const ADAPT_UP: f32 = 0.7;
 const ADAPT_DOWN: f32 = 3.0;
-/// The same, for the part of closing down the pupil cannot do: the eye's own
-/// adaptation to a brighter scene, which takes about a minute.
-const ADAPT_BEHIND_PUPIL: f32 = 1.0 / 60.0;
-/// A video camera's auto exposure, the same both ways: it settles a change
-/// in about half a second, slow enough not to pump on a strobe.
-const CAMERA_ADAPT: f32 = 2.0;
+/// Seconds until the exposure of a picture that holds still is there.
+const EXPOSURE_SETTLES_S: f32 = 4.0 / ADAPT_UP;
+
+/// How long a view that holds still ([`crate::frame::Frame::still`]) goes on
+/// changing through `look`, seconds.
+#[must_use]
+pub fn settles_s(look: &Look) -> f32 {
+    let exposure = match look.exposure.metering {
+        Metering::Manual => 0.0,
+        Metering::Eye | Metering::Camera => EXPOSURE_SETTLES_S,
+    };
+    let focus = match look.optics.focus {
+        Focus::Auto => crate::lens_blur::SETTLES_S,
+        Focus::Everything | Focus::Manual => 0.0,
+    };
+    exposure.max(focus)
+}
+/// A camera that moves further, metres, or turns further, in one frame has
+/// cut to another view.
+const CUT_M: f32 = 3.0;
+const CUT_COS: f32 = 0.7;
 /// Bytes of the exposure state: `Exposed` in `post_exposure.wgsl`.
-const STATE_SIZE: u64 = 32;
+const STATE_SIZE: u64 = 16;
 /// Bytes of it that say what the exposure is: `Exposed::now`.
 pub(crate) const EXPOSURE_READBACK: u64 = 16;
 
@@ -111,6 +129,7 @@ struct FftUniform {
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct TonemapUniform {
     params: [f32; 4],
+    sensor: [f32; 4],
     glare: [f32; 4],
     /// xyz: toward the sun in camera space (x right, y up, z forward),
     /// w: how much of the glare of the light the frame holds the tonemap
@@ -163,12 +182,77 @@ pub(crate) struct PostFrame {
     /// Whether the exposure adapts from the previous frame's. A standalone
     /// capture snaps.
     pub temporal: bool,
+    /// [`crate::frame::Frame::still`].
+    pub still: bool,
     /// The frame's clock, in seconds. The exposure adapts over its steps, so
     /// a file rendered faster than real time adapts as the viewport does.
     pub time: f32,
     /// Direction toward the sun and its disc's light (radiance × solid
     /// angle), when the sky draws one.
     pub sun: Option<(Vec3, Vec3)>,
+    /// The room's own light, which no show plays: the house lights.
+    pub room: Vec3,
+    /// How deep each pixel's surface is, and the planes it is measured
+    /// between, metres.
+    pub depth: wgpu::TextureView,
+    pub planes: [f32; 2],
+}
+
+/// What a live view shows. When it changes, or jumps, the picture is a cut to
+/// another one, and the exposure starts over as a camera's would.
+#[derive(Clone, Copy, PartialEq)]
+struct Shot {
+    metering: Metering,
+    sun: Option<Vec3>,
+    room: Vec3,
+    eye: Vec3,
+    forward: Vec3,
+}
+
+impl Shot {
+    fn of(frame: &PostFrame) -> Self {
+        let inverse = frame.view_proj.inverse();
+        Self {
+            metering: frame.look.exposure.metering,
+            sun: frame.sun.map(|(direction, _)| direction),
+            room: frame.room,
+            eye: frame.eye,
+            forward: (inverse.project_point3(Vec3::new(0.0, 0.0, 0.5)) - frame.eye)
+                .normalize_or_zero(),
+        }
+    }
+
+    fn cut_from(&self, last: &Self) -> bool {
+        self.metering != last.metering
+            || self.sun != last.sun
+            || self.room != last.room
+            || self.eye.distance(last.eye) > CUT_M
+            || self.forward.dot(last.forward) < CUT_COS
+    }
+}
+
+/// The sensor behind `look`'s lens, as `Tonemap::sensor` reads it, in a picture
+/// of `pixels`.
+fn sensor(look: &Look, pixels: f32) -> [f32; 4] {
+    if !look.footage.enabled {
+        return [0.0; 4];
+    }
+    /// Electrons a square micrometre holds before it clips at base
+    /// sensitivity: 50,000 in a full-frame camera's 6 µm photosite.
+    const FULL_WELL: f32 = 1_390.0;
+    /// Middle grey's share of that, by the way sensitivity is defined (ISO
+    /// 12232): 10 of 78 lux seconds over the ISO.
+    const GREY: f32 = 10.0 / 78.0;
+    /// Electrons a photosite is read out wrong by.
+    const READ: f32 = 2.0;
+    let sensor = look.glare.unwrap_or_default().sensor();
+    let area = sensor.width_mm * sensor.height_mm * 1e6 / pixels;
+    [
+        look.footage.sanitized().noise,
+        crate::photometry::sensitivity_per_exposure(look.optics.sanitized().f_stop),
+        area * FULL_WELL * GREY / crate::photometry::MIDDLE_GREY,
+        READ * (sensor.photosites / pixels).sqrt(),
+    ]
 }
 
 struct Fft {
@@ -193,6 +277,7 @@ impl Fft {
 }
 
 pub(crate) struct Pipelines {
+    lens_blur: crate::lens_blur::Pipelines,
     exposure_layout: wgpu::BindGroupLayout,
     histogram: wgpu::ComputePipeline,
     adapt: wgpu::ComputePipeline,
@@ -280,6 +365,7 @@ impl Pipelines {
                 entry(1, compute, texture(false)),
                 entry(2, compute, storage(false)),
                 entry(3, compute, storage(false)),
+                entry(4, compute, storage(false)),
             ],
         });
         let compute_pipeline = |label: &str,
@@ -483,6 +569,7 @@ impl Pipelines {
         });
 
         Self {
+            lens_blur: crate::lens_blur::Pipelines::new(device),
             exposure_layout,
             histogram,
             adapt,
@@ -615,19 +702,16 @@ struct Targets {
 
 pub(crate) struct Post {
     targets: Option<Targets>,
+    lens_blur: crate::lens_blur::LensBlur,
     histogram: wgpu::Buffer,
+    remembered: wgpu::Buffer,
     state: wgpu::Buffer,
     meter: wgpu::Buffer,
     fft: wgpu::Buffer,
     tonemap: wgpu::Buffer,
     /// The clock of the last metered frame.
     last_adapt: Option<f32>,
-    /// Metering mode of the last frame; switching it snaps.
-    was_auto: Option<crate::scene_desc::Metering>,
-    /// Where the sun was in the last frame. Moving it is a cut to another
-    /// hour, not a walk out into the day, and snaps too: from night to noon
-    /// the eye would otherwise take its minute.
-    last_sun: Option<Vec3>,
+    last_shot: Option<Shot>,
 }
 
 impl Post {
@@ -642,8 +726,14 @@ impl Post {
         };
         Self {
             targets: None,
+            lens_blur: crate::lens_blur::LensBlur::new(device),
             histogram: buffer(
                 "post-histogram",
+                HISTOGRAM_SLOTS * 4,
+                wgpu::BufferUsages::STORAGE,
+            ),
+            remembered: buffer(
+                "post-remembered",
                 HISTOGRAM_SLOTS * 4,
                 wgpu::BufferUsages::STORAGE,
             ),
@@ -668,8 +758,7 @@ impl Post {
                 wgpu::BufferUsages::UNIFORM,
             ),
             last_adapt: None,
-            was_auto: None,
-            last_sun: None,
+            last_shot: None,
         }
     }
 
@@ -769,25 +858,17 @@ impl Post {
             .expect("scene_target allocates the targets first");
         let metering = look.exposure.metering;
         let auto = metering != Metering::Manual;
-        let sun = frame.sun.map(|(direction, _)| direction);
-        let snap = !frame.temporal
-            || self.was_auto != Some(metering)
-            || self.last_adapt.is_none()
-            || self.last_sun != sun;
-        self.last_sun = sun;
-        // The eye adapts over its own range, part of the way, and closes
-        // at once only as far as its pupil does. A camera brings what it
-        // meters all the way to grey, over the exposures its lens, shutter
-        // and gain reach, at once as far as it needs to.
-        let (range, up, down, pupil, share, daylight) = match metering {
+        let shot = Shot::of(frame);
+        let snap = !frame.temporal || self.last_shot.is_none_or(|last| shot.cut_from(&last));
+        self.last_shot = Some(shot);
+        let (range, share, daylight) = match metering {
             Metering::Camera => (
                 (
                     crate::photometry::stops_for_ev100(*crate::scene_desc::Exposure::EV100.end()),
-                    crate::photometry::stops_for_ev100(*crate::scene_desc::Exposure::EV100.start()),
+                    crate::photometry::stops_for_ev100(crate::photometry::darkest_ev100(
+                        look.optics.sanitized().f_stop,
+                    )),
                 ),
-                CAMERA_ADAPT,
-                CAMERA_ADAPT,
-                f32::INFINITY,
                 1.0,
                 f32::NEG_INFINITY,
             ),
@@ -796,9 +877,6 @@ impl Post {
                     *crate::photometry::ADAPT_EV.start(),
                     *crate::photometry::ADAPT_EV.end(),
                 ),
-                ADAPT_UP,
-                ADAPT_DOWN,
-                crate::photometry::PUPIL_STOPS,
                 crate::photometry::ADAPTATION,
                 crate::photometry::DAYLIGHT_EV,
             ),
@@ -807,7 +885,27 @@ impl Post {
             (frame.time - last).max(0.0).min(MAX_ADAPT_STEP_S)
         });
         self.last_adapt = Some(frame.time);
-        self.was_auto = Some(metering);
+        let scene = if look.optics.focus == Focus::Everything {
+            targets.scene.clone()
+        } else {
+            self.lens_blur.encode(
+                &pipelines.lens_blur,
+                device,
+                queue,
+                encoder,
+                pass_queries,
+                &crate::lens_blur::View {
+                    look: &look,
+                    quality: frame.quality,
+                    fov_y_deg: frame.fov_y_deg,
+                    depth: &frame.depth,
+                    planes: frame.planes,
+                    since: (!snap).then_some(dt),
+                },
+                &targets.scene,
+                targets.size,
+            )
+        };
         queue.write_buffer(
             &self.meter,
             0,
@@ -822,7 +920,7 @@ impl Post {
                     range.0,
                     range.1,
                 ],
-                adapt: [dt, f32::from(u8::from(snap)), up, down],
+                adapt: [dt, f32::from(u8::from(snap)), ADAPT_UP, ADAPT_DOWN],
                 // A reflected meter puts the luminance it reads on middle
                 // grey (ISO 2720), the same grey the incident reading for 0
                 // EV does (`photometry.rs`); the band is what it reads.
@@ -830,9 +928,9 @@ impl Post {
                     METER_LOW,
                     METER_HIGH,
                     crate::photometry::MIDDLE_GREY.log2(),
-                    1.0,
+                    METER_S,
                 ],
-                eye: [pupil, ADAPT_BEHIND_PUPIL, share, daylight],
+                eye: [share, daylight, f32::from(u8::from(frame.still)), 0.0],
             }),
         );
         let exposure_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -845,7 +943,7 @@ impl Post {
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&targets.scene),
+                    resource: wgpu::BindingResource::TextureView(&scene),
                 },
                 wgpu::BindGroupEntry {
                     binding: 2,
@@ -854,6 +952,10 @@ impl Post {
                 wgpu::BindGroupEntry {
                     binding: 3,
                     resource: self.state.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: self.remembered.as_entire_binding(),
                 },
             ],
         });
@@ -920,7 +1022,7 @@ impl Post {
                         },
                         wgpu::BindGroupEntry {
                             binding: 1,
-                            resource: wgpu::BindingResource::TextureView(&targets.scene),
+                            resource: wgpu::BindingResource::TextureView(&scene),
                         },
                         wgpu::BindGroupEntry {
                             binding: 2,
@@ -1006,13 +1108,10 @@ impl Post {
                     look.tone.shader_code() as f32,
                     // The kernel holds the light the lens really spreads.
                     f32::from(u8::from(glare_on)),
-                    if look.footage.enabled {
-                        look.footage.sanitized().noise
-                    } else {
-                        0.0
-                    },
+                    0.0,
                     frame.headroom,
                 ],
+                sensor: sensor(&look, (frame.width * frame.height) as f32),
                 glare: [uv_scale[0], uv_scale[1], noise_seed(frame.time), 0.0],
                 sun: sun.sun,
                 sun_veil: sun.veil,
@@ -1036,7 +1135,7 @@ impl Post {
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&targets.scene),
+                    resource: wgpu::BindingResource::TextureView(&scene),
                 },
                 wgpu::BindGroupEntry {
                     binding: 2,
@@ -1069,7 +1168,10 @@ impl Post {
     }
 }
 
-fn attachment(view: &wgpu::TextureView, clear: bool) -> wgpu::RenderPassColorAttachment<'_> {
+pub(crate) fn attachment(
+    view: &wgpu::TextureView,
+    clear: bool,
+) -> wgpu::RenderPassColorAttachment<'_> {
     wgpu::RenderPassColorAttachment {
         view,
         resolve_target: None,

@@ -401,7 +401,7 @@ impl EnvironmentCache {
             .get_or_insert_with(|| {
                 buffer(
                     device,
-                    &[[0.0_f32; 4]],
+                    &[[0.0_f32; 4]; 7],
                     wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::STORAGE,
                     "environment-ambient",
                 )

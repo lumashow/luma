@@ -132,7 +132,7 @@ fn sky_radiance(direction: vec3<f32>, uv: vec2<f32>, pixel: f32) -> vec3<f32> {
     // A ray that meets the ground first sees no disc. The transmittance
     // table's parameterisation covers only rays that escape, so without this
     // the set sun comes back as a white dot on a dark ground.
-    let clear = ray_sphere_distance(radius, dir.z, GROUND_RADIUS_KM) < 0.0;
+    let clear = ground_distance(radius, dir.z) < 0.0;
     var disc = vec3<f32>(0.0);
     if cos_sun > cos_edge && clear {
         // One texel of the sky table is about a degree; softening the rim over

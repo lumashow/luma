@@ -7,6 +7,9 @@
 //! stage's hitch report and "Export camera" write them. `--cones=N` keeps N of the lit cones, evenly
 //! spaced, to split a frame's cost into its fixed and per-light parts.
 //!
+//! `--bake=fine` draws with the slow bake of the stage's bounced light, as a
+//! stage left alone for a while does, and waits for it.
+//!
 //! The haze clock runs at 60 frames a second from zero, so two runs with the
 //! same arguments draw the same frames. Frames are drawn back to back, which
 //! keeps the GPU at its full clock: a live window paces them and reads higher.
@@ -53,7 +56,7 @@ fn main() -> anyhow::Result<()> {
     let path = args
         .iter()
         .find(|a| !a.starts_with("--"))
-        .ok_or_else(|| anyhow::anyhow!("usage: profile_scene SNAPSHOT.json [--scene=N] [--quality=…] [--size=WxH] [--eye=… --target=…] [--cones=N] [--png=OUT]"))?;
+        .ok_or_else(|| anyhow::anyhow!("usage: profile_scene SNAPSHOT.json [--scene=N] [--quality=…] [--size=WxH] [--eye=… --target=…] [--cones=N] [--bake=fine] [--png=OUT]"))?;
     let mut catalogue = Catalogue::load(Path::new(path))?;
     build_library_fixtures(&mut catalogue)?;
 
@@ -134,6 +137,9 @@ fn main() -> anyhow::Result<()> {
     let mut frame = build(0.0)?;
     let frame_id = scene.id.clone();
     let mut renderer = Renderer::new_profiled()?;
+    if flag("bake") == Some("fine") {
+        renderer.set_bounce_wait(luma_render::BounceWait::Fine);
+    }
     let mut samples = Vec::with_capacity(measured);
     let mut pixels = Vec::new();
     for i in 0..warmup + measured {

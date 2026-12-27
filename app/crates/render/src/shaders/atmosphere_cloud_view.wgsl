@@ -160,7 +160,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     let shaded = shaded_air(view.camera.xyz, dir, clouds.depth, jitter) * color.a;
     color = vec4<f32>(color.rgb - shaded, color.a);
     if history_ok {
-        color = mix(history, clouds.light, view.frame.w);
+        color = mix(history, color, view.frame.w);
     }
     textureStore(out_color, vec2<i32>(id.xy), vec4<f32>(table_store(color.rgb), color.a));
     textureStore(out_depth, vec2<i32>(id.xy), vec4<f32>(clouds.depth, 0.0, 0.0, 0.0));

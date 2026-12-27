@@ -46,8 +46,9 @@ const VOXEL_PX: f32 = 2.5;
 /// quarter of the cells is one cone widened by its spread (`panel_cone`),
 /// up to an eighth wider than the field.
 const WIDEN: f32 = 1.25;
-/// The depth, as a share of the brick's, below which its slices are even:
-/// past it each slice is as many times deeper than the last.
+/// The most of the brick's depth over which its slices are even: past it each
+/// slice is as many times deeper than the last. A small face's are even over
+/// less (`panel_brick_near`).
 const NEAR_SHARE: f32 = 0.02;
 
 /// The cones whose faces get a brick this frame, by their place in `cores`:
@@ -208,7 +209,8 @@ mod tests {
             field_tangent: 0.48,
             lens_distance: 0.0,
             panel,
-            lens_reserved: [0.0; 2],
+            glass: 0.0,
+            lens_reserved: 0.0,
         };
         (core, rest)
     }

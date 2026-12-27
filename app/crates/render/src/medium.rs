@@ -17,7 +17,7 @@ pub(crate) struct Uniform {
     pub min: [f32; 4],
     pub max: [f32; 4],
     /// The simulated haze's grid (`haze_sim.rs`): xyz its low corner, w 1
-    /// where the haze is simulated, 0 where it is procedural.
+    /// where there is one, 0 where all the haze is procedural.
     pub sim_min: [f32; 4],
     /// xyz the grid's high corner, w how far inside it a read stays.
     pub sim_max: [f32; 4],

@@ -16,6 +16,8 @@ const LOG_RANGE: f32 = 24.0;
 /// stops under its beams (σ times a beam's width over two), and metering
 /// that glow exposed every hazy room as if it held nothing but the glow.
 const SHOWN_STOPS: f32 = 6.0;
+/// Stops under grey a picture still shows anything at all.
+const SEEN_STOPS: f32 = 4.0;
 /// Centre weight at the middle of the frame, relative to 1 at its edges.
 /// Integer weights keep the histogram in atomics.
 const CENTRE_WEIGHT: f32 = 4.0;
@@ -28,19 +30,17 @@ struct Meter {
     // z: brightening speed (1/s), w: darkening speed (1/s).
     adapt: vec4<f32>,
     // x: low percentile, y: high percentile of the metered band, z: log2 of
-    // the key the band's mean is exposed to, w: centre weighting (0 or 1).
+    // the key the band's mean is exposed to, w: seconds the meter remembers.
     meter: vec4<f32>,
-    // x: stops the pupil closes, y: closing speed of what it cannot (1/s),
-    // z: the share of a change in the light that the exposure makes up for,
-    // w: the exposure past which it makes up for all of it.
+    // x: the share of a change in the light that the exposure makes up for,
+    // y: the exposure past which it makes up for all of it, z: 1 for a
+    // picture that holds still.
     eye: vec4<f32>,
 };
 
 struct Exposed {
     // x: current ev, y: target ev, z: 1 once valid, w: exposure multiplier.
     now: vec4<f32>,
-    // x: the exposure the eye has adapted to behind its pupil, ev.
-    adapted: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> cfg: Meter;
@@ -49,6 +49,8 @@ struct Exposed {
 @group(0) @binding(2) var<storage, read_write> histogram: array<atomic<u32>, 129>;
 // `post_glare.wgsl` and `post_tonemap.wgsl` read `now` alone.
 @group(0) @binding(3) var<storage, read_write> state: Exposed;
+// The histograms of the last seconds as one, the newest weighing most.
+@group(0) @binding(4) var<storage, read_write> remembered: array<f32, 129>;
 
 var<workgroup> local_bins: array<atomic<u32>, 129>;
 
@@ -71,13 +73,10 @@ fn histogram_main(
     let pixel = gid.xy * 2u;
     if pixel.x < size.x && pixel.y < size.y {
         let l = luminance(textureLoad(scene_tex, vec2<i32>(pixel), 0).rgb);
-        var weight = 1.0;
-        if cfg.meter.w > 0.5 {
-            let uv = (vec2<f32>(pixel) + 0.5) / vec2<f32>(size) - 0.5;
-            // Wider than tall: a stage is.
-            let r2 = dot(uv * vec2<f32>(2.2, 2.8), uv * vec2<f32>(2.2, 2.8));
-            weight = 1.0 + (CENTRE_WEIGHT - 1.0) * exp(-r2);
-        }
+        let uv = (vec2<f32>(pixel) + 0.5) / vec2<f32>(size) - 0.5;
+        // Wider than tall: a stage is.
+        let r2 = dot(uv * vec2<f32>(2.2, 2.8), uv * vec2<f32>(2.2, 2.8));
+        let weight = 1.0 + (CENTRE_WEIGHT - 1.0) * exp(-r2);
         let w = u32(round(weight * 4.0));
         let lg = log2(max(l, 1e-20));
         if lg < LOG_MIN || l != l {
@@ -115,14 +114,26 @@ fn log2_at(weight: f32) -> f32 {
     return LOG_MIN + LOG_RANGE;
 }
 
-/// Meter the histogram, move the exposure toward it and clear the histogram
-/// for the next frame.
+/// Meter the last seconds, move the exposure toward what they ask for and
+/// clear the histogram for the next frame.
+///
+/// A show is flashes and blackouts a fraction of a second apart, and the light
+/// of one frame swings by six to eight stops within a second. An exposure that
+/// follows it pumps, and opens in every blackout to a grey it was never meant
+/// to be. So the frames of the last seconds are metered as one picture: a
+/// flash counts for as long as it lasts, a blackout leaves the show it
+/// interrupts in the meter, and only a scene that stays opens the exposure.
+/// A picture that holds still has no flashes, and is metered alone.
 @compute @workgroup_size(128)
 fn adapt_main(@builtin(local_invocation_index) lindex: u32) {
-    bins[lindex] = f32(atomicLoad(&histogram[lindex]));
+    let snap = cfg.adapt.y > 0.5 || state.now.z < 0.5;
+    let kept = select(exp(-cfg.adapt.x / cfg.meter.w), 0.0, snap || cfg.eye.z > 0.5);
+    bins[lindex] = mix(f32(atomicLoad(&histogram[lindex])), remembered[lindex], kept);
+    remembered[lindex] = bins[lindex];
     atomicStore(&histogram[lindex], 0u);
     if lindex == 0u {
-        bins[BINS] = f32(atomicLoad(&histogram[BINS]));
+        bins[BINS] = mix(f32(atomicLoad(&histogram[BINS])), remembered[BINS], kept);
+        remembered[BINS] = bins[BINS];
         atomicStore(&histogram[BINS], 0u);
     }
     workgroupBarrier();
@@ -130,80 +141,68 @@ fn adapt_main(@builtin(local_invocation_index) lindex: u32) {
         return;
     }
 
-    let previous = state.now;
-    let valid = previous.z > 0.5;
-    let snap = cfg.adapt.y > 0.5 || !valid;
-    var target_ev = cfg.exposure.y;
-    var current = target_ev;
-    var adapted = target_ev;
-
-    if cfg.exposure.x > 0.5 {
-        var total = 0.0;
-        for (var i = 0u; i < BINS; i++) {
+    if cfg.exposure.x < 0.5 {
+        state.now = vec4<f32>(cfg.exposure.yy, 1.0, exp2(cfg.exposure.y));
+        return;
+    }
+    // What stays black at the widest the exposure opens is not light.
+    let darkest = cfg.meter.z - cfg.exposure.w - SEEN_STOPS;
+    var all = bins[BINS];
+    var total = 0.0;
+    for (var i = 0u; i < BINS; i++) {
+        all += bins[i];
+        if bin_top(i) < darkest {
+            bins[i] = 0.0;
+        }
+        total += bins[i];
+    }
+    if total <= 0.002 * all {
+        // Nothing to meter: hold, and take the first light there is as it
+        // comes, or a view that opens on a dark stage opens blinding.
+        let held = select(clamp(0.0, cfg.exposure.z, cfg.exposure.w) + cfg.exposure.y, state.now.x, state.now.w > 0.0);
+        state.now = vec4<f32>(held, held, select(state.now.z, 0.0, snap), exp2(held));
+        return;
+    }
+    // The top of the band over everything lit, and what is too far under it
+    // to show counted with the black.
+    let floor = log2_at(cfg.meter.y * total) - SHOWN_STOPS;
+    total = 0.0;
+    for (var i = 0u; i < BINS; i++) {
+        if bin_top(i) >= floor {
             total += bins[i];
         }
-        // Held rather than metered when almost nothing is lit: a blackout
-        // must not open the iris so the next cue arrives blinding.
-        let lit = total > 0.002 * (total + bins[BINS]);
-        if lit {
-            // The top of the band over everything lit, and what is too far
-            // under it to show counted with the black.
-            let top = log2_at(cfg.meter.y * total);
-            let floor = top - SHOWN_STOPS;
-            var shown = 0.0;
-            for (var i = 0u; i < BINS; i++) {
-                if bin_top(i) >= floor {
-                    shown += bins[i];
-                }
-            }
-            total = shown;
-            let lo = cfg.meter.x * total;
-            let hi = cfg.meter.y * total;
-            var below = 0.0;
-            var sum = 0.0;
-            var weight = 0.0;
-            for (var i = 0u; i < BINS; i++) {
-                if bin_top(i) < floor {
-                    continue;
-                }
-                // The part of this bin's weight inside [lo, hi].
-                let a = max(below, lo);
-                let b = min(below + bins[i], hi);
-                below += bins[i];
-                if b > a {
-                    let centre = LOG_MIN + (f32(i) + 0.5) / f32(BINS) * LOG_RANGE;
-                    sum += (b - a) * centre;
-                    weight += b - a;
-                }
-            }
-            let mean = sum / max(weight, 1e-6);
-            // Only a share of the way from the reference room: the rest
-            // shows, so a brighter room is a brighter picture. Past
-            // daylight's threshold, all of the way.
-            let full = clamp(cfg.meter.z - mean, cfg.exposure.z, cfg.exposure.w);
-            let room = max(full, cfg.eye.w);
-            target_ev = room * cfg.eye.z + (full - room) + cfg.exposure.y;
-        } else if valid {
-            target_ev = previous.y;
-        } else {
-            target_ev = clamp(0.0, cfg.exposure.z, cfg.exposure.w) + cfg.exposure.y;
+    }
+    let lo = cfg.meter.x * total;
+    let hi = cfg.meter.y * total;
+    var below = 0.0;
+    var sum = 0.0;
+    var weight = 0.0;
+    for (var i = 0u; i < BINS; i++) {
+        if bin_top(i) < floor {
+            continue;
         }
-        current = target_ev;
-        adapted = target_ev;
-        if !snap {
-            // A darker scene opens the eye slowly and all the way. A
-            // brighter one closes the pupil fast, and the pupil only closes
-            // so far: past it the eye adapts over about a minute, and until
-            // then a light in the face is blinding.
-            let behind = target_ev - state.adapted.x;
-            let pace = select(cfg.eye.y, cfg.adapt.z, behind > 0.0);
-            adapted = state.adapted.x + behind * (1.0 - exp(-cfg.adapt.x * pace));
-            let reach = max(target_ev, adapted - cfg.eye.x);
-            let delta = reach - previous.x;
-            let speed = select(cfg.adapt.w, cfg.adapt.z, delta > 0.0);
-            current = previous.x + delta * (1.0 - exp(-cfg.adapt.x * speed));
+        // The part of this bin's weight inside [lo, hi].
+        let a = max(below, lo);
+        let b = min(below + bins[i], hi);
+        below += bins[i];
+        if b > a {
+            let centre = LOG_MIN + (f32(i) + 0.5) / f32(BINS) * LOG_RANGE;
+            sum += (b - a) * centre;
+            weight += b - a;
         }
     }
+    let mean = sum / max(weight, 1e-6);
+    // An eye goes only a share of the way from the reference room: the rest
+    // shows, so a brighter room is a brighter picture. Past daylight's
+    // threshold it goes all of the way.
+    let full = clamp(cfg.meter.z - mean, cfg.exposure.z, cfg.exposure.w);
+    let room = max(full, cfg.eye.y);
+    let target_ev = room * cfg.eye.x + (full - room) + cfg.exposure.y;
+    var current = target_ev;
+    if !snap {
+        let delta = target_ev - state.now.x;
+        let speed = select(cfg.adapt.w, cfg.adapt.z, delta > 0.0);
+        current = state.now.x + delta * (1.0 - exp(-cfg.adapt.x * speed));
+    }
     state.now = vec4<f32>(current, target_ev, 1.0, exp2(current));
-    state.adapted = vec4<f32>(adapted, 0.0, 0.0, 0.0);
 }

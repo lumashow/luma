@@ -359,7 +359,10 @@ pub(crate) struct LightRest {
     pub panel: f32,
     /// Tail padding to the WGSL stride (the struct aligns to 16 bytes). A
     /// focus-dependent lens profile (beam waist) would take these words.
-    pub lens_reserved: [f32; 2],
+    /// One more than the layer of the glass in front of it (`glass.rs`), or
+    /// zero when there is none.
+    pub glass: f32,
+    pub lens_reserved: f32,
 }
 
 #[repr(C)]
@@ -2004,7 +2007,9 @@ mod tests {
                 checked_edges > if standard_basis { 1000 } else { 0 },
                 "too few cone-boundary samples: {checked_edges}"
             );
-            println!("{checked_support} source support samples retained, including {checked_edges} wide/degenerate/near-plane samples");
+            println!(
+                "{checked_support} source support samples retained, including {checked_edges} wide/degenerate/near-plane samples"
+            );
             assert!(
                 checked_support > if standard_basis { 1000 } else { 0 },
                 "too little visible support: {checked_support}"

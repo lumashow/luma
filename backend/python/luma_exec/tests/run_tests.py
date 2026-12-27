@@ -431,12 +431,12 @@ def test_catalog_bounded_discovery():
     result = ok(client.execute('''from luma_exec.bindings import LumaNamespace, LumaRecord, Unavailable
 from luma_exec.venue import Venue
 family = LumaRecord({f"node_{i}": LumaRecord({"body": "large definition"}) for i in range(200)})
-room = Venue(LumaRecord({"name": "Test room", "fixtures": [], "environment_snapshot": LumaRecord({"mode": "indoor", "house": 0.25})}), workspace=".")
+room = Venue(LumaRecord({"name": "Test room", "fixtures": [], "environment_snapshot": LumaRecord({"house": 0.25, "sun": None})}), workspace=".")
 ns = LumaNamespace({"patterns": LumaRecord({"nodes": family}), "venue": room, "audio": Unavailable("no track")}, {"scope": {"venue_id": "room"}}, luma.store)
 overview = ns.catalog()
 assert len(overview) < 2500, overview
 assert "luma.venue" in overview and "no track" in overview
-assert "environment: indoor, house 0.25" in overview
+assert "environment: no sky, house 0.25" in overview
 assert "large definition" not in overview
 assert "describe()/nodes()/extent()" in overview
 branch = ns.catalog("patterns.nodes")

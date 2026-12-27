@@ -175,6 +175,8 @@ pub struct RenderSettings {
     pub haze: HazeSettings,
     /// `None` means genuinely off.
     pub sun: Option<DirectionalLight>,
+    /// The floor's ruler, drawn over the finished picture as the gizmos are:
+    /// it looks the same in the dark and in the sun.
     pub show_grid: bool,
     /// Whether the venue's ground plane is drawn. Off for renders whose
     /// subject is a single piece (the palette thumbnails), on everywhere a
@@ -391,6 +393,9 @@ pub struct Look {
     /// Absent in a look stored before it existed, which means off.
     #[serde(default)]
     pub footage: Footage,
+    /// Absent in a look stored before it existed.
+    #[serde(default)]
+    pub optics: Optics,
 }
 
 impl Look {
@@ -411,6 +416,7 @@ impl Look {
         },
         glare: None,
         footage: Footage::OFF,
+        optics: Optics::DEFAULT,
     };
 
     /// The live stage's default: the room as an eye standing in it sees it,
@@ -420,16 +426,20 @@ impl Look {
         exposure: Exposure::STAGE,
         glare: Some(Lens::Eye),
         footage: Footage::OFF,
+        optics: Optics::DEFAULT,
     };
 
     /// Whether this look needs the post chain rather than the single
     /// composite pass. Footage settings count only while footage is on: the
-    /// noise lives in the post chain.
+    /// noise lives in the post chain. Of the optics only a focus does: the
+    /// rest shape what the chain is there for.
     #[must_use]
     pub fn needs_post(&self) -> bool {
         self.footage.enabled
+            || self.optics.focus != Focus::Everything
             || Self {
                 footage: Footage::OFF,
+                optics: Optics::DEFAULT,
                 ..*self
             } != Self::NEUTRAL
     }
@@ -486,9 +496,8 @@ pub struct Exposure {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Metering {
-    /// An eye: the pupil closes four stops at once, and the retina adapts
-    /// over about a minute and only part of the way, so a bright room still
-    /// looks bright and a light in the face blinds.
+    /// An eye: it adapts part of the way, so a bright room still looks
+    /// bright and a dark one dark.
     #[default]
     Eye,
     /// A video camera's auto exposure: centre weighted, brings what it
@@ -546,8 +555,8 @@ impl Exposure {
 #[serde(rename_all = "camelCase", default)]
 pub struct Footage {
     pub enabled: bool,
-    /// Sensor noise, 0..=1. Scaled by the auto-exposure gain like a real
-    /// sensor's ISO.
+    /// Sensor noise, 0..=1: 1 is what the sensor records ([`Lens::sensor`]),
+    /// and less is what the camera's noise reduction leaves of it.
     pub noise: f32,
     /// Handheld sway, 0..=1: 1 is about half a degree.
     pub handheld: f32,
@@ -611,6 +620,120 @@ pub enum Lens {
 impl Lens {
     /// Every lens, in the order they are offered.
     pub const ALL: [Self; 3] = [Self::Eye, Self::Cinema, Self::Phone];
+
+    /// The sensor behind the lens: a phone's main camera has its own, and the
+    /// rest are seen on full frame.
+    #[must_use]
+    pub const fn sensor(self) -> Sensor {
+        match self {
+            Self::Phone => Sensor {
+                width_mm: 9.8,
+                height_mm: 7.3,
+                photosites: 12.0e6,
+            },
+            Self::Eye | Self::Cinema => Sensor {
+                width_mm: 36.0,
+                height_mm: 24.0,
+                photosites: 24.0e6,
+            },
+        }
+    }
+}
+
+/// What a lens throws its picture on. A small one gathers less light, so its
+/// picture is noisier, and more of it is in focus.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Sensor {
+    pub width_mm: f32,
+    pub height_mm: f32,
+    /// As it is read: a phone's four to a pixel.
+    pub photosites: f32,
+}
+
+/// The settings of the lens itself, as a photographer sets them.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Optics {
+    /// The focal length on full frame that sees as much, millimetres: how
+    /// photographers name a field of view, whatever the sensor.
+    pub focal_mm: f32,
+    /// The aperture's f-number: how much light the camera gathers, and with
+    /// it how far into the dark it can expose, how noisy that is, and how
+    /// fast what is out of focus blurs.
+    pub f_stop: f32,
+    pub focus: Focus,
+    /// Where [`Focus::Manual`] is set, metres.
+    pub focus_m: f32,
+}
+
+/// What the lens is focused on. The blur of the rest is the size its aperture
+/// makes it (`lens_blur.rs`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Focus {
+    /// All of it, as through a pinhole.
+    #[default]
+    Everything,
+    /// The nearest thing in the middle of the picture, as a camera finds it.
+    Auto,
+    Manual,
+}
+
+impl Focus {
+    /// Every choice, in the order they are offered.
+    pub const ALL: [Self; 3] = [Self::Everything, Self::Auto, Self::Manual];
+}
+
+impl Optics {
+    /// A fast wide lens, as a phone's main camera and a show film's first.
+    pub const DEFAULT: Self = Self {
+        focal_mm: 26.0,
+        f_stop: 1.8,
+        focus: Focus::Everything,
+        focus_m: 10.0,
+    };
+    pub const FOCAL_MM: std::ops::RangeInclusive<f32> = 12.0..=200.0;
+    pub const F_STOP: std::ops::RangeInclusive<f32> = 1.2..=22.0;
+    pub const FOCUS_M: std::ops::RangeInclusive<f32> = 0.3..=100.0;
+    /// Half a full-frame picture's height, millimetres.
+    const HALF_FRAME_MM: f32 = 12.0;
+
+    #[must_use]
+    pub fn sanitized(self) -> Self {
+        let clamp = |value: f32, range: std::ops::RangeInclusive<f32>, fallback: f32| {
+            if value.is_finite() {
+                value.clamp(*range.start(), *range.end())
+            } else {
+                fallback
+            }
+        };
+        Self {
+            focal_mm: clamp(self.focal_mm, Self::FOCAL_MM, Self::DEFAULT.focal_mm),
+            f_stop: clamp(self.f_stop, Self::F_STOP, Self::DEFAULT.f_stop),
+            focus: self.focus,
+            focus_m: clamp(self.focus_m, Self::FOCUS_M, Self::DEFAULT.focus_m),
+        }
+    }
+
+    /// The vertical field of view this lens has.
+    #[must_use]
+    pub fn fov_y_deg(self) -> f32 {
+        2.0 * (Self::HALF_FRAME_MM / self.sanitized().focal_mm)
+            .atan()
+            .to_degrees()
+    }
+
+    /// The lens that has a vertical field of view of `fov_y_deg`.
+    #[must_use]
+    pub fn focal_mm_for(fov_y_deg: f32) -> f32 {
+        Self::HALF_FRAME_MM / (0.5 * fov_y_deg.to_radians()).tan()
+    }
+}
+
+impl Default for Optics {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
 }
 
 /// Scene-wide background and ambient contribution, in linear RGB.
@@ -722,23 +845,25 @@ impl DirectionalLight {
 
 impl RenderSettings {
     /// Whether the haze moves on its own, so a still camera on a paused
-    /// show still needs new frames: indoors at a quality that simulates it
-    /// the air never stops (`haze_sim.rs`), and a frame that waited would
-    /// find the simulation a jump behind and start it over; outdoors the
-    /// procedural clouds drift with the wind and turn over with the
+    /// show still needs new frames: at a quality that simulates it the air
+    /// never stops (`haze_sim.rs`), and a frame that waited would find the
+    /// simulation a jump behind and start it over; at one that does not, the
+    /// procedural clouds outdoors drift with the wind and turn over with the
     /// turbulence.
     #[must_use]
     pub fn haze_moves(&self) -> bool {
         if !self.haze.enabled || !(self.haze.density > 0.0) {
             return false;
         }
-        if self.sky.is_none() {
-            return crate::quality::QualityBudget::of(self.quality)
-                .haze_sim
-                .is_some();
-        }
+        let simulated = crate::quality::QualityBudget::of(self.quality)
+            .haze_sim
+            .is_some();
+        let outdoors = self.sky.is_some() && self.walls().is_none();
         let appearance = self.haze.appearance;
-        appearance.cloudiness > 0.0 && (appearance.wind_speed > 0.0 || appearance.turbulence > 0.0)
+        simulated
+            || outdoors
+                && appearance.cloudiness > 0.0
+                && (appearance.wind_speed > 0.0 || appearance.turbulence > 0.0)
     }
 
     /// Interactive dark-stage defaults. Haze stays independently enabled.
@@ -821,9 +946,10 @@ impl RenderSettings {
     /// Indoors, the house downlights provide the direct light, with a small
     /// ambient approximation for room bounce. There is no directional key.
     ///
-    /// Its camera is fixed at the exposure for a lit room indoors. Open air it
-    /// meters ([`Metering::Camera`]): the sky is at its real brightness, and
-    /// from a starlit night to noon is more stops than one exposure holds.
+    /// Its camera is fixed at the exposure for a lit room under no sky. Under
+    /// one it meters ([`Metering::Camera`]): the sky is at its real
+    /// brightness, and from a starlit night to noon, or from a field into the
+    /// building on it, is more stops than one exposure holds.
     ///
     /// `haze` is the room's own atmosphere, for the same reason `environment`
     /// is: both are venue truth, and a venue is only ever drawn under this
@@ -857,15 +983,16 @@ impl RenderSettings {
             wall_shade: luma_scene::venue::WALL_SHADE,
             sky: fill.sky,
             debug_view: DebugView::Pbr,
-            look: match environment {
-                VenueEnvironment::Outdoor { .. } => Look {
+            look: if environment.has_sky() {
+                Look {
                     exposure: Exposure {
                         metering: Metering::Camera,
                         ..Look::NEUTRAL.exposure
                     },
                     ..Look::NEUTRAL
-                },
-                VenueEnvironment::Indoor { .. } => Look::NEUTRAL,
+                }
+            } else {
+                Look::NEUTRAL
             },
             fixture_surface_lighting: true,
             fixture_shadows: true,
@@ -938,13 +1065,12 @@ fn is_default_wall_shade(shade: &f32) -> bool {
 }
 
 impl RenderSettings {
-    /// The room's size when it has walls to draw: an indoor room with a
-    /// size. Open air has no walls, whatever size the venue was given while
-    /// it was indoors.
+    /// The room's size when it has walls to draw: a house with a size. Open
+    /// air has no walls, whatever size the venue was given while it was one.
     #[must_use]
     pub fn walls(&self) -> Option<[f32; 3]> {
         self.room
-            .filter(|_| matches!(self.house, Some(VenueEnvironment::Indoor { .. })))
+            .filter(|_| self.house.is_some_and(VenueEnvironment::has_house))
     }
 }
 
@@ -1430,6 +1556,34 @@ fn piece_box(piece: &Piece) -> luma_scene::Aabb {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_focal_length_is_a_field_of_view() {
+        for focal_mm in [12.0, 26.0, 50.0, 200.0] {
+            let lens = Optics {
+                focal_mm,
+                ..Optics::DEFAULT
+            };
+            let back = Optics::focal_mm_for(lens.fov_y_deg());
+            assert!(
+                (back - focal_mm).abs() < 1e-3 * focal_mm,
+                "{focal_mm}: {back}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_look_stored_before_the_lens_had_settings_keeps_the_rest() {
+        let mut stored = serde_json::to_value(Look {
+            glare: Some(Lens::Phone),
+            ..Look::STAGE
+        })
+        .unwrap();
+        stored.as_object_mut().unwrap().remove("optics");
+        let look = Look::stored(&stored.to_string());
+        assert_eq!(look.glare, Some(Lens::Phone));
+        assert_eq!(look.optics, Optics::DEFAULT);
+    }
 
     #[test]
     fn sizing_a_diamond_measures_its_corners_and_keeps_its_foot() {

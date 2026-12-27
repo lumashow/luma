@@ -28,6 +28,7 @@ struct Instance {
 struct VsOut {
     @builtin(position) clip: vec4<f32>,
     @location(0) @interpolate(flat) instance: u32,
+    @location(1) world: vec3<f32>,
 };
 
 @vertex
@@ -36,16 +37,19 @@ fn vs_main(
     @builtin(instance_index) instance: u32,
 ) -> VsOut {
     var out: VsOut;
-    out.clip = globals.view_proj * instances[instance].model * vec4<f32>(position, 1.0);
+    let world = instances[instance].model * vec4<f32>(position, 1.0);
+    out.clip = globals.view_proj * world;
+    out.world = world.xyz;
     out.instance = instance;
     return out;
+}
+
+fn painted(color: vec3<f32>, opacity: f32) -> vec4<f32> {
+    return vec4<f32>(select(color, srgb_encode(color), TEN_BIT_OUTPUT), opacity);
 }
 
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let color = instances[in.instance].color;
-    if TEN_BIT_OUTPUT {
-        return vec4<f32>(srgb_encode(color.rgb), color.a);
-    }
-    return color;
+    return painted(color.rgb, color.a);
 }

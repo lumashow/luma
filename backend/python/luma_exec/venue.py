@@ -177,7 +177,7 @@ from __future__ import annotations
 
 import math
 from pathlib import Path
-from typing import Any, Callable, Iterator, Mapping, NamedTuple, Sequence
+from typing import Any, Callable, Iterator, Literal, Mapping, NamedTuple, Sequence
 
 from .host_errors import LumaHostCallError, VenueRefused
 
@@ -858,26 +858,23 @@ class Distribution:
 
 
 class Environment:
-    """How a room is lit when the score is not lighting it: its house, or the sky.
+    """How a room is lit when the score is not lighting it: its house, the sky, or both.
 
-    One dial, because a room has one: `house` is the level of the house rig on
-    an indoor room and `sun` is how far the sun stands above the horizon on an
-    open-air one. The dial the room does not have is `None` rather than zero:
-    an indoor room does not have a sun on the horizon, it has no sun.
+    `house` is the level of its house lights and `sun` is how far the sun
+    stands above the horizon. A light the room does not have is `None` rather
+    than zero: a room with no sky does not have a sun on the horizon.
     """
 
-    __slots__ = ("mode", "house", "sun", "_line")
+    __slots__ = ("house", "sun", "_line")
 
     def __init__(self, response: Mapping[str, Any]) -> None:
-        #: `"indoor"` or `"outdoor"`.
-        self.mode = str(response["mode"])
-        #: House level, 0 to 1, or `None` outdoors.
+        #: House level, 0 to 1, or `None` without house lights.
         house = response.get("house")
         self.house = None if house is None else float(house)
-        #: Sun elevation in degrees above the horizon, or `None` indoors.
+        #: Sun elevation in degrees above the horizon, or `None` without a sky.
         sun = response.get("sun")
         self.sun = None if sun is None else float(sun)
-        self._line = str(response.get("describe") or self.mode)
+        self._line = str(response["describe"])
 
     def __repr__(self) -> str:
         return f"<Environment {self._line}>"
@@ -1572,12 +1569,12 @@ class Venue:
         floor for reading distances; it is off so the pixels go to the rig.
 
         `house` (0 to 1) and `sun` (-90 to 90 degrees) light *this frame only*.
-        The room stays indoor or outdoor. `house=0` previews darkness and
-        `house=1` full light. Outdoors this moves the sun from midnight to
-        noon, keeping the weather and sun direction. Use `sun=30` outdoors
-        for exactly 30 degrees of elevation. Indoors, −90 to 90 maps to
-        house levels 0 to 1. Pass one or the other. Use `environment()` to
-        change the venue itself.
+        `house=0` previews darkness and `house=1` full light. In open air,
+        which has no house lights, this moves the sun from midnight to noon,
+        keeping the weather and sun direction. Use `sun=30` under a sky for
+        exactly 30 degrees of elevation. Without a sky, −90 to 90 maps to
+        house levels 0 to 1. Pass both only in a room that has both. Use
+        `environment()` to change the venue itself.
 
         `highlight` is a selection (`"moving_spots"`, `"spots | washes"`,
         `"all"`), or a list of fixtures and cells: ids, fixture
@@ -1690,9 +1687,8 @@ class Venue:
     def environment(
         self,
         *,
-        mode: str | None = None,
-        house: float | None = None,
-        sun: float | None = None,
+        house: float | Literal[False] | None = None,
+        sun: float | Literal[False] | None = None,
     ) -> Environment:
         """Read the room's lighting environment, or move it.
 
@@ -1702,14 +1698,14 @@ class Venue:
         under it. For a one-off exposure that changes nothing, pass `house=` or
         `sun=` to `render()` instead.
 
-        `house` is the level of the room's house rig, 0 (dark) to 1 (full), and
-        setting it makes the room indoor. `sun` is how far the sun stands above
-        the horizon in degrees, -90 to 90, and setting it makes the room open
-        air. A room is lit by one or the other, so passing both is an error.
+        `sun` puts a sky over the venue with the sun that many degrees above the
+        horizon, -90 to 90; below it is twilight, then night. `house` hangs
+        house lights in it, 0 (dark) to 1 (full). Each leaves the other alone,
+        and `False` takes that light away. A room under a sky is as dark as its
+        roof and walls make it: daylight comes in only by its openings and, in
+        its colour, through its glass. `sun=False` is a black nothing round the
+        venue, for a club with no windows.
         A value that is not finite or is outside its range is refused.
-
-        `mode` on its own — `"indoor"` or `"outdoor"` — switches without moving
-        a dial: the room keeps the level it last had in that mode.
         """
         # `_verb`, like every other call that writes the venue: a thread with no
         # venue in scope has no room to light, and that is the one failure this
@@ -1717,9 +1713,8 @@ class Venue:
         response = self._verb(
             "venue.environment",
             {
-                "mode": None if mode is None else str(mode),
-                "house": None if house is None else _finite("house", house),
-                "sun": None if sun is None else _finite("sun", sun),
+                "house": house if house is None or house is False else _finite("house", house),
+                "sun": sun if sun is None or sun is False else _finite("sun", sun),
             },
         )
         return Environment(response)
@@ -1865,7 +1860,10 @@ class Venue:
 
         In Blender, work in metres with Z up and the foot at world zero.
         At zero yaw, Blender +Y faces the audience. Export glTF Binary with
-        the default +Y up conversion and embed textures. Each import makes a
+        the default +Y up conversion and embed textures. Glass lets light
+        through in its colour when its material has transmission or alpha
+        blending. An emissive surface lights the room, so keep it for lamps,
+        signs and screens. Each import makes a
         new piece. When the last copy is removed, its uploaded file stays
         available for undo. The local cache releases it after a grace period.
         Use `import_gdtf` for a light with controls. Read `nodes(ids=[booth])`

@@ -408,9 +408,9 @@ impl<'a> Stage<'a> {
         let SurfacePlacement { u, v, trim, yaw } = floor_placement(placement)?;
         let owner = files.editor(self.venue_id).await?;
         let source = path.to_owned();
-        let (bytes, omitted) = tokio::task::spawn_blocking(move || {
+        let (bytes, notes) = tokio::task::spawn_blocking(move || {
             let bytes = crate::sync::venue_files::read_file(&source).map_err(|e| e.to_string())?;
-            crate::stage_render::models::validate(&bytes).map(|omitted| (bytes, omitted))
+            crate::stage_render::models::validate(&bytes).map(|notes| (bytes, notes))
         })
         .await
         .map_err(|error| StageError::Internal(error.to_string()))?
@@ -444,11 +444,9 @@ impl<'a> Stage<'a> {
             )
             .await?;
         let mut report = self.report(access, &node_id).await?;
-        report.warnings.extend(
-            omitted
-                .iter()
-                .map(|omission| format!("`{name}` is drawn without {omission}")),
-        );
+        report
+            .warnings
+            .extend(notes.iter().map(|note| format!("`{name}` {note}")));
         Ok(report)
     }
 

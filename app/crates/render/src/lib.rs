@@ -34,6 +34,7 @@ pub mod floor;
 mod fog_grid;
 pub mod footage;
 pub mod frame;
+mod glass;
 mod glow_occupancy;
 mod gpu;
 mod haze_compact;
@@ -41,12 +42,14 @@ mod haze_field;
 mod haze_glow;
 mod haze_phase;
 mod haze_sim;
+mod haze_walls;
 pub mod house;
 mod hue_housing;
 pub mod image_out;
 pub mod interval_cache;
 pub mod laser;
 mod laser_housing;
+mod lens_blur;
 mod library_housing;
 pub mod light_index;
 pub mod materials;
@@ -71,6 +74,7 @@ mod visibility;
 pub mod warmup;
 pub mod waveform;
 
+pub use bounce::{bakes_landed, baking, keep_bakes_in, Baking, BounceWait};
 pub use frame::{
     build as build_frame, build_at as build_frame_at, build_with as build_frame_with, Frame,
     Moment, StateSource,
@@ -78,6 +82,7 @@ pub use frame::{
 pub use gpu::{CpuSpans, FrameTimings, Gpu, Renderer, ShadowStats};
 pub use light_index::LightIndexStats;
 pub use metrics::MetricSummary;
+pub use post::settles_s;
 pub use scene_desc::Catalogue;
 pub use share::Surface;
 pub use viewport::{

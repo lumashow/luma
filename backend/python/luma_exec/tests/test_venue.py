@@ -95,22 +95,20 @@ class Host:
         if method == "venue.tiles":
             return {"map": TILE_MAP}
         if method == "venue.environment":
-            # The host's rule, not the facade's: the dial picks the mode, and a
-            # read with no dial answers with the room as it stands.
-            if payload["sun"] is not None:
+            # The host's rule, not the facade's: here a room with no sky until
+            # it is given a sun, which answers as it stands with no dial.
+            if payload["sun"] is not None and payload["sun"] is not False:
                 sun = float(payload["sun"])
                 return {
-                    "mode": "outdoor",
                     "house": None,
                     "sun": sun,
-                    "describe": f"outdoor, sun {sun:.1f}\u00b0 above the horizon",
+                    "describe": f"sun {sun:.1f}\u00b0 above the horizon",
                 }
             house = 1.0 if payload["house"] is None else float(payload["house"])
             return {
-                "mode": "indoor",
                 "house": house,
                 "sun": None,
-                "describe": f"indoor, house at {house * 100:.0f}%",
+                "describe": f"no sky, house at {house * 100:.0f}%",
             }
         assert method == "venue.render"
         outputs = self.workspace / "outputs"
@@ -390,20 +388,19 @@ class VenueRenderTests(unittest.TestCase):
         at_rest = self.venue.environment()
         self.assertEqual(
             self.host.calls[-1],
-            ("venue.environment", {"mode": None, "house": None, "sun": None}),
+            ("venue.environment", {"house": None, "sun": None}),
         )
-        self.assertEqual((at_rest.mode, at_rest.house, at_rest.sun), ("indoor", 1.0, None))
-        self.assertEqual(str(at_rest), "indoor, house at 100%")
+        self.assertEqual((at_rest.house, at_rest.sun), (1.0, None))
+        self.assertEqual(str(at_rest), "no sky, house at 100%")
 
         outdoors = self.venue.environment(sun=12.0)
-        self.assertEqual(
-            self.host.calls[-1][1], {"mode": None, "house": None, "sun": 12.0}
-        )
+        self.assertEqual(self.host.calls[-1][1], {"house": None, "sun": 12.0})
         self.assertIsInstance(outdoors, Environment)
-        self.assertEqual((outdoors.mode, outdoors.house, outdoors.sun), ("outdoor", None, 12.0))
-        self.assertEqual(
-            repr(outdoors), "<Environment outdoor, sun 12.0\u00b0 above the horizon>"
-        )
+        self.assertEqual((outdoors.house, outdoors.sun), (None, 12.0))
+        self.assertEqual(repr(outdoors), "<Environment sun 12.0\u00b0 above the horizon>")
+
+        self.venue.environment(sun=False)
+        self.assertEqual(self.host.calls[-1][1], {"house": None, "sun": False})
 
     def test_a_frame_local_light_rides_on_the_render_call(self) -> None:
         """`house=`/`sun=` are the camera; nothing about them says `environment`."""

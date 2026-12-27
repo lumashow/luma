@@ -101,6 +101,7 @@ impl QualityBudget {
                 bounce: Some(crate::bounce::stage::Budget {
                     spacing: 0.5,
                     discs: 12_000.0,
+                    finer: 0.7,
                     error: 0.02,
                     step: 1,
                     search: true,
@@ -143,6 +144,7 @@ impl QualityBudget {
                 bounce: Some(crate::bounce::stage::Budget {
                     spacing: 0.8,
                     discs: 4_000.0,
+                    finer: 1.0,
                     error: 0.04,
                     step: 8,
                     search: true,
@@ -176,6 +178,7 @@ impl QualityBudget {
                 bounce: Some(crate::bounce::stage::Budget {
                     spacing: 0.8,
                     discs: 4_000.0,
+                    finer: 1.0,
                     error: 0.04,
                     step: 16,
                     search: false,
@@ -231,7 +234,7 @@ mod tests {
             if let Some(below) = below.bounce {
                 let above = above.bounce.expect("a level above one with bounce has it");
                 assert!(below.discs <= above.discs && below.spacing >= above.spacing);
-                assert!(below.error >= above.error);
+                assert!(below.error >= above.error && below.finer >= above.finer);
                 assert!(below.step >= above.step && (above.search || !below.search));
             }
             assert!(below.frame_rate >= above.frame_rate);

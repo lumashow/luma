@@ -90,6 +90,12 @@ pub(crate) fn prelude() -> String {
 
 use crate::gpu::target_memory::TargetMemory;
 
+/// The grid's columns and rows over a viewport, cells of `tile` pixels: one
+/// more than the cells, on their corners (`haze_prepare.wgsl`).
+pub(crate) fn columns(viewport: [u32; 2], tile: u32) -> [u32; 2] {
+    viewport.map(|side| side.div_ceil(tile).max(1) + 1)
+}
+
 /// Retained across blackouts; allocated at viewport size only on first use.
 pub(crate) struct Targets {
     size: [u32; 2],
@@ -114,8 +120,7 @@ impl Targets {
         tile: u32,
     ) -> Self {
         let size = viewport.unwrap_or([0, 0]);
-        let cells = |tile| size.map(|side: u32| side.div_ceil(tile).max(1));
-        let [columns, rows] = cells(tile);
+        let [columns, rows] = columns(size, tile);
         let deep = |slices| if viewport.is_some() { slices } else { 1 };
         let slices = deep(SLICES);
         let mut typed_texture = |label, dimension, [width, height]: [u32; 2], depth, format| {
@@ -167,7 +172,7 @@ impl Targets {
             camera: typed_texture(
                 "fog-camera",
                 volume,
-                cells(CAMERA_TILE),
+                size.map(|side: u32| side.div_ceil(CAMERA_TILE).max(1)),
                 deep(CAMERA_SLICES + 1),
                 half,
             ),
@@ -184,8 +189,10 @@ impl Targets {
         viewport: [u32; 2],
         tile: u32,
     ) {
-        let cells = |size: [u32; 2]| size.map(|side| side.div_ceil(tile).max(1));
-        if self.size == [0, 0] || self.tile != tile || cells(self.size) != cells(viewport) {
+        if self.size == [0, 0]
+            || self.tile != tile
+            || columns(self.size, tile) != columns(viewport, tile)
+        {
             *self = Self::new(device, memory, Some(viewport), tile);
         }
         self.size = viewport;
@@ -234,11 +241,8 @@ impl Targets {
                 ])
             })
             .collect::<anyhow::Result<Vec<_>>>()?;
-        let grid_size = [
-            self.size[0].div_ceil(self.tile),
-            self.size[1].div_ceil(self.tile),
-            SLICES,
-        ];
+        let [width, height] = columns(self.size, self.tile);
+        let grid_size = [width, height, SLICES];
         Ok(FogBlockStats {
             image_size: self.size,
             grid_size,
