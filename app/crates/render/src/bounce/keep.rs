@@ -30,7 +30,7 @@ pub fn keep_bakes_in(dir: PathBuf) {
 }
 
 fn path(input: &Input) -> Option<PathBuf> {
-    let name = input.digest(&VERSION.to_le_bytes());
+    let name = input.digest(VERSION);
     Some(DIR.get()?.join(name).with_extension(EXTENSION))
 }
 

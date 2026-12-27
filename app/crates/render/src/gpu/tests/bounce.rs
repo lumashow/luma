@@ -166,7 +166,7 @@ fn a_stage_is_baked_once_whichever_side_it_is_seen_from() {
         let input = crate::bounce::stage::input(frame, opaque, budget).expect("it has surfaces");
         (
             crate::bounce::key(frame, opaque, budget),
-            input.digest(b""),
+            input.digest(1),
             crate::shadow::draws_identity(frame, crate::haze_walls::obstacles(frame)),
         )
     };

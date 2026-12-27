@@ -459,14 +459,14 @@ impl Input {
         }
     }
 
-    /// A name for everything a bake reads, and `salt`.
-    pub(crate) fn digest(&self, salt: &[u8]) -> String {
+    /// A name for everything a bake reads, as `version` of the kept files has it.
+    pub(crate) fn digest(&self, version: u32) -> String {
         use sha2::{Digest as _, Sha256};
         fn vec3(hash: &mut Sha256, at: Vec3) {
             hash.update(bytemuck::bytes_of(&at.to_array()));
         }
         let mut hash = Sha256::new();
-        hash.update(salt);
+        hash.update(version.to_le_bytes());
         hash.update(format!("{:?}", self.settings(Detail::Fine)));
         for &at in [self.lo, self.hi, self.air.0, self.air.1]
             .iter()
