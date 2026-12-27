@@ -22,6 +22,8 @@ use crate::scene_desc::{Focus, Look, Quality};
 const WIDEST: f32 = 0.04;
 /// How fast autofocus closes on what it found, shares a second.
 const PULL: f32 = 5.0;
+/// Seconds until it is there.
+pub(crate) const SETTLES_S: f32 = 4.0 / PULL;
 /// Pixels a side of a tile, as `lens_blur.wgsl` has it.
 const TILE: u32 = 16;
 /// Levels of the half-resolution scene.

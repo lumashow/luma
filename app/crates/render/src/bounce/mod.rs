@@ -34,14 +34,16 @@ mod panes;
 pub(crate) mod stage;
 mod task;
 
-use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError};
 use std::sync::Arc;
+use std::time::Duration;
 
 use bytemuck::{Pod, Zeroable};
 use glam::Vec3;
 use wgpu::util::DeviceExt;
 
-use crate::frame::{Draw, Frame};
+use crate::frame::Frame;
 use crate::quality::QualityBudget;
 pub use keep::keep_bakes_in;
 use stage::{Detail, Input, Stage, AIR_MAX, BLOCK, FOG_MAX};
@@ -88,15 +90,15 @@ struct Field {
 
 /// Fixture light, the sun and the clouds are the relight's, and change
 /// nothing here. A wall hidden from the camera is still a wall.
-fn key(frame: &Frame, opaque: usize, budget: stage::Budget) -> u64 {
+pub(crate) fn key(frame: &Frame, opaque: usize, budget: stage::Budget) -> u64 {
     let mut hash = 0xcbf2_9ce4_8422_2325_u64;
     let mut push = |bytes: &[u8]| {
         for byte in bytes {
             hash = (hash ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01b3);
         }
     };
-    let draw_bytes = |draw: &Draw| {
-        let mut bytes = frame.meshes[draw.mesh].key.as_bytes().to_vec();
+    for draw in stage::draws(frame, opaque).chain(crate::glass::steady(frame)) {
+        push(frame.meshes[draw.mesh].key.as_bytes());
         let m = &draw.material;
         for value in draw.model.to_cols_array().into_iter().chain([
             m.base_color.x,
@@ -108,29 +110,11 @@ fn key(frame: &Frame, opaque: usize, budget: stage::Budget) -> u64 {
             m.emissive.y,
             m.emissive.z,
         ]) {
-            bytes.extend(value.to_bits().to_le_bytes());
+            push(&value.to_bits().to_le_bytes());
         }
-        bytes
-    };
-    // The room's panels in one order, whichever of them the camera hides.
-    let mut panels = Vec::new();
-    for draw in stage::draws(frame, opaque) {
-        if frame.meshes[draw.mesh]
-            .key
-            .starts_with(crate::frame::ROOM_PANEL)
-        {
-            panels.push(draw_bytes(draw));
-        } else {
-            push(&draw_bytes(draw));
+        if let Some(glass) = m.glass {
+            push(format!("{glass:?}").as_bytes());
         }
-    }
-    for draw in &frame.draws[crate::glass::draws(frame)] {
-        push(&draw_bytes(draw));
-        push(format!("{:?}", draw.material.glass).as_bytes());
-    }
-    panels.sort();
-    for panel in panels {
-        push(&panel);
     }
     push(format!("{:?}", frame.floor.map(|floor| floor.floor)).as_bytes());
     push(&[u8::from(frame.sky.is_some())]);
@@ -501,6 +485,7 @@ pub(crate) struct Bounce {
     step: u32,
     search: bool,
     wait: BounceWait,
+    cancel: Arc<AtomicBool>,
 }
 
 impl Bounce {
@@ -575,6 +560,7 @@ impl Bounce {
             step: 4,
             search: true,
             wait: BounceWait::default(),
+            cancel: Arc::default(),
         }
     }
 
@@ -664,9 +650,30 @@ impl Bounce {
     }
 
     fn finish(&mut self, pipelines: &Pipelines, device: &wgpu::Device, probe: &wgpu::Buffer) {
-        if let Some(stage) = self.job.take().and_then(|job| job.done.iter().last()) {
+        const LOOK_UP: Duration = Duration::from_millis(100);
+        let Some(job) = self.job.take() else { return };
+        let mut best = None;
+        loop {
+            match job.done.recv_timeout(LOOK_UP) {
+                Ok(stage) => best = Some(stage),
+                Err(RecvTimeoutError::Timeout) if self.cancel.load(Ordering::Relaxed) => break,
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        if let Some(stage) = best {
             self.install(pipelines, device, probe, stage);
         }
+    }
+
+    /// Wait for no bake once `cancel` is set.
+    pub(crate) fn set_cancel(&mut self, cancel: Arc<AtomicBool>) {
+        self.cancel = cancel;
+    }
+
+    /// Whether this is a view that waits for nothing.
+    pub(crate) fn live_view(&self) -> bool {
+        self.wait == BounceWait::Live
     }
 
     /// A live view's first stage is baked at once. A stage that replaces

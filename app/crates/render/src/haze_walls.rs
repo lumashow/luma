@@ -306,8 +306,9 @@ impl Walls {
 /// included, and not the ground, which is the grid's floor, nor a drawn
 /// room's panels, which are its sides.
 pub(crate) fn obstacles(frame: &Frame) -> impl Iterator<Item = &crate::frame::Draw> {
-    frame.draws[..crate::glass::draws(frame).end]
+    frame.draws[..crate::glass::draws(frame).start]
         .iter()
+        .chain(crate::glass::steady(frame))
         .filter(|draw| {
             let key = &frame.meshes[draw.mesh].key;
             !crate::frame::is_luminaire(frame, draw)

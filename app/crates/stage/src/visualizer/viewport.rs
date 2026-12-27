@@ -31,11 +31,17 @@ pub(super) struct IdleKey {
 /// shadow maps are redrawn a budget a frame, and the haze caches settle
 /// behind them.
 const SETTLE_FRAMES: u32 = 16;
-/// The same with auto exposure on: the exposure adapts over a few seconds
-/// (`post.rs`), and a stage that rested sooner would freeze it half way.
-/// What an eye adapts behind its pupil takes a minute, and a stage at rest
-/// does not wait for it: that part goes on when the stage draws again.
-const EXPOSURE_SETTLE_FRAMES: u32 = 180;
+
+/// A stage whose inputs hold still, and what it draws before it may rest.
+pub(super) struct Idle {
+    pub(super) key: IdleKey,
+    /// Frames still to submit.
+    pub(super) frames: u32,
+    /// The stage's clock when the exposure and the focus have got to where
+    /// they go ([`luma_render::settles_s`]): a rest before that freezes them
+    /// half way.
+    pub(super) until: f64,
+}
 
 impl Visualizer {
     pub(crate) fn prepaint(&mut self, library: &Library, slot: crate::Slot) -> crate::Shown {
@@ -261,6 +267,8 @@ impl Visualizer {
                             .values()
                             .any(|head| head.strobe > 0.0 && head.dimmer > 0.0)
                     });
+                    // Whether the inputs are the last frame's.
+                    let mut still = false;
                     let rest = if interacting
                         || moving_haze
                         || strobing
@@ -287,19 +295,20 @@ impl Visualizer {
                             bakes: luma_render::bakes_landed(),
                         };
                         match &mut stage.idle {
-                            Some((held, settle)) if *held == key => *settle == 0,
+                            Some(idle) if idle.key == key => {
+                                still = true;
+                                idle.frames == 0 && clock >= idle.until
+                            }
                             slot => {
-                                let settle = if key_controls.look.exposure.metering
-                                    != scene_desc::Metering::Manual
-                                {
-                                    EXPOSURE_SETTLE_FRAMES
-                                } else {
-                                    SETTLE_FRAMES
-                                };
-                                // The frame that shows the change, and
-                                // then the frames it settles over: each
-                                // one submitted counts one off.
-                                *slot = Some((key, settle + 1));
+                                let settles = luma_render::settles_s(&key_controls.look);
+                                *slot = Some(Idle {
+                                    key,
+                                    // The frame that shows the change, and
+                                    // then the frames it settles over: each
+                                    // one submitted counts one off.
+                                    frames: SETTLE_FRAMES + 1,
+                                    until: clock + f64::from(settles),
+                                });
                                 false
                             }
                         }
@@ -355,8 +364,8 @@ impl Visualizer {
                                 return Ok(completed);
                             }
                             stage.clock.submitted(clock);
-                            if let Some((_, settle)) = &mut stage.idle {
-                                *settle = settle.saturating_sub(1);
+                            if let Some(idle) = &mut stage.idle {
+                                idle.frames = idle.frames.saturating_sub(1);
                             }
                             gpu.submit(LiveFrameInputs {
                                 scene,
@@ -364,6 +373,7 @@ impl Visualizer {
                                 lights: &stage.lights,
                                 strobes: &mut stage.strobes,
                                 moment,
+                                still,
                                 state: universe.as_ref(),
                                 lasers: &stage.lasers,
                                 laser_test: stage.laser_test.as_deref(),

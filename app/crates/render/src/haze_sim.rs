@@ -600,6 +600,11 @@ impl State {
 }
 
 impl Sim {
+    #[cfg(test)]
+    pub(crate) fn searching(&self) -> bool {
+        self.search.is_some()
+    }
+
     /// The walls of `frame`, once they are found, if the state's are not
     /// them. A `live` frame does not wait: it takes the newest found for
     /// `grid`, even as a piece is dragged and they are of a moment ago.
@@ -655,10 +660,11 @@ impl Sim {
         }
         if let Some((key, walls)) = self.search_walls(frame, grid, live) {
             let state = self.state.as_mut().expect("allocated above");
-            (state.key, state.walls) = (Some(key), walls);
-            // A piece moved in view stands in the haze that was there. A still
+            // A piece moved in view stands in the haze that was there. What was
+            // seeded before any walls were known went through them, and a still
             // is of the stage as it is, whatever was drawn before.
-            state.seeded &= live;
+            state.seeded &= live && state.key.is_some();
+            (state.key, state.walls) = (Some(key), walls);
             state.write_walls(queue);
         }
         let state = self.state.as_mut().expect("allocated above");

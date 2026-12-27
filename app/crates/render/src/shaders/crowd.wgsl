@@ -256,7 +256,7 @@ fn hair_shine(v: vec3<f32>, l: vec3<f32>, surface: Surface, wider: f32) -> vec3<
     let own = max(surface.base_color, vec3<f32>(1e-3));
     let lit = max(dot(surface.n, l), 0.0);
     // Only the thin edge of a head of hair lets light through.
-    let edge = pow(1.0 - abs(dot(surface.n, v)), 3.0);
+    let edge = pow(saturate(1.0 - abs(dot(surface.n, v))), 3.0);
     let through = exp(-3.65 * cos_round - 3.98) * pow(own, vec3<f32>(0.5 / cos_turn));
     let twice = exp(17.0 * cos_round - 16.78) * pow(own, vec3<f32>(0.8 / cos_turn));
     return lit * (0.25 * half_round * outside * lobes.x + back * (1.0 - back) * (1.0 - back) * lobes.z * twice)

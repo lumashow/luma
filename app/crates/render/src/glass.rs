@@ -43,6 +43,11 @@ pub(crate) fn draws(frame: &Frame) -> std::ops::Range<usize> {
     opaque..opaque + glass
 }
 
+/// The same, in an order the camera does not change ([`Frame::steady`]).
+pub(crate) fn steady(frame: &Frame) -> Vec<&Draw> {
+    frame.steady(frame.draws[draws(frame)].iter())
+}
+
 pub(crate) fn pipeline(
     device: &wgpu::Device,
     module: &wgpu::ShaderModule,

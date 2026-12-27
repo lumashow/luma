@@ -97,7 +97,7 @@ impl Renderer {
             &self.gpu.haze_field,
             &mut encoder,
             frame,
-            temporal,
+            temporal && self.bounce.live_view(),
             &mut pass_queries,
         );
         let haze_sim_view = self.haze_sim.view(&self.gpu.haze_sim.idle).clone();
@@ -1465,7 +1465,8 @@ impl Renderer {
 
             if !glass.is_empty() {
                 let panes: Vec<usize> = glass.clone().collect();
-                let identity = crate::shadow::draws_identity(frame, frame.draws[glass].iter());
+                let identity =
+                    crate::shadow::draws_identity(frame, crate::glass::steady(frame).into_iter());
                 let key = |view_proj: &[[f32; 4]; 4]| ShadowCacheKey {
                     matrix_bits: shadow_matrix_bits(view_proj),
                     caster_hash: identity,
@@ -2707,6 +2708,7 @@ impl Renderer {
                             headroom: destination.headroom(),
                             output: channels.index(),
                             temporal,
+                            still: frame.still,
                             time: frame.time,
                             // The lens's veil from a sun off the frame is
                             // the sun's light through the clouds, or under

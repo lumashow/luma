@@ -390,6 +390,11 @@ impl Renderer {
         self.bounce.set_wait(wait);
     }
 
+    /// Once `cancel` is set, a frame waits for no bake.
+    pub fn set_cancel(&mut self, cancel: std::sync::Arc<std::sync::atomic::AtomicBool>) {
+        self.bounce.set_cancel(cancel);
+    }
+
     #[must_use]
     pub fn shadowed_fixture_count(&self) -> usize {
         self.fixture_shadow_slots.iter().flatten().count()

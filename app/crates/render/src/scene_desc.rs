@@ -845,23 +845,25 @@ impl DirectionalLight {
 
 impl RenderSettings {
     /// Whether the haze moves on its own, so a still camera on a paused
-    /// show still needs new frames: indoors at a quality that simulates it
-    /// the air never stops (`haze_sim.rs`), and a frame that waited would
-    /// find the simulation a jump behind and start it over; outdoors the
-    /// procedural clouds drift with the wind and turn over with the
+    /// show still needs new frames: at a quality that simulates it the air
+    /// never stops (`haze_sim.rs`), and a frame that waited would find the
+    /// simulation a jump behind and start it over; at one that does not, the
+    /// procedural clouds outdoors drift with the wind and turn over with the
     /// turbulence.
     #[must_use]
     pub fn haze_moves(&self) -> bool {
         if !self.haze.enabled || !(self.haze.density > 0.0) {
             return false;
         }
-        if self.sky.is_none() || self.walls().is_some() {
-            return crate::quality::QualityBudget::of(self.quality)
-                .haze_sim
-                .is_some();
-        }
+        let simulated = crate::quality::QualityBudget::of(self.quality)
+            .haze_sim
+            .is_some();
+        let outdoors = self.sky.is_some() && self.walls().is_none();
         let appearance = self.haze.appearance;
-        appearance.cloudiness > 0.0 && (appearance.wind_speed > 0.0 || appearance.turbulence > 0.0)
+        simulated
+            || outdoors
+                && appearance.cloudiness > 0.0
+                && (appearance.wind_speed > 0.0 || appearance.turbulence > 0.0)
     }
 
     /// Interactive dark-stage defaults. Haze stays independently enabled.

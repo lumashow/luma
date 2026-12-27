@@ -33,7 +33,8 @@ struct Meter {
     // the key the band's mean is exposed to, w: seconds the meter remembers.
     meter: vec4<f32>,
     // x: the share of a change in the light that the exposure makes up for,
-    // y: the exposure past which it makes up for all of it.
+    // y: the exposure past which it makes up for all of it, z: 1 for a
+    // picture that holds still.
     eye: vec4<f32>,
 };
 
@@ -122,10 +123,11 @@ fn log2_at(weight: f32) -> f32 {
 /// to be. So the frames of the last seconds are metered as one picture: a
 /// flash counts for as long as it lasts, a blackout leaves the show it
 /// interrupts in the meter, and only a scene that stays opens the exposure.
+/// A picture that holds still has no flashes, and is metered alone.
 @compute @workgroup_size(128)
 fn adapt_main(@builtin(local_invocation_index) lindex: u32) {
     let snap = cfg.adapt.y > 0.5 || state.now.z < 0.5;
-    let kept = select(exp(-cfg.adapt.x / cfg.meter.w), 0.0, snap);
+    let kept = select(exp(-cfg.adapt.x / cfg.meter.w), 0.0, snap || cfg.eye.z > 0.5);
     bins[lindex] = mix(f32(atomicLoad(&histogram[lindex])), remembered[lindex], kept);
     remembered[lindex] = bins[lindex];
     atomicStore(&histogram[lindex], 0u);

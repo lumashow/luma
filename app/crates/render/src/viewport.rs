@@ -388,10 +388,12 @@ pub struct Recorder {
 
 impl Recorder {
     /// A renderer of its own on the process-wide device, so its temporal
-    /// history is not the viewport's.
-    pub fn new() -> anyhow::Result<Self> {
+    /// history is not the viewport's. Setting `cancel` ends the wait for a
+    /// stage's bake, which the first frame would sit out.
+    pub fn new(cancel: std::sync::Arc<std::sync::atomic::AtomicBool>) -> anyhow::Result<Self> {
         let mut renderer = Renderer::new()?;
         renderer.set_bounce_wait(crate::BounceWait::Fine);
+        renderer.set_cancel(cancel);
         Ok(Self {
             renderer,
             in_flight: std::collections::VecDeque::new(),

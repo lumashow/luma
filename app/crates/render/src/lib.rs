@@ -82,6 +82,7 @@ pub use frame::{
 pub use gpu::{CpuSpans, FrameTimings, Gpu, Renderer, ShadowStats};
 pub use light_index::LightIndexStats;
 pub use metrics::MetricSummary;
+pub use post::settles_s;
 pub use scene_desc::Catalogue;
 pub use share::Surface;
 pub use viewport::{

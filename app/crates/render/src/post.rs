@@ -73,6 +73,23 @@ const METER_S: f32 = 4.0;
 /// What is too bright hides the show, and what is too dark is only dark.
 const ADAPT_UP: f32 = 0.7;
 const ADAPT_DOWN: f32 = 3.0;
+/// Seconds until the exposure of a picture that holds still is there.
+const EXPOSURE_SETTLES_S: f32 = 4.0 / ADAPT_UP;
+
+/// How long a view that holds still ([`crate::frame::Frame::still`]) goes on
+/// changing through `look`, seconds.
+#[must_use]
+pub fn settles_s(look: &Look) -> f32 {
+    let exposure = match look.exposure.metering {
+        Metering::Manual => 0.0,
+        Metering::Eye | Metering::Camera => EXPOSURE_SETTLES_S,
+    };
+    let focus = match look.optics.focus {
+        Focus::Auto => crate::lens_blur::SETTLES_S,
+        Focus::Everything | Focus::Manual => 0.0,
+    };
+    exposure.max(focus)
+}
 /// A camera that moves further, metres, or turns further, in one frame has
 /// cut to another view.
 const CUT_M: f32 = 3.0;
@@ -165,6 +182,8 @@ pub(crate) struct PostFrame {
     /// Whether the exposure adapts from the previous frame's. A standalone
     /// capture snaps.
     pub temporal: bool,
+    /// [`crate::frame::Frame::still`].
+    pub still: bool,
     /// The frame's clock, in seconds. The exposure adapts over its steps, so
     /// a file rendered faster than real time adapts as the viewport does.
     pub time: f32,
@@ -911,7 +930,7 @@ impl Post {
                     crate::photometry::MIDDLE_GREY.log2(),
                     METER_S,
                 ],
-                eye: [share, daylight, 0.0, 0.0],
+                eye: [share, daylight, f32::from(u8::from(frame.still)), 0.0],
             }),
         );
         let exposure_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {

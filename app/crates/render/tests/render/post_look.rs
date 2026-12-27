@@ -341,6 +341,38 @@ fn live_exposure_adapts_rather_than_jumps() {
     }
 }
 
+/// A view that holds still has its exposure when it is said to have settled:
+/// a stage that rests then does not freeze half way.
+#[test]
+fn a_still_view_has_settled_when_it_says() {
+    for metering in [Metering::Eye, Metering::Camera] {
+        let look = metered_by(metering);
+        let mut scenes = [400.0, 4.0].map(|light| hazy_frame(light, 0.4, 0.3, look));
+        let mut renderer = Renderer::new().unwrap();
+        let mut time = 0.0;
+        // Ten frames a second: the exposure takes no longer step.
+        let mut hold = |scene: usize, seconds: f32, still: bool| {
+            for _ in 0..(seconds * 10.0).ceil() as u32 {
+                time += 0.1;
+                scenes[scene].time = time;
+                scenes[scene].still = still;
+                renderer
+                    .render_next(&scenes[scene], WIDTH, HEIGHT, 1)
+                    .unwrap();
+            }
+            renderer.metered_exposure().unwrap()[0]
+        };
+        let bright = hold(0, 10.0, false);
+        let rest = hold(1, luma_render::settles_s(&look), true);
+        let end = hold(1, 15.0, true);
+        assert!(end - bright > 2.0, "the cue is no darker");
+        assert!(
+            (end - rest).abs() < 0.1 * (end - bright),
+            "{metering:?} rests at {rest}, and goes on from {bright} to {end}"
+        );
+    }
+}
+
 /// Live frames, thirty a second from `from`, each the one of `pictures` that
 /// `which` says, and the exposure after each.
 fn play(

@@ -24,6 +24,15 @@ fn play(
     frame: &mut Frame,
     times: impl Iterator<Item = f32>,
 ) -> (Grid, Vec<f32>) {
+    play_as(renderer, frame, times, false)
+}
+
+fn play_as(
+    renderer: &mut Renderer,
+    frame: &mut Frame,
+    times: impl Iterator<Item = f32>,
+    live: bool,
+) -> (Grid, Vec<f32>) {
     for time in times {
         frame.time = time;
         let mut encoder = renderer
@@ -40,7 +49,7 @@ fn play(
                 &renderer.gpu.haze_field,
                 &mut encoder,
                 frame,
-                false,
+                live,
                 &mut queries,
             )
             .expect("the room simulates its haze");
@@ -193,5 +202,33 @@ fn walls_hold_the_haze_and_a_doorway_lets_it_out() -> anyhow::Result<()> {
     assert!((0.7..1.3).contains(&open[0]), "{open:?}");
     assert!(open[1] < 0.01, "a wall leaked: {open:?}");
     assert!(open[2] > 0.05, "nothing came out by the door: {open:?}");
+    Ok(())
+}
+
+/// A live view draws before its walls are found. Once they are, no haze is
+/// left outside a closed building from before.
+#[test]
+fn haze_from_before_the_walls_were_known_does_not_stay_outside() -> anyhow::Result<()> {
+    let mut frame = room();
+    building(&mut frame, false);
+    let mut renderer = Renderer::new()?;
+    let outside = |(grid, field): (Grid, Vec<f32>)| {
+        field
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| place(&grid, *i).x > 6.5)
+            .map(|(_, density)| *density)
+            .fold(0.0, f32::max)
+    };
+    let mut time = 0.0;
+    let before = play_as(&mut renderer, &mut frame, std::iter::once(time), true);
+    assert!(outside(before) > 0.1, "no haze to begin with");
+    while renderer.haze_sim.searching() {
+        std::thread::yield_now();
+        time += 1.0 / 30.0;
+        play_as(&mut renderer, &mut frame, std::iter::once(time), true);
+    }
+    let after = play_as(&mut renderer, &mut frame, std::iter::once(time), true);
+    assert!(outside(after) < 0.01, "haze stayed outside the walls");
     Ok(())
 }

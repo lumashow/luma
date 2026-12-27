@@ -141,3 +141,38 @@ fn each_kind_of_view_gets_the_bakes_it_waits_for() {
     assert_eq!(rays(BounceWait::Quick), [quick]);
     assert_eq!(rays(BounceWait::Fine), [slow]);
 }
+
+/// Glass and a room's panels stand in the frame by how the camera sees them.
+/// The stage is the same from wherever it is seen, and so is its bake.
+#[test]
+fn a_stage_is_baked_once_whichever_side_it_is_seen_from() {
+    let mut frame = slope_frame();
+    let opaque = frame.draws.len();
+    for x in [-1.0, 1.0] {
+        quad(&mut frame, Vec3::new(x, 1.0, 0.5), Vec3::X, Vec3::Z, 1);
+    }
+    for draw in &mut frame.draws[opaque..] {
+        draw.material.glass = Some(luma_scene::mesh::Glass {
+            share: 0.5,
+            blended: false,
+            closed: false,
+        });
+    }
+    frame.transparent = vec![crate::frame::Transparent::Glass; 2];
+    let budget = crate::quality::QualityBudget::of(frame.quality)
+        .bounce
+        .expect("this quality bounces light");
+    let names = |frame: &Frame| {
+        let input = crate::bounce::stage::input(frame, opaque, budget).expect("it has surfaces");
+        (
+            crate::bounce::key(frame, opaque, budget),
+            input.digest(b""),
+            crate::shadow::draws_identity(frame, crate::haze_walls::obstacles(frame)),
+        )
+    };
+    let near = names(&frame);
+    frame.draws.swap(opaque, opaque + 1);
+    assert_eq!(near, names(&frame), "the other pane came nearer");
+    frame.draws[opaque].model = Mat4::from_translation(Vec3::Y);
+    assert_ne!(near, names(&frame), "a pane was moved");
+}

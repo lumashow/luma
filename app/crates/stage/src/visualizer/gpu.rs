@@ -130,6 +130,8 @@ pub(super) struct LiveFrameInputs<'a> {
     pub(super) lights: &'a stage_render::StageLights,
     pub(super) strobes: &'a mut FixtureStrobes,
     pub(super) moment: Moment,
+    /// [`luma_render::Frame::still`].
+    pub(super) still: bool,
     pub(super) state: Option<&'a UniverseState>,
     pub(super) lasers: &'a luma_lib::laser::LaserRig,
     pub(super) laser_test: Option<&'a str>,
@@ -210,6 +212,7 @@ impl Gpu {
             lights,
             strobes,
             moment,
+            still,
             state,
             lasers,
             laser_test,
@@ -248,6 +251,7 @@ impl Gpu {
         if people > 0 && luma_render::crowd_ready() {
             frame.crowd = crowd.people(people, moment.time, music, &frame, &scene.pieces);
         }
+        frame.still = still;
         let haze_time_s = frame.time;
         self.work.build_ms = built.elapsed().as_secs_f32() * 1_000.0;
         let picked = std::time::Instant::now();

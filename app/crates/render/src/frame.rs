@@ -95,6 +95,19 @@ impl Frame {
         self.draws.len() - walls..self.draws.len()
     }
 
+    /// `draws` in an order that is theirs, not the camera's: glass and a room's
+    /// panels stand in the frame by how they are seen.
+    pub(crate) fn steady<'a>(&self, draws: impl Iterator<Item = &'a Draw>) -> Vec<&'a Draw> {
+        let mut draws: Vec<&Draw> = draws.collect();
+        draws.sort_by_cached_key(|draw| {
+            (
+                &self.meshes[draw.mesh].key,
+                draw.model.to_cols_array().map(f32::to_bits),
+            )
+        });
+        draws
+    }
+
     /// How much of `draw` shows, from 0 to 1: all of it, unless it is a room
     /// panel a camera outside the room sees nearly edge-on. Such a panel
     /// fades as it turns, so it is gone by the time
@@ -391,6 +404,10 @@ pub struct Frame {
     /// flashes run on it, not on transport time, so both keep moving while
     /// playback is paused. A golden pins it.
     pub time: f32,
+    /// Whether it shows what the last one did. The meter remembers a show
+    /// over its flashes; a picture that holds still is metered as it is, or
+    /// a bright one before it would keep it dark for a minute.
+    pub still: bool,
     /// Diagnostic output. `Pbr` is the display path.
     pub debug_view: crate::scene_desc::DebugView,
     pub look: crate::scene_desc::Look,
@@ -1819,6 +1836,7 @@ pub fn build_at(
         haze_resolution: scene.render.haze.resolution,
         quality: scene.render.quality,
         time,
+        still: false,
         debug_view: scene.render.debug_view,
         look: scene.render.look,
         camera,

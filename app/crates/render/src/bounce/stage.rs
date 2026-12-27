@@ -101,12 +101,17 @@ pub(crate) struct Input {
 /// The draws light bounces among: every opaque one but the lights' own
 /// bodies, which move, and the room's panels the camera hides or fades.
 pub(crate) fn draws(frame: &Frame, opaque: usize) -> impl Iterator<Item = &Draw> {
-    frame
-        .draws
+    let panel = |draw: &&Draw| {
+        frame.meshes[draw.mesh]
+            .key
+            .starts_with(crate::frame::ROOM_PANEL)
+    };
+    let opaque = &frame.draws[..opaque];
+    let panels = opaque.iter().chain(&frame.draws[frame.looked_through()]);
+    opaque
         .iter()
-        .take(opaque)
-        .chain(&frame.draws[frame.looked_through()])
-        .filter(|draw| !crate::frame::is_luminaire(frame, draw))
+        .filter(move |draw| !panel(draw) && !crate::frame::is_luminaire(frame, draw))
+        .chain(frame.steady(panels.filter(panel)))
 }
 
 pub(crate) fn input(frame: &Frame, opaque: usize, budget: Budget) -> Option<Input> {
@@ -238,8 +243,8 @@ pub(crate) fn input(frame: &Frame, opaque: usize, budget: Budget) -> Option<Inpu
                 * 0.5
         })
         .sum();
-    let panes = frame.draws[crate::glass::draws(frame)]
-        .iter()
+    let panes = crate::glass::steady(frame)
+        .into_iter()
         .map(|draw| Pane {
             model: draw.model,
             vertices: frame.meshes[draw.mesh].vertices.clone(),
@@ -455,7 +460,7 @@ impl Input {
     }
 
     /// A name for everything a bake reads, and `salt`.
-    pub(super) fn digest(&self, salt: &[u8]) -> String {
+    pub(crate) fn digest(&self, salt: &[u8]) -> String {
         use sha2::{Digest as _, Sha256};
         fn vec3(hash: &mut Sha256, at: Vec3) {
             hash.update(bytemuck::bytes_of(&at.to_array()));
