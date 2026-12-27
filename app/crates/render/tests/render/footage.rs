@@ -185,7 +185,10 @@ fn a_sensor_that_catches_more_light_is_less_noisy() {
             );
             scene.render.look.exposure.ev100 = luma_render::photometry::ev100_for_stops(5.0);
             scene.render.look.glare = Some(lens);
-            scene.render.look.optics = Optics { f_stop };
+            scene.render.look.optics = Optics {
+                f_stop,
+                ..Optics::DEFAULT
+            };
             let frame = frame(&catalogue, &scene, 0.05, footage::FRAME_S);
             renderer.render(&frame, WIDTH, HEIGHT, 1).unwrap()
         };

@@ -49,6 +49,7 @@ pub mod image_out;
 pub mod interval_cache;
 pub mod laser;
 mod laser_housing;
+mod lens_blur;
 mod library_housing;
 pub mod light_index;
 pub mod materials;

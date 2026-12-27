@@ -431,10 +431,12 @@ impl Look {
 
     /// Whether this look needs the post chain rather than the single
     /// composite pass. Footage settings count only while footage is on: the
-    /// noise lives in the post chain. The optics only shape what it does.
+    /// noise lives in the post chain. Of the optics only a focus does: the
+    /// rest shape what the chain is there for.
     #[must_use]
     pub fn needs_post(&self) -> bool {
         self.footage.enabled
+            || self.optics.focus != Focus::Everything
             || Self {
                 footage: Footage::OFF,
                 optics: Optics::DEFAULT,
@@ -494,9 +496,8 @@ pub struct Exposure {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Metering {
-    /// An eye: the pupil closes four stops at once, and the retina adapts
-    /// over about a minute and only part of the way, so a bright room still
-    /// looks bright and a light in the face blinds.
+    /// An eye: it adapts part of the way, so a bright room still looks
+    /// bright and a dark one dark.
     #[default]
     Eye,
     /// A video camera's auto exposure: centre weighted, brings what it
@@ -653,26 +654,79 @@ pub struct Sensor {
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Optics {
+    /// The focal length on full frame that sees as much, millimetres: how
+    /// photographers name a field of view, whatever the sensor.
+    pub focal_mm: f32,
     /// The aperture's f-number: how much light the camera gathers, and with
-    /// it how far into the dark it can expose and how noisy that is.
+    /// it how far into the dark it can expose, how noisy that is, and how
+    /// fast what is out of focus blurs.
     pub f_stop: f32,
+    pub focus: Focus,
+    /// Where [`Focus::Manual`] is set, metres.
+    pub focus_m: f32,
+}
+
+/// What the lens is focused on. The blur of the rest is the size its aperture
+/// makes it (`lens_blur.rs`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Focus {
+    /// All of it, as through a pinhole.
+    #[default]
+    Everything,
+    /// The nearest thing in the middle of the picture, as a camera finds it.
+    Auto,
+    Manual,
+}
+
+impl Focus {
+    /// Every choice, in the order they are offered.
+    pub const ALL: [Self; 3] = [Self::Everything, Self::Auto, Self::Manual];
 }
 
 impl Optics {
-    /// A fast zoom or prime wide open, as shows are filmed.
-    pub const DEFAULT: Self = Self { f_stop: 1.8 };
+    /// A fast wide lens, as a phone's main camera and a show film's first.
+    pub const DEFAULT: Self = Self {
+        focal_mm: 26.0,
+        f_stop: 1.8,
+        focus: Focus::Everything,
+        focus_m: 10.0,
+    };
+    pub const FOCAL_MM: std::ops::RangeInclusive<f32> = 12.0..=200.0;
     pub const F_STOP: std::ops::RangeInclusive<f32> = 1.2..=22.0;
+    pub const FOCUS_M: std::ops::RangeInclusive<f32> = 0.3..=100.0;
+    /// Half a full-frame picture's height, millimetres.
+    const HALF_FRAME_MM: f32 = 12.0;
 
     #[must_use]
     pub fn sanitized(self) -> Self {
-        Self {
-            f_stop: if self.f_stop.is_finite() {
-                self.f_stop
-                    .clamp(*Self::F_STOP.start(), *Self::F_STOP.end())
+        let clamp = |value: f32, range: std::ops::RangeInclusive<f32>, fallback: f32| {
+            if value.is_finite() {
+                value.clamp(*range.start(), *range.end())
             } else {
-                Self::DEFAULT.f_stop
-            },
+                fallback
+            }
+        };
+        Self {
+            focal_mm: clamp(self.focal_mm, Self::FOCAL_MM, Self::DEFAULT.focal_mm),
+            f_stop: clamp(self.f_stop, Self::F_STOP, Self::DEFAULT.f_stop),
+            focus: self.focus,
+            focus_m: clamp(self.focus_m, Self::FOCUS_M, Self::DEFAULT.focus_m),
         }
+    }
+
+    /// The vertical field of view this lens has.
+    #[must_use]
+    pub fn fov_y_deg(self) -> f32 {
+        2.0 * (Self::HALF_FRAME_MM / self.sanitized().focal_mm)
+            .atan()
+            .to_degrees()
+    }
+
+    /// The lens that has a vertical field of view of `fov_y_deg`.
+    #[must_use]
+    pub fn focal_mm_for(fov_y_deg: f32) -> f32 {
+        Self::HALF_FRAME_MM / (0.5 * fov_y_deg.to_radians()).tan()
     }
 }
 
@@ -1500,6 +1554,34 @@ fn piece_box(piece: &Piece) -> luma_scene::Aabb {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_focal_length_is_a_field_of_view() {
+        for focal_mm in [12.0, 26.0, 50.0, 200.0] {
+            let lens = Optics {
+                focal_mm,
+                ..Optics::DEFAULT
+            };
+            let back = Optics::focal_mm_for(lens.fov_y_deg());
+            assert!(
+                (back - focal_mm).abs() < 1e-3 * focal_mm,
+                "{focal_mm}: {back}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_look_stored_before_the_lens_had_settings_keeps_the_rest() {
+        let mut stored = serde_json::to_value(Look {
+            glare: Some(Lens::Phone),
+            ..Look::STAGE
+        })
+        .unwrap();
+        stored.as_object_mut().unwrap().remove("optics");
+        let look = Look::stored(&stored.to_string());
+        assert_eq!(look.glare, Some(Lens::Phone));
+        assert_eq!(look.optics, Optics::DEFAULT);
+    }
 
     #[test]
     fn sizing_a_diamond_measures_its_corners_and_keeps_its_foot() {

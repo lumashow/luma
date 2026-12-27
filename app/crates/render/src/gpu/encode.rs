@@ -2721,6 +2721,8 @@ impl Renderer {
                                 (sky.sun_direction, sky.sun_radiance * through)
                             }),
                             room: frame.ambient,
+                            depth: depth_view.clone(),
+                            planes: [CAMERA_NEAR, camera_far],
                         },
                         &output_view,
                         &mut pass_queries,

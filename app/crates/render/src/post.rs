@@ -3,6 +3,8 @@
 //! scene-linear light into [`Post::scene_target`] instead of the output, and
 //! this chain finishes the frame:
 //!
+//! 0. **Focus** (`lens_blur.rs`), when the look has one: what is out of focus
+//!    is blurred before anything else reads the picture.
 //! 1. **Metering** (`post_exposure.wgsl`), by [`Metering`]. A 128-bin
 //!    log-luminance histogram of a quarter of the pixels, centre-weighted,
 //!    joined to those of the last [`METER_S`] seconds: a show's flashes and
@@ -41,7 +43,7 @@ use glam::{Mat4, Vec3};
 
 use crate::gpu::{SCENE_FORMAT, UNCLEARED};
 use crate::psf;
-use crate::scene_desc::{Lens, Look, Metering, Quality};
+use crate::scene_desc::{Focus, Lens, Look, Metering, Quality};
 
 const GLARE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 /// The glare's FFT grid, texels across and down, by quality. The frame is
@@ -171,6 +173,10 @@ pub(crate) struct PostFrame {
     pub sun: Option<(Vec3, Vec3)>,
     /// The room's own light, which no show plays: the house lights.
     pub room: Vec3,
+    /// How deep each pixel's surface is, and the planes it is measured
+    /// between, metres.
+    pub depth: wgpu::TextureView,
+    pub planes: [f32; 2],
 }
 
 /// What a live view shows. When it changes, or jumps, the picture is a cut to
@@ -252,6 +258,7 @@ impl Fft {
 }
 
 pub(crate) struct Pipelines {
+    lens_blur: crate::lens_blur::Pipelines,
     exposure_layout: wgpu::BindGroupLayout,
     histogram: wgpu::ComputePipeline,
     adapt: wgpu::ComputePipeline,
@@ -543,6 +550,7 @@ impl Pipelines {
         });
 
         Self {
+            lens_blur: crate::lens_blur::Pipelines::new(device),
             exposure_layout,
             histogram,
             adapt,
@@ -675,6 +683,7 @@ struct Targets {
 
 pub(crate) struct Post {
     targets: Option<Targets>,
+    lens_blur: crate::lens_blur::LensBlur,
     histogram: wgpu::Buffer,
     remembered: wgpu::Buffer,
     state: wgpu::Buffer,
@@ -698,6 +707,7 @@ impl Post {
         };
         Self {
             targets: None,
+            lens_blur: crate::lens_blur::LensBlur::new(device),
             histogram: buffer(
                 "post-histogram",
                 HISTOGRAM_SLOTS * 4,
@@ -856,6 +866,27 @@ impl Post {
             (frame.time - last).max(0.0).min(MAX_ADAPT_STEP_S)
         });
         self.last_adapt = Some(frame.time);
+        let scene = if look.optics.focus == Focus::Everything {
+            targets.scene.clone()
+        } else {
+            self.lens_blur.encode(
+                &pipelines.lens_blur,
+                device,
+                queue,
+                encoder,
+                pass_queries,
+                &crate::lens_blur::View {
+                    look: &look,
+                    quality: frame.quality,
+                    fov_y_deg: frame.fov_y_deg,
+                    depth: &frame.depth,
+                    planes: frame.planes,
+                    since: (!snap).then_some(dt),
+                },
+                &targets.scene,
+                targets.size,
+            )
+        };
         queue.write_buffer(
             &self.meter,
             0,
@@ -893,7 +924,7 @@ impl Post {
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&targets.scene),
+                    resource: wgpu::BindingResource::TextureView(&scene),
                 },
                 wgpu::BindGroupEntry {
                     binding: 2,
@@ -972,7 +1003,7 @@ impl Post {
                         },
                         wgpu::BindGroupEntry {
                             binding: 1,
-                            resource: wgpu::BindingResource::TextureView(&targets.scene),
+                            resource: wgpu::BindingResource::TextureView(&scene),
                         },
                         wgpu::BindGroupEntry {
                             binding: 2,
@@ -1085,7 +1116,7 @@ impl Post {
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&targets.scene),
+                    resource: wgpu::BindingResource::TextureView(&scene),
                 },
                 wgpu::BindGroupEntry {
                     binding: 2,
@@ -1118,7 +1149,10 @@ impl Post {
     }
 }
 
-fn attachment(view: &wgpu::TextureView, clear: bool) -> wgpu::RenderPassColorAttachment<'_> {
+pub(crate) fn attachment(
+    view: &wgpu::TextureView,
+    clear: bool,
+) -> wgpu::RenderPassColorAttachment<'_> {
     wgpu::RenderPassColorAttachment {
         view,
         resolve_target: None,

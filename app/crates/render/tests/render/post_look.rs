@@ -499,7 +499,10 @@ fn a_view_that_opens_on_the_dark_takes_the_first_light_as_it_comes() {
 fn a_stopped_down_camera_sees_less_far_into_the_dark() {
     let dark = |f_stop| {
         let look = Look {
-            optics: Optics { f_stop },
+            optics: Optics {
+                f_stop,
+                ..Optics::DEFAULT
+            },
             ..metered_by(Metering::Camera)
         };
         alone(&hazy_frame(0.03, 0.4, 0.3, look))

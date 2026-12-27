@@ -6,9 +6,9 @@ use super::{fixture_surface_frame, region_mean};
 use crate::frame::{Camera, DirectionalLight, FixtureCone, Frame};
 use crate::gpu::Renderer;
 
-const SIZE: (u32, u32) = (320, 240);
+pub(super) const SIZE: (u32, u32) = (320, 240);
 
-fn person(x: f32) -> Person {
+pub(super) fn person(x: f32) -> Person {
     let library = Library::shipped();
     let mut clothes = [Cloth::plain(Vec3::splat(0.4)); luma_crowd::COLORS];
     clothes[1] = Cloth::plain(Vec3::splat(0.05));
@@ -33,7 +33,7 @@ fn person(x: f32) -> Person {
 
 /// A dark stage floor with `count` lamps close together in front of the
 /// origin, that share one lamp's light.
-fn stage(count: usize) -> Frame {
+pub(super) fn stage(count: usize) -> Frame {
     let mut frame = fixture_surface_frame(1);
     let lamp = frame.fixture_cones[0].clone();
     frame.ambient = Vec3::ZERO;

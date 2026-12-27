@@ -2,6 +2,7 @@ mod bounce;
 mod crowd;
 mod haze;
 mod haze_sim;
+mod lens_blur;
 mod quality;
 mod resize;
 mod shadows;
