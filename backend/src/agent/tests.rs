@@ -3369,6 +3369,12 @@ async fn first_message_on_signed_out_claude(picked: bool) -> (String, bool) {
         .await
         .unwrap();
     let service = AgentService::new(fixture.services.clone());
+    // What a host is told before it sends agrees with what the turn does.
+    use super::engine::{auth, catalog::Service};
+    let unready = service.unready(Service::Claude).await;
+    assert_eq!(unready.is_some(), picked, "{unready:?}");
+    assert!(unready.is_none_or(|error| auth::signed_out(&error.to_string())));
+    assert!(service.unready(Service::Codex).await.is_none());
     let mut stream = service.turn(&fixture.thread_id, "Light the chorus".to_string().into());
     tokio::time::timeout(std::time::Duration::from_secs(30), drain(&mut stream))
         .await
