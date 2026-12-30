@@ -35,6 +35,9 @@ const LEAST_PIXELS: f64 = 1.0e6;
 /// takes less than [`Self::WORTH`] of the GPU's time for the pixels it gave
 /// up is taken back, and frames that slow at that size are left alone after
 /// it.
+///
+/// A stage still under [`Self::LEAST_RATE`] once its pixels have nothing left
+/// to give is one this level is too much for ([`Self::observe`]'s answer).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct DynamicBudget {
     factor: f64,
@@ -85,19 +88,24 @@ impl DynamicBudget {
     const BACK: f32 = 0.1;
     const MOST: f32 = 0.9;
     const SETTLE: u32 = 6;
+    /// Frames a second. One for every level: Low asks for 120, and a machine
+    /// that holds Medium at 50 is better off there.
+    const LEAST_RATE: f32 = 30.0;
 
     pub(super) fn factor(&self) -> f64 {
         self.factor
     }
 
-    pub(super) fn observe(&mut self, frame_ms: f32, gpu_ms: Option<f32>, rate: f32) {
+    /// Whether the level is too much for the machine.
+    pub(super) fn observe(&mut self, frame_ms: f32, gpu_ms: Option<f32>, rate: f32) -> bool {
         if !frame_ms.is_finite() || rate <= 0.0 {
-            return;
+            return false;
         }
         if self.settling > 0 {
             self.settling -= 1;
-            return;
+            return false;
         }
+        let mut too_much = false;
         let allowed = 1_000.0 / rate;
         // The part of the frame its pixels account for: all of it, for
         // giving pixels back, until the GPU's time is known.
@@ -120,7 +128,7 @@ impl DynamicBudget {
                 self.late_gpu_ms / self.late as f32,
             );
             (self.late, self.late_ms, self.late_gpu_ms) = (0, 0.0, 0.0);
-            self.late_run(mean, gpu, allowed);
+            too_much = !self.late_run(mean, gpu, allowed) && mean > 1_000.0 / Self::LEAST_RATE;
         }
         if self.seen as f32 >= rate * 2.0 {
             let most = self.roomy as f32 >= self.seen as f32 * Self::MOST;
@@ -129,13 +137,19 @@ impl DynamicBudget {
                 self.resize((self.factor * f64::from(1.0 + Self::BACK)).min(1.0));
             }
         }
+        too_much
     }
 
-    fn late_run(&mut self, mean: f32, gpu: f32, allowed: f32) {
+    /// False once the GPU is what the frames wait on and fewer pixels would
+    /// not help it.
+    fn late_run(&mut self, mean: f32, gpu: f32, allowed: f32) -> bool {
         let same =
             |(share, time): (f64, f32)| share == self.factor && (gpu / time - 1.0).abs() < 0.2;
-        if gpu < mean * Self::WORTH || self.futile.is_some_and(same) {
-            return;
+        if gpu < mean * Self::WORTH {
+            return true;
+        }
+        if self.futile.is_some_and(same) {
+            return false;
         }
         self.futile = None;
         if let Some((share, before)) = self.stepped.take() {
@@ -146,7 +160,7 @@ impl DynamicBudget {
             if bought < Self::WORTH * gave {
                 self.futile = Some((share, before));
                 self.resize(share);
-                return;
+                return true;
             }
         }
         // The GPU's time goes with the pixels and the rest stays, so this
@@ -158,6 +172,7 @@ impl DynamicBudget {
         if self.factor != from {
             self.stepped = Some((from, gpu));
         }
+        self.factor != from
     }
 
     fn resize(&mut self, factor: f64) {
@@ -167,6 +182,17 @@ impl DynamicBudget {
             (self.seen, self.roomy) = (0, 0);
         }
     }
+}
+
+/// Whether the stage may lower its own quality level.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum Lowering {
+    #[default]
+    Allowed,
+    /// The level proved too much; the next [`Visualizer::frame`] lowers it.
+    Due,
+    /// The person picked the level on this stage, so it stays.
+    Off,
 }
 
 /// `percent` is the operator's own `render_scale` setting, and it
@@ -249,6 +275,46 @@ mod render_scale_tests {
             let settled = budget.factor();
             let (_, steps) = run(&mut budget, load, rate, 200_000);
             assert_eq!((steps, budget.factor()), (0, settled), "{rate} fps hunts");
+        }
+    }
+
+    /// Whether `frames` frames of a load as in [`run`] find the level too much.
+    fn too_much((fixed, full): (f32, f32), rate: f32, frames: u32) -> bool {
+        let mut budget = DynamicBudget::default();
+        (0..frames).any(|_| {
+            let gpu = full * budget.factor() as f32;
+            budget.observe(fixed + gpu, Some(gpu), rate)
+        })
+    }
+
+    #[test]
+    fn a_level_is_too_much_once_fewer_pixels_cannot_bring_it_to_a_watchable_rate() {
+        // Pixels go first, and here they are enough.
+        assert!(!too_much((5.0, 60.0), 30.0, 100_000));
+        assert!(too_much((5.0, 400.0), 30.0, 1_000));
+        // Short of the level's own rate, but watchable.
+        assert!(!too_much((2.0, 100.0), 120.0, 100_000));
+        // The GPU is not what it waits on.
+        assert!(!too_much((60.0, 5.0), 30.0, 100_000));
+        // A window whose pixels are already as few as they go.
+        let mut small = DynamicBudget::default();
+        assert!((0..1_000).any(|_| small.observe(60.0, Some(50.0), 30.0)));
+    }
+
+    #[test]
+    fn a_slow_moment_does_not_make_a_level_too_much() {
+        let mut budget = DynamicBudget::default();
+        for _ in 0..200 {
+            for frame in 0..100 {
+                let gpu = if frame < 20 { 80.0 } else { 10.0 };
+                assert!(!budget.observe(2.0 + gpu, Some(gpu), 30.0));
+            }
+        }
+        for _ in 0..1_000 {
+            assert!(
+                !budget.observe(60.0, None, 30.0),
+                "nothing says it is the GPU"
+            );
         }
     }
 

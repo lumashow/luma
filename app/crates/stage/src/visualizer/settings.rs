@@ -491,12 +491,36 @@ pub(super) fn set_view_quality(s: &mut Luma, quality: scene_desc::Quality) {
     let Some(state) = crate::visualizer_mut(s) else {
         return;
     };
-    if state.render_controls.quality == quality {
-        return;
-    }
-    state.render_controls.quality = quality;
-    state.stage.borrow_mut().dynamic = DynamicBudget::default();
+    state.draw_at(quality);
+    state.stage.borrow_mut().lowering = Lowering::Off;
     write_view_setting(s, key::STAGE_QUALITY, quality.as_str().to_string());
+}
+
+impl Visualizer {
+    fn draw_at(&mut self, quality: scene_desc::Quality) {
+        self.render_controls.quality = quality;
+        self.stage.borrow_mut().dynamic = DynamicBudget::default();
+    }
+
+    /// One level down, if this one proved too much for the machine. Not saved:
+    /// what slowed it may be this venue or other work on the GPU, so the next
+    /// stage opened starts at the person's own level again.
+    pub(super) fn lower_quality(&mut self) -> bool {
+        if self.stage.borrow().lowering != Lowering::Due {
+            return false;
+        }
+        self.stage.borrow_mut().lowering = Lowering::Allowed;
+        let (quality, name) = match self.render_controls.quality {
+            scene_desc::Quality::High => (scene_desc::Quality::Medium, "Medium"),
+            scene_desc::Quality::Medium => (scene_desc::Quality::Low, "Low"),
+            scene_desc::Quality::Low => return false,
+        };
+        log::info!("the stage lowered its quality to {name}");
+        self.draw_at(quality);
+        let notice = format!("Quality lowered to {name} to keep up");
+        self.stage.borrow_mut().exports.show(notice);
+        true
+    }
 }
 
 /// Deliberately not the settings page's write: that one re-reads the whole
