@@ -881,6 +881,24 @@ impl AgentService {
         engine::install::install(service, self.services.storage().path()).await
     }
 
+    /// Why a message to `service` could not be answered, to say before it is
+    /// sent ([`engine::providers::unready`]). Nothing, for a person who never
+    /// picked an agent and has another signed in: their first message runs on
+    /// that one.
+    pub async fn unready(&self, service: engine::catalog::Service) -> Option<AgentError> {
+        let cwd = self.services.storage().path();
+        let unready = engine::providers::unready(service, cwd).await?;
+        let picked = self
+            .settings()
+            .await
+            .is_ok_and(|settings| crate::settings::agent_picked(&settings));
+        (picked
+            || engine::providers::signed_in_instead(service, cwd)
+                .await
+                .is_none())
+        .then_some(unready)
+    }
+
     /// Run `service`'s own sign-in, for a turn that failed because its CLI
     /// has no login ([`engine::auth::signed_out`]). The CLI opens the browser;
     /// this returns once the login is saved.

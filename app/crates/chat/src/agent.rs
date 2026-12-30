@@ -149,6 +149,20 @@ impl Agent {
         }
     }
 
+    /// See [`AgentService::unready`]. A run that reaches no service has its
+    /// turns refused for that instead.
+    pub fn unready(
+        &self,
+        service: Service,
+    ) -> impl std::future::Future<Output = Option<String>> + use<> {
+        let agent = self.service.clone();
+        let task = reachable().then(|| {
+            self.runtime
+                .spawn(async move { agent.unready(service).await.map(|e| e.to_string()) })
+        });
+        async move { task?.await.ok().flatten() }
+    }
+
     pub fn sign_in(
         &self,
         service: Service,

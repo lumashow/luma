@@ -432,6 +432,15 @@ impl Event {
             .coded(failure)
     }
 
+    /// A message was not sent, because `engine` had first to be installed or
+    /// signed in to (`step`: `install`, `sign_in`).
+    #[must_use]
+    pub fn agent_unready(engine: &'static str, step: &'static str) -> Self {
+        Self::new("agent_unready")
+            .with("engine", Value::Fixed(engine))
+            .with("step", Value::Fixed(step))
+    }
+
     /// The person stopped the turn before the agent was done.
     #[must_use]
     pub fn agent_turn_stopped(engine: &'static str, about: &'static str, took: Duration) -> Self {
@@ -1265,6 +1274,7 @@ mod tests {
             Event::agent_turn_finished("claude", "score", Duration::from_secs(90)),
             Event::agent_turn_failed("claude", "score", "provider_status", &Failure::read(text)),
             Event::agent_turn_stopped("claude", "score", Duration::from_secs(9)),
+            Event::agent_unready("claude", "sign_in"),
             Event::cell_finished("ok"),
             Event::cell_raised(text),
             Event::cell_lost(text),

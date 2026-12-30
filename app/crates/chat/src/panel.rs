@@ -10,6 +10,7 @@ use luma_lib::agent::{
 };
 use luma_lib::database::local::feedback::{Feedback, Target as FeedbackTarget, Verdict};
 use luma_lib::models::agent_threads::AgentThreadDetail;
+use luma_lib::usage::Event;
 use luma_ui::icons::IconName;
 use luma_ui::node::{AgentNode as _, Role as NodeRole};
 use rune::{Cursor, Cx, El, GrowthSpec, ScrollSpec, Tx, col, el, memo, row, text};
@@ -331,6 +332,19 @@ impl Panel {
         }
     }
 
+    /// The transcript already shows the error, as it does a failed turn's.
+    fn error_recorded(&self) -> bool {
+        self.error.is_some() && self.transcript.failure() == self.error.as_deref()
+    }
+
+    /// What has to be done before a message is worth sending, found by
+    /// [`check`]. Not what a turn failed for: only another one can say whether
+    /// that still stands.
+    fn unready(&self) -> Option<(Service, Fix)> {
+        self.fix_offer()
+            .filter(|_| !self.is_streaming() && !self.error_recorded())
+    }
+
     fn resumable(&self) -> bool {
         !self.read_only
             && !self.is_streaming()
@@ -604,7 +618,7 @@ fn receive(
                     select_model(s, &key, selection, tx);
                 }
                 Err(error) => p.error = Some(error),
-                _ => {}
+                _ => check(s, &key),
             }
             flush(s, &key, tx);
         });
@@ -701,10 +715,15 @@ pub(crate) fn select_model(s: &mut Luma, key: &PanelKey, selection: Selection, _
         }
         match result {
             Ok(thread) => {
+                // What the last agent needed is not this one's.
+                if p.fix_offer().is_some() {
+                    p.error = None;
+                }
                 p.selection = Selection::from_thread(&thread).ok();
                 if let Some(service) = p.selection.as_ref().map(|selection| selection.service) {
                     model_picker::browse(s, &key, service);
                 }
+                check(s, &key);
             }
             Err(error) => p.error = Some(error),
         }
@@ -712,6 +731,32 @@ pub(crate) fn select_model(s: &mut Luma, key: &PanelKey, selection: Selection, _
             select_model(s, &key, selection, tx);
         }
         flush(s, &key, tx);
+    });
+}
+
+/// Ask whether the conversation's agent can answer, so that what is missing is
+/// said before a message is sent and not by its failure.
+fn check(s: &mut Luma, key: &PanelKey) {
+    let Some(p) = panel(s, key) else {
+        return;
+    };
+    let Some(service) = p.selection.as_ref().map(|selection| selection.service) else {
+        return;
+    };
+    let read = p.reads;
+    let pending = p.agent.unready(service);
+    let key = key.clone();
+    s.spawn(pending, move |s, unready, _| {
+        let Some(p) = panel_mut(s, &key).filter(|p| {
+            p.reads == read
+                && !p.is_streaming()
+                && p.selection.as_ref().map(|selection| selection.service) == Some(service)
+        }) else {
+            return;
+        };
+        if unready.is_some() || p.fix_offer().is_some() {
+            p.error = unready;
+        }
     });
 }
 
@@ -736,7 +781,11 @@ fn fix(s: &mut Luma, key: &PanelKey) {
         if let Some(p) = panel_mut(s, &key) {
             if p.reads == read {
                 p.fixing = false;
-                p.error = result.err();
+                match result {
+                    // An agent just installed may still want a sign-in.
+                    Ok(()) => check(s, &key),
+                    Err(error) => p.error = Some(error),
+                }
             }
         }
     });
@@ -858,10 +907,24 @@ pub(crate) fn send_comment(
 }
 
 fn post(s: &mut Luma, key: &PanelKey, message: Message, tx: &mut Tx) {
-    if let Some(p) = panel_mut(s, key) {
+    let Some(p) = panel_mut(s, key) else {
+        return;
+    };
+    let Some((service, fix)) = p.unready() else {
         p.outbox.hold(message);
         flush(s, key, tx);
-    }
+        return;
+    };
+    p.give_back(message);
+    s.library.usage(Event::agent_unready(
+        service.engine().key(),
+        match fix {
+            Fix::Install => "install",
+            Fix::SignIn => "sign_in",
+        },
+    ));
+    // It may have been done elsewhere, in a terminal or in Settings.
+    check(s, key);
 }
 
 /// Send what is held if nothing is left to wait for.
@@ -1614,8 +1677,7 @@ fn footer_view(s: &Luma, p: &Panel, centered: bool, cx: &mut Cx<Luma>) -> El {
         column = column.child(resume_strip(key, theme));
     }
     let fix = p.fix_offer().map(|(service, fix)| (service, fix, p.fixing));
-    let recorded = p.error.is_some() && p.transcript.failure() == p.error.as_deref();
-    if let Some(strip) = error_strip(p.error.as_deref(), recorded, fix, key, theme) {
+    if let Some(strip) = error_strip(p.error.as_deref(), p.error_recorded(), fix, key, theme) {
         column = column.child(strip);
     }
     crate::subagents::pill(&p.subagents, key, &footer_key(key), theme);
@@ -1681,16 +1743,13 @@ fn resume_strip(key: &PanelKey, theme: &Theme) -> El {
 }
 
 /// What the strip under the composer says, if anything. A failure the
-/// transcript already shows (`recorded`) is not said twice: the strip is then
-/// only where its fix is offered, named in a few words. A missing CLI is said
-/// plainly rather than with the directories Luma searched.
+/// transcript already shows (`recorded`) is not said twice. What has a fix is
+/// named in the few words that fit beside its button.
 fn strip_text(error: Option<&str>, recorded: bool, fix: Option<(Service, Fix)>) -> Option<String> {
     let error = error?;
     match fix {
         Some((service, Fix::Install)) => Some(format!("{} isn't installed.", service.label())),
-        Some((service, Fix::SignIn)) if recorded => {
-            Some(format!("{} isn't signed in.", service.label()))
-        }
+        Some((service, Fix::SignIn)) => Some(format!("{} isn't signed in.", service.label())),
         None if recorded => None,
         _ => Some(error.to_string()),
     }
@@ -1719,21 +1778,25 @@ fn error_strip(
         .child(
             text(error.clone())
                 .font(luma_ui::fonts::sans(11.0, luma_ui::fonts::REGULAR))
-                .color(theme.danger)
+                .color(if fix_offer.is_some() {
+                    theme.text_muted
+                } else {
+                    theme.danger
+                })
                 .truncate()
                 .shrink()
                 .agent_node(NodeRole::Text, error),
         );
-    if let Some((service, fix_kind, running)) = fix_offer {
+    if let Some((_, fix_kind, running)) = fix_offer {
         let label = match (fix_kind, running) {
-            (Fix::SignIn, true) => "Finish in your browser…".to_string(),
-            (Fix::SignIn, false) => format!("Sign in to {}", service.label()),
-            (Fix::Install, true) => format!("Installing {}…", service.label()),
-            (Fix::Install, false) => format!("Install {}", service.label()),
+            (Fix::SignIn, true) => "Finish in your browser…",
+            (Fix::SignIn, false) => "Sign in",
+            (Fix::Install, true) => "Installing…",
+            (Fix::Install, false) => "Install",
         };
         let key = key.clone();
         strip = strip.child(
-            luma_ui::button(&label, luma_ui::Enabled::from(!running))
+            luma_ui::button(label, luma_ui::Enabled::from(!running))
                 .key(format!("{}/fix", key.scope()))
                 .on_press(move |s: &mut Luma| fix(s, &key))
                 .agent_node(NodeRole::Button, label)
@@ -1753,12 +1816,11 @@ mod tests {
         let sign_in = Some((Service::Claude, Fix::SignIn));
         // Not on the thread: the strip is the only place it can be read.
         assert_eq!(strip_text(reason, false, None).as_deref(), reason);
-        assert_eq!(strip_text(reason, false, sign_in).as_deref(), reason);
         // On the thread: silent, unless it is where the fix is offered.
         assert_eq!(strip_text(reason, true, None), None);
-        let named = strip_text(reason, true, sign_in).expect("the fix needs its strip");
-        assert!(named.len() < reason.unwrap().len(), "{named}");
         for recorded in [false, true] {
+            let named = strip_text(reason, recorded, sign_in).expect("the fix needs its strip");
+            assert!(named.len() < reason.unwrap().len(), "{named}");
             assert_eq!(
                 strip_text(reason, recorded, Some((Service::Codex, Fix::Install))).as_deref(),
                 Some("Codex isn't installed.")

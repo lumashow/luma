@@ -60,6 +60,11 @@ pub async fn read(service: Service, cwd: &Path) -> Provider {
 /// The account `service`'s CLI is signed in with; `None` when it is signed
 /// out, not installed or does not answer.
 async fn account(service: Service, cwd: &Path) -> Option<Account> {
+    logged(service, "account", ask_account(service, cwd).await)
+}
+
+/// `Ok(None)` when the CLI says nobody is signed in.
+async fn ask_account(service: Service, cwd: &Path) -> Result<Option<Account>, AgentError> {
     let account = async {
         match service {
             Service::Claude => claude::account(cwd).await,
@@ -68,11 +73,29 @@ async fn account(service: Service, cwd: &Path) -> Option<Account> {
             Service::OpenRouter | Service::Vercel | Service::Custom => Ok(None),
         }
     };
-    logged(
-        service,
-        "account",
-        flatten(tokio::time::timeout(TIMEOUT, account).await),
-    )
+    flatten(tokio::time::timeout(TIMEOUT, account).await)
+}
+
+/// What a turn on `service` would fail for before it began: its CLI is not
+/// installed, or nobody is signed in to it. A CLI that will not say is left
+/// for the turn to find out about.
+pub async fn unready(service: Service, cwd: &Path) -> Option<AgentError> {
+    if service.provider().is_some() {
+        return None;
+    }
+    match ask_account(service, cwd).await {
+        Ok(None) => Some(Fault::SignedOut.because(format!(
+            "{} isn't signed in. Sign in, then send.",
+            service.label()
+        ))),
+        Err(
+            error @ AgentError::Failed {
+                fault: Fault::NotInstalled,
+                ..
+            },
+        ) => Some(error),
+        _ => None,
+    }
 }
 
 /// The subscription agents a person who has not picked can fall back on, in
