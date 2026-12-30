@@ -243,6 +243,7 @@ struct Stage {
     /// steady state; a sustained non-zero run is tenancy churning.
     last_shadow_maps: Option<u32>,
     dynamic: DynamicBudget,
+    lowering: Lowering,
     /// When the stage last asked for another frame, and when its prepaint last
     /// ran. Together these separate the two ways a frame can be late: the UI
     /// thread never ran one, or it ran one that took too long to reach the

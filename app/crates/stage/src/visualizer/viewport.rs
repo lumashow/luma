@@ -521,12 +521,17 @@ impl Visualizer {
                                             // behind another frame is none of
                                             // this one's time.
                                             if window_active {
-                                                stage.dynamic.observe(
-                                                    stage.last_work.total_ms()
-                                                        + ms(drawn.encode + drawn.gpu),
-                                                    stage.last_gpu_ms,
+                                                let frame_ms = stage.last_work.total_ms()
+                                                    + ms(drawn.encode + drawn.gpu);
+                                                let gpu_ms = stage.last_gpu_ms;
+                                                let too_much = stage.dynamic.observe(
+                                                    frame_ms,
+                                                    gpu_ms,
                                                     key_controls.quality.frame_rate(),
                                                 );
+                                                if too_much && stage.lowering == Lowering::Allowed {
+                                                    stage.lowering = Lowering::Due;
+                                                }
                                             }
                                             if let Some((_, timings)) = &drawn.profiled {
                                                 stage.last_cpu_ms =
@@ -677,8 +682,9 @@ impl Visualizer {
             && self.selection_gizmo_space() != luma_scene::gizmo::GizmoSpace::DISABLED;
         let changed = bottom_bar_visible != self.bottom_bar_visible;
         self.bottom_bar_visible = bottom_bar_visible;
+        let lowered = self.lower_quality();
         let expired = self.stage.borrow_mut().exports.expire(tx);
-        changed || expired || tour_changed
+        changed || expired || tour_changed || lowered
     }
 }
 

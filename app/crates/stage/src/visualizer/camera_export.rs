@@ -97,7 +97,7 @@ impl Exports {
         }
     }
 
-    fn show(&mut self, message: String) {
+    pub(super) fn show(&mut self, message: String) {
         self.notice = Some((message, Instant::now()));
     }
 
