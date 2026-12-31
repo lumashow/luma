@@ -46,7 +46,6 @@ use crate::overlay::OverlayDepth;
 const REFERENCE_GEOMETRY_SHADOW_SAMPLES: f32 = 2.0;
 
 impl Renderer {
-    #[profiling::function]
     pub(super) fn submit_readback(
         &mut self,
         frame: &Frame,
@@ -59,6 +58,7 @@ impl Renderer {
         measure: bool,
         turn: &dyn Fn(),
     ) -> PendingFrame {
+        profiling::scope!("submit_readback");
         assert!(
             slot < PRESENTATION_SLOTS,
             "presentation slot is bounded to the target count"

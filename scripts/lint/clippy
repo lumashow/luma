@@ -1,0 +1,135 @@
+#!/usr/bin/env python3
+"""Run clippy over both workspaces and fail where a file got worse.
+
+    scripts/lint/clippy                    compare with the baseline
+    scripts/lint/clippy --update [file…]   record these files' counts (default: all)
+
+`baseline.txt` holds, for each file, how many findings of each rule it has. A
+count may fall, never rise, and a file that is not listed must have none. When
+you clean a file up, record it with --update, so the count stays down.
+
+CI counts on Linux. Code behind `cfg(target_os)` is counted only on its own
+system, so name the files you mean to record rather than updating them all.
+"""
+
+import argparse
+import collections
+import json
+import os
+import pathlib
+import subprocess
+import sys
+
+HERE = pathlib.Path(__file__).resolve().parent
+REPO = HERE.parents[1]
+BASELINE = HERE / "baseline.txt"
+
+# On top of clippy's defaults. Limits are in clippy.toml.
+RULES = [
+    # Too much in one place.
+    "too_many_lines",
+    "cognitive_complexity",
+    "excessive_nesting",
+    # A mode spelled as flags, or an enum matched so a new variant goes unseen.
+    "fn_params_excessive_bools",
+    "struct_excessive_bools",
+    "wildcard_enum_match_arm",
+    # Panics, and failures nobody hears about.
+    "unwrap_used",
+    "expect_used",
+    "let_underscore_must_use",
+    "unused_result_ok",
+    "map_err_ignore",
+    # Silencing any of these takes a reason.
+    "allow_attributes_without_reason",
+]
+
+
+def start(workspace):
+    flags = [flag for rule in RULES for flag in ("-W", f"clippy::{rule}")]
+    return subprocess.Popen(
+        ["cargo", "clippy", "--quiet", "--workspace", "--lib", "--bins"]
+        + ["--message-format=json", "--", *flags],
+        cwd=REPO / workspace,
+        env={**os.environ, "CLIPPY_CONF_DIR": str(HERE)},
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+
+
+def findings(workspace, process):
+    """Each finding as (file, rule) -> {(line, column): message}."""
+    found = collections.defaultdict(dict)
+    for line in process.stdout:
+        report = json.loads(line)
+        if report["reason"] != "compiler-message":
+            continue
+        message = report["message"]
+        if message["level"] == "error":
+            print(message["rendered"], file=sys.stderr)
+        rule = (message["code"] or {}).get("code", "")
+        if not rule.startswith("clippy::"):
+            continue
+        span = next(span for span in message["spans"] if span["is_primary"])
+        path = (REPO / workspace / span["file_name"]).resolve()
+        if path.is_relative_to(REPO):
+            key = (path.relative_to(REPO).as_posix(), rule.removeprefix("clippy::"))
+            found[key][span["line_start"], span["column_start"]] = message["message"]
+    if process.wait() != 0:
+        sys.exit(f"clippy could not build {workspace}/")
+    return found
+
+
+def read_baseline():
+    counts = {}
+    for line in BASELINE.read_text().splitlines():
+        path, *rules = line.split()
+        for rule in rules:
+            name, count = rule.split("=")
+            counts[path, name] = int(count)
+    return counts
+
+
+def write_baseline(counts):
+    files = collections.defaultdict(list)
+    for (path, rule), count in sorted(counts.items()):
+        files[path].append(f"{rule}={count}")
+    BASELINE.write_text("".join(f"{path} {' '.join(rules)}\n" for path, rules in files.items()))
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    parser.add_argument("--update", nargs="*", metavar="file")
+    args = parser.parse_args()
+
+    # Both at once: each workspace has its own target directory.
+    runs = {workspace: start(workspace) for workspace in ("backend", "app")}
+    found = {}
+    for workspace, process in runs.items():
+        found |= findings(workspace, process)
+    now = {key: len(places) for key, places in found.items()}
+
+    if args.update is not None:
+        chosen = {pathlib.Path(file).resolve().relative_to(REPO).as_posix() for file in args.update}
+        if chosen:
+            kept = {key: n for key, n in read_baseline().items() if key[0] not in chosen}
+            now = kept | {key: n for key, n in now.items() if key[0] in chosen}
+        write_baseline(now)
+        return
+
+    baseline = read_baseline()
+    worse = {key: n for key, n in now.items() if n > baseline.get(key, 0)}
+    for (path, rule), count in sorted(worse.items()):
+        print(f"\n{path}: {count} {rule}, was {baseline.get((path, rule), 0)}")
+        for (line, _), message in sorted(found[path, rule].items()):
+            print(f"  {path}:{line}: {message}")
+    if worse:
+        sys.exit("\nFix the new ones. Clippy cannot say which are new, so all in the file are listed.")
+    better = sum(n - now.get(key, 0) for key, n in baseline.items())
+    print(f"clippy: {sum(now.values())} findings, none new, {better} fewer than recorded")
+
+
+if __name__ == "__main__":
+    main()

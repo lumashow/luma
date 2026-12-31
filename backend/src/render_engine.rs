@@ -116,8 +116,8 @@ impl RenderEngine {
     /// an out-of-order or repeated sample is as valid as an in-order one; the
     /// only shared state is the scratch arena, which is why this takes the same
     /// lock the loop does rather than handing the scene out.
-    #[profiling::function]
     pub fn sample(&self, t: f32) -> Option<UniverseState> {
+        profiling::scope!("sample");
         let mut guard = self.inner.lock().expect("render engine poisoned");
         // Inside the lock: what is left of the function's time was the wait.
         profiling::scope!("evaluate");

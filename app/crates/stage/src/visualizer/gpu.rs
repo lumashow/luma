@@ -204,8 +204,8 @@ impl Gpu {
     ///
     /// The caller submits when [`Self::waits`] says nothing stands in the way,
     /// and calls [`Self::held`] on the prepaints in between.
-    #[profiling::function]
     pub(super) fn submit(&mut self, input: LiveFrameInputs<'_>) -> Result<(), String> {
+        profiling::scope!("submit");
         let LiveFrameInputs {
             scene,
             definitions,

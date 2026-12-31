@@ -60,6 +60,10 @@ jobs:
       - name: Check the developer tools
         run: ../scripts/runners/box cargo check -p luma-app --features sample,perf --bins
         working-directory: app
+      # Here rather than in a job of its own: clippy reuses the dependencies
+      # `cargo check` just built.
+      - name: Check that no file has new clippy findings
+        run: scripts/runners/box scripts/lint/clippy
       - name: Save the box's cache
         if: ${{ !cancelled() && github.event_name == 'push' && steps.cache.outputs.cache-hit != 'true' }}
         uses: actions/cache/save@v4
