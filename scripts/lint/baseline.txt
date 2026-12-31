@@ -137,7 +137,7 @@ app/crates/render/src/gpu/readback.rs chunks_exact_to_as_chunks=1 expect_used=3 
 app/crates/render/src/gpu/renderer.rs cast_lossless=2 expect_used=4 fn_params_excessive_bools=3 similar_names=1 too_many_arguments=1 too_many_lines=1
 app/crates/render/src/gpu/scene_pipelines.rs items_after_statements=6 too_many_lines=1
 app/crates/render/src/gpu/stats.rs doc_markdown=1 expect_used=1
-app/crates/render/src/gpu/target_memory.rs unnecessary_lazy_evaluations=2 wildcard_enum_match_arm=1
+app/crates/render/src/gpu/target_memory.rs unnecessary_lazy_evaluations=2 unused_self=2 wildcard_enum_match_arm=1
 app/crates/render/src/gpu/targets.rs expect_used=6 fn_params_excessive_bools=1 too_many_arguments=1 too_many_lines=1
 app/crates/render/src/gpu/wgsl.rs expect_used=2
 app/crates/render/src/haze_compact.rs allow_attributes_without_reason=2 cognitive_complexity=1 expect_used=6 fn_params_excessive_bools=5 inconsistent_struct_constructor=1 let_underscore_must_use=2 struct_excessive_bools=1 too_many_lines=2 unwrap_used=5
