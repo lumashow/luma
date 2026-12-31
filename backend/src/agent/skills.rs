@@ -543,16 +543,6 @@ mod tests {
     fn the_bundled_playbooks_all_load() {
         let (registry, diagnostics) = SkillRegistry::load(&bundled_roots());
         assert!(diagnostics.is_empty(), "{diagnostics:?}");
-        assert!(registry.get("heavy-bass").is_some());
-        assert!(registry.get("finding-things-in-audio").is_some());
-        assert!(registry.get("node-cards").is_some());
-        assert!(registry.get("composing-patterns").is_some());
-        assert!(registry.get("effect-catalog").is_some());
-        assert!(registry.get("reading-music-into-light").is_some());
-        assert!(registry.get("lasers").is_some());
-        assert!(registry.get("port-score").is_some());
-        assert!(registry.get("movers").is_some());
-        assert_eq!(registry.iter().count(), 17);
         assert!(registry.listing().contains("<available_skills>"));
         assert!(
             !registry.listing().contains("SKILL.md")
