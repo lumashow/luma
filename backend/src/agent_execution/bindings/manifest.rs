@@ -832,7 +832,6 @@ mod tests {
             encoding,
             rel_path: format!("inputs/{id}.bin"),
             byte_len,
-            content_hash: None,
             sample_rate_hz: None,
             channels: None,
         }
@@ -995,7 +994,6 @@ mod tests {
                 encoding: ArtifactEncoding::RawLe,
                 rel_path: "inputs/a-beats.bin".into(),
                 byte_len: 8,
-                content_hash: None,
                 sample_rate_hz: None,
                 channels: None,
             },
@@ -1028,7 +1026,7 @@ mod tests {
             r#""provenance":{"source":"beat_this","processor_version":"0.1.4"}},"#,
             r#""drum_onsets":{"$kind":"unavailable","reason":"drum onset analysis has not run"}}},"#,
             r#""artifacts":{"a-beats":{"kind":"tensor","encoding":"raw_le","#,
-            r#""rel_path":"inputs/a-beats.bin","byte_len":8,"content_hash":null}}}"#
+            r#""rel_path":"inputs/a-beats.bin","byte_len":8}}}"#
         );
         assert_eq!(manifest.to_json().unwrap(), expected);
         assert_eq!(manifest.rel_path(), "inputs/manifest-r-0000.json");
@@ -1042,7 +1040,7 @@ mod tests {
         d.channels = Some(2);
         assert_eq!(
             serde_json::to_string(&d).unwrap(),
-            r#"{"kind":"tensor","encoding":"pcm_f32","rel_path":"inputs/a-pcm.bin","byte_len":818,"content_hash":null,"sample_rate_hz":48000,"channels":2}"#
+            r#"{"kind":"tensor","encoding":"pcm_f32","rel_path":"inputs/a-pcm.bin","byte_len":818,"sample_rate_hz":48000,"channels":2}"#
         );
     }
 

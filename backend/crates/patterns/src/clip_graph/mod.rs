@@ -7,7 +7,6 @@ pub mod grid;
 mod heads;
 pub(crate) mod kernels;
 mod lower;
-pub mod migrate;
 mod random;
 mod summary;
 

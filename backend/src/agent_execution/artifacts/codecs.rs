@@ -6,7 +6,7 @@
 //! do the numbers start, and what shape/dtype are they.
 
 use std::fs::File;
-use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
+use std::io::{BufWriter, Read, Write};
 use std::path::Path;
 
 use crate::agent_execution::bindings::manifest::DType;
@@ -42,7 +42,9 @@ pub mod raw_le {
         Ok((data.len() * 8) as u64)
     }
 
+    #[cfg(test)]
     pub fn read_f32(path: &Path, byte_offset: u64, count: usize) -> Result<Vec<f32>> {
+        use std::io::{Seek, SeekFrom};
         let mut f = File::open(path)?;
         f.seek(SeekFrom::Start(byte_offset))?;
         let mut buf = vec![0u8; count * 4];
@@ -134,6 +136,7 @@ pub fn read_npy_header(path: &Path) -> Result<NpyHeader> {
     Ok(header)
 }
 
+#[cfg(test)]
 pub fn write_npy_f32(path: &Path, data: &[f32], shape: &[usize]) -> Result<u64> {
     write_npy(path, DType::F32, shape, data.len(), |w| {
         for v in data {
@@ -143,6 +146,7 @@ pub fn write_npy_f32(path: &Path, data: &[f32], shape: &[usize]) -> Result<u64> 
     })
 }
 
+#[cfg(test)]
 fn write_npy<F>(
     path: &Path,
     dtype: DType,
