@@ -67,7 +67,7 @@ jobs:
       - name: Trim the box's cache
         id: trim
         if: ${{ !cancelled() && github.event_name == 'push' && steps.cache.outputs.cache-hit != 'true' }}
-        run: scripts/runners/box scripts/runners/trim-cache
+        run: scripts/runners/box scripts/runners/trim-cache app backend
       - name: Save the box's cache
         if: ${{ !cancelled() && steps.trim.outcome == 'success' }}
         uses: actions/cache/save@v4
@@ -102,7 +102,7 @@ jobs:
       - name: Trim the box's cache
         id: trim
         if: ${{ !cancelled() && github.event_name == 'push' && steps.cache.outputs.cache-hit != 'true' }}
-        run: scripts/runners/box scripts/runners/trim-cache
+        run: scripts/runners/box scripts/runners/trim-cache app backend
       - name: Save the box's cache
         if: ${{ !cancelled() && steps.trim.outcome == 'success' }}
         uses: actions/cache/save@v4
@@ -140,7 +140,7 @@ jobs:
       - name: Trim the box's cache
         id: trim
         if: ${{ !cancelled() && github.event_name == 'push' && steps.cache.outputs.cache-hit != 'true' }}
-        run: scripts/runners/box scripts/runners/trim-cache
+        run: scripts/runners/box scripts/runners/trim-cache backend
       - name: Save the box's cache
         if: ${{ !cancelled() && steps.trim.outcome == 'success' }}
         uses: actions/cache/save@v4

@@ -1,21 +1,24 @@
 #!/usr/bin/env bash
 # Drops from the box's cache folder what the next CI run makes again anyway:
-# the workspaces' own crates, which rebuild on every fresh checkout, and the
-# registry's unpacked sources, which cargo unpacks from the archives beside
-# them. What stays is the dependencies' builds. CI runs it before it saves the
+# the named workspaces' own crates, which rebuild on every fresh checkout, and
+# the sources cargo unpacks from the archives and git databases beside them.
+# What stays is the dependencies' builds. CI runs it before it saves the
 # folder, so the entries fit the repository's 10 GB cache:
 #
-#   scripts/runners/box scripts/runners/trim-cache
+#   scripts/runners/box scripts/runners/trim-cache app backend
+#
+# Name only workspaces the job built: cargo fetches the git dependencies of
+# any other to read its manifest, and they would land in the entry.
 set -euo pipefail
 
-if [[ ${CARGO_HOME:-} != /cache/cargo ]]; then
-    echo "trim-cache: run it in the box: scripts/runners/box scripts/runners/trim-cache" >&2
+if [[ ${CARGO_HOME:-} != /cache/cargo || $# -eq 0 ]]; then
+    echo "usage: scripts/runners/box scripts/runners/trim-cache <workspace>…" >&2
     exit 2
 fi
 
 repo=$(cd "$(dirname "$0")/../.." && pwd)
-for workspace in app backend; do
+for workspace in "$@"; do
     cargo clean --workspace --manifest-path "$repo/$workspace/Cargo.toml"
 done
-rm -rf "$CARGO_HOME/registry/src"
+rm -rf "$CARGO_HOME/registry/src" "$CARGO_HOME/git/checkouts"
 du -sh "$CARGO_HOME" "$CARGO_TARGET_DIR"
