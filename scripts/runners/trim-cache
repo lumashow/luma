@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# Drops from the box's cache folder what the next CI run makes again anyway:
+# the workspaces' own crates, which rebuild on every fresh checkout, and the
+# registry's unpacked sources, which cargo unpacks from the archives beside
+# them. What stays is the dependencies' builds. CI runs it before it saves the
+# folder, so the entries fit the repository's 10 GB cache:
+#
+#   scripts/runners/box scripts/runners/trim-cache
+set -euo pipefail
+
+if [[ ${CARGO_HOME:-} != /cache/cargo ]]; then
+    echo "trim-cache: run it in the box: scripts/runners/box scripts/runners/trim-cache" >&2
+    exit 2
+fi
+
+repo=$(cd "$(dirname "$0")/../.." && pwd)
+for workspace in app backend; do
+    cargo clean --workspace --manifest-path "$repo/$workspace/Cargo.toml"
+done
+rm -rf "$CARGO_HOME/registry/src"
+du -sh "$CARGO_HOME" "$CARGO_TARGET_DIR"

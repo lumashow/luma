@@ -1,0 +1,41 @@
+name: CodeQL
+
+# GitHub's code scanning. The Rust analysis takes about 25 minutes, so it runs
+# only on main; the other languages take a minute and run on pull requests
+# too. This file replaces the repository's default CodeQL setup, which cannot
+# treat one language differently, and GitHub rejects these results while that
+# setup is on (Settings → Advanced Security).
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  # New queries reach code that has not changed.
+  schedule:
+    - cron: "23 7 * * 1"
+
+concurrency:
+  group: codeql-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  security-events: write
+
+jobs:
+  analyze:
+    strategy:
+      fail-fast: false
+      matrix:
+        language: ${{ fromJSON(github.event_name == 'pull_request' && '["actions", "javascript-typescript", "python"]' || '["actions", "javascript-typescript", "python", "rust"]') }}
+    name: Analyze (${{ matrix.language }})
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4
+        with:
+          languages: ${{ matrix.language }}
+          build-mode: none
+      - uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4
+        with:
+          category: /language:${{ matrix.language }}

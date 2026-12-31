@@ -516,9 +516,11 @@ jobs:
           fi
       # A gigabyte a run would push the build caches out of the repository's
       # 10 GB; the bundles are in the release now. A failed publish keeps
-      # them, so rerunning it alone finds them.
+      # them, so rerunning it alone finds them; the next publish on the same
+      # ref deletes those too.
       - name: Delete the bundles' cache entries
         run: |
-          for key in bundle-macos-aarch64-$GITHUB_RUN_ID bundle-linux-x86_64-$GITHUB_RUN_ID bundle-windows-x86_64-$GITHUB_RUN_ID; do
-            gh cache delete "$key" --repo "$GITHUB_REPOSITORY" || true
-          done
+          gh cache list --repo "$GITHUB_REPOSITORY" --ref "$GITHUB_REF" --key bundle- --limit 100 --json id --jq '.[].id' |
+            while read -r id; do
+              gh cache delete "$id" --repo "$GITHUB_REPOSITORY" || true
+            done

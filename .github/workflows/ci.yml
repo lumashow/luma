@@ -30,8 +30,8 @@ permissions:
 # one, once per job and lockfile: a pull request restores its base branch's,
 # and an entry per pull request would crowd the 10 GB cache. Checkout gives
 # the workspace's own files a new mtime, so its crates rebuild every run and
-# the cache saves the dependencies' builds. Incremental output would only add
-# to the entry, so it is off.
+# scripts/runners/trim-cache leaves only the dependencies' builds in the entry.
+# Incremental output would only slow the build, so it is off.
 env:
   CARGO_INCREMENTAL: 0
 
@@ -52,7 +52,7 @@ jobs:
             ~/.cache/luma-box/cargo/registry
             ~/.cache/luma-box/cargo/git
             ~/.cache/luma-box/target
-          key: box-${{ github.job }}-${{ hashFiles('rust-toolchain.toml', 'scripts/runners/linux/*', 'app/Cargo.lock', 'backend/Cargo.lock') }}
+          key: box-${{ github.job }}-${{ hashFiles('rust-toolchain.toml', 'scripts/runners/**', 'app/Cargo.lock', 'backend/Cargo.lock') }}
           restore-keys: box-${{ github.job }}-
       - name: Check native app
         run: ../scripts/runners/box cargo check --workspace --all-targets
@@ -64,8 +64,12 @@ jobs:
       # `cargo check` just built.
       - name: Check that no file has new clippy findings
         run: scripts/runners/box scripts/lint/clippy
-      - name: Save the box's cache
+      - name: Trim the box's cache
+        id: trim
         if: ${{ !cancelled() && github.event_name == 'push' && steps.cache.outputs.cache-hit != 'true' }}
+        run: scripts/runners/box scripts/runners/trim-cache
+      - name: Save the box's cache
+        if: ${{ !cancelled() && steps.trim.outcome == 'success' }}
         uses: actions/cache/save@v4
         with:
           path: |
@@ -88,15 +92,19 @@ jobs:
             ~/.cache/luma-box/cargo/registry
             ~/.cache/luma-box/cargo/git
             ~/.cache/luma-box/target
-          key: box-${{ github.job }}-${{ hashFiles('rust-toolchain.toml', 'scripts/runners/linux/*', 'app/Cargo.lock', 'backend/Cargo.lock') }}
+          key: box-${{ github.job }}-${{ hashFiles('rust-toolchain.toml', 'scripts/runners/**', 'app/Cargo.lock', 'backend/Cargo.lock') }}
           restore-keys: box-${{ github.job }}-
       # Every crate but the renderer, whose tests draw on a GPU, which the box
       # does not have.
       - name: Test native app
         run: ../scripts/runners/box cargo test --workspace --no-fail-fast --exclude luma-render
         working-directory: app
-      - name: Save the box's cache
+      - name: Trim the box's cache
+        id: trim
         if: ${{ !cancelled() && github.event_name == 'push' && steps.cache.outputs.cache-hit != 'true' }}
+        run: scripts/runners/box scripts/runners/trim-cache
+      - name: Save the box's cache
+        if: ${{ !cancelled() && steps.trim.outcome == 'success' }}
         uses: actions/cache/save@v4
         with:
           path: |
@@ -119,7 +127,7 @@ jobs:
             ~/.cache/luma-box/cargo/registry
             ~/.cache/luma-box/cargo/git
             ~/.cache/luma-box/target
-          key: box-${{ github.job }}-${{ hashFiles('rust-toolchain.toml', 'scripts/runners/linux/*', 'app/Cargo.lock', 'backend/Cargo.lock') }}
+          key: box-${{ github.job }}-${{ hashFiles('rust-toolchain.toml', 'scripts/runners/**', 'app/Cargo.lock', 'backend/Cargo.lock') }}
           restore-keys: box-${{ github.job }}-
       - name: Test backend
         run: ../scripts/runners/box cargo test --workspace --no-fail-fast
@@ -129,8 +137,12 @@ jobs:
       - name: Test sync against a live stack
         if: ${{ !cancelled() }}
         run: python3 deploy/test-stack/run.py --box --test sync::two_device_tests
-      - name: Save the box's cache
+      - name: Trim the box's cache
+        id: trim
         if: ${{ !cancelled() && github.event_name == 'push' && steps.cache.outputs.cache-hit != 'true' }}
+        run: scripts/runners/box scripts/runners/trim-cache
+      - name: Save the box's cache
+        if: ${{ !cancelled() && steps.trim.outcome == 'success' }}
         uses: actions/cache/save@v4
         with:
           path: |
