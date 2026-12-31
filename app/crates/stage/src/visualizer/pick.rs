@@ -180,13 +180,13 @@ impl MeshSource for PickSnapshot {
 }
 
 impl PickSnapshot {
-    #[profiling::function]
     pub(super) fn from_frame(
         frame: &luma_render::Frame,
         scene: &scene_desc::Scene,
         camera: Camera,
         cache: &mut PickCache,
     ) -> Self {
+        profiling::scope!("from_frame");
         let geometry = match cache.geometry.take() {
             Some(resident) if resident.topology.matches(frame) => {
                 if resident.posed_as(frame) {

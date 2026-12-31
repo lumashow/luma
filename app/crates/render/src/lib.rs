@@ -15,11 +15,6 @@
     clippy::cast_sign_loss,
     clippy::cast_possible_wrap
 )]
-// `Renderer::new`, `Renderer::render` and `frame::build` are long and linear:
-// pipeline construction and scene assembly, in one order, with no branching to
-// factor out. Splitting them would produce pass-through helpers, a smell in
-// their own right.
-#![allow(clippy::too_many_lines)]
 
 pub mod assets;
 pub mod atmosphere;

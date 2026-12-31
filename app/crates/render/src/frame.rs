@@ -1000,7 +1000,6 @@ pub fn build_with(
 
 /// [`build_with`] at a [`Moment`]: a frame whose display interval is not
 /// [`crate::footage::FRAME_S`], or whose camera the footage look shakes.
-#[profiling::function]
 pub fn build_at(
     scene: &Scene,
     definitions: &Definitions,
@@ -1008,6 +1007,7 @@ pub fn build_at(
     moment: Moment,
     lib: &mut Library,
 ) -> anyhow::Result<Frame> {
+    profiling::scope!("build_at");
     let time = moment.time as f32;
     let min_light = crate::quality::QualityBudget::of(scene.render.quality).min_light_intensity;
     let exposed = |head_state: PrimitiveState| {

@@ -41,7 +41,6 @@
     clippy::cast_possible_wrap,
     clippy::many_single_char_names,
     clippy::similar_names,
-    clippy::too_many_lines,
     clippy::missing_errors_doc,
     clippy::module_name_repetitions,
     clippy::cast_lossless,

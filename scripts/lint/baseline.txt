@@ -1,0 +1,503 @@
+app/crates/app/src/chrome.rs fn_params_excessive_bools=3
+app/crates/app/src/main.rs expect_used=1
+app/crates/app/src/panes.rs fn_params_excessive_bools=1 unnecessary_lazy_evaluations=1
+app/crates/app/src/seat.rs wildcard_enum_match_arm=1
+app/crates/app/src/shell.rs fn_params_excessive_bools=1 too_many_lines=1 type_complexity=1 wildcard_enum_match_arm=2
+app/crates/app/src/status.rs fn_params_excessive_bools=1 struct_excessive_bools=1
+app/crates/app/src/status_bar.rs fn_params_excessive_bools=1
+app/crates/arrange-doc/src/preview.rs chunks_exact_to_as_chunks=1 fn_params_excessive_bools=2
+app/crates/arrange-sheet/src/add.rs fn_params_excessive_bools=1
+app/crates/arrange-sheet/src/browser.rs fn_params_excessive_bools=1
+app/crates/arrange-sheet/src/canvas.rs allow_attributes_without_reason=1 collapsible_if=1 fn_params_excessive_bools=3 let_underscore_must_use=1 unnecessary_get_then_check=1 wildcard_enum_match_arm=1
+app/crates/arrange-sheet/src/edit.rs collapsible_if=3 expect_used=2 fn_params_excessive_bools=1 unnecessary_sort_by=1 wildcard_enum_match_arm=6
+app/crates/arrange-sheet/src/effects.rs cognitive_complexity=1 fn_params_excessive_bools=1 too_many_lines=1
+app/crates/arrange-sheet/src/graph.rs large_enum_variant=1 wildcard_enum_match_arm=3
+app/crates/arrange-sheet/src/graph_view.rs expect_used=2 fn_params_excessive_bools=3 redundant_closure=1 too_many_lines=3 wildcard_enum_match_arm=7
+app/crates/arrange-sheet/src/lib.rs expect_used=1 fn_params_excessive_bools=2
+app/crates/arrange-sheet/src/picker.rs fn_params_excessive_bools=2 wildcard_enum_match_arm=1
+app/crates/arrange-sheet/src/view.rs wildcard_enum_match_arm=1
+app/crates/arrange/src/canvas.rs too_many_lines=1
+app/crates/arrange/src/commands.rs fn_params_excessive_bools=1 unwrap_used=1
+app/crates/arrange/src/comment.rs too_many_lines=1 wildcard_enum_match_arm=1
+app/crates/arrange/src/document.rs too_many_lines=1 unwrap_used=2
+app/crates/arrange/src/editor.rs struct_excessive_bools=2
+app/crates/arrange/src/fades.rs excessive_nesting=1 expect_used=1 fn_params_excessive_bools=2 unwrap_used=4 wildcard_enum_match_arm=2
+app/crates/arrange/src/grid_edit.rs clone_on_copy=1 too_many_lines=1 wildcard_enum_match_arm=1
+app/crates/arrange/src/input.rs too_many_lines=1 unused_result_ok=1 wildcard_enum_match_arm=1
+app/crates/arrange/src/lib.rs struct_excessive_bools=1 wildcard_enum_match_arm=1
+app/crates/arrange/src/navigation.rs fn_params_excessive_bools=1
+app/crates/arrange/src/paint.rs fn_params_excessive_bools=2 struct_excessive_bools=1 too_many_lines=1 useless_conversion=1
+app/crates/arrange/src/playback.rs collapsible_if=1 fn_params_excessive_bools=1 struct_excessive_bools=1 wildcard_enum_match_arm=1
+app/crates/arrange/src/playback_clock.rs fn_params_excessive_bools=1
+app/crates/arrange/src/score_switcher.rs too_many_lines=1 wildcard_enum_match_arm=1
+app/crates/arrange/src/sheet_host.rs wildcard_enum_match_arm=2
+app/crates/arrange/src/tab.rs collapsible_if=1 too_many_lines=1
+app/crates/arrange/src/timeline_menu.rs fn_params_excessive_bools=1
+app/crates/arrange/src/toolbar.rs too_many_lines=1
+app/crates/arrange/src/track_tabs.rs wildcard_enum_match_arm=1
+app/crates/chat/src/agent.rs wildcard_enum_match_arm=1
+app/crates/chat/src/attachments.rs expect_used=1 fn_params_excessive_bools=1
+app/crates/chat/src/chip.rs collapsible_if=1 fn_params_excessive_bools=5 struct_excessive_bools=1 wildcard_enum_match_arm=5
+app/crates/chat/src/composer.rs expect_used=1 fn_params_excessive_bools=4 new_without_default=1 too_many_lines=1 wildcard_enum_match_arm=1
+app/crates/chat/src/history.rs clone_on_copy=1 expect_used=1 fn_params_excessive_bools=3
+app/crates/chat/src/lib.rs struct_excessive_bools=1 wildcard_enum_match_arm=2
+app/crates/chat/src/model_picker.rs fn_params_excessive_bools=4 struct_excessive_bools=1 too_many_lines=1 wildcard_enum_match_arm=4
+app/crates/chat/src/outbox.rs fn_params_excessive_bools=2
+app/crates/chat/src/panel.rs collapsible_if=3 fn_params_excessive_bools=9 struct_excessive_bools=1 too_many_lines=2 wildcard_enum_match_arm=1
+app/crates/chat/src/running.rs wildcard_enum_match_arm=1
+app/crates/chat/src/subagents.rs fn_params_excessive_bools=1
+app/crates/chat/src/transcript.rs cognitive_complexity=1 excessive_nesting=1 fn_params_excessive_bools=8 struct_excessive_bools=1 too_many_lines=1 type_complexity=1 wildcard_enum_match_arm=3
+app/crates/chat/src/usage.rs allow_attributes_without_reason=1 fn_params_excessive_bools=1
+app/crates/chat/src/working.rs clone_on_copy=1 needless_range_loop=1
+app/crates/core/src/keymap.rs fn_params_excessive_bools=1
+app/crates/core/src/library.rs expect_used=1 fn_params_excessive_bools=1 let_underscore_must_use=7 too_many_lines=1 unused_result_ok=1
+app/crates/core/src/library/account.rs unwrap_used=5
+app/crates/core/src/library/live.rs fn_params_excessive_bools=2
+app/crates/core/src/library/patch.rs fn_params_excessive_bools=5 too_many_lines=1 type_complexity=1
+app/crates/core/src/library/stage.rs allow_attributes_without_reason=3 fn_params_excessive_bools=1
+app/crates/core/src/library/tracks.rs wildcard_enum_match_arm=2
+app/crates/core/src/library/venues.rs fn_params_excessive_bools=1
+app/crates/core/src/preview.rs allow_attributes_without_reason=1
+app/crates/core/src/session.rs let_underscore_must_use=1
+app/crates/core/src/shell.rs struct_excessive_bools=1 type_complexity=1
+app/crates/core/src/stage_links.rs type_complexity=2
+app/crates/core/src/tracks.rs fn_params_excessive_bools=1
+app/crates/core/src/workspace.rs wildcard_enum_match_arm=1
+app/crates/crowd/src/library.rs expect_used=1
+app/crates/crowd/src/milling.rs struct_excessive_bools=1 wildcard_enum_match_arm=1
+app/crates/crowd/src/night.rs cognitive_complexity=1 expect_used=2 fn_params_excessive_bools=2 too_many_lines=2
+app/crates/crowd/src/wardrobe.rs wildcard_enum_match_arm=1
+app/crates/library/src/add_tracks.rs expect_used=1 fn_params_excessive_bools=2 struct_excessive_bools=1 wildcard_enum_match_arm=1
+app/crates/library/src/add_tracks/browser.rs expect_used=1
+app/crates/library/src/add_tracks/deck_sources.rs struct_excessive_bools=1 too_many_lines=1
+app/crates/library/src/add_tracks/import.rs expect_used=1 fn_params_excessive_bools=1 struct_excessive_bools=1 too_many_lines=1
+app/crates/library/src/add_tracks/palette.rs wildcard_enum_match_arm=1
+app/crates/library/src/add_tracks/preview.rs fn_params_excessive_bools=1 struct_excessive_bools=1
+app/crates/library/src/add_tracks/progress.rs wildcard_enum_match_arm=1
+app/crates/library/src/add_tracks/rows.rs fn_params_excessive_bools=2
+app/crates/library/src/add_tracks/source.rs expect_used=1 fn_params_excessive_bools=1
+app/crates/library/src/lib.rs wildcard_enum_match_arm=2
+app/crates/library/src/tracks.rs cognitive_complexity=1 fn_params_excessive_bools=1 struct_excessive_bools=1 too_many_lines=1 wildcard_enum_match_arm=7
+app/crates/library/src/tracks/folders.rs fn_params_excessive_bools=3 wildcard_enum_match_arm=1
+app/crates/library/src/tracks/scores.rs allow_attributes_without_reason=1 fn_params_excessive_bools=3 struct_excessive_bools=1 too_many_lines=1 wildcard_enum_match_arm=1
+app/crates/live/src/add.rs too_many_lines=1
+app/crates/live/src/backend.rs cognitive_complexity=1 collapsible_if=2 fn_params_excessive_bools=4 too_many_lines=1 unnecessary_sort_by=1 wildcard_enum_match_arm=6
+app/crates/live/src/body.rs struct_excessive_bools=1 wildcard_enum_match_arm=1
+app/crates/live/src/deck_strip.rs fn_params_excessive_bools=3 too_many_lines=1 type_complexity=3 unnecessary_cast=1 wildcard_enum_match_arm=4
+app/crates/live/src/decks.rs fn_params_excessive_bools=2 too_many_lines=1
+app/crates/live/src/grid.rs allow_attributes_without_reason=1 fn_params_excessive_bools=3 needless_lifetimes=1 too_many_lines=4 wildcard_enum_match_arm=5
+app/crates/live/src/inspector.rs expect_used=1 fn_params_excessive_bools=2 too_many_lines=3
+app/crates/live/src/lib.rs wildcard_enum_match_arm=2
+app/crates/live/src/surface.rs too_many_lines=1 wildcard_enum_match_arm=1
+app/crates/live/src/ticker.rs unused_result_ok=1
+app/crates/md/src/mend.rs cognitive_complexity=1 excessive_nesting=2 too_many_lines=1
+app/crates/md/src/parser.rs struct_excessive_bools=1 too_many_lines=1 wildcard_enum_match_arm=5
+app/crates/md/src/render.rs let_underscore_must_use=1 wildcard_enum_match_arm=1
+app/crates/md/src/syntax.rs collapsible_if=1 fn_params_excessive_bools=1 struct_excessive_bools=1
+app/crates/onboarding/src/about_you.rs fn_params_excessive_bools=2 struct_excessive_bools=1 too_many_lines=1 unwrap_used=1
+app/crates/onboarding/src/door.rs fn_params_excessive_bools=2 struct_excessive_bools=1
+app/crates/onboarding/src/lib.rs wildcard_enum_match_arm=2
+app/crates/onboarding/src/menu.rs struct_excessive_bools=1
+app/crates/onboarding/src/pick_agent.rs fn_params_excessive_bools=1 let_underscore_must_use=1 too_many_lines=1
+app/crates/onboarding/src/picker.rs allow_attributes_without_reason=1 fn_params_excessive_bools=2 struct_excessive_bools=2
+app/crates/onboarding/src/picker/view.rs fn_params_excessive_bools=2 too_many_lines=1 type_complexity=2 unwrap_used=1 wildcard_enum_match_arm=3
+app/crates/onboarding/src/saved_venues.rs fn_params_excessive_bools=1
+app/crates/onboarding/src/signin.rs fn_params_excessive_bools=1 struct_excessive_bools=1 unwrap_used=2
+app/crates/render/src/assets.rs float_cmp=1 fn_params_excessive_bools=1
+app/crates/render/src/atmosphere.rs allow_attributes_without_reason=2 expect_used=1 too_many_lines=2
+app/crates/render/src/atmosphere/aerial.rs too_many_arguments=1
+app/crates/render/src/atmosphere/cloud_gpu.rs allow_attributes_without_reason=3 expect_used=2 float_cmp=1 too_many_lines=2
+app/crates/render/src/atmosphere/clouds.rs items_after_statements=1 many_single_char_names=1 too_many_lines=1
+app/crates/render/src/bounce/bake.rs excessive_nesting=1 fn_params_excessive_bools=1 many_single_char_names=3 too_many_lines=2
+app/crates/render/src/bounce/further.rs needless_range_loop=1
+app/crates/render/src/bounce/keep.rs let_underscore_must_use=3
+app/crates/render/src/bounce/mod.rs expect_used=1 fn_params_excessive_bools=1 let_underscore_must_use=1 single_match_else=1 struct_excessive_bools=1 too_many_arguments=3 too_many_lines=2 useless_conversion=1
+app/crates/render/src/bounce/panes.rs chunks_exact_to_as_chunks=2 many_single_char_names=1
+app/crates/render/src/bounce/stage.rs chunks_exact_to_as_chunks=1 too_many_lines=1
+app/crates/render/src/bounce/task.rs excessive_nesting=1 fn_params_excessive_bools=1
+app/crates/render/src/cables.rs manual_midpoint=1
+app/crates/render/src/camera_export.rs too_many_lines=1
+app/crates/render/src/crowd.rs chunks_exact_to_as_chunks=1 expect_used=5 many_single_char_names=1 redundant_closure_for_method_calls=1 similar_names=1 too_many_arguments=1 too_many_lines=2 unnecessary_lazy_evaluations=1 useless_conversion=2
+app/crates/render/src/device.rs must_use_candidate=2 needless_pass_by_value=2 wildcard_enum_match_arm=1
+app/crates/render/src/environment.rs too_many_lines=1
+app/crates/render/src/floor.rs expect_used=2 fn_params_excessive_bools=1 struct_excessive_bools=1
+app/crates/render/src/fog_grid.rs chunks_exact_to_as_chunks=1 default_trait_access=1 items_after_statements=1 let_underscore_must_use=1
+app/crates/render/src/frame.rs cognitive_complexity=1 excessive_nesting=1 expect_used=1 fn_params_excessive_bools=1 many_single_char_names=1 needless_pass_by_value=1 similar_names=2 struct_excessive_bools=1 too_many_lines=1 wildcard_enum_match_arm=1
+app/crates/render/src/glass.rs default_trait_access=4 fn_params_excessive_bools=1
+app/crates/render/src/glow_occupancy.rs chunks_exact_to_as_chunks=1 manual_is_multiple_of=1 manual_midpoint=2 many_single_char_names=1
+app/crates/render/src/gpu/buffers.rs manual_assert_eq=1 manual_is_multiple_of=1
+app/crates/render/src/gpu/camera.rs too_many_lines=1
+app/crates/render/src/gpu/descriptors.rs fn_params_excessive_bools=1
+app/crates/render/src/gpu/encode.rs assigning_clones=1 cloned_instead_of_copied=1 cognitive_complexity=1 excessive_nesting=9 expect_used=6 fn_params_excessive_bools=2 let_underscore_must_use=2 manual_is_multiple_of=1 needless_borrows_for_generic_args=1 obfuscated_if_else=4 redundant_closure_for_method_calls=1 similar_names=1 too_many_arguments=1 too_many_lines=1 unchecked_time_subtraction=2 wildcard_enum_match_arm=1
+app/crates/render/src/gpu/haze_cache.rs allow_attributes_without_reason=1 expect_used=1 fn_params_excessive_bools=1 map_unwrap_or=1 similar_names=2 too_many_lines=1 useless_conversion=1
+app/crates/render/src/gpu/materials.rs too_many_arguments=1
+app/crates/render/src/gpu/mod.rs expect_used=1 struct_excessive_bools=1 wildcard_enum_match_arm=2
+app/crates/render/src/gpu/pipelines.rs expect_used=2 fn_params_excessive_bools=1 too_many_lines=1
+app/crates/render/src/gpu/readback.rs chunks_exact_to_as_chunks=1 expect_used=3 if_not_else=1 let_underscore_must_use=1 struct_excessive_bools=1 too_many_lines=1
+app/crates/render/src/gpu/renderer.rs cast_lossless=2 expect_used=4 fn_params_excessive_bools=3 similar_names=1 too_many_arguments=1 too_many_lines=1
+app/crates/render/src/gpu/scene_pipelines.rs items_after_statements=6 too_many_lines=1
+app/crates/render/src/gpu/stats.rs doc_markdown=1 expect_used=1
+app/crates/render/src/gpu/target_memory.rs unnecessary_lazy_evaluations=2 unused_self=2 wildcard_enum_match_arm=1
+app/crates/render/src/gpu/targets.rs expect_used=6 fn_params_excessive_bools=1 too_many_arguments=1 too_many_lines=1
+app/crates/render/src/gpu/wgsl.rs expect_used=2
+app/crates/render/src/haze_compact.rs allow_attributes_without_reason=2 cognitive_complexity=1 expect_used=6 fn_params_excessive_bools=5 inconsistent_struct_constructor=1 let_underscore_must_use=2 struct_excessive_bools=1 too_many_lines=2 unwrap_used=5
+app/crates/render/src/haze_field.rs doc_markdown=3
+app/crates/render/src/haze_glow.rs items_after_statements=1 too_many_lines=2
+app/crates/render/src/haze_phase.rs doc_markdown=1
+app/crates/render/src/haze_sim.rs cognitive_complexity=1 default_trait_access=3 expect_used=2 fn_params_excessive_bools=3 items_after_statements=1 let_underscore_must_use=1 neg_cmp_op_on_partial_ord=2 struct_field_names=1 too_many_arguments=1 too_many_lines=3
+app/crates/render/src/haze_walls.rs cognitive_complexity=1 excessive_nesting=2 fn_params_excessive_bools=1 similar_names=1 too_many_lines=1
+app/crates/render/src/house.rs allow_attributes_without_reason=2 doc_markdown=3 many_single_char_names=1 unnecessary_lazy_evaluations=1
+app/crates/render/src/image_out.rs chunks_exact_to_as_chunks=2
+app/crates/render/src/interval_cache.rs cognitive_complexity=1 expect_used=1 needless_for_each=1 struct_excessive_bools=1 too_many_lines=1 unnecessary_min_or_max=1
+app/crates/render/src/laser.rs items_after_statements=1 must_use_candidate=3 too_many_lines=2
+app/crates/render/src/laser_housing.rs too_many_lines=1
+app/crates/render/src/lens_blur.rs allow_attributes_without_reason=1 expect_used=1 too_many_lines=1
+app/crates/render/src/lib.rs allow_attributes_without_reason=2
+app/crates/render/src/library_housing.rs allow_attributes_without_reason=1 chunks_exact_to_as_chunks=1 default_trait_access=2
+app/crates/render/src/light_index.rs doc_markdown=11 excessive_nesting=1 expect_used=5 fn_params_excessive_bools=1 too_many_arguments=1 too_many_lines=2 unwrap_used=1
+app/crates/render/src/materials.rs chunks_exact_to_as_chunks=2
+app/crates/render/src/overlay.rs cognitive_complexity=1 too_many_lines=2
+app/crates/render/src/panel.rs excessive_nesting=4 many_single_char_names=2 similar_names=1 too_many_lines=1
+app/crates/render/src/pass_profile.rs expect_used=3 unnecessary_wraps=1
+app/crates/render/src/post.rs allow_attributes_without_reason=1 expect_used=3 fn_params_excessive_bools=3 items_after_statements=3 let_underscore_must_use=1 manual_clamp=1 struct_excessive_bools=1 too_many_lines=2 wildcard_enum_match_arm=1
+app/crates/render/src/psf.rs excessive_nesting=2 expect_used=2 many_single_char_names=2
+app/crates/render/src/quality.rs struct_excessive_bools=1 too_many_lines=1
+app/crates/render/src/scene_desc.rs allow_attributes_without_reason=1 default_trait_access=1 doc_markdown=5 neg_cmp_op_on_partial_ord=1 struct_excessive_bools=3 wildcard_enum_match_arm=1
+app/crates/render/src/shadow.rs chunks_exact_to_as_chunks=1
+app/crates/render/src/share.rs expect_used=1 fn_params_excessive_bools=2 must_use_candidate=1
+app/crates/render/src/sky_visibility.rs allow_attributes_without_reason=1 expect_used=2 fn_params_excessive_bools=2 too_many_lines=1
+app/crates/render/src/sun_shafts.rs default_trait_access=3 expect_used=2 too_many_lines=2
+app/crates/render/src/viewport.rs cognitive_complexity=1 expect_used=4 large_types_passed_by_value=1 let_underscore_must_use=2 too_many_lines=1 type_complexity=1 wildcard_enum_match_arm=1
+app/crates/render/src/visibility.rs chunks_exact_to_as_chunks=1 fn_params_excessive_bools=1
+app/crates/render/src/warmup.rs expect_used=2 let_underscore_must_use=1
+app/crates/render/src/waveform.rs default_trait_access=15 expect_used=4 fn_params_excessive_bools=1 let_underscore_must_use=1 must_use_candidate=3 too_many_lines=2
+app/crates/rig/src/fixture_picker.rs wildcard_enum_match_arm=1
+app/crates/rig/src/footprint.rs allow_attributes_without_reason=6 too_many_lines=1 wildcard_enum_match_arm=1
+app/crates/rig/src/groups.rs allow_attributes_without_reason=2 expect_used=1 fn_params_excessive_bools=1 too_many_lines=1
+app/crates/rig/src/hue.rs fn_params_excessive_bools=2 struct_excessive_bools=1 too_many_lines=2 wildcard_enum_match_arm=1
+app/crates/rig/src/lasers.rs allow_attributes_without_reason=3 expect_used=1 fn_params_excessive_bools=8 needless_borrows_for_generic_args=2 struct_excessive_bools=1 too_many_lines=1
+app/crates/rig/src/lasers/window.rs allow_attributes_without_reason=2 fn_params_excessive_bools=2 too_many_lines=1
+app/crates/rig/src/lib.rs wildcard_enum_match_arm=1
+app/crates/rig/src/output_status.rs fn_params_excessive_bools=2 needless_borrows_for_generic_args=1 struct_excessive_bools=1 too_many_lines=1 wildcard_enum_match_arm=1
+app/crates/rig/src/outputs.rs allow_attributes_without_reason=1 fn_params_excessive_bools=1 needless_borrows_for_generic_args=4 too_many_lines=4 wildcard_enum_match_arm=2
+app/crates/rig/src/page.rs allow_attributes_without_reason=1 fn_params_excessive_bools=6 let_underscore_must_use=2 needless_borrows_for_generic_args=2 struct_excessive_bools=1 too_many_lines=1 wildcard_enum_match_arm=2
+app/crates/rig/src/picker_preview.rs fn_params_excessive_bools=1
+app/crates/rig/src/table.rs expect_used=1 needless_borrows_for_generic_args=1 too_many_lines=2 wildcard_enum_match_arm=2
+app/crates/scene/src/asset.rs wildcard_enum_match_arm=1
+app/crates/scene/src/audience.rs allow_attributes_without_reason=1 fn_params_excessive_bools=1
+app/crates/scene/src/build.rs allow_attributes_without_reason=1 expect_used=5 needless_lifetimes=1 too_many_lines=3 wildcard_enum_match_arm=3
+app/crates/scene/src/bvh.rs too_many_lines=1
+app/crates/scene/src/catalog.rs allow_attributes_without_reason=3 let_underscore_must_use=1 too_many_lines=1 wildcard_enum_match_arm=1
+app/crates/scene/src/distribute.rs wildcard_enum_match_arm=1
+app/crates/scene/src/environment.rs allow_attributes_without_reason=2 fn_params_excessive_bools=2
+app/crates/scene/src/framing.rs fn_params_excessive_bools=1
+app/crates/scene/src/gizmo.rs wildcard_enum_match_arm=2
+app/crates/scene/src/lib.rs expect_used=1
+app/crates/scene/src/library.rs wildcard_enum_match_arm=1
+app/crates/scene/src/luminaire.rs allow_attributes_without_reason=1
+app/crates/scene/src/mesh.rs chunks_exact_to_as_chunks=5 fn_params_excessive_bools=1 struct_excessive_bools=1 wildcard_enum_match_arm=1
+app/crates/scene/src/mesh/compose.rs expect_used=1 too_many_lines=1
+app/crates/scene/src/mesh/export.rs expect_used=1
+app/crates/scene/src/mesh/import.rs too_many_lines=1
+app/crates/scene/src/navigate.rs fn_params_excessive_bools=1 struct_excessive_bools=1
+app/crates/scene/src/patch.rs expect_used=2 too_many_lines=1
+app/crates/scene/src/selection.rs fn_params_excessive_bools=1
+app/crates/scene/src/snap.rs cognitive_complexity=1 too_many_lines=1
+app/crates/scene/src/sockets.rs expect_used=1
+app/crates/scene/src/strobe.rs neg_cmp_op_on_partial_ord=1
+app/crates/scene/src/truss.rs allow_attributes_without_reason=2
+app/crates/scene/src/venue.rs allow_attributes_without_reason=1 fn_params_excessive_bools=2 large_enum_variant=1 too_many_lines=1 wildcard_enum_match_arm=1
+app/crates/scene/src/venue_tiles.rs unused_result_ok=8
+app/crates/settings/src/export.rs collapsible_if=1 fn_params_excessive_bools=1 wildcard_enum_match_arm=1
+app/crates/settings/src/lib.rs wildcard_enum_match_arm=2
+app/crates/settings/src/page.rs collapsible_if=1 expect_used=1 fn_params_excessive_bools=4 struct_excessive_bools=1 too_many_lines=1 wildcard_enum_match_arm=6
+app/crates/settings/src/report.rs wildcard_enum_match_arm=2
+app/crates/settings/src/shortcuts.rs fn_params_excessive_bools=1 redundant_closure=1 wildcard_enum_match_arm=1
+app/crates/settings/src/update.rs fn_params_excessive_bools=2 struct_excessive_bools=1
+app/crates/stage/src/compositor.rs fn_params_excessive_bools=3 struct_excessive_bools=1
+app/crates/stage/src/fullscreen.rs fn_params_excessive_bools=4 struct_excessive_bools=1
+app/crates/stage/src/lib.rs struct_excessive_bools=1 wildcard_enum_match_arm=2
+app/crates/stage/src/stage/audience.rs allow_attributes_without_reason=1 fn_params_excessive_bools=2
+app/crates/stage/src/stage/build.rs allow_attributes_without_reason=1 struct_excessive_bools=1 too_many_lines=1 wildcard_enum_match_arm=3
+app/crates/stage/src/stage/chooser.rs too_many_lines=1 wildcard_enum_match_arm=2
+app/crates/stage/src/stage/edit.rs expect_used=1 fn_params_excessive_bools=3
+app/crates/stage/src/stage/fixture_library.rs struct_excessive_bools=1
+app/crates/stage/src/stage/hand.rs allow_attributes_without_reason=2 collapsible_if=1 fn_params_excessive_bools=1 manual_contains=1 too_many_lines=1 wildcard_enum_match_arm=5
+app/crates/stage/src/stage/hierarchy.rs too_many_lines=1
+app/crates/stage/src/stage/inspector.rs allow_attributes_without_reason=1 cognitive_complexity=1 too_many_lines=1
+app/crates/stage/src/stage/layer.rs cognitive_complexity=1 fn_params_excessive_bools=1 too_many_lines=1
+app/crates/stage/src/stage/page.rs wildcard_enum_match_arm=2
+app/crates/stage/src/stage/placing.rs fn_params_excessive_bools=1 too_many_lines=1
+app/crates/stage/src/stage/preview.rs chunks_exact_to_as_chunks=3 unused_result_ok=3 unwrap_used=2
+app/crates/stage/src/stage/row.rs allow_attributes_without_reason=1 struct_excessive_bools=1
+app/crates/stage/src/stage/scene.rs cognitive_complexity=1 collapsible_if=4 fn_params_excessive_bools=2 too_many_lines=1 wildcard_enum_match_arm=1
+app/crates/stage/src/visualizer.rs large_enum_variant=1 struct_excessive_bools=1
+app/crates/stage/src/visualizer/chrome.rs fn_params_excessive_bools=2 too_many_lines=1
+app/crates/stage/src/visualizer/crowd.rs collapsible_if=1 expect_used=1
+app/crates/stage/src/visualizer/editing.rs clone_on_copy=1 collapsible_if=3 fn_params_excessive_bools=1 question_mark=1 too_many_lines=2 wildcard_enum_match_arm=1
+app/crates/stage/src/visualizer/environment_panel.rs allow_attributes_without_reason=2 fn_params_excessive_bools=2 too_many_lines=1
+app/crates/stage/src/visualizer/fps_readout.rs fn_params_excessive_bools=2 too_many_lines=1
+app/crates/stage/src/visualizer/gpu.rs struct_excessive_bools=1
+app/crates/stage/src/visualizer/navigation.rs fn_params_excessive_bools=3 struct_excessive_bools=1 wildcard_enum_match_arm=2
+app/crates/stage/src/visualizer/pick.rs chunks_exact_to_as_chunks=1
+app/crates/stage/src/visualizer/render_controls.rs struct_excessive_bools=1 wildcard_enum_match_arm=1
+app/crates/stage/src/visualizer/rig.rs collapsible_if=1 fn_params_excessive_bools=2 let_underscore_must_use=1 too_many_lines=1 wildcard_enum_match_arm=1
+app/crates/stage/src/visualizer/settings.rs struct_excessive_bools=1 wildcard_enum_match_arm=1
+app/crates/stage/src/visualizer/telemetry.rs struct_excessive_bools=1
+app/crates/stage/src/visualizer/tile.rs fn_params_excessive_bools=3
+app/crates/stage/src/visualizer/tour.rs fn_params_excessive_bools=2
+app/crates/stage/src/visualizer/usage.rs collapsible_if=1 struct_excessive_bools=1 wildcard_enum_match_arm=1
+app/crates/stage/src/visualizer/view_panel.rs fn_params_excessive_bools=2 wildcard_enum_match_arm=1
+app/crates/stage/src/visualizer/viewport.rs cognitive_complexity=1 excessive_nesting=13 fn_params_excessive_bools=2 too_many_lines=1
+app/crates/stage/src/waveform.rs expect_used=1
+app/crates/ui-arg/src/color.rs wildcard_enum_match_arm=1
+app/crates/ui-arg/src/color/editor.rs struct_excessive_bools=1 too_many_lines=1
+app/crates/ui-arg/src/number/field.rs too_many_lines=1 wildcard_enum_match_arm=1
+app/crates/ui-arg/src/paint.rs fn_params_excessive_bools=1 wildcard_enum_match_arm=1
+app/crates/ui-arg/src/preset_picker.rs allow_attributes_without_reason=1 fn_params_excessive_bools=2 too_many_lines=1
+app/crates/ui-arg/src/random.rs too_many_lines=1
+app/crates/ui-arg/src/signal.rs expect_used=2 too_many_lines=1 wildcard_enum_match_arm=1
+app/crates/ui-arg/src/strip.rs let_underscore_must_use=1 wildcard_enum_match_arm=1
+app/crates/ui-arg/src/strip/view.rs expect_used=2 fn_params_excessive_bools=2 large_enum_variant=1 let_underscore_must_use=1 too_many_lines=2
+app/crates/ui-base/src/button.rs fn_params_excessive_bools=5
+app/crates/ui-base/src/node.rs fn_params_excessive_bools=6 struct_excessive_bools=1
+app/crates/ui-base/src/pane.rs fn_params_excessive_bools=3
+app/crates/ui-base/src/roll_text.rs fn_params_excessive_bools=1
+app/crates/ui-base/src/runtime.rs struct_excessive_bools=1
+app/crates/ui-float/src/dialog/morph.rs fn_params_excessive_bools=2
+app/crates/ui-float/src/float.rs allow_attributes_without_reason=3 fn_params_excessive_bools=4
+app/crates/ui-float/src/float/picker.rs fn_params_excessive_bools=1 type_complexity=1 wildcard_enum_match_arm=1
+app/crates/ui-float/src/pill.rs fn_params_excessive_bools=1
+app/crates/ui-float/src/shortcut.rs fn_params_excessive_bools=1 struct_excessive_bools=1
+app/crates/ui-text/src/code_entry.rs fn_params_excessive_bools=1
+app/crates/ui-text/src/scrub_number.rs fn_params_excessive_bools=1 large_enum_variant=1 too_many_lines=1 wildcard_enum_match_arm=1
+app/crates/ui-text/src/text_input.rs fn_params_excessive_bools=1 too_many_lines=1 wildcard_enum_match_arm=1
+app/crates/update/src/install.rs let_underscore_must_use=1
+app/crates/update/src/lib.rs fn_params_excessive_bools=1
+app/crates/update/src/verify.rs map_err_ignore=1
+backend/build.rs unwrap_used=3
+backend/crates/fixture-kinematics/src/lib.rs allow_attributes_without_reason=1
+backend/crates/gdtf/src/breaks.rs wildcard_enum_match_arm=1
+backend/crates/gdtf/src/dmx.rs allow_attributes_without_reason=4 too_many_lines=1 wildcard_enum_match_arm=3
+backend/crates/gdtf/src/geometry.rs allow_attributes_without_reason=2 fn_params_excessive_bools=3 too_many_lines=1
+backend/crates/gdtf/src/lib.rs allow_attributes_without_reason=2 fn_params_excessive_bools=1
+backend/crates/luma-fixture/src/bin/fixture-parity/main.rs cognitive_complexity=2 expect_used=6 let_underscore_must_use=3 too_many_lines=2
+backend/crates/luma-fixture/src/built.rs cognitive_complexity=1 expect_used=1 too_many_lines=1 wildcard_enum_match_arm=2
+backend/crates/luma-fixture/src/control.rs too_many_lines=1
+backend/crates/luma-fixture/src/face.rs cognitive_complexity=3 excessive_nesting=2 expect_used=2 fn_params_excessive_bools=2 too_many_lines=3
+backend/crates/luma-fixture/src/head.rs allow_attributes_without_reason=2 expect_used=2 too_many_lines=5 wildcard_enum_match_arm=1
+backend/crates/luma-fixture/src/lib.rs allow_attributes_without_reason=1 wildcard_enum_match_arm=1
+backend/crates/luma-fixture/src/light.rs wildcard_enum_match_arm=2
+backend/crates/luma-fixture/src/mesh.rs allow_attributes_without_reason=1
+backend/crates/luma-fixture/src/mount.rs allow_attributes_without_reason=4 cognitive_complexity=1 excessive_nesting=3 expect_used=1 fn_params_excessive_bools=2 too_many_lines=5
+backend/crates/luma-fixture/src/nodes.rs allow_attributes_without_reason=2 cognitive_complexity=2 expect_used=2 fn_params_excessive_bools=1 map_err_ignore=1 semicolon_if_nothing_returned=1 too_many_lines=2 wildcard_enum_match_arm=2
+backend/crates/luma-fixture/src/rig.rs allow_attributes_without_reason=4 fn_params_excessive_bools=1 wildcard_enum_match_arm=1
+backend/crates/luma-fixture/src/spec.rs expect_used=1 missing_panics_doc=1
+backend/crates/mvr/src/lib.rs map_err_ignore=1 struct_excessive_bools=1
+backend/crates/mvr/src/write.rs cognitive_complexity=1 large_enum_variant=1 let_underscore_must_use=15 struct_excessive_bools=1 too_many_lines=1
+backend/crates/patterns/src/blend.rs wildcard_enum_match_arm=1
+backend/crates/patterns/src/clip_graph/check.rs excessive_nesting=2 fn_params_excessive_bools=1 struct_excessive_bools=1 too_many_lines=4 wildcard_enum_match_arm=7
+backend/crates/patterns/src/clip_graph/clock_table.rs expect_used=2 fn_params_excessive_bools=1
+backend/crates/patterns/src/clip_graph/definitions.rs expect_used=1 struct_excessive_bools=1 too_many_lines=1 wildcard_enum_match_arm=1
+backend/crates/patterns/src/clip_graph/heads.rs unwrap_used=1
+backend/crates/patterns/src/clip_graph/kernels.rs cognitive_complexity=1 excessive_nesting=14 expect_used=1 needless_range_loop=1 too_many_lines=2
+backend/crates/patterns/src/clip_graph/lower.rs expect_used=4 fn_params_excessive_bools=1 too_many_lines=3 wildcard_enum_match_arm=4
+backend/crates/patterns/src/clip_graph/mod.rs expect_used=2 fn_params_excessive_bools=1 wildcard_enum_match_arm=11 wrong_self_convention=1
+backend/crates/patterns/src/clip_graph/random.rs allow_attributes_without_reason=1
+backend/crates/patterns/src/color_space.rs allow_attributes_without_reason=1
+backend/crates/patterns/src/curve.rs expect_used=2 wildcard_enum_match_arm=3
+backend/crates/patterns/src/envelope.rs unwrap_used=2 wildcard_enum_match_arm=1
+backend/crates/patterns/src/prepared.rs expect_used=1 too_many_lines=1 wildcard_enum_match_arm=1
+backend/crates/patterns/src/presets.rs expect_used=3
+backend/crates/patterns/src/runtime/kernels.rs expect_used=1 unwrap_used=2
+backend/crates/patterns/src/runtime/mod.rs expect_used=2 unwrap_used=3 wildcard_enum_match_arm=3
+backend/crates/patterns/src/selection.rs expect_used=1
+backend/crates/patterns/src/tensor.rs expect_used=2 unwrap_used=1
+backend/crates/patterns/src/value.rs expect_used=1 wildcard_enum_match_arm=2
+backend/crates/prodjlink/src/lib.rs cognitive_complexity=1 let_underscore_must_use=8 map_entry=1 struct_excessive_bools=1 too_many_lines=1 unwrap_used=1
+backend/crates/prodjlink/src/metadata.rs chunks_exact_to_as_chunks=1 cognitive_complexity=1 let_underscore_must_use=1 too_many_lines=1 wildcard_enum_match_arm=4
+backend/crates/stagelinq/src/device.rs let_underscore_must_use=1 map_err_ignore=1
+backend/crates/stagelinq/src/discovery.rs let_underscore_must_use=6 too_many_lines=1
+backend/crates/stagelinq/src/lib.rs cognitive_complexity=2 let_underscore_must_use=3 manual_range_contains=2 struct_excessive_bools=1 too_many_lines=1
+backend/crates/stagelinq/src/protocol.rs manual_is_multiple_of=1 unwrap_used=17
+backend/crates/stagelinq/src/services/file_transfer.rs chunks_exact_to_as_chunks=1 expect_used=1 fn_params_excessive_bools=1 let_underscore_must_use=7 map_err_ignore=5 wildcard_enum_match_arm=5
+backend/crates/sync/src/powersync/http.rs expect_used=1
+backend/crates/sync/src/powersync/tasks.rs let_underscore_must_use=1
+backend/src/agent/attachment.rs let_underscore_must_use=1 map_err_ignore=1 wildcard_enum_match_arm=1
+backend/src/agent/context.rs allow_attributes_without_reason=2 fn_params_excessive_bools=1 let_underscore_must_use=25 too_many_lines=2 wildcard_enum_match_arm=1
+backend/src/agent/engine/antigravity.rs expect_used=4 map_err_ignore=1 too_many_lines=1 wildcard_enum_match_arm=1
+backend/src/agent/engine/auth.rs map_err_ignore=1
+backend/src/agent/engine/catalog.rs expect_used=1 map_err_ignore=2
+backend/src/agent/engine/claude.rs cognitive_complexity=1 excessive_nesting=1 expect_used=5 fn_params_excessive_bools=2 map_err_ignore=1 too_many_lines=1 wildcard_enum_match_arm=2
+backend/src/agent/engine/claude_session.rs wildcard_enum_match_arm=1
+backend/src/agent/engine/codex.rs cognitive_complexity=2 excessive_nesting=2 expect_used=11 struct_excessive_bools=1 too_many_lines=2 wildcard_enum_match_arm=2
+backend/src/agent/engine/install.rs map_err_ignore=1
+backend/src/agent/engine/mcp_http.rs expect_used=2 let_underscore_must_use=1 map_err_ignore=2 wildcard_enum_match_arm=1
+backend/src/agent/engine/mod.rs fn_params_excessive_bools=1
+backend/src/agent/engine/plan_usage.rs expect_used=2 map_err_ignore=1
+backend/src/agent/engine/process.rs expect_used=5 let_underscore_must_use=1
+backend/src/agent/figures.rs fn_params_excessive_bools=1
+backend/src/agent/mod.rs let_underscore_must_use=2 wildcard_enum_match_arm=2
+backend/src/agent/model/completions.rs excessive_nesting=1 expect_used=3 fn_params_excessive_bools=2 too_many_lines=1 wildcard_enum_match_arm=1
+backend/src/agent/model/connection.rs wildcard_enum_match_arm=1
+backend/src/agent/model/mod.rs wildcard_enum_match_arm=1
+backend/src/agent/model/provider.rs map_err_ignore=1 struct_excessive_bools=1
+backend/src/agent/model/remote.rs unnecessary_sort_by=1
+backend/src/agent/subagent.rs cognitive_complexity=1 too_many_lines=1 wildcard_enum_match_arm=3
+backend/src/agent/tools/mod.rs allow_attributes_without_reason=1 double_must_use=1 fn_params_excessive_bools=1 let_underscore_must_use=3
+backend/src/agent/tools/python.rs allow_attributes_without_reason=3
+backend/src/agent/tools/subagent.rs expect_used=3
+backend/src/agent/transcript.rs allow_attributes_without_reason=2 expect_used=2 fn_params_excessive_bools=1 too_many_lines=1 unneeded_struct_pattern=1 wildcard_enum_match_arm=11
+backend/src/agent/turn.rs cognitive_complexity=2 expect_used=5 fn_params_excessive_bools=6 let_underscore_must_use=5 too_many_lines=3 wildcard_enum_match_arm=2
+backend/src/agent_execution/artifacts/codecs.rs map_err_ignore=1
+backend/src/agent_execution/artifacts/store.rs let_underscore_must_use=2 wildcard_enum_match_arm=1
+backend/src/agent_execution/bindings/assembler.rs wildcard_enum_match_arm=2
+backend/src/agent_execution/bindings/manifest.rs allow_attributes_without_reason=2 expect_used=1 wildcard_enum_match_arm=2
+backend/src/agent_execution/bindings/providers/features.rs too_many_lines=1
+backend/src/agent_execution/bindings/providers/venue.rs expect_used=1 too_many_lines=1
+backend/src/agent_execution/cell_host.rs expect_used=2 map_err_ignore=1
+backend/src/agent_execution/library_host.rs allow_attributes_without_reason=1 expect_used=2 fn_params_excessive_bools=1 wildcard_enum_match_arm=1
+backend/src/agent_execution/perform_host.rs cognitive_complexity=1 expect_used=2 too_many_lines=2 wildcard_enum_match_arm=2
+backend/src/agent_execution/spoken_groups.rs wildcard_enum_match_arm=1
+backend/src/agent_execution/track_host.rs expect_used=2 too_many_arguments=1
+backend/src/agent_execution/venue_host.rs await_holding_lock=1 expect_used=2 too_many_lines=3 unwrap_used=2
+backend/src/agent_execution/worker_process.rs allow_attributes_without_reason=1 expect_used=1 fn_params_excessive_bools=1 let_underscore_must_use=6 struct_excessive_bools=1 too_many_arguments=2 too_many_lines=1 unwrap_used=10
+backend/src/agent_execution/workspace.rs expect_used=1 result_large_err=2 unwrap_used=23
+backend/src/annotation_preview.rs excessive_nesting=1 needless_range_loop=1 too_many_lines=2
+backend/src/audio/cache.rs chunks_exact_to_as_chunks=1 expect_used=1 unwrap_used=5
+backend/src/audio/decoder.rs chunks_exact_to_as_chunks=2 unwrap_used=1
+backend/src/audio/filters.rs empty_line_after_doc_comments=1
+backend/src/audio/stored.rs let_underscore_must_use=1
+backend/src/bin/luma-cli/agent.rs cognitive_complexity=1 too_many_lines=1
+backend/src/bin/luma-cli/mcp.rs fn_params_excessive_bools=1 too_many_lines=2 wildcard_enum_match_arm=1
+backend/src/bin/luma-cli/mcp_stdio.rs fn_params_excessive_bools=1
+backend/src/bin/luma-cli/profile.rs map_err_ignore=1 too_many_lines=1
+backend/src/bin/luma-cli/record.rs expect_used=1 map_err_ignore=4
+backend/src/bin/luma-cli/render.rs map_err_ignore=3 too_many_lines=1
+backend/src/boot.rs cognitive_complexity=1 struct_excessive_bools=1 too_many_lines=1
+backend/src/completeness/features.rs cognitive_complexity=1 too_many_lines=1
+backend/src/completeness/graph.rs struct_excessive_bools=1
+backend/src/compositor.rs allow_attributes_without_reason=1
+backend/src/controls.rs expect_used=3 fn_params_excessive_bools=8 let_underscore_must_use=1 too_many_lines=1 wildcard_enum_match_arm=3
+backend/src/controls/surface.rs struct_excessive_bools=1 wildcard_enum_match_arm=1
+backend/src/database/local/agent_threads.rs expect_used=2 fn_params_excessive_bools=1 map_err_ignore=2 too_many_lines=2
+backend/src/database/local/auth.rs double_must_use=1 fn_params_excessive_bools=4 map_err_ignore=2
+backend/src/database/local/database.rs expect_used=1 wildcard_enum_match_arm=1
+backend/src/database/local/folders.rs fn_params_excessive_bools=1
+backend/src/database/local/outputs.rs fn_params_excessive_bools=1
+backend/src/database/local/perform_set.rs map_err_ignore=1
+backend/src/database/local/scores.rs too_many_lines=1
+backend/src/database/local/scores/rows.rs map_err_ignore=1
+backend/src/database/local/tracks.rs struct_excessive_bools=1 too_many_arguments=1 unnecessary_cast=1
+backend/src/database/local/venues.rs map_err_ignore=1
+backend/src/database/local/waveforms.rs chunks_exact_to_as_chunks=1
+backend/src/dispatch/handlers/auth.rs cognitive_complexity=1 too_many_lines=1
+backend/src/dispatch/handlers/background.rs too_many_lines=1
+backend/src/dispatch/handlers/distribute.rs allow_attributes_without_reason=1
+backend/src/dispatch/handlers/fixtures.rs fn_params_excessive_bools=2 map_err_ignore=1
+backend/src/dispatch/handlers/folders.rs fn_params_excessive_bools=1
+backend/src/dispatch/handlers/host_audio.rs chunks_exact_to_as_chunks=1
+backend/src/dispatch/handlers/hue.rs fn_params_excessive_bools=3
+backend/src/dispatch/handlers/inputs.rs fn_params_excessive_bools=1
+backend/src/dispatch/handlers/lasers.rs fn_params_excessive_bools=1
+backend/src/dispatch/handlers/mvr.rs fn_params_excessive_bools=1 large_enum_variant=1
+backend/src/dispatch/handlers/output.rs fn_params_excessive_bools=1
+backend/src/dispatch/handlers/perform.rs fn_params_excessive_bools=2
+backend/src/dispatch/handlers/report.rs manual_pattern_char_comparison=1 redundant_closure=1
+backend/src/dispatch/handlers/stage.rs allow_attributes_without_reason=2
+backend/src/dispatch/handlers/telemetry.rs let_underscore_must_use=1
+backend/src/dispatch/mod.rs map_err_ignore=1
+backend/src/dispatch/services.rs expect_used=1
+backend/src/engine_dj/performance.rs unwrap_used=4
+backend/src/eval/aim.rs expect_used=3 let_underscore_must_use=2
+backend/src/eval/mod.rs struct_excessive_bools=1
+backend/src/eval/track_features.rs expect_used=2
+backend/src/fixtures/engine.rs allow_attributes_without_reason=2 cognitive_complexity=1 expect_used=1 fn_params_excessive_bools=4 struct_excessive_bools=2 too_many_lines=1 wildcard_enum_match_arm=2
+backend/src/fixtures/gdtf.rs allow_attributes_without_reason=2 expect_used=2
+backend/src/fixtures/imported.rs fn_params_excessive_bools=2
+backend/src/fixtures/layout.rs too_many_lines=1
+backend/src/fixtures/library.rs fn_params_excessive_bools=2 wildcard_enum_match_arm=4
+backend/src/fixtures/light.rs cognitive_complexity=1 expect_used=1 struct_excessive_bools=1 too_many_lines=2 wildcard_enum_match_arm=8
+backend/src/host_audio.rs chunks_exact_to_as_chunks=1 excessive_nesting=5 expect_used=9 fn_params_excessive_bools=4 let_underscore_must_use=8 struct_excessive_bools=2 too_many_lines=1
+backend/src/inputs/lights.rs fn_params_excessive_bools=1 manual_is_multiple_of=1
+backend/src/inputs/midi.rs expect_used=3
+backend/src/inputs/mod.rs excessive_nesting=1 expect_used=1 fn_params_excessive_bools=3 let_underscore_must_use=1
+backend/src/inputs/osc.rs wildcard_enum_match_arm=1
+backend/src/inputs/profile.rs fn_params_excessive_bools=3 map_err_ignore=1 wildcard_enum_match_arm=1
+backend/src/inputs/store.rs allow_attributes_without_reason=1 fn_params_excessive_bools=2
+backend/src/laser/inspect.rs cognitive_complexity=1 excessive_nesting=4 too_many_lines=1
+backend/src/laser/mod.rs struct_excessive_bools=1
+backend/src/laser/scan.rs expect_used=3 too_many_lines=1
+backend/src/logs.rs let_underscore_must_use=1
+backend/src/models/beat_grid.rs map_err_ignore=1 too_many_lines=1 unwrap_used=2
+backend/src/models/fixture_row.rs struct_excessive_bools=1
+backend/src/models/fixtures.rs if_same_then_else=1 struct_excessive_bools=1 wildcard_enum_match_arm=1
+backend/src/models/hue.rs needless_lifetimes=1 struct_excessive_bools=1
+backend/src/models/patch.rs struct_excessive_bools=1
+backend/src/models/perform.rs fn_params_excessive_bools=1 wildcard_enum_match_arm=3
+backend/src/models/sync.rs struct_excessive_bools=1
+backend/src/models/tracks.rs struct_excessive_bools=1
+backend/src/models/venue_graph.rs wildcard_enum_match_arm=1
+backend/src/models/venues.rs struct_excessive_bools=1
+backend/src/mvr_import.rs fn_params_excessive_bools=1 too_many_lines=1
+backend/src/mvr_import/models.rs too_many_lines=1
+backend/src/output/artnet.rs cognitive_complexity=1 let_underscore_must_use=3
+backend/src/output/ether_dream.rs expect_used=3 let_underscore_must_use=4
+backend/src/output/hue/clip.rs fn_params_excessive_bools=1
+backend/src/output/hue/discover.rs let_underscore_must_use=1
+backend/src/output/hue/mod.rs fn_params_excessive_bools=1 let_underscore_must_use=4 manual_is_multiple_of=1
+backend/src/output/hue/stream.rs let_underscore_must_use=1 manual_is_multiple_of=1 map_err_ignore=1
+backend/src/output/laser.rs fn_params_excessive_bools=1
+backend/src/output/mod.rs allow_attributes_without_reason=1 fn_params_excessive_bools=3 type_complexity=1
+backend/src/output/usb.rs excessive_nesting=1 let_underscore_must_use=2 too_many_lines=1
+backend/src/perform/clock.rs expect_used=1
+backend/src/perform/deck_media.rs let_underscore_must_use=1 wildcard_enum_match_arm=1
+backend/src/perform/live.rs allow_attributes_without_reason=1 let_underscore_must_use=1 wildcard_enum_match_arm=1
+backend/src/perform/mod.rs expect_used=1 fn_params_excessive_bools=4 let_underscore_must_use=1 needless_lifetimes=1 struct_excessive_bools=2 too_many_lines=1 wildcard_enum_match_arm=4
+backend/src/perform/rkbx.rs wildcard_enum_match_arm=2
+backend/src/perform/virtual_deck.rs fn_params_excessive_bools=1 let_underscore_must_use=1
+backend/src/preprocessing/concurrency.rs expect_used=1 fn_params_excessive_bools=1
+backend/src/preprocessing/preprocessor.rs double_must_use=1 fn_params_excessive_bools=1
+backend/src/preprocessing/scheduler.rs allow_attributes_without_reason=1 cognitive_complexity=2 expect_used=1 question_mark=1 too_many_arguments=1 too_many_lines=2 type_complexity=2 unwrap_used=3
+backend/src/preprocessing/task_group.rs unwrap_used=6
+backend/src/preprocessing/worker_environment.rs let_underscore_must_use=1
+backend/src/preprocessing/workers/genre/process.rs map_err_ignore=1
+backend/src/preprocessing/workers/mod.rs unwrap_used=1
+backend/src/preprocessing/workers/stems/process.rs lines_filter_map_ok=1 map_err_ignore=2 unwrap_used=1
+backend/src/recording.rs expect_used=2 let_underscore_must_use=5 too_many_lines=1
+backend/src/rekordbox/master_db.rs let_underscore_must_use=1
+backend/src/render_engine.rs expect_used=13 too_many_lines=1 unwrap_used=1
+backend/src/runtime/command.rs allow_attributes_without_reason=1
+backend/src/runtime/python.rs collapsible_if=1 doc_lazy_continuation=2 let_underscore_must_use=2 map_err_ignore=3 redundant_static_lifetimes=2 too_many_lines=1 unwrap_used=1
+backend/src/runtime/user_path.rs fn_params_excessive_bools=1 let_underscore_must_use=5
+backend/src/services/agent_execution.rs allow_attributes_without_reason=1 cognitive_complexity=1 result_large_err=1 too_many_lines=2
+backend/src/services/busk_page.rs expect_used=4 fn_params_excessive_bools=1 too_many_lines=1
+backend/src/services/catalog.rs fn_params_excessive_bools=1
+backend/src/services/composable_patterns.rs too_many_lines=1
+backend/src/services/distribute.rs cognitive_complexity=1 map_err_ignore=1 too_many_lines=2
+backend/src/services/fixtures.rs struct_excessive_bools=1 unwrap_used=3 wildcard_enum_match_arm=1
+backend/src/services/graph_scores.rs allow_attributes_without_reason=2 cognitive_complexity=2 fn_params_excessive_bools=1 too_many_arguments=1 too_many_lines=2
+backend/src/services/group_derivation.rs struct_excessive_bools=1 too_many_lines=1 wildcard_enum_match_arm=1
+backend/src/services/groups.rs cognitive_complexity=1 fn_params_excessive_bools=1 map_err_ignore=1 unwrap_used=4
+backend/src/services/light_model.rs expect_used=6 fn_params_excessive_bools=2 let_underscore_must_use=2 unused_result_ok=1
+backend/src/services/mvr_export.rs cognitive_complexity=1 expect_used=2 fn_params_excessive_bools=1 too_many_lines=1 wildcard_enum_match_arm=2
+backend/src/services/mvr_venue.rs struct_excessive_bools=1 too_many_lines=1
+backend/src/services/patch.rs allow_attributes_without_reason=1 fn_params_excessive_bools=2
+backend/src/services/perform_set.rs wildcard_enum_match_arm=1
+backend/src/services/stage_ops.rs allow_attributes_without_reason=3 cognitive_complexity=3 expect_used=4 fn_params_excessive_bools=4 manual_contains=1 map_err_ignore=2 too_many_lines=4 unwrap_used=1 wildcard_enum_match_arm=1
+backend/src/services/stage_ops/surface.rs chunks_exact_to_as_chunks=1 too_many_lines=1 unwrap_used=1 wildcard_enum_match_arm=1
+backend/src/services/tracks.rs cognitive_complexity=1 fn_params_excessive_bools=1 needless_borrow=2 too_many_arguments=1 too_many_lines=3
+backend/src/services/venue_sharing.rs double_must_use=1 wildcard_enum_match_arm=1
+backend/src/settings.rs struct_excessive_bools=1
+backend/src/stage_render.rs allow_attributes_without_reason=1 expect_used=2 let_underscore_must_use=4 map_err_ignore=3
+backend/src/stage_render/models.rs unwrap_used=4
+backend/src/sync/audio.rs too_many_lines=1
+backend/src/sync/chats.rs fn_params_excessive_bools=1 struct_excessive_bools=1
+backend/src/sync/files.rs needless_borrow=1
+backend/src/sync/legacy_audio.rs let_underscore_must_use=2
+backend/src/sync/progress.rs fn_params_excessive_bools=1 unwrap_used=5
+backend/src/sync/service.rs cognitive_complexity=2 expect_used=2 let_underscore_must_use=1 struct_excessive_bools=1
+backend/src/sync/venue_files.rs expect_used=1 wildcard_enum_match_arm=1
+backend/src/usage.rs cognitive_complexity=1 double_must_use=1 fn_params_excessive_bools=4 let_underscore_must_use=12 too_many_lines=1
+backend/src/usage/log.rs let_underscore_must_use=1 wildcard_enum_match_arm=1
+backend/src/venue_graph.rs explicit_auto_deref=1

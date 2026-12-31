@@ -10,17 +10,15 @@
 //! Artifact references are workspace-relative. Imports resolve symlinks first and land as
 //! hard links when the filesystem allows it, falling back to a copy.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fs;
-use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 use crate::agent_execution::artifacts::codecs;
-use crate::agent_execution::bindings::manifest::{ArtifactId, BindingRevision};
+use crate::agent_execution::bindings::manifest::ArtifactId;
 use crate::agent_execution::error::{err, Result};
 
 pub const INPUTS_DIR: &str = "inputs";
@@ -78,36 +76,16 @@ pub struct ArtifactDescriptor {
     /// Always workspace-relative, always forward-slashed.
     pub rel_path: String,
     pub byte_len: u64,
-    pub content_hash: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sample_rate_hz: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub channels: Option<u16>,
 }
 
-/// Who owns the bytes. Only imported inputs are garbage-collected; generated
-/// outputs are results the agent may still be referring to.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ArtifactOwnership {
-    /// Placed under `inputs/` by the host for one or more revisions.
-    Imported,
-    /// Produced under `outputs/` by the worker and registered afterwards.
-    Generated,
-}
-
-#[derive(Debug, Clone)]
-struct Entry {
-    descriptor: ArtifactDescriptor,
-    ownership: ArtifactOwnership,
-}
-
 pub struct ImportRequest<'a> {
     pub source: &'a Path,
     pub kind: ArtifactKind,
     pub encoding: ArtifactEncoding,
-    /// Compute a `sha256:` content hash. Off by default: hashing a 200 MB PCM
-    /// cache on every revision is not free.
-    pub hash: bool,
 }
 
 impl<'a> ImportRequest<'a> {
@@ -116,23 +94,8 @@ impl<'a> ImportRequest<'a> {
             source,
             kind,
             encoding,
-            hash: false,
         }
     }
-
-    pub fn hashed(mut self) -> Self {
-        self.hash = true;
-        self
-    }
-}
-
-/// Reported so callers can see whether a
-/// filesystem boundary forced a copy or an unchanged source was reused.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PlacementMethod {
-    HardLink,
-    Copy,
-    Reused,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -178,10 +141,8 @@ struct ImportKey {
 
 pub struct ArtifactStore {
     root: PathBuf,
-    entries: BTreeMap<ArtifactId, Entry>,
-    imported_sources: BTreeMap<ImportKey, ArtifactId>,
-    leases: BTreeMap<BindingRevision, BTreeSet<ArtifactId>>,
-    last_placement: Option<PlacementMethod>,
+    /// What each unchanged source was already imported as.
+    imported: BTreeMap<ImportKey, ArtifactDescriptor>,
 }
 
 impl ArtifactStore {
@@ -194,10 +155,7 @@ impl ArtifactStore {
         }
         Ok(Self {
             root,
-            entries: BTreeMap::new(),
-            imported_sources: BTreeMap::new(),
-            leases: BTreeMap::new(),
-            last_placement: None,
+            imported: BTreeMap::new(),
         })
     }
 
@@ -215,30 +173,6 @@ impl ArtifactStore {
 
     pub fn outputs_dir(&self) -> PathBuf {
         self.root.join(OUTPUTS_DIR)
-    }
-
-    pub fn last_placement(&self) -> Option<PlacementMethod> {
-        self.last_placement
-    }
-
-    pub fn descriptor(&self, id: &ArtifactId) -> Option<&ArtifactDescriptor> {
-        self.entries.get(id).map(|e| &e.descriptor)
-    }
-
-    pub fn ownership(&self, id: &ArtifactId) -> Option<ArtifactOwnership> {
-        self.entries.get(id).map(|e| e.ownership)
-    }
-
-    pub fn len(&self) -> usize {
-        self.entries.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
-    }
-
-    pub fn ids(&self) -> Vec<ArtifactId> {
-        self.entries.keys().cloned().collect()
     }
 
     pub fn resolve(&self, rel_path: &str) -> Result<PathBuf> {
@@ -299,43 +233,16 @@ impl ArtifactStore {
             kind: request.kind,
             encoding: request.encoding,
         });
-        if let Some(ref key) = import_key {
-            if let Some(existing_id) = self.imported_sources.get(key).cloned() {
-                let existing_path = self
-                    .entries
-                    .get(&existing_id)
-                    .and_then(|e| self.resolve(&e.descriptor.rel_path).ok())
-                    .filter(|p| p.exists());
-                if let Some(dest) = existing_path {
-                    let needs_hash = request.hash
-                        && self
-                            .entries
-                            .get(&existing_id)
-                            .is_some_and(|e| e.descriptor.content_hash.is_none());
-                    let computed_hash = if needs_hash {
-                        Some(hash_file(&dest)?)
-                    } else {
-                        None
-                    };
-                    let entry = self
-                        .entries
-                        .get_mut(&existing_id)
-                        .expect("entry existed above");
-                    if let Some(h) = computed_hash {
-                        entry.descriptor.content_hash = Some(h);
-                    }
-                    self.last_placement = Some(PlacementMethod::Reused);
-                    return Ok(entry.descriptor.clone());
-                }
-                self.imported_sources.remove(key);
+        if let Some(existing) = import_key.as_ref().and_then(|key| self.imported.get(key)) {
+            if self.resolve(&existing.rel_path).is_ok_and(|p| p.exists()) {
+                return Ok(existing.clone());
             }
         }
 
         let id = ArtifactId::new();
         let file_name = format!("{}.{}", id, request.encoding.extension());
         let dest = self.inputs_dir().join(&file_name);
-        let method = place(&source, &dest)?;
-        self.last_placement = Some(method);
+        place(&source, &dest)?;
 
         let byte_len = fs::metadata(&dest)?.len();
         let (sample_rate_hz, channels) = if request.encoding == ArtifactEncoding::PcmF32 {
@@ -356,90 +263,50 @@ impl ArtifactStore {
             }
         }
 
-        let content_hash = if request.hash {
-            Some(hash_file(&dest)?)
-        } else {
-            None
-        };
-
         let descriptor = ArtifactDescriptor {
-            id: id.clone(),
+            id,
             kind: request.kind,
             encoding: request.encoding,
             rel_path: format!("{INPUTS_DIR}/{file_name}"),
             byte_len,
-            content_hash,
             sample_rate_hz,
             channels,
         };
-        self.entries.insert(
-            id.clone(),
-            Entry {
-                descriptor: descriptor.clone(),
-                ownership: ArtifactOwnership::Imported,
-            },
-        );
         if let Some(key) = import_key {
-            self.imported_sources.insert(key, id);
+            self.imported.insert(key, descriptor.clone());
         }
         Ok(descriptor)
     }
 
     pub fn write_raw_f32(&mut self, data: &[f32]) -> Result<ArtifactDescriptor> {
-        self.write_input(ArtifactEncoding::RawLe, ArtifactKind::Tensor, |path| {
-            codecs::raw_le::write_f32(path, data)
-        })
+        self.write_raw(|path| codecs::raw_le::write_f32(path, data))
     }
 
     pub fn write_raw_f64(&mut self, data: &[f64]) -> Result<ArtifactDescriptor> {
-        self.write_input(ArtifactEncoding::RawLe, ArtifactKind::Tensor, |path| {
-            codecs::raw_le::write_f64(path, data)
-        })
+        self.write_raw(|path| codecs::raw_le::write_f64(path, data))
     }
 
     pub fn write_raw_i64(&mut self, data: &[i64]) -> Result<ArtifactDescriptor> {
-        self.write_input(ArtifactEncoding::RawLe, ArtifactKind::Tensor, |path| {
-            codecs::raw_le::write_i64(path, data)
-        })
+        self.write_raw(|path| codecs::raw_le::write_i64(path, data))
     }
 
-    pub fn write_npy_f32(&mut self, data: &[f32], shape: &[usize]) -> Result<ArtifactDescriptor> {
-        self.write_input(ArtifactEncoding::Npy, ArtifactKind::Tensor, |path| {
-            codecs::write_npy_f32(path, data, shape)
-        })
-    }
-
-    fn write_input<F>(
+    fn write_raw(
         &mut self,
-        encoding: ArtifactEncoding,
-        kind: ArtifactKind,
-        write: F,
-    ) -> Result<ArtifactDescriptor>
-    where
-        F: FnOnce(&Path) -> Result<u64>,
-    {
+        write: impl FnOnce(&Path) -> Result<u64>,
+    ) -> Result<ArtifactDescriptor> {
+        let encoding = ArtifactEncoding::RawLe;
         let id = ArtifactId::new();
         let file_name = format!("{}.{}", id, encoding.extension());
-        let dest = self.inputs_dir().join(&file_name);
-        let byte_len = write(&dest)?;
-        let descriptor = ArtifactDescriptor {
-            id: id.clone(),
-            kind,
+        let byte_len = write(&self.inputs_dir().join(&file_name))?;
+        Ok(ArtifactDescriptor {
+            id,
+            kind: ArtifactKind::Tensor,
             encoding,
             rel_path: format!("{INPUTS_DIR}/{file_name}"),
             byte_len,
-            content_hash: None,
             sample_rate_hz: None,
             channels: None,
-        };
-        self.entries.insert(
-            id,
-            Entry {
-                descriptor: descriptor.clone(),
-                ownership: ArtifactOwnership::Imported,
-            },
-        );
-        Ok(descriptor)
+        })
     }
 
     /// The
@@ -471,71 +338,15 @@ impl ArtifactStore {
         };
 
         let id = ArtifactId::new();
-        let descriptor = ArtifactDescriptor {
-            id: id.clone(),
+        Ok(ArtifactDescriptor {
+            id,
             kind,
             encoding,
             rel_path: rel_path.to_string(),
             byte_len,
-            content_hash: None,
             sample_rate_hz: None,
             channels: None,
-        };
-        self.entries.insert(
-            id,
-            Entry {
-                descriptor: descriptor.clone(),
-                ownership: ArtifactOwnership::Generated,
-            },
-        );
-        Ok(descriptor)
-    }
-
-    pub fn lease<I: IntoIterator<Item = ArtifactId>>(
-        &mut self,
-        revision: &BindingRevision,
-        ids: I,
-    ) -> Result<()> {
-        let ids: BTreeSet<ArtifactId> = ids.into_iter().collect();
-        for id in &ids {
-            if !self.entries.contains_key(id) {
-                return err(format!("cannot lease unknown artifact '{id}'"));
-            }
-        }
-        self.leases.entry(revision.clone()).or_default().extend(ids);
-        Ok(())
-    }
-
-    pub fn is_leased(&self, id: &ArtifactId) -> bool {
-        self.leases.values().any(|set| set.contains(id))
-    }
-
-    pub fn release(&mut self, revision: &BindingRevision) -> Result<Vec<ArtifactId>> {
-        let Some(dropped) = self.leases.remove(revision) else {
-            return Ok(Vec::new());
-        };
-        let mut collected = Vec::new();
-        for id in dropped {
-            if self.is_leased(&id) {
-                continue;
-            }
-            let Some(entry) = self.entries.get(&id) else {
-                continue;
-            };
-            if entry.ownership != ArtifactOwnership::Imported {
-                continue;
-            }
-            let path = self.resolve(&entry.descriptor.rel_path)?;
-            match fs::remove_file(&path) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e.into()),
-            }
-            self.entries.remove(&id);
-            self.imported_sources.retain(|_, v| v != &id);
-            collected.push(id);
-        }
-        Ok(collected)
+        })
     }
 
     pub fn write_manifest(
@@ -549,33 +360,16 @@ impl ArtifactStore {
     }
 }
 
-fn place(source: &Path, dest: &Path) -> Result<PlacementMethod> {
-    match fs::hard_link(source, dest) {
-        Ok(()) => Ok(PlacementMethod::HardLink),
-        Err(_) => {
-            fs::copy(source, dest).map_err(|e| {
-                dpe(format!(
-                    "failed to copy '{}' into the workspace: {e}",
-                    source.display()
-                ))
-            })?;
-            Ok(PlacementMethod::Copy)
-        }
+fn place(source: &Path, dest: &Path) -> Result<()> {
+    if fs::hard_link(source, dest).is_err() {
+        fs::copy(source, dest).map_err(|e| {
+            dpe(format!(
+                "failed to copy '{}' into the workspace: {e}",
+                source.display()
+            ))
+        })?;
     }
-}
-
-fn hash_file(path: &Path) -> Result<String> {
-    let mut f = fs::File::open(path)?;
-    let mut hasher = Sha256::new();
-    let mut buf = vec![0u8; 1 << 16];
-    loop {
-        let n = f.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-    }
-    Ok(format!("sha256:{:x}", hasher.finalize()))
+    Ok(())
 }
 
 fn dpe(msg: String) -> crate::agent_execution::error::DataPlaneError {
@@ -604,11 +398,10 @@ mod tests {
         assert!(s.inputs_dir().is_dir());
         assert!(s.scratch_dir().is_dir());
         assert!(s.outputs_dir().is_dir());
-        assert!(s.is_empty());
     }
 
     #[test]
-    fn import_hardlinks_within_a_filesystem() {
+    fn import_places_the_file_under_inputs() {
         let (d, mut s) = store();
         let src = source_file(d.path(), "beats.bin", &[0u8; 16]);
         let desc = s
@@ -618,10 +411,8 @@ mod tests {
                 ArtifactEncoding::RawLe,
             ))
             .unwrap();
-        assert_eq!(s.last_placement(), Some(PlacementMethod::HardLink));
         assert!(desc.rel_path.starts_with("inputs/"));
         assert_eq!(desc.byte_len, 16);
-        assert!(desc.content_hash.is_none());
 
         let abs = s.resolve(&desc.rel_path).unwrap();
         assert!(abs.exists());
@@ -638,23 +429,8 @@ mod tests {
         // what a cross-device link error looks like from the caller's side.
         let dest = s.inputs_dir().join("dest.bin");
         fs::write(&dest, b"placeholder").unwrap();
-        assert_eq!(place(&src, &dest).unwrap(), PlacementMethod::Copy);
+        place(&src, &dest).unwrap();
         assert_eq!(fs::read(&dest).unwrap(), vec![1u8; 8]);
-    }
-
-    #[test]
-    fn import_can_hash_content() {
-        let (d, mut s) = store();
-        let src = source_file(d.path(), "a.bin", b"hello");
-        let desc = s
-            .import(
-                ImportRequest::new(&src, ArtifactKind::Tensor, ArtifactEncoding::RawLe).hashed(),
-            )
-            .unwrap();
-        assert_eq!(
-            desc.content_hash.unwrap(),
-            "sha256:2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
-        );
     }
 
     #[test]
@@ -685,7 +461,6 @@ mod tests {
                 ArtifactEncoding::PcmF32
             ))
             .is_err());
-        assert!(s.is_empty());
         assert_eq!(fs::read_dir(s.inputs_dir()).unwrap().count(), 0);
     }
 
@@ -815,7 +590,6 @@ mod tests {
             .unwrap();
         assert_eq!(desc.rel_path, "outputs/fig-1.png");
         assert_eq!(desc.byte_len, png.len() as u64);
-        assert_eq!(s.ownership(&desc.id), Some(ArtifactOwnership::Generated));
 
         let e = s
             .register_output(
@@ -861,77 +635,6 @@ mod tests {
             codecs::raw_le::read_f32(&abs, 0, 3).unwrap(),
             [1.0, 2.0, 3.0]
         );
-
-        let npy = s.write_npy_f32(&[1.0, 2.0, 3.0, 4.0], &[2, 2]).unwrap();
-        let h = codecs::read_npy_header(&s.resolve(&npy.rel_path).unwrap()).unwrap();
-        assert_eq!(h.shape, vec![2, 2]);
-    }
-
-    #[test]
-    fn leases_keep_inputs_alive_until_every_revision_releases() {
-        let (_d, mut s) = store();
-        let a = s.write_raw_f32(&[1.0]).unwrap();
-        let b = s.write_raw_f32(&[2.0]).unwrap();
-        let r1 = BindingRevision::new();
-        let r2 = BindingRevision::new();
-        s.lease(&r1, [a.id.clone(), b.id.clone()]).unwrap();
-        s.lease(&r2, [a.id.clone()]).unwrap();
-
-        let collected = s.release(&r1).unwrap();
-        assert_eq!(collected, vec![b.id.clone()]);
-        assert!(!s.inputs_dir().join(file_name(&b.rel_path)).exists());
-        assert!(s.inputs_dir().join(file_name(&a.rel_path)).exists());
-        assert!(s.descriptor(&b.id).is_none());
-        assert!(s.descriptor(&a.id).is_some());
-
-        let collected = s.release(&r2).unwrap();
-        assert_eq!(collected, vec![a.id.clone()]);
-        assert!(!s.inputs_dir().join(file_name(&a.rel_path)).exists());
-        assert!(s.is_empty());
-    }
-
-    fn file_name(rel: &str) -> String {
-        rel.rsplit('/').next().unwrap().to_string()
-    }
-
-    #[test]
-    fn releasing_an_unknown_revision_is_a_no_op() {
-        let (_d, mut s) = store();
-        assert!(s.release(&BindingRevision::new()).unwrap().is_empty());
-    }
-
-    #[test]
-    fn leasing_an_unknown_artifact_is_rejected() {
-        let (_d, mut s) = store();
-        let e = s
-            .lease(&BindingRevision::new(), [ArtifactId::from_string("a-nope")])
-            .unwrap_err();
-        assert!(e.message().contains("cannot lease unknown artifact"), "{e}");
-    }
-
-    #[test]
-    fn generated_outputs_survive_garbage_collection() {
-        let (_d, mut s) = store();
-        let fig = s.outputs_dir().join("fig.png");
-        let mut png = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
-        png.extend_from_slice(&13u32.to_be_bytes());
-        png.extend_from_slice(b"IHDR");
-        png.extend_from_slice(&8u32.to_be_bytes());
-        png.extend_from_slice(&8u32.to_be_bytes());
-        png.extend_from_slice(&[8, 6, 0, 0, 0, 0, 0, 0, 0]);
-        fs::write(&fig, png).unwrap();
-        let desc = s
-            .register_output(
-                "outputs/fig.png",
-                ArtifactKind::Figure,
-                ArtifactEncoding::Png,
-            )
-            .unwrap();
-        let r = BindingRevision::new();
-        s.lease(&r, [desc.id.clone()]).unwrap();
-        assert!(s.release(&r).unwrap().is_empty());
-        assert!(fig.exists());
-        assert!(s.descriptor(&desc.id).is_some());
     }
 
     #[test]
@@ -977,7 +680,6 @@ mod tests {
                 ArtifactEncoding::PcmF32,
             ))
             .unwrap();
-        assert_eq!(s.last_placement(), Some(PlacementMethod::HardLink));
 
         let second = s
             .import(ImportRequest::new(
@@ -986,23 +688,8 @@ mod tests {
                 ArtifactEncoding::PcmF32,
             ))
             .unwrap();
-        assert_eq!(s.last_placement(), Some(PlacementMethod::Reused));
         assert_eq!(first.id, second.id);
         assert_eq!(first.rel_path, second.rel_path);
-        assert_eq!(s.len(), 1);
-        assert_eq!(fs::read_dir(s.inputs_dir()).unwrap().count(), 1);
-
-        let hashed = s
-            .import(
-                ImportRequest::new(&src, ArtifactKind::Tensor, ArtifactEncoding::PcmF32).hashed(),
-            )
-            .unwrap();
-        assert_eq!(s.last_placement(), Some(PlacementMethod::Reused));
-        assert_eq!(hashed.id, first.id);
-        assert!(hashed
-            .content_hash
-            .as_deref()
-            .is_some_and(|h| h.starts_with("sha256:")));
         assert_eq!(fs::read_dir(s.inputs_dir()).unwrap().count(), 1);
     }
 
@@ -1027,36 +714,7 @@ mod tests {
             ))
             .unwrap();
         assert_ne!(first.id, second.id);
-        assert_eq!(s.last_placement(), Some(PlacementMethod::HardLink));
         assert_eq!(second.byte_len, 16);
         assert_eq!(fs::read_dir(s.inputs_dir()).unwrap().count(), 2);
-    }
-
-    #[test]
-    fn releasing_reused_import_allows_fresh_reimport() {
-        let (d, mut s) = store();
-        let src = source_file(d.path(), "mert.bin", &[3u8; 12]);
-        let first = s
-            .import(ImportRequest::new(
-                &src,
-                ArtifactKind::Tensor,
-                ArtifactEncoding::RawLe,
-            ))
-            .unwrap();
-        let rev = BindingRevision::new();
-        s.lease(&rev, [first.id.clone()]).unwrap();
-        assert_eq!(s.release(&rev).unwrap(), vec![first.id.clone()]);
-        assert_eq!(fs::read_dir(s.inputs_dir()).unwrap().count(), 0);
-
-        let second = s
-            .import(ImportRequest::new(
-                &src,
-                ArtifactKind::Tensor,
-                ArtifactEncoding::RawLe,
-            ))
-            .unwrap();
-        assert_ne!(first.id, second.id);
-        assert_eq!(s.last_placement(), Some(PlacementMethod::HardLink));
-        assert!(s.resolve(&second.rel_path).unwrap().exists());
     }
 }

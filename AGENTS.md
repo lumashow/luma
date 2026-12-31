@@ -19,6 +19,7 @@ A fresh clone needs `scripts/setup` once. `rust-toolchain.toml` pins the toolcha
 
 Run the app with `rune dev --manifest-path app/crates/app/Cargo.toml` (hot-reloads / rebuilds on save) or `cargo run --manifest-path app/Cargo.toml -p luma-app`.
 Check it with `cargo check --manifest-path app/Cargo.toml --workspace --all-targets`.
+Lint with `scripts/lint/clippy`: a file may not gain findings, and a new file has none. Fix the finding; do not raise `scripts/lint/baseline.txt`.
 Run targeted tests with `cargo test --manifest-path app/Cargo.toml -p <crate>`; backend tests with `cargo test --manifest-path backend/Cargo.toml --workspace`; the agent executor's Python tests with `python3 backend/python/luma_exec/tests/run_tests.py`. The README's "Tests" table lists the rest.
 Format only touched Rust files (`rustfmt <file>`; `rustfmt.toml` sets the edition); never run tree-wide formatting in this shared checkout.
 
@@ -28,7 +29,7 @@ Every committed file has a home and a reader. Before adding one, find its place 
 
 - **One-off scripts, probes, repros, measurements, scratch data** go in `experiments/` (ignored by git) or your scratch directory. Never commit them. A finding worth keeping goes in a doc or a test, not a script.
 - **Rust programs people run** (`luma-cli`, the app) are `src/bin/` of their crate. A developer tool for one crate (a profiler, a golden renderer, a lab) is a `src/bin/` or `examples/` of the crate it exercises, documented by the doc comment at its top and its `--help`.
-- **Scripts** go in `scripts/<area>/` (`setup`, `release/`, `headless/`, `library/`), each opening with a comment that says what it is for and how to run it. A script that only one task needed is a one-off: see the first rule.
+- **Scripts** go in `scripts/<area>/` (`setup`, `lint/`, `release/`, `headless/`, `library/`), each opening with a comment that says what it is for and how to run it. A script that only one task needed is a one-off: see the first rule.
 - **Tests** live with the code they test: Rust unit tests in the module, integration tests in the crate's `tests/`, Python tests under `backend/python/luma_exec/tests/` for the agent executor and `backend/python/tests/` for the analysis workers.
 - **Test inputs** (sample specs, recorded captures) and the sample library's assets go in `harness/`. Assets the app ships go in `assets/` or `resources/`.
 - **Docs**: what the code says is not written down a second time. There are no user-facing docs: the agent in the app answers questions. How to build, run or use a thing is the comment at its top, its `--help`, or `scripts/setup`; the deploy order of a migration is in `deploy/README.md`. No READMEs beside the code, design documents, dated handoff notes, audits or friction logs: fix the thing, or put the knowledge in the code, where the next reader looks.

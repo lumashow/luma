@@ -289,7 +289,6 @@ mod tests {
             encoding,
             rel_path: format!("inputs/{id}.bin"),
             byte_len,
-            content_hash: None,
             sample_rate_hz: None,
             channels: None,
         }

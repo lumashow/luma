@@ -1,0 +1,6 @@
+# Limits for `scripts/lint/clippy`, which passes this folder as CLIPPY_CONF_DIR.
+too-many-lines-threshold = 80
+cognitive-complexity-threshold = 15
+excessive-nesting-threshold = 6
+max-fn-params-bools = 0
+max-struct-bools = 1
