@@ -635,6 +635,7 @@ impl PerformSession {
         }
             });
         PerformState {
+            read_at: now,
             source: Some(source),
             venue_id: state.venue_id.clone(),
             connected: state.connected,

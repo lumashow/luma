@@ -28,6 +28,9 @@ pub enum PerformSource {
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PerformState {
+    /// The instant the decks' positions are for.
+    #[serde(skip)]
+    pub read_at: std::time::Instant,
     /// The source being followed, or `None` when live follow is off.
     pub source: Option<PerformSource>,
     pub venue_id: Option<String>,
@@ -76,6 +79,7 @@ impl PerformState {
         light_models: LightModels,
     ) -> Self {
         Self {
+            read_at: std::time::Instant::now(),
             source: None,
             venue_id: None,
             connected: false,

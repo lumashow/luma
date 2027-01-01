@@ -3,7 +3,6 @@ use std::future::Future;
 use std::hash::{Hash, Hasher};
 use std::pin::Pin;
 use std::rc::Rc;
-use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use luma_core::workspace::{Mode, Target};
@@ -18,7 +17,7 @@ use rune::Tx;
 use crate::body::{self, HELD_FOR, Perform};
 use crate::deck_strip::{self, GridKey, Wave, WaveKey, WaveState};
 use crate::surface::{self, Edit, Rect};
-use crate::{Named, body_mut, live, live_mut};
+use crate::{Named, body_mut, live, live_mut, shown};
 
 const POLL: Duration = Duration::from_millis(40);
 /// The venue's own controls come from its patterns, which change rarely:
@@ -52,7 +51,7 @@ pub fn open(s: &mut Luma, target: Target) {
         return;
     }
     let venue = target.venue().to_owned();
-    let rev = live(s).frames.rev.clone();
+    let rev = live(s).frames.clone();
     live_mut(s)
         .bodies
         .insert(target.clone(), Perform::new(venue, rev));
@@ -144,6 +143,45 @@ fn open_inputs(s: &Luma, target: &Target) {
     });
 }
 
+/// Step what moves to this frame, and ask for the next while it does.
+pub fn on_frame(s: &mut Luma, clock: f64, tx: &mut Tx) -> bool {
+    let now = live_mut(s).frame_time.at(clock, Instant::now());
+    let Some(target) = shown(s).map(|(target, _)| target.clone()) else {
+        return false;
+    };
+    let Some(state) = body_mut(s, &target) else {
+        return false;
+    };
+    let moving = {
+        let mut clock = state.ticks.clock.borrow_mut();
+        clock.now = now;
+        clock.moving()
+    };
+    if moving {
+        state.ticks.rev.bump();
+        tx.wake_after(Duration::ZERO);
+    }
+    false
+}
+
+/// Read apart from the decks, which wait for nothing.
+fn read_controls(s: &Luma, target: &Target, venue: &str) {
+    let read = s.library.control_list(venue);
+    let target = target.clone();
+    s.spawn_if(read, move |s, controls, _| match controls {
+        Ok(controls) => body_mut(s, &target).is_some_and(|state| {
+            let changed = state.controls != controls;
+            state.controls = controls;
+            changed
+        }),
+        // A background read: keep what we knew.
+        Err(error) => {
+            log::warn!("could not read the controls: {error}");
+            false
+        }
+    });
+}
+
 fn poll(s: &mut Luma, target: Target) {
     sync_live_page(s);
     let Some(state) = live_mut(s).bodies.get_mut(&target) else {
@@ -154,18 +192,16 @@ fn poll(s: &mut Luma, target: Target) {
     let library = &s.library;
     let follow = library.perform_state();
     let inputs = library.input_state();
-    let controls = (polls % CONTROLS_EVERY == 1).then(|| library.control_list(&venue));
     let player = library.transport_after(Duration::ZERO);
     let read = async move {
         let follow = follow.await;
         let inputs = inputs.await;
         let player = player.await;
-        let controls = match controls {
-            Some(controls) => Some(controls.await),
-            None => None,
-        };
-        (follow, inputs, controls, player)
+        (follow, inputs, player)
     };
+    if polls % CONTROLS_EVERY == 1 {
+        read_controls(s, &target, &venue);
+    }
     s.spawn_if(read, move |s, polled, _| {
         let changed = land(s, &target, polls, polled);
         let next = target.clone();
@@ -182,19 +218,12 @@ fn poll(s: &mut Luma, target: Target) {
 type Polled = (
     Result<luma_lib::models::perform::PerformState, LibraryError>,
     Result<luma_lib::dispatch::handlers::inputs::InputState, LibraryError>,
-    Option<Result<Vec<luma_lib::controls::Control>, LibraryError>>,
     Result<luma_lib::host_audio::HostAudioSnapshot, LibraryError>,
 );
 
 /// What only moves between polls is painted from the clock without a
 /// rebuild.
-fn land(
-    s: &mut Luma,
-    target: &Target,
-    polled: u64,
-    (follow, inputs, controls, player): Polled,
-) -> bool {
-    let frames = live(s).frames.clone();
+fn land(s: &mut Luma, target: &Target, polled: u64, (follow, inputs, player): Polled) -> bool {
     let Some(state) = body_mut(s, target) else {
         return false;
     };
@@ -214,8 +243,8 @@ fn land(
         }
         installed = follow.bank.installs != state.installs;
         state.installs = follow.bank.installs;
+        state.polled_at = follow.read_at;
         state.follow = Some(follow);
-        state.polled_at = Instant::now();
     }
     if let Ok(inputs) = inputs {
         // Learning ended somewhere other than here: a binding landed, or it
@@ -224,12 +253,6 @@ fn land(
             state.learning = None;
         }
         state.inputs = Some(inputs);
-    }
-    match controls {
-        Some(Ok(controls)) => state.controls = controls,
-        // A background read: keep what we knew, as above.
-        Some(Err(error)) => log::warn!("could not read the controls: {error}"),
-        None => {}
     }
     let held = state.held.len();
     state.held.retain(|_, (_, at)| at.elapsed() < HELD_FOR);
@@ -262,9 +285,6 @@ fn land(
                 .set_text("tempo-meta", deck_strip::tempo_meta(beat));
         }
     }
-    frames
-        .moving
-        .store(state.ticks.clock.borrow().moving(), Ordering::Relaxed);
     let shown = fingerprint(state);
     let changed = shown != state.shown || released;
     state.shown = shown;
