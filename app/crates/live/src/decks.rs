@@ -5,7 +5,7 @@ use luma_core::workspace::Target;
 use luma_core::{Event, Luma};
 use luma_lib::controls::perform::{self as names, PartKind};
 use luma_lib::host_audio::HostAudioSnapshot;
-use luma_lib::models::perform::{DeckMatch, PerformClock, PerformSource};
+use luma_lib::models::perform::{DeckMatch, PerformClock, PerformDeck, PerformSource};
 use luma_ui::Borders as _;
 use luma_ui::color::rgb;
 use luma_ui::float::{self, Dismiss, RowState};
@@ -211,7 +211,7 @@ fn decks(s: &Luma, state: &Perform, target: &Target, cx: &mut Cx<Luma>) -> El {
         .as_ref()
         .and_then(|follow| follow.clock.as_ref())
     {
-        Some(PerformClock::Tap(tempo)) => Some(*tempo),
+        Some(PerformClock::Tap(tempo)) if runs_on_taps(decks) => Some(*tempo),
         _ => None,
     };
     let mut panel = col().grow(1.0);
@@ -259,7 +259,7 @@ fn decks(s: &Luma, state: &Perform, target: &Target, cx: &mut Cx<Luma>) -> El {
         ));
     }
     for one in decks {
-        if one.title.is_empty() && matches!(one.track, DeckMatch::Unknown) {
+        if deck_strip::empty(one) {
             panel = panel.child(deck_strip::empty_strip(one.id));
             continue;
         }
@@ -317,6 +317,15 @@ fn decks(s: &Luma, state: &Perform, target: &Target, cx: &mut Cx<Luma>) -> El {
         panel = panel.child(connect_decks());
     }
     panel
+}
+
+/// Whether the decks leave the beat to be tapped: a track is on one, and the
+/// library knows none of them. With nothing loaded there is no beat to set.
+fn runs_on_taps(decks: &[PerformDeck]) -> bool {
+    decks.iter().any(|deck| !deck_strip::empty(deck))
+        && !decks
+            .iter()
+            .any(|deck| matches!(deck.track, DeckMatch::Matching | DeckMatch::Matched { .. }))
 }
 
 fn connect_decks() -> El {

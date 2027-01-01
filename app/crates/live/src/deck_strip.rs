@@ -256,9 +256,7 @@ fn source(deck: &PerformDeck) -> (String, String, bool) {
         (_, LightStatus::Making { progress }) if progress.is_empty() => {
             ("Live model".into(), "Generating…".into(), false)
         }
-        (_, LightStatus::Making { progress }) => {
-            ("Live model".into(), format!("Generating {progress}"), false)
-        }
+        (_, LightStatus::Making { progress }) => ("Live model".into(), making(progress), false),
         (_, LightStatus::Failed { message }) => ("Live model".into(), message.clone(), true),
         (DeckMatch::Matching, _) => ("Matching…".into(), String::new(), false),
         (DeckMatch::Failed { message }, _) => ("No light".into(), message.clone(), true),
@@ -267,6 +265,18 @@ fn source(deck: &PerformDeck) -> (String, String, bool) {
         }
         (_, LightStatus::Unavailable) => ("No light".into(), NO_SCORE.into(), false),
         (_, LightStatus::Off) => ("Live model".into(), unlit_reason(deck).into(), false),
+    }
+}
+
+/// What the model says it is doing, as a line of its own: a share of the
+/// light made, or a word such as "listening".
+fn making(progress: &str) -> String {
+    let mut chars = progress.chars();
+    match chars.next() {
+        Some(first) if first.is_alphabetic() => {
+            first.to_uppercase().chain(chars).collect::<String>() + "…"
+        }
+        _ => format!("Generating {progress}"),
     }
 }
 
@@ -510,17 +520,20 @@ pub fn strip(
         )
         .child(
             col()
-                .child(words(lit_by, 12., fonts::MEDIUM, ladder::foreground()))
-                .child(words(
-                    ready,
-                    11.5,
-                    fonts::REGULAR,
-                    if warn {
-                        ladder::status_warn()
-                    } else {
-                        glass::ink(glass::TEXT_TERTIARY)
-                    },
-                )),
+                .child(words(lit_by, 12., fonts::MEDIUM, ladder::foreground()).wrap())
+                .child(
+                    words(
+                        ready,
+                        11.5,
+                        fonts::REGULAR,
+                        if warn {
+                            ladder::status_warn()
+                        } else {
+                            glass::ink(glass::TEXT_TERTIARY)
+                        },
+                    )
+                    .wrap(),
+                ),
         );
 
     row()
@@ -535,6 +548,11 @@ pub fn strip(
         .child(middle)
         .child(right)
         .agent_node(Role::Card, card_label(deck, view.beats.as_deref()))
+}
+
+/// Nothing is loaded.
+pub fn empty(deck: &PerformDeck) -> bool {
+    deck.title.is_empty() && matches!(deck.track, DeckMatch::Unknown)
 }
 
 pub fn empty_strip(id: u8) -> El {
