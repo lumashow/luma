@@ -2,7 +2,6 @@
 
 use std::sync::Arc;
 
-use luma_lib::models::beat_grid::BeatGrid;
 use luma_patterns as p;
 use luma_patterns::BlendMode;
 use luma_ui_base::ladder;
@@ -92,29 +91,6 @@ impl Clip {
         self.summary = core.graph.summary().into();
         self.color = ladder::pattern(output.name());
     }
-}
-
-#[derive(Clone, Debug)]
-pub struct ClipSpan {
-    pub label: Arc<str>,
-    pub color: Color,
-    /// Track seconds.
-    pub start: f64,
-    pub end: f64,
-    pub row: usize,
-}
-
-pub fn clip_spans(score: &p::Score, beats: Option<&BeatGrid>) -> Result<Vec<ClipSpan>, String> {
-    Ok(resolve_document(score, beats)?
-        .into_iter()
-        .map(|clip| ClipSpan {
-            label: clip.label,
-            color: clip.color,
-            start: clip.start,
-            end: clip.end,
-            row: clip.row,
-        })
-        .collect())
 }
 
 pub fn blend_modes(output: &str) -> &'static [BlendMode] {

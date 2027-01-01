@@ -157,6 +157,7 @@ pub fn on_frame(s: &mut Luma, clock: f64, tx: &mut Tx) -> bool {
         clock.now = now;
         clock.moving()
     };
+    state.slide_lights();
     if moving {
         state.ticks.rev.bump();
         tx.wake_after(Duration::ZERO);
@@ -257,7 +258,7 @@ fn land(s: &mut Luma, target: &Target, polled: u64, (follow, inputs, player): Po
     let held = state.held.len();
     state.held.retain(|_, (_, at)| at.elapsed() < HELD_FOR);
     let released = held != state.held.len();
-    let (new_waves, new_grids, new_clips) = state.sync_deck_views();
+    let (new_waves, new_grids) = state.sync_deck_views();
     // The set was installed anew: read it, for what changed in it without
     // this page, such as Select's blends.
     let reread = installed && state.patterns.is_some();
@@ -288,15 +289,12 @@ fn land(s: &mut Luma, target: &Target, polled: u64, (follow, inputs, player): Po
     let shown = fingerprint(state);
     let changed = shown != state.shown || released;
     state.shown = shown;
-    let loads = !new_waves.is_empty() || !new_grids.is_empty() || !new_clips.is_empty();
+    let loads = !new_waves.is_empty() || !new_grids.is_empty();
     for key in new_waves {
         load_wave(s, target, key);
     }
     for key in new_grids {
         load_grid(s, target, key);
-    }
-    for track in new_clips {
-        load_clips(s, target, track);
     }
     if reread {
         read_set(s, target, false);
@@ -332,6 +330,10 @@ fn fingerprint(state: &Perform) -> u64 {
                 deck_strip::grid_key(deck).and_then(|key| state.grids.get(&key).cloned().flatten());
             deck_strip::card_label(deck, beats.as_deref()).hash(&mut hasher);
             (deck.position <= 0.05).hash(&mut hasher);
+            deck.picture
+                .as_ref()
+                .map(std::sync::Arc::as_ptr)
+                .hash(&mut hasher);
         }
         match state.tempo() {
             Some((bpm, _)) => format!("{bpm:.1}").hash(&mut hasher),
@@ -657,42 +659,6 @@ pub fn gpu_lost(s: &mut Luma) {
     for (target, key) in lost {
         load_gpu_wave(s, &target, key, 0);
     }
-}
-
-fn load_clips(s: &Luma, target: &Target, track: String) {
-    let read = s.library.deck_scores(&track, target.venue());
-    let laid = async move {
-        match read.await {
-            Ok(scores) => {
-                let mut clips = Vec::new();
-                let mut below = 0;
-                for contents in scores {
-                    match luma_arrange_doc::clip_spans(&contents.score, contents.beats.as_ref()) {
-                        Ok(spans) => {
-                            let rows = spans.iter().map(|span| span.row + 1).max().unwrap_or(0);
-                            clips.extend(spans.into_iter().map(|mut span| {
-                                span.row += below;
-                                span
-                            }));
-                            below += rows;
-                        }
-                        Err(error) => log::warn!("could not lay out a deck's clips: {error}"),
-                    }
-                }
-                Some(clips)
-            }
-            Err(error) => {
-                log::warn!("could not read a deck's scores: {error}");
-                None
-            }
-        }
-    };
-    let target = target.clone();
-    s.spawn(laid, move |s, clips, _| {
-        if let Some(slot) = body_mut(s, &target).and_then(|state| state.clips.get_mut(&track)) {
-            *slot = clips.map(Rc::new);
-        }
-    });
 }
 
 fn load_grid(s: &Luma, target: &Target, key: GridKey) {

@@ -10,6 +10,7 @@ mod deck_strip;
 mod decks;
 mod grid;
 mod inspector;
+mod light_strip;
 mod pattern_sheet;
 mod surface;
 mod ticker;

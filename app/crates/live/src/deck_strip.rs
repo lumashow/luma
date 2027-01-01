@@ -13,7 +13,6 @@ use luma_ui::{Enabled, fonts, glass, ladder};
 use rune::shape::Shape;
 use rune::{Color, El, LiveRev, Tx, canvas_with_live, col, el, row, text};
 
-pub use luma_arrange_doc::ClipSpan;
 use luma_core::Luma;
 use luma_core::stage_links::{GpuWaveform, WaveformLayout, WaveformView};
 
@@ -37,13 +36,10 @@ const ZOOM_STEP: f64 = 1.5;
 const ZOOM_PER_PIXEL: f32 = 0.004;
 /// Where the playhead sits across the waveform: what's coming up gets most of
 /// it.
-const PLAYHEAD: f64 = 0.25;
+pub const PLAYHEAD: f64 = 0.25;
 const WAVE_HEIGHT: f32 = 60.;
 /// The virtual deck has the room the others would take.
 const VIRTUAL_WAVE_HEIGHT: f32 = 96.;
-const LANE_HEIGHT: f32 = 15.;
-const LANE_GAP: f32 = 2.;
-const MAX_LANES: usize = 4;
 const LEFT_WIDTH: f32 = 190.;
 const RIGHT_WIDTH: f32 = 96.;
 const OVERVIEW_HEIGHT: f32 = 20.;
@@ -172,7 +168,6 @@ pub struct TrackView {
     pub strip: Option<StripFn>,
     pub loading: bool,
     pub beats: Option<Rc<BeatGrid>>,
-    pub clips: Option<Rc<Vec<ClipSpan>>>,
 }
 
 #[derive(Clone)]
@@ -317,7 +312,7 @@ pub fn strip(
     look: DeckLook,
     (remaining, left): (rune::LiveText, String),
     controls: Option<El>,
-    lane_width: Option<f32>,
+    light: Option<El>,
 ) -> El {
     let status = status(deck);
     let span = look.span;
@@ -331,16 +326,6 @@ pub fn strip(
     let name = format!("Deck {}", deck.id);
     let duration = view.wave.as_ref().map(|wave| wave.duration);
     let virtual_deck = controls.is_some();
-    let clips = view.clips.clone().filter(|clips| !clips.is_empty());
-    let lanes = clips.as_ref().map_or(0, |clips| {
-        clips
-            .iter()
-            .map(|clip| clip.row + 1)
-            .max()
-            .unwrap_or(0)
-            .min(MAX_LANES)
-    });
-    let lanes_height = lanes as f32 * (LANE_HEIGHT + LANE_GAP);
     let wave_height = if virtual_deck {
         VIRTUAL_WAVE_HEIGHT
     } else {
@@ -391,33 +376,6 @@ pub fn strip(
         }
         None => well(waiting(&deck.audio, view.loading)).h(wave_height),
     };
-    let lane_strip = clips.map(|clips| {
-        // Rune draws no text inside a canvas, so the clips' names are
-        // elements laid out at the track's position when the view was built
-        // and slid with the deck by a live offset the canvas sets as it
-        // paints.
-        let built_at = look.clock.borrow().deck_now(id);
-        let slide = rune::Live::new([0.0_f32, 0.0]);
-        let labels = lane_width
-            .map(|width| clip_labels(&clips, built_at, span, width))
-            .unwrap_or_else(el)
-            .live_offset(&slide);
-        let clock = look.clock.clone();
-        let lanes = canvas_with_live(&look.rev, move |[w, h], _, shape| {
-            let now = clock.borrow().deck_now(id);
-            slide.set([-((now - built_at) / span) as f32 * w, 0.]);
-            paint_clips(shape, [w, h], &clips, now, span)
-        })
-        .w_full()
-        .h_full();
-        el().key(format!("live/lanes-{id}"))
-            .w_full()
-            .h(lanes_height - LANE_GAP)
-            .clip_rounded(0.0)
-            .child(lanes)
-            .child(labels)
-    });
-
     let in_mix = share > 0.;
     let badge = el()
         .size(22.0, 22.0)
@@ -509,9 +467,7 @@ pub fn strip(
         .gap(4.0)
         .child(progress)
         .child(waves);
-    if let Some(lanes) = lane_strip {
-        middle = middle.child(lanes);
-    }
+    middle = middle.children(light);
 
     let (lit_by, ready, warn) = source(deck);
     let percent = (share * 100.).round() as u32;
@@ -611,84 +567,6 @@ pub fn empty_strip(id: u8) -> El {
         .agent_node(Role::Card, format!("Deck {id}: No track loaded"))
 }
 
-fn paint_clips(
-    mut shape: Shape,
-    [width, height]: [f32; 2],
-    clips: &[ClipSpan],
-    now: f64,
-    span: f64,
-) -> Shape {
-    let left_time = now - span * PLAYHEAD;
-    let x = |time: f64| ((time - left_time) / span) as f32 * width;
-    for clip in clips.iter().filter(|clip| clip.row < MAX_LANES) {
-        let (from, to) = (x(clip.start).max(0.), x(clip.end).min(width));
-        // A hair apart from its neighbours, as the board draws them.
-        let to = to - 1.;
-        if to <= from {
-            continue;
-        }
-        let top = clip.row as f32 * (LANE_HEIGHT + LANE_GAP);
-        let (h, s) = hue_saturation(clip.color);
-        shape = shape.rounded_rect(
-            [from, top, to - from, LANE_HEIGHT],
-            2.0,
-            luma_ui::color::hsla(h, s * 0.55, 0.22, 1.),
-        );
-    }
-    let playhead = width * PLAYHEAD as f32;
-    shape = paint_played(shape, height, playhead);
-    paint_head(shape, height, playhead)
-}
-
-/// HSL hue and saturation, 0..1, of `color` in sRGB.
-fn hue_saturation(color: Color) -> (f32, f32) {
-    let [r, g, b, _] = luma_ui::color::to_srgb(color);
-    let (max, min) = (r.max(g).max(b), r.min(g).min(b));
-    let (l, d) = ((max + min) / 2., max - min);
-    if d <= f32::EPSILON {
-        return (0., 0.);
-    }
-    let s = d / (1. - (2. * l - 1.).abs());
-    let h = if max == r {
-        ((g - b) / d).rem_euclid(6.)
-    } else if max == g {
-        (b - r) / d + 2.
-    } else {
-        (r - g) / d + 4.
-    };
-    (h / 6., s)
-}
-
-fn clip_labels(clips: &[ClipSpan], now: f64, span: f64, width: f32) -> El {
-    let left_time = now - span * PLAYHEAD;
-    let x = |time: f64| ((time - left_time) / span) as f32 * width;
-    let mut layer = el().absolute(0.0, 0.0).w(width).h_full();
-    for clip in clips.iter().filter(|clip| clip.row < MAX_LANES) {
-        let (from, to) = (x(clip.start).max(0.), x(clip.end) - 1.);
-        if to - from <= 18. {
-            continue;
-        }
-        let (h, s) = hue_saturation(clip.color);
-        let top = clip.row as f32 * (LANE_HEIGHT + LANE_GAP);
-        layer = layer.child(
-            el().absolute(from, top)
-                .size(to - from, LANE_HEIGHT)
-                .clip_rounded(2.0)
-                .pl(4.0)
-                .child(
-                    words(
-                        clip.label.to_string(),
-                        10.,
-                        fonts::REGULAR,
-                        luma_ui::color::hsla(h, s.min(0.9), 0.86, 1.),
-                    )
-                    .truncate(),
-                ),
-        );
-    }
-    layer
-}
-
 fn title_text(title: String) -> El {
     words(title, 13., fonts::MEDIUM, ladder::foreground())
         .min_w(0.0)
@@ -779,7 +657,7 @@ fn zoom_pinch(
     }
 }
 
-fn well(content: El) -> El {
+pub fn well(content: El) -> El {
     el().w_full()
         .clip_rounded(0.0)
         .fill(ladder::card())
@@ -941,7 +819,7 @@ fn paint_detail(
     paint_head(shape, height, playhead)
 }
 
-fn paint_played(shape: Shape, height: f32, x: f32) -> Shape {
+pub fn paint_played(shape: Shape, height: f32, x: f32) -> Shape {
     shape.rect(
         [0., 0., x.max(0.), height],
         rgb(0x141414).opacity(PLAYED_DIM),
@@ -955,7 +833,7 @@ fn paint_tick(shape: Shape, height: f32, x: f32, is_bar: bool) -> Shape {
     )
 }
 
-fn paint_head(shape: Shape, height: f32, x: f32) -> Shape {
+pub fn paint_head(shape: Shape, height: f32, x: f32) -> Shape {
     shape.rect([x - 1., 0., 2., height], Color::WHITE)
 }
 
@@ -1176,6 +1054,7 @@ mod tests {
             track,
             audio,
             light: LightStatus::Off,
+            picture: None,
             volume: 1.,
         }
     }

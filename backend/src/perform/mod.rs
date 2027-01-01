@@ -11,6 +11,7 @@ pub(crate) mod clock;
 pub mod deck_media;
 pub(crate) mod live;
 mod matching;
+mod picture;
 mod rkbx;
 mod virtual_deck;
 
@@ -25,9 +26,10 @@ use tokio::task::JoinHandle;
 use crate::controls::ControlBanks;
 use crate::database::local::venue_access::{Read, VenueAccess, VenueResource};
 use crate::host_audio::HostAudioState;
+use crate::models::beat_grid::BeatGrid;
 use crate::models::perform::{
-    DeckAudio, DeckMatch, LightModels, LightStatus, PerformClock, PerformDeck, PerformSource,
-    PerformState,
+    DeckAudio, DeckMatch, LightModels, LightPicture, LightStatus, PerformClock, PerformDeck,
+    PerformSource, PerformState,
 };
 use crate::render_engine::{Built, PerformDeckInput, RenderEngine, SceneTarget};
 use crate::services::light_model::{Clips, LightEvent, LightRequest, MakeLight};
@@ -95,19 +97,23 @@ struct Deck {
     audio: DeckAudio,
     media: Option<Arc<DeckMedia>>,
     /// Fetching this load's track. Replacing or dropping it cancels the fetch.
-    fetch: Option<Fetch>,
+    fetch: Option<Task>,
     /// Light the model made from this load's track, which the deck plays when
     /// the track has no score in the venue.
     made: Made,
     light_status: LightStatus,
     /// What light was last asked for.
     light_for: Option<LightFor>,
+    /// The light the deck's clips make, as far as it is painted.
+    picture: Option<Arc<LightPicture>>,
+    /// Painting `picture` from the scene last given the deck.
+    painting: Option<Task>,
 }
 
-/// A running fetch, cancelled when dropped.
-struct Fetch(JoinHandle<()>);
+/// A running task, cancelled when dropped.
+struct Task(JoinHandle<()>);
 
-impl Drop for Fetch {
+impl Drop for Task {
     fn drop(&mut self) {
         self.0.abort();
     }
@@ -130,6 +136,8 @@ impl Default for Deck {
             made: Made::default(),
             light_status: LightStatus::Off,
             light_for: None,
+            picture: None,
+            painting: None,
         }
     }
 }
@@ -151,6 +159,16 @@ struct Made {
 }
 
 impl Made {
+    /// The beat the deck's light is known up to: every one, while older light
+    /// plays past what is made so far.
+    fn until(&self) -> f64 {
+        if self.kept.is_empty() {
+            self.through
+        } else {
+            f64::INFINITY
+        }
+    }
+
     /// The clips the deck plays: the new light, and the old past where the
     /// new has reached.
     fn score(&self) -> luma_patterns::Score {
@@ -211,6 +229,7 @@ struct Shared {
     libraries: deck_media::Libraries,
     /// The light model, when it is on.
     light: Option<Arc<dyn MakeLight>>,
+    tiles: picture::Tiles,
 }
 
 enum Source {
@@ -272,6 +291,7 @@ impl PerformSession {
                 host,
                 libraries: deck_media::Libraries::default(),
                 light,
+                tiles: picture::Tiles::default(),
             }),
             running: Arc::new(tokio::sync::Mutex::new(None)),
         }
@@ -673,6 +693,7 @@ impl PerformSession {
                         } else {
                             LightStatus::Unavailable
                         },
+                        picture: deck.picture.clone(),
                         volume: deck.volume,
                     }
                 })
@@ -888,6 +909,8 @@ impl Shared {
             deck.made = Made::default();
             deck.light_status = LightStatus::Off;
             deck.light_for = None;
+            deck.picture = None;
+            deck.painting = None;
             deck.follower.reset();
             deck.matched = if reading.track.is_some() {
                 DeckMatch::Matching
@@ -939,7 +962,7 @@ impl Shared {
                             files: files.clone(),
                         },
                     );
-                    deck.fetch = Some(Fetch(tokio::spawn(fetch)));
+                    deck.fetch = Some(Task(tokio::spawn(fetch)));
                 }
                 let job = Job {
                     run,
@@ -1271,6 +1294,29 @@ impl Shared {
         tokio::spawn(compile_made(self.clone(), run, id, deck.load));
     }
 
+    /// Paint the picture of `scene`, which deck `id` plays now, up to
+    /// `until` track seconds.
+    fn paint_picture(
+        self: &Arc<Self>,
+        state: &mut State,
+        id: u8,
+        scene: crate::eval::Scene,
+        grid: Option<BeatGrid>,
+        until: f64,
+    ) {
+        let (run, venue_id) = (state.run, state.venue_id.clone());
+        let (Some(deck), Some(venue_id)) = (state.decks.get_mut(&id), venue_id) else {
+            return;
+        };
+        let easel = picture::Easel {
+            run,
+            deck: id,
+            load: deck.load,
+        };
+        let paint = picture::paint(self.clone(), easel, venue_id, scene, grid, until);
+        deck.painting = Some(Task(tokio::spawn(paint)));
+    }
+
     fn forget_light(&self, deck: u8) {
         if let Some(maker) = &self.light {
             maker.forget(deck);
@@ -1400,6 +1446,16 @@ async fn resolve(shared: Arc<Shared>, job: Job) {
         } if shared.light.is_some() => library_media(&shared, track_id).await,
         _ => None,
     };
+    let scored_on = if let DeckMatch::Matched {
+        track_id,
+        has_score: true,
+        ..
+    } = &matched
+    {
+        library_grid(&shared, track_id).await
+    } else {
+        None
+    };
     let mut state = shared.lock();
     if state.run != job.run {
         return;
@@ -1418,22 +1474,33 @@ async fn resolve(shared: Arc<Shared>, job: Job) {
         }
     }
     // A score wins; without one, the light made from the track plays.
+    let mut scored = None;
     let built = match (scene, &deck.made.scene) {
-        (Some(scene), _) if !scene.is_empty() => Built::Scene(scene),
+        (Some(scene), _) if !scene.is_empty() => {
+            scored = Some(scene.clone());
+            Built::Scene(scene)
+        }
         (_, Some(made)) => Built::Made(made.clone()),
-        (_, None) => Built::Scene(crate::eval::Scene::new(Vec::new())),
+        (_, None) => {
+            deck.picture = None;
+            deck.painting = None;
+            Built::Scene(crate::eval::Scene::new(Vec::new()))
+        }
     };
     // Installed under the state lock, so a track change cannot land between
     // the check and the install.
     shared.render.finish_update(update, built);
     deck.matched = matched;
+    if let Some(scene) = scored {
+        shared.paint_picture(&mut state, job.deck, scene, scored_on, f64::INFINITY);
+    }
     shared.want_light(&mut state, job.deck);
 }
 
 /// A library track's audio and current grid, as a deck's media: the file it
 /// was imported from while that is still there, else the library's copy.
 async fn library_media(shared: &Shared, track_id: &str) -> Option<Arc<DeckMedia>> {
-    use crate::database::local::tracks::{self, Grid};
+    use crate::database::local::tracks;
     let track = tracks::get_track_by_id(&shared.pool, track_id)
         .await
         .ok()
@@ -1447,15 +1514,19 @@ async fn library_media(shared: &Shared, track_id: &str) -> Option<Arc<DeckMedia>
                 .map(|ext| dir.join(format!("{}.{ext}", track.track_hash)))
                 .find(|path| path.is_file())
         })?;
-    let beats = tracks::get_track_beats(&shared.pool, Grid::current(track_id))
-        .await
-        .ok()
-        .flatten();
     Some(Arc::new(DeckMedia {
         audio,
         hash: track.track_hash,
-        beats,
+        beats: library_grid(shared, track_id).await,
     }))
+}
+
+async fn library_grid(shared: &Shared, track_id: &str) -> Option<BeatGrid> {
+    use crate::database::local::tracks::{get_track_beats, Grid};
+    get_track_beats(&shared.pool, Grid::current(track_id))
+        .await
+        .ok()
+        .flatten()
 }
 
 /// What a deck asked light for: its track, the track's grid (its
@@ -1490,7 +1561,7 @@ struct LightJob {
 /// compile unless the track has a score by then.
 async fn compile_made(shared: Arc<Shared>, run: u64, id: u8, load: u64) {
     loop {
-        let (score, media, venue_id) = {
+        let (score, until, media, venue_id) = {
             let mut state = shared.lock();
             let venue_id = state.venue_id.clone();
             let Some(deck) = Shared::media_deck(&mut state, run, id, load) else {
@@ -1501,7 +1572,7 @@ async fn compile_made(shared: Arc<Shared>, run: u64, id: u8, load: u64) {
                 deck.made.compiling = false;
                 return;
             };
-            (deck.made.score(), media, venue_id)
+            (deck.made.score(), deck.made.until(), media, venue_id)
         };
         let scene = made_scene(&shared, &venue_id, &media, &score).await;
         let mut state = shared.lock();
@@ -1519,7 +1590,13 @@ async fn compile_made(shared: Arc<Shared>, run: u64, id: u8, load: u64) {
                     }
                 );
                 if !scored {
-                    shared.render.offer_made(id, scene);
+                    shared.render.offer_made(id, scene.clone());
+                    let grid = media.beats.clone();
+                    let until = grid
+                        .as_ref()
+                        .and_then(|grid| grid.timeline().ok()?.seconds_at(until).ok())
+                        .unwrap_or(f64::INFINITY);
+                    shared.paint_picture(&mut state, id, scene, grid, until);
                 }
             }
             Err(message) => {
@@ -1527,6 +1604,9 @@ async fn compile_made(shared: Arc<Shared>, run: u64, id: u8, load: u64) {
                 deck.light_status = LightStatus::Failed { message };
             }
         }
+        let Some(deck) = Shared::media_deck(&mut state, run, id, load) else {
+            return;
+        };
         if !deck.made.stale {
             deck.made.compiling = false;
             return;

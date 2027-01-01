@@ -17,6 +17,7 @@ use rune::{Color, Cursor, Cx, El, Phase, ScrollSpec, Tx, col, el, row, text};
 use crate::backend::{self, Transport};
 use crate::body::Perform;
 use crate::deck_strip::{self, DeckLook};
+use crate::light_strip;
 
 /// The Tap button's size: a target to hit in time.
 const TAP_WIDTH: f32 = 56.;
@@ -280,8 +281,16 @@ fn decks(s: &Luma, state: &Perform, target: &Target, cx: &mut Cx<Luma>) -> El {
             look(state, target),
             remaining,
             controls,
-            cx.layout_size(&format!("live/lanes-{}", one.id))
-                .map(|[width, _]| width),
+            light_strip::lit(one).then(|| {
+                let key = light_strip::key(one.id);
+                let width = cx.layout_size(&key).map(|[width, _]| width);
+                state
+                    .lights
+                    .borrow_mut()
+                    .entry(one.id)
+                    .or_default()
+                    .element(key, one, &look(state, target), width, cx.env().scale)
+            }),
         ));
     }
     if virtual_deck && decks.is_empty() {
