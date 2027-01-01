@@ -7,7 +7,6 @@ use luma_lib::controls::perform::{self as names, PartKind};
 use luma_lib::host_audio::HostAudioSnapshot;
 use luma_lib::models::perform::{DeckMatch, PerformClock, PerformDeck, PerformSource};
 use luma_ui::Borders as _;
-use luma_ui::color::rgb;
 use luma_ui::float::{self, Dismiss, RowState};
 use luma_ui::icons::IconName;
 use luma_ui::node::{AgentNode as _, Role};
@@ -47,69 +46,61 @@ const LIGHT_MENU: &str = "live/light-model";
 fn source_bar(state: &Perform, target: &Target) -> Option<El> {
     let source = state.source()?;
     let follow = state.follow.as_ref()?;
-    let status = match follow.decks.len() {
-        _ if !follow.connected => "Connecting…".to_owned(),
-        0 => "No decks yet".to_owned(),
-        1 => "1 deck".to_owned(),
-        n => format!("{n} decks"),
+    let status = if let Some(problem) = &follow.problem {
+        Some((problem.clone(), ladder::status_warn()))
+    } else if !follow.connected {
+        Some(("Connecting…".to_owned(), glass::ink(glass::TEXT_TERTIARY)))
+    } else if follow.decks.is_empty() && *source != PerformSource::Virtual {
+        Some(("No decks yet".to_owned(), glass::ink(glass::TEXT_TERTIARY)))
+    } else {
+        None
     };
-    let tertiary = glass::ink(glass::TEXT_TERTIARY);
-    let latency = row()
-        .items_center()
-        .gap(6.)
-        .child(luma_ui::caption("Latency"))
-        .child(
-            float::scrub_in(
-                "live/latency",
-                f64::from(follow.latency_ms),
-                -200.,
-                200.,
-                1.,
-                64.,
-                "ms",
-                |s: &mut Luma, value, _| backend::set_latency(s, value),
-            )
-            .agent_node(Role::Slider, "Latency"),
-        );
-    let change = luma_ui::button("Change", luma_ui::Enabled::Yes)
-        .key("live/change-source")
-        .on_press_tx(|s: &mut Luma, tx| s.emit(Event::ShowSources, tx))
-        .agent_node(Role::Button, "Change source")
-        .el();
+    let name = source_name(source);
+    let latency = float::quiet_scrub_in(
+        "live/latency",
+        f64::from(follow.latency_ms),
+        -200.0..=200.,
+        1.,
+        64.,
+        "ms",
+        |s: &mut Luma, value, _| backend::set_latency(s, value),
+    )
+    .help("Latency")
+    .agent_node(Role::Slider, "Latency");
+    let said = status.as_ref().map_or("", |(said, _)| said.as_str());
+    let card = format!("Decks: {name}, {said}");
     Some(
         row()
             .key("live/source")
             .w_full()
             .h(40.)
-            .px(12.)
-            .gap(12.)
+            // The names line up with the decks' titles inside their plates.
+            .px(4.)
+            .gap(4.)
             .items_center()
             .border_b(1., glass::hairline(0.10))
             .child(
-                text(source_name(source))
-                    .font(fonts::sans(13., fonts::MEDIUM))
-                    .color(ladder::foreground()),
+                float::quiet_picker(name, &[name])
+                    .key("live/change-source")
+                    .on_press_tx(|s: &mut Luma, tx| s.emit(Event::ShowSources, tx))
+                    .agent_node(Role::Button, "Change source"),
             )
             .child(
-                text(status.clone())
-                    .font(fonts::sans(12., fonts::REGULAR))
-                    .color(if follow.problem.is_some() {
-                        ladder::status_warn()
-                    } else {
-                        tertiary
-                    })
-                    .truncate()
+                row()
                     .grow(1.)
-                    .shrink()
-                    .min_w(0.),
+                    .min_w(0.)
+                    .children(status.map(|(said, color)| {
+                        text(said)
+                            .font(fonts::sans(12., fonts::REGULAR))
+                            .color(color)
+                            .truncate()
+                            .shrink()
+                            .min_w(0.)
+                    })),
             )
-            .child(latency)
             .children(light_model(state, follow, target))
-            .child(change)
-            .agent_node(
-                Role::Row,
-                format!("Decks: {}, {status}", source_name(source)),
-            ),
+            .child(latency)
+            .agent_node(Role::Row, card),
     )
 }
 
@@ -159,17 +150,13 @@ fn light_model(
         ));
     }
     // Sized to the longest choice, so picking one does not move the bar.
-    let choices: Vec<String> = models
-        .models
-        .iter()
-        .map(|m| format!("Light: {m}"))
-        .collect();
-    let choices: Vec<&str> = choices.iter().map(String::as_str).collect();
+    let choices: Vec<&str> = models.models.iter().map(String::as_str).collect();
     let open = target.clone();
     Some(
-        float::picker_chip(&format!("Light: {chosen}"), &choices)
+        float::quiet_picker(chosen, &choices)
             .key(LIGHT_MENU)
             .on_press(move |s: &mut Luma| backend::toggle_light_menu(s, &open))
+            .help("What lights a deck with no score")
             .agent_node(Role::Button, format!("Light model: {chosen}")),
     )
 }
@@ -289,7 +276,18 @@ fn decks(s: &Luma, state: &Perform, target: &Target, cx: &mut Cx<Luma>) -> El {
                     .borrow_mut()
                     .entry(one.id)
                     .or_default()
-                    .element(key, one, &look(state, target), width, cx.env().scale)
+                    .element(
+                        key,
+                        one,
+                        &look(state, target),
+                        if virtual_deck {
+                            deck_strip::VIRTUAL_LIGHT_HEIGHT
+                        } else {
+                            deck_strip::LIGHT_HEIGHT
+                        },
+                        width,
+                        cx.env().scale,
+                    )
             }),
         ));
     }
@@ -338,9 +336,12 @@ fn connect_decks() -> El {
     let mut keys = row().flex_wrap().justify_center().gap(8.0);
     for (label, kind) in kinds {
         keys = keys.child(
-            deck_key(format!("live/connect-{label}"), false)
-                .px(18.0)
-                .child(key_text(label, false))
+            deck_key(format!("live/connect-{label}"))
+                .child(
+                    text(label)
+                        .font(fonts::sans(13., fonts::MEDIUM))
+                        .color(ladder::foreground()),
+                )
                 .on_press_tx(move |s: &mut Luma, tx| s.emit(Event::ConnectDecks(kind), tx))
                 .agent_node(Role::Button, format!("Connect {label}")),
         );
@@ -362,68 +363,35 @@ fn connect_decks() -> El {
 }
 
 /// A key of the deck panel is 44 high to hit in the dark.
-fn deck_key(key: String, primary: bool) -> El {
-    let plate = luma_ui::instant_paint(row())
+fn deck_key(key: String) -> El {
+    luma_ui::instant_paint(row())
         .key(key)
         .h(44.0)
-        .radius(6.0)
+        .px(18.0)
+        .radius(luma_ui::radius::ROW)
         .items_center()
         .justify_center()
-        .cursor(Cursor::Pointer);
-    if primary {
-        plate.fill(rgb(0xEDEDED)).hover_fill(rgb(0xFFFFFF))
-    } else {
-        plate
-            .border_all(1.0, rgb(0x383838))
-            .fill(rgb(0x1C1C1C))
-            .hover_fill(rgb(0x262626))
-    }
+        .cursor(Cursor::Pointer)
+        .fill(glass::wash(glass::WASH_SUBTLE))
+        .hover_fill(glass::wash(glass::WASH_REST))
 }
 
-fn key_text(label: &str, primary: bool) -> El {
-    text(label)
-        .font(fonts::sans(13., fonts::MEDIUM))
-        .color(if primary {
-            rgb(0x141414)
-        } else {
-            ladder::foreground()
-        })
-}
-
+/// From the top, play or pause, and another track.
 fn deck_transport(player: &HostAudioSnapshot) -> El {
     let session = player.session;
     let at = player.current_time;
     let playing = player.is_playing;
-    let word = if playing { "Pause" } else { "Play" };
+    let (icon, word) = if playing {
+        (IconName::Pause, "Pause")
+    } else {
+        (IconName::Play, "Play")
+    };
     row()
-        .w_full()
-        .gap(8.0)
+        .items_center()
+        // The plates' own padding stands in for most of the gap to the words.
+        .mr(-7.0)
         .child(
-            deck_key("live/virtual-play".into(), true)
-                .w(44.0)
-                .child(
-                    if playing {
-                        IconName::Pause
-                    } else {
-                        IconName::Play
-                    }
-                    .el(18.)
-                    .color(rgb(0x141414)),
-                )
-                .on_press(move |s: &mut Luma| {
-                    let transport = if playing {
-                        Transport::Pause
-                    } else {
-                        Transport::PlayFrom(at)
-                    };
-                    backend::virtual_transport(s, session, transport);
-                })
-                .agent_node(Role::Button, word),
-        )
-        .child(
-            deck_key("live/virtual-top".into(), false)
-                .w(44.0)
-                .child(IconName::Previous.el(18.).color(ladder::foreground()))
+            float::icon_btn(IconName::Previous, "live/virtual-top")
                 .on_press(move |s: &mut Luma| {
                     let transport = if playing {
                         Transport::PlayFrom(0.)
@@ -432,14 +400,26 @@ fn deck_transport(player: &HostAudioSnapshot) -> El {
                     };
                     backend::virtual_transport(s, session, transport);
                 })
+                .help("From the top")
                 .agent_node(Role::Button, "From the top"),
         )
         .child(
-            deck_key("live/virtual-load".into(), false)
-                .grow(1.0)
-                .min_w(0.0)
-                .child(key_text("Load track", false))
+            float::icon_btn(icon, "live/virtual-play")
+                .on_press(move |s: &mut Luma| {
+                    let transport = if playing {
+                        Transport::Pause
+                    } else {
+                        Transport::PlayFrom(at)
+                    };
+                    backend::virtual_transport(s, session, transport);
+                })
+                .help(word)
+                .agent_node(Role::Button, word),
+        )
+        .child(
+            float::icon_btn(IconName::Folder, "live/virtual-load")
                 .on_press_tx(|s: &mut Luma, tx| s.emit(Event::ChooseTrackToPlay, tx))
+                .help("Load track")
                 .agent_node(Role::Button, "Load track"),
         )
 }

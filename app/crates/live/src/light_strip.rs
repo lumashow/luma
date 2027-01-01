@@ -11,7 +11,6 @@ use rune::{El, ImageFilter, Live, Pixels, canvas_with_live, el};
 
 use crate::deck_strip::{DeckLook, PLAYHEAD, paint_head, paint_played, well};
 
-const HEIGHT: f32 = 48.;
 /// Each narrower image of a tile halves its columns; the last is a 32nd.
 const LEVELS: usize = 6;
 
@@ -75,6 +74,7 @@ impl LightStrip {
         key: String,
         deck: &PerformDeck,
         look: &DeckLook,
+        height: f32,
         width: Option<f32>,
         scale: f32,
     ) -> El {
@@ -86,7 +86,7 @@ impl LightStrip {
             self.scale.set(scale);
             self.slide(clock.borrow().deck_now(id), look.span);
             strip = strip.child(
-                self.images(picture, f64::from(width) / look.span, scale)
+                self.images(picture, f64::from(width) / look.span, scale, height)
                     .live_offset(&self.slide),
             );
         }
@@ -97,11 +97,17 @@ impl LightStrip {
         .absolute(0., 0.)
         .w_full()
         .h_full();
-        well(strip.child(marks)).key(key).h(HEIGHT)
+        well(strip.child(marks)).key(key).h(height)
     }
 
     /// The tiles of `picture`, placed by their track time from zero.
-    fn images(&mut self, picture: &LightPicture, points_per_second: f64, scale: f32) -> El {
+    fn images(
+        &mut self,
+        picture: &LightPicture,
+        points_per_second: f64,
+        scale: f32,
+        height: f32,
+    ) -> El {
         self.tiles.resize_with(picture.tiles.len(), || None);
         let edge = |tile: usize| {
             let at = picture.start + tile as f64 * picture.seconds_per_tile;
@@ -130,7 +136,7 @@ impl LightStrip {
             let image = kept.level(level);
             images = images.child(
                 el().absolute(left, 0.)
-                    .size(right - left, HEIGHT)
+                    .size(right - left, height)
                     .pixels(image)
                     .image_filter(ImageFilter::Nearest),
             );
