@@ -62,10 +62,11 @@ struct State {
     id: u32,
     want: Option<(Arc<Waveform>, Rc<Layout>)>,
     drawn: Option<Drawn>,
-    failed: Option<View>,
+    failed: Option<(Arc<Waveform>, View)>,
 }
 
 struct Drawn {
+    of: Arc<Waveform>,
     strip: luma_render::waveform::Strip,
     view: View,
     image: Image,
@@ -121,10 +122,19 @@ pub(crate) fn draw(id: u32, rect: [f32; 4], scale: f32) -> Option<(Image, [f32; 
         scale,
     };
     let (view, lead) = layout(frame)?;
-    if state.failed == Some(view) {
+    let same = |of: &Arc<Waveform>, drawn: View| Arc::ptr_eq(of, &gpu) && drawn == view;
+    if state
+        .failed
+        .as_ref()
+        .is_some_and(|(of, view)| same(of, *view))
+    {
         return None;
     }
-    if state.drawn.as_ref().is_none_or(|drawn| drawn.view != view) {
+    if !state
+        .drawn
+        .as_ref()
+        .is_some_and(|drawn| same(&drawn.of, drawn.view))
+    {
         let mut strip = state.drawn.take().map(|drawn| drawn.strip);
         let image = gpu
             .draw(&mut strip, view)
@@ -133,11 +143,16 @@ pub(crate) fn draw(id: u32, rect: [f32; 4], scale: f32) -> Option<(Image, [f32; 
         match image {
             Ok(image) => {
                 state.failed = None;
-                state.drawn = strip.map(|strip| Drawn { strip, view, image });
+                state.drawn = strip.map(|strip| Drawn {
+                    of: gpu,
+                    strip,
+                    view,
+                    image,
+                });
             }
             Err(error) => {
                 log::warn!("Could not draw the waveform: {error}");
-                state.failed = Some(view);
+                state.failed = Some((gpu, view));
                 return None;
             }
         }
@@ -201,7 +216,8 @@ fn linked_strip() -> Rc<dyn Fn(GpuWaveform, WaveformLayout) -> El> {
                     smoothing: view.smoothing * scale,
                     colors: view.colors.map(luma_ui::color::to_srgb),
                 },
-                lead * scale,
+                // Whole pixels here too, as the scroll moves in once it starts.
+                (lead * scale).ceil(),
             ))
         })
     })

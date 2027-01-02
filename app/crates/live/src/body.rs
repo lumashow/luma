@@ -10,7 +10,7 @@ use luma_lib::host_audio::HostAudioSnapshot;
 use luma_lib::models::beat_grid::BeatGrid;
 use luma_lib::models::groups::FixtureGroup;
 use luma_lib::models::perform::{
-    Cell, CellContent, DeckMatch, LayoutPage, ListValue, PerformClock, PerformDeck, PerformLayout,
+    Cell, CellContent, LayoutPage, ListValue, PerformClock, PerformDeck, PerformLayout,
     PerformPattern, PerformSource, PerformState,
 };
 use luma_lib::services::groups::GroupNames;
@@ -18,7 +18,8 @@ use luma_patterns::press::Button;
 use luma_ui::ladder;
 use rune::Color;
 
-use crate::deck_strip::{self, ClipSpan, GridKey, StripFn, WaveKey, WaveState};
+use crate::deck_strip::{self, GridKey, StripFn, WaveKey, WaveState};
+use crate::light_strip::LightStrip;
 use crate::pattern_sheet::PatternSheet;
 use crate::surface::{Surface, View};
 use crate::ticker::Ticks;
@@ -70,8 +71,8 @@ pub struct Perform {
     /// wave is on the GPU and kept across frames.
     pub wave_strips: RefCell<HashMap<u8, StripFn>>,
     pub grids: HashMap<GridKey, Option<Rc<BeatGrid>>>,
-    /// By track id.
-    pub clips: HashMap<String, Option<Rc<Vec<ClipSpan>>>>,
+    /// By deck id.
+    pub lights: RefCell<HashMap<u8, LightStrip>>,
     pub polled_at: Instant,
     pub player: Option<HostAudioSnapshot>,
     /// The source just clicked, shown until a read reports it (or the request
@@ -121,7 +122,7 @@ impl Perform {
             waves: HashMap::new(),
             wave_strips: RefCell::default(),
             grids: HashMap::new(),
-            clips: HashMap::new(),
+            lights: RefCell::default(),
             polled_at: Instant::now(),
             player: None,
             choosing: None,
@@ -134,14 +135,16 @@ impl Perform {
         }
     }
 
-    pub fn sync_deck_views(&mut self) -> (Vec<WaveKey>, Vec<GridKey>, Vec<String>) {
+    pub fn sync_deck_views(&mut self) -> (Vec<WaveKey>, Vec<GridKey>) {
         let decks = || self.follow.iter().flat_map(|follow| follow.decks.iter());
         let waves: HashSet<WaveKey> = decks().filter_map(deck_strip::wave_key).collect();
         let grids: HashSet<GridKey> = decks().filter_map(deck_strip::grid_key).collect();
-        let scored: HashSet<String> = decks().filter_map(scored_track).collect();
         self.waves.retain(|key, _| waves.contains(key));
         self.grids.retain(|key, _| grids.contains(key));
-        self.clips.retain(|track, _| scored.contains(track));
+        let shown: HashSet<u8> = decks().map(|deck| deck.id).collect();
+        self.lights
+            .borrow_mut()
+            .retain(|deck, _| shown.contains(deck));
         let new_waves: Vec<WaveKey> = waves
             .into_iter()
             .filter(|key| !self.waves.contains_key(key))
@@ -150,20 +153,21 @@ impl Perform {
             .into_iter()
             .filter(|key| !self.grids.contains_key(key))
             .collect();
-        let new_clips: Vec<String> = scored
-            .into_iter()
-            .filter(|track| !self.clips.contains_key(track))
-            .collect();
         for key in &new_waves {
             self.waves.insert(key.clone(), WaveState::Loading);
         }
         for key in &new_grids {
             self.grids.insert(key.clone(), None);
         }
-        for track in &new_clips {
-            self.clips.insert(track.clone(), None);
+        (new_waves, new_grids)
+    }
+
+    /// Put every deck's light picture where its waveform is this frame.
+    pub fn slide_lights(&self) {
+        let clock = self.ticks.clock.borrow();
+        for (deck, light) in self.lights.borrow().iter() {
+            light.slide(clock.deck_now(*deck), self.deck_span);
         }
-        (new_waves, new_grids, new_clips)
     }
 
     /// `strip` makes a GPU waveform strip, while a stage can draw one.
@@ -192,7 +196,6 @@ impl Perform {
             loading: matches!(state, Some(WaveState::Loading)),
             beats: deck_strip::grid_key(deck)
                 .and_then(|key| self.grids.get(&key).cloned().flatten()),
-            clips: scored_track(deck).and_then(|track| self.clips.get(&track).cloned().flatten()),
         }
     }
 
@@ -399,18 +402,6 @@ impl Perform {
                 .as_ref()
                 .and_then(|follow| follow.source.as_ref()),
         }
-    }
-}
-
-/// A deck lit by the light model has no clips.
-pub fn scored_track(deck: &PerformDeck) -> Option<String> {
-    match &deck.track {
-        DeckMatch::Matched {
-            track_id,
-            has_score: true,
-            ..
-        } => Some(track_id.clone()),
-        _ => None,
     }
 }
 

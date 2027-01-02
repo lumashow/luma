@@ -520,6 +520,18 @@ pub fn picker_chip(value: &str, options: &[&str]) -> El {
     )
 }
 
+/// A [`picker_chip`] with no plate until it is hovered and its words as they
+/// are, for a choice that heads its bar: the name of what is open there.
+pub fn quiet_picker(value: impl Into<String>, options: &[&str]) -> El {
+    select::ghost_stack(
+        luma_ui_base::chip::chip_plate(Enabled::Yes).fill(glass::wash(0.0)),
+        value.into(),
+        options.iter().map(|o| (*o).to_owned()).collect(),
+        PICKER_CHIP_PAD,
+        picker_chevron(),
+    )
+}
+
 fn picker_chevron() -> Color {
     ladder::foreground_alpha(0.45)
 }
@@ -681,6 +693,35 @@ pub fn scrub_in<S: 'static>(
     scrub_shown(id, value, min..=max, step, width, 1.0, unit, on_change)
 }
 
+/// [`scrub_in`] as its words alone, with a plate while hovered.
+pub fn quiet_scrub_in<S: 'static>(
+    id: impl Into<String>,
+    value: f64,
+    range: std::ops::RangeInclusive<f64>,
+    step: f64,
+    width: f32,
+    unit: &'static str,
+    on_change: impl Fn(&mut S, f64, &mut Tx) + 'static,
+) -> El {
+    let id = id.into();
+    let shown = luma_ui_text::number::format_step(value, step);
+    let plate = luma_ui_base::chip::chip_plate(Enabled::Yes)
+        .key(id.clone())
+        .w(rpx(width))
+        .px(rpx(PICKER_CHIP_PAD))
+        .justify_end()
+        .fill(glass::wash(0.0))
+        .child(
+            words(
+                format!("{shown} {unit}"),
+                12.0,
+                ladder::foreground_alpha(glass::TEXT_SECONDARY),
+            )
+            .agent_node(Role::Slider, format!("{id} = {shown}")),
+        );
+    scrubbed(plate, range, step, 1.0, on_change)
+}
+
 /// Powers above one give small values more pointer travel.
 pub fn scrub_with_power<S: 'static>(
     id: impl Into<String>,
@@ -717,7 +758,7 @@ fn scrub_shown<S: 'static>(
     // part-way fill ends square and a full one sits inside the corner.
     let inner = rpx(radius::ROW - 1.0);
     let far = (inner - (1.0 - fraction) * (rpx(width) - 2.0)).clamp(0.0, inner);
-    field()
+    let plate = field()
         .key(id.clone())
         .w(rpx(width))
         .px(0.0)
@@ -742,7 +783,21 @@ fn scrub_shown<S: 'static>(
                 // A slider, because a drag sets it: published as text it would
                 // read as a value nothing can change.
                 .agent_node(Role::Slider, format!("{id} = {shown}")),
-        )
+        );
+    scrubbed(plate, min..=max, step, power, on_change)
+}
+
+/// A drag across `plate` sets the value.
+fn scrubbed<S: 'static>(
+    plate: El,
+    range: std::ops::RangeInclusive<f64>,
+    step: f64,
+    power: f64,
+    on_change: impl Fn(&mut S, f64, &mut Tx) + 'static,
+) -> El {
+    let (min, max) = (*range.start(), *range.end());
+    let span = (max - min).max(f64::EPSILON);
+    plate
         .cursor(Cursor::ResizeEw)
         .on_drag(move |s: &mut S, drag, tx| {
             if drag.phase != Phase::Move || drag.w <= 0.0 {

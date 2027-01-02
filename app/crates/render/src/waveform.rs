@@ -68,6 +68,8 @@ fn padding(view: &View) -> u32 {
 /// Kept between draws, so a
 /// view that only scrolled or zoomed allocates nothing.
 pub struct Strip {
+    /// The waveform the bind groups below read. They fit no other's pipelines.
+    atlas: wgpu::Texture,
     frame: Frame,
     padding: u32,
     uniform: wgpu::Buffer,
@@ -80,8 +82,9 @@ impl Strip {
         &self.frame
     }
 
-    fn fits(&self, view: &View) -> bool {
-        self.frame.width == view.width
+    fn fits(&self, waveform: &Waveform, view: &View) -> bool {
+        self.atlas == waveform.atlas
+            && self.frame.width == view.width
             && self.frame.height == view.height
             && self.padding == padding(view)
     }
@@ -393,8 +396,8 @@ impl Waveform {
         Ok(strip.expect("a draw that succeeded left a strip").frame)
     }
 
-    /// Draw `view` into `strip`, allocating it first if there is none or the
-    /// view's size no longer fits it.
+    /// Draw `view` into `strip`, allocating it first if there is none, it was
+    /// made for another waveform or the view's size no longer fits it.
     ///
     /// On the window's own device this returns as soon as the commands are
     /// submitted: the queue orders the compositor's draw after this one, so
@@ -420,7 +423,7 @@ impl Waveform {
                 && view.smoothing >= 0.,
             "invalid waveform range"
         );
-        if strip.as_ref().is_none_or(|strip| !strip.fits(&view)) {
+        if strip.as_ref().is_none_or(|strip| !strip.fits(self, &view)) {
             *strip = Some(self.strip(&view));
         }
         let strip = strip.as_ref().expect("allocated above");
@@ -556,6 +559,7 @@ impl Waveform {
             )
         });
         Strip {
+            atlas: self.atlas.clone(),
             frame: Frame {
                 shared,
                 texture,

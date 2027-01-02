@@ -10,6 +10,7 @@ mod deck_strip;
 mod decks;
 mod grid;
 mod inspector;
+mod light_strip;
 mod pattern_sheet;
 mod surface;
 mod ticker;
@@ -29,7 +30,8 @@ use surface::View;
 pub const AREA: Area = Area::new("live")
     .install(install)
     .on_action(on_action)
-    .on_event(on_event);
+    .on_event(on_event)
+    .on_frame(backend::on_frame);
 
 pub struct Live {
     bodies: HashMap<Target, Perform>,
@@ -40,7 +42,9 @@ pub struct Live {
     returning: Option<Target>,
     draft: Option<Draft>,
     spare: TextInput,
-    frames: ticker::Frames,
+    /// Bumped to paint what moves between polls.
+    frames: rune::LiveRev,
+    frame_time: ticker::FrameTime,
 }
 
 pub struct Draft {
@@ -67,7 +71,8 @@ fn install(s: &mut Luma) {
         returning: None,
         draft: None,
         spare: TextInput::search(""),
-        frames: ticker::Frames::start(),
+        frames: rune::LiveRev::new(),
+        frame_time: ticker::FrameTime::default(),
     });
     s.live.follow = Some(|s| front(s)?.follow.as_ref());
     s.agent.perform = Some(|s, target| Some(live(s).bodies.get(target)?.agent_context()));

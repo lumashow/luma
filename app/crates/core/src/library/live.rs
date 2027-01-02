@@ -70,39 +70,6 @@ impl Library {
         })
     }
 
-    pub fn deck_scores(
-        &self,
-        track_id: &str,
-        venue_id: &str,
-    ) -> impl Future<Output = Result<Vec<super::scores::ScoreContents>, LibraryError>> + use<> {
-        let (track_id, venue_id) = (track_id.to_owned(), venue_id.to_owned());
-        self.task("deck_scores", |services| async move {
-            let scores =
-                handlers::scores::list_scores_for_track(&services, track_id.clone(), venue_id)
-                    .await
-                    .map_err(super::refused("list_scores_for_track"))?;
-            let mut read = Vec::with_capacity(scores.len());
-            for summary in scores {
-                let Some(score) =
-                    handlers::scores::get_score_document(&services, summary.id.clone())
-                        .await
-                        .map_err(super::refused("get_score_document"))?
-                else {
-                    continue;
-                };
-                let beats = handlers::tracks::get_track_beats(
-                    &services,
-                    track_id.clone(),
-                    Some(summary.id),
-                )
-                .await
-                .map_err(super::refused("get_track_beats"))?;
-                read.push(super::scores::ScoreContents { score, beats });
-            }
-            Ok(read)
-        })
-    }
-
     pub fn perform_light_model(
         &self,
         model: &str,

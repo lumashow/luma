@@ -7,7 +7,7 @@ use rosc::{OscMessage, OscPacket, OscType};
 use serde_json::json;
 
 use crate::dispatch::{dispatch, AppServices};
-use crate::models::perform::{DeckMatch, PerformSource, PerformState};
+use crate::models::perform::{DeckMatch, LightPicture, PerformSource, PerformState};
 
 /// A signed-in library with one venue and one track, "Strobe" by deadmau5,
 /// reading the bundled fixture definitions.
@@ -1177,6 +1177,92 @@ async fn a_deck_lights_from_its_first_clips_while_the_rest_are_made() {
         matches!(session.state().decks[0].light, LightStatus::Making { .. }),
         "lit red while the light is still being made"
     );
+}
+
+/// Deck 1's picture once it is painted from `from` to just before `to`, in
+/// track seconds, and a reader of its pixel at a time and a row.
+async fn painted(
+    session: &super::PerformSession,
+    from: f64,
+    to: f64,
+) -> impl Fn(f64, u32) -> [u8; 4] {
+    let tile = |picture: &LightPicture, at: f64| {
+        ((at - picture.start) / picture.seconds_per_tile).floor() as usize
+    };
+    let state = until_on(session, |state| {
+        state.decks[0].picture.as_ref().is_some_and(|picture| {
+            (tile(picture, from)..=tile(picture, to - 1e-3)).all(|n| picture.tiles[n].is_some())
+        })
+    })
+    .await;
+    let picture = state.decks[0].picture.clone().unwrap();
+    move |at, row| {
+        let n = tile(&picture, at);
+        let Some(tile) = picture.tiles.get(n).and_then(|tile| tile.as_ref()) else {
+            return [0; 4];
+        };
+        let left = picture.start + n as f64 * picture.seconds_per_tile;
+        let column = ((at - left) / picture.seconds_per_tile * f64::from(tile.width)) as u32;
+        let pixel = ((row * tile.width + column) * 4) as usize;
+        tile.pixels[pixel..pixel + 4].try_into().unwrap()
+    }
+}
+
+#[tokio::test]
+async fn light_still_being_made_is_pictured_as_far_as_it_is_made() {
+    let (_dir, services, venue) = library().await;
+    two_groups(&services, &venue).await;
+    let light = Arc::new(FakeLight {
+        streaming: true,
+        ..Default::default()
+    });
+    let (session, _rkbx) = lit_deck(&services, &venue, light).await;
+    // Its clips are final up to beat 4, two seconds in.
+    let pixel = painted(&session, 0., 2.).await;
+    for row in 0..2 {
+        let [red, green, _, alpha] = pixel(1.9, row);
+        assert!(
+            red > 200 && green < 60 && alpha == 255,
+            "every light is red"
+        );
+        assert_eq!(pixel(2.1, row), [0; 4], "nothing where nothing is made");
+        assert_eq!(pixel(100., row), [0; 4]);
+    }
+}
+
+#[tokio::test]
+async fn a_score_is_pictured_whole_and_goes_with_its_track() {
+    let (_dir, services, venue) = library().await;
+    two_groups(&services, &venue).await;
+    blue_score(&services, &venue).await;
+    let light = Arc::new(FakeLight::default());
+    let (session, rkbx) = lit_deck(&services, &venue, light).await;
+    let red = painted(&session, 0., 199.).await;
+    assert!(red(150., 0)[0] > 200);
+
+    let run = session.shared.lock().run;
+    super::Shared::pin(&session.shared, run, 1, Some("track".into())).unwrap();
+    until_on(&session, |state| {
+        state.decks[0].picture.as_ref().is_some_and(|picture| {
+            picture
+                .tiles
+                .iter()
+                .flatten()
+                .all(|tile| tile.pixels[2] > tile.pixels[0])
+        })
+    })
+    .await;
+    let blue = painted(&session, 0., 199.).await;
+    for at in [0.1, 60., 198.] {
+        assert_eq!(blue(at, 0), blue(at, 1), "both lights, all through");
+        assert!(blue(at, 0)[2] > blue(at, 0)[0]);
+    }
+
+    rkbx.load(0, "Another", "Someone", 120.0);
+    until_on(&session, |state| {
+        state.decks[0].title == "Another" && state.decks[0].picture.is_none()
+    })
+    .await;
 }
 
 /// Give the library's "Strobe" a grid and a score in `venue` that lights

@@ -86,6 +86,31 @@ fn gpu_waveform_matches_half_precision_sample_intervals() {
     }
 }
 
+#[test]
+fn a_strip_kept_from_one_waveform_draws_the_next() {
+    let track = |level: f32, samples: usize| {
+        let band = vec![level; samples];
+        Waveform::new(
+            context(),
+            &[band.clone(), band.clone(), band],
+            [1.; 3],
+            [0.95, 0.8, 0.6],
+            1000,
+        )
+        .unwrap()
+    };
+    let (quiet, loud) = (track(0.05, 2000), track(0.9, 9000));
+    let mut strip = None;
+    quiet.draw(&mut strip, view(0.5, 0.005, 200)).unwrap();
+    // Past the end of the first, where only the second has anything.
+    let later = view(5., 0.005, 200);
+    loud.draw(&mut strip, later).unwrap();
+    assert_eq!(
+        strip.unwrap().frame().pixels().unwrap(),
+        loud.render(later).unwrap().pixels().unwrap()
+    );
+}
+
 fn decode(encoded: f32) -> f32 {
     if encoded > 0.04045 {
         ((encoded + 0.055) / 1.055).powf(2.4)

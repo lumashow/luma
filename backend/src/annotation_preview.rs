@@ -75,9 +75,9 @@ pub(crate) fn head_order(cells: &[p::Cell]) -> HashMap<String, f64> {
 /// Render a heatmap from a column-sampled grid of [`UniverseState`] frames
 /// (`frames[col]` = the state at preview column `col`). Rows are primitives.
 ///
-/// With an `order` (see [`head_order`]) rows follow it, and past
-/// [`MAX_PREVIEW_HEIGHT`] heads a row is the mean of a band of neighbours:
-/// what that stretch of the rig shows. Without one, rows are ordered by
+/// With an `order` (see [`head_order`]) rows are its heads in that order, lit
+/// or not, and past [`MAX_PREVIEW_HEIGHT`] heads a row is the mean of a band
+/// of neighbours: what that stretch of the rig shows. Without one, rows are ordered by
 /// brightness-weighted center of mass in time so spatial patterns read as
 /// diagonals, and a row is the brightest head of its band.
 pub(crate) fn render_preview(
@@ -90,22 +90,22 @@ pub(crate) fn render_preview(
         return empty_preview(annotation_id);
     }
 
-    let mut prim_ids: Vec<String> = {
-        let mut set: std::collections::HashSet<&str> = std::collections::HashSet::new();
-        for f in frames {
-            for k in f.primitives.keys() {
-                set.insert(k.as_str());
-            }
+    let mut prim_ids: Vec<&str> = match order {
+        Some(order) => order.keys().map(String::as_str).collect(),
+        None => {
+            let lit: std::collections::HashSet<&str> = frames
+                .iter()
+                .flat_map(|frame| frame.primitives.keys().map(String::as_str))
+                .collect();
+            lit.into_iter().collect()
         }
-        set.into_iter().map(|s| s.to_string()).collect()
     };
     if prim_ids.is_empty() {
         return empty_preview(annotation_id);
     }
 
     if let Some(order) = order {
-        let at = |id: &str| order.get(id).copied().unwrap_or(f64::MAX);
-        prim_ids.sort_by(|a, b| at(a).total_cmp(&at(b)).then_with(|| a.cmp(b)));
+        prim_ids.sort_by(|a, b| order[*a].total_cmp(&order[*b]).then_with(|| a.cmp(b)));
     } else {
         prim_ids.sort_by(|a, b| {
             let com = |id: &str| -> f64 {
@@ -143,7 +143,7 @@ pub(crate) fn render_preview(
     for row in 0..height as usize {
         for col in 0..width as usize {
             let frame = &frames[col];
-            let heads = band(row).iter().filter_map(|id| frame.primitives.get(id));
+            let heads = band(row).iter().filter_map(|id| frame.primitives.get(*id));
             let shown = |head: &crate::models::universe::PrimitiveState| {
                 head.color.map(|channel| channel * head.dimmer)
             };
@@ -528,6 +528,34 @@ mod tests {
         assert_eq!(green_at(15), 0);
         assert_eq!(green_at(31), 255);
     }
+
+    #[test]
+    fn a_chase_along_the_rig_is_a_diagonal_and_dark_heads_keep_their_rows() {
+        // Hung along a slope, named out of order.
+        let cells: Vec<p::Cell> = (0..16)
+            .map(|i| {
+                let at = f64::from(i);
+                p::Cell {
+                    id: format!("head-{:02}", (i * 7) % 16),
+                    group: "rig".into(),
+                    world: [at, 0., at / 2.],
+                    uvz: [at, 0., at / 2.],
+                    home: [0., 0., -1.],
+                }
+            })
+            .collect();
+        let order = head_order(&cells);
+        // It runs over the first half of the rig only.
+        let frames: Vec<UniverseState> = (0..8)
+            .map(|step| frame(std::iter::once((step * 7) % 16)))
+            .collect();
+        let preview = render_preview("show".into(), &frames, Some(&order));
+        assert_eq!(preview.height, 16);
+        for column in 0..8 {
+            assert_eq!(lit_rows(&preview, column), [column]);
+        }
+    }
+
     #[test]
     fn heads_that_move_alike_share_one_curve() {
         let sweep = |offset: f32| -> Vec<f32> {

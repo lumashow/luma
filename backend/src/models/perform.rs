@@ -28,6 +28,9 @@ pub enum PerformSource {
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PerformState {
+    /// The instant the decks' positions are for.
+    #[serde(skip)]
+    pub read_at: std::time::Instant,
     /// The source being followed, or `None` when live follow is off.
     pub source: Option<PerformSource>,
     pub venue_id: Option<String>,
@@ -76,6 +79,7 @@ impl PerformState {
         light_models: LightModels,
     ) -> Self {
         Self {
+            read_at: std::time::Instant::now(),
             source: None,
             venue_id: None,
             connected: false,
@@ -128,6 +132,10 @@ pub struct PerformDeck {
     pub audio: DeckAudio,
     /// Light made from that track, for a deck with no score to play.
     pub light: LightStatus,
+    /// What that light or the track's score looks like, as far as it is
+    /// painted. For a reader in this process only.
+    #[serde(skip)]
+    pub picture: Option<std::sync::Arc<LightPicture>>,
     /// The deck's channel fader, 0–1, as the source reports it; 1 for a
     /// source that does not.
     pub volume: f64,
@@ -153,6 +161,35 @@ pub enum LightStatus {
     },
     /// No light model is installed: only a score lights a deck.
     Unavailable,
+}
+
+/// A deck's whole show as one picture: time across, the venue's lights down in
+/// the order they stand along the rig, and each pixel the light they give with
+/// every clip layered.
+#[derive(Clone, Debug)]
+pub struct LightPicture {
+    /// Track seconds at the first tile's left edge.
+    pub start: f64,
+    pub seconds_per_tile: f64,
+    /// Left to right; `None` where nothing is painted, or made, yet.
+    pub tiles: Vec<Option<std::sync::Arc<LightTile>>>,
+}
+
+impl LightPicture {
+    /// Whether tile `n` of both is the same stretch of a track.
+    pub fn lines_up(&self, other: &Self) -> bool {
+        (self.start, self.seconds_per_tile, self.tiles.len())
+            == (other.start, other.seconds_per_tile, other.tiles.len())
+    }
+}
+
+/// Straight-alpha sRGB RGBA, rows top first. A column with no light made for
+/// it yet is transparent, and one that is dark is black.
+#[derive(Debug)]
+pub struct LightTile {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Vec<u8>,
 }
 
 /// Where a deck's own copy of its track is.

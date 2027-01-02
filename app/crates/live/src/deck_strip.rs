@@ -13,7 +13,6 @@ use luma_ui::{Enabled, fonts, glass, ladder};
 use rune::shape::Shape;
 use rune::{Color, El, LiveRev, Tx, canvas_with_live, col, el, row, text};
 
-pub use luma_arrange_doc::ClipSpan;
 use luma_core::Luma;
 use luma_core::stage_links::{GpuWaveform, WaveformLayout, WaveformView};
 
@@ -37,15 +36,17 @@ const ZOOM_STEP: f64 = 1.5;
 const ZOOM_PER_PIXEL: f32 = 0.004;
 /// Where the playhead sits across the waveform: what's coming up gets most of
 /// it.
-const PLAYHEAD: f64 = 0.25;
+pub const PLAYHEAD: f64 = 0.25;
 const WAVE_HEIGHT: f32 = 60.;
+pub const LIGHT_HEIGHT: f32 = 40.;
 /// The virtual deck has the room the others would take.
 const VIRTUAL_WAVE_HEIGHT: f32 = 96.;
-const LANE_HEIGHT: f32 = 15.;
-const LANE_GAP: f32 = 2.;
-const MAX_LANES: usize = 4;
-const LEFT_WIDTH: f32 = 190.;
-const RIGHT_WIDTH: f32 = 96.;
+pub const VIRTUAL_LIGHT_HEIGHT: f32 = 64.;
+const HEADER_HEIGHT: f32 = 40.;
+const PROGRESS_HEIGHT: f32 = 2.;
+/// The same for every number, so the titles of all decks start together.
+const NUMBER_WIDTH: f32 = 10.;
+const TITLE_LEFT: f32 = 14. + NUMBER_WIDTH + 10.;
 const OVERVIEW_HEIGHT: f32 = 20.;
 const MIN_BEAT_GAP: f32 = 5.;
 const PLAYED_DIM: f32 = 0.62;
@@ -172,7 +173,6 @@ pub struct TrackView {
     pub strip: Option<StripFn>,
     pub loading: bool,
     pub beats: Option<Rc<BeatGrid>>,
-    pub clips: Option<Rc<Vec<ClipSpan>>>,
 }
 
 #[derive(Clone)]
@@ -249,29 +249,43 @@ pub fn mix_share(deck: &PerformDeck, decks: &[PerformDeck]) -> f64 {
     }
 }
 
-fn source(deck: &PerformDeck) -> (String, String, bool) {
-    match (&deck.track, &deck.light) {
+/// What lights the deck, in a word or two.
+enum LitBy {
+    Said(String),
+    /// Why nothing does.
+    Failed(String),
+}
+
+fn lit_by(deck: &PerformDeck) -> LitBy {
+    LitBy::Said(match (&deck.track, &deck.light) {
         (
             DeckMatch::Matched {
                 has_score: true, ..
             },
             _,
-        ) => ("Score".into(), "Scored".into(), false),
-        (_, LightStatus::Ready) => ("Live model".into(), "Fully generated".into(), false),
-        (_, LightStatus::Making { progress }) if progress.is_empty() => {
-            ("Live model".into(), "Generating…".into(), false)
+        ) => "Scored".into(),
+        (_, LightStatus::Ready) => "Generated".into(),
+        (_, LightStatus::Making { progress }) if progress.is_empty() => "Generating…".into(),
+        (_, LightStatus::Making { progress }) => making(progress),
+        (_, LightStatus::Failed { message }) | (DeckMatch::Failed { message }, _) => {
+            return LitBy::Failed(message.clone());
         }
-        (_, LightStatus::Making { progress }) => {
-            ("Live model".into(), format!("Generating {progress}"), false)
+        (DeckMatch::Matching, _) => "Matching…".into(),
+        (DeckMatch::Unknown, LightStatus::Off | LightStatus::Unavailable) => "No light".into(),
+        (_, LightStatus::Unavailable) => NO_SCORE.into(),
+        (_, LightStatus::Off) => unlit_reason(deck).into(),
+    })
+}
+
+/// What the model says it is doing: a share of the
+/// light made, or a word such as "listening".
+fn making(progress: &str) -> String {
+    let mut chars = progress.chars();
+    match chars.next() {
+        Some(first) if first.is_alphabetic() => {
+            first.to_uppercase().chain(chars).collect::<String>() + "…"
         }
-        (_, LightStatus::Failed { message }) => ("Live model".into(), message.clone(), true),
-        (DeckMatch::Matching, _) => ("Matching…".into(), String::new(), false),
-        (DeckMatch::Failed { message }, _) => ("No light".into(), message.clone(), true),
-        (DeckMatch::Unknown, LightStatus::Off | LightStatus::Unavailable) => {
-            ("No light".into(), String::new(), false)
-        }
-        (_, LightStatus::Unavailable) => ("No light".into(), NO_SCORE.into(), false),
-        (_, LightStatus::Off) => ("Live model".into(), unlit_reason(deck).into(), false),
+        _ => format!("Generating {progress}"),
     }
 }
 
@@ -317,9 +331,8 @@ pub fn strip(
     look: DeckLook,
     (remaining, left): (rune::LiveText, String),
     controls: Option<El>,
-    lane_width: Option<f32>,
+    light: Option<El>,
 ) -> El {
-    let status = status(deck);
     let span = look.span;
     let id = deck.id;
     let title = if deck.title.is_empty() {
@@ -327,20 +340,8 @@ pub fn strip(
     } else {
         deck.title.clone()
     };
-    let tempo = (deck.bpm > 0.).then(|| format!("{:.1} BPM", deck.bpm));
-    let name = format!("Deck {}", deck.id);
     let duration = view.wave.as_ref().map(|wave| wave.duration);
     let virtual_deck = controls.is_some();
-    let clips = view.clips.clone().filter(|clips| !clips.is_empty());
-    let lanes = clips.as_ref().map_or(0, |clips| {
-        clips
-            .iter()
-            .map(|clip| clip.row + 1)
-            .max()
-            .unwrap_or(0)
-            .min(MAX_LANES)
-    });
-    let lanes_height = lanes as f32 * (LANE_HEIGHT + LANE_GAP);
     let wave_height = if virtual_deck {
         VIRTUAL_WAVE_HEIGHT
     } else {
@@ -350,17 +351,15 @@ pub fn strip(
     let progress = {
         let clock = look.clock.clone();
         el().w_full()
-            .h(6.0)
-            .radius(3.0)
-            .clip_rounded(3.0)
-            .fill(rgb(0x2A2A2A))
+            .h(PROGRESS_HEIGHT)
+            .fill(glass::hairline(0.10))
             .child(
                 canvas_with_live(&look.rev, move |[w, h], _, shape| {
                     let Some(duration) = duration.filter(|d| *d > 0.) else {
                         return shape;
                     };
                     let done = (clock.borrow().deck_now(id) / duration).clamp(0., 1.) as f32;
-                    shape.rounded_rect([0., 0., w * done, h], 3.0, rgb(0x9A9A9A))
+                    shape.rect([0., 0., w * done, h], glass::ink(glass::TEXT_SECONDARY))
                 })
                 .w_full()
                 .h_full(),
@@ -391,302 +390,141 @@ pub fn strip(
         }
         None => well(waiting(&deck.audio, view.loading)).h(wave_height),
     };
-    let lane_strip = clips.map(|clips| {
-        // Rune draws no text inside a canvas, so the clips' names are
-        // elements laid out at the track's position when the view was built
-        // and slid with the deck by a live offset the canvas sets as it
-        // paints.
-        let built_at = look.clock.borrow().deck_now(id);
-        let slide = rune::Live::new([0.0_f32, 0.0]);
-        let labels = lane_width
-            .map(|width| clip_labels(&clips, built_at, span, width))
-            .unwrap_or_else(el)
-            .live_offset(&slide);
-        let clock = look.clock.clone();
-        let lanes = canvas_with_live(&look.rev, move |[w, h], _, shape| {
-            let now = clock.borrow().deck_now(id);
-            slide.set([-((now - built_at) / span) as f32 * w, 0.]);
-            paint_clips(shape, [w, h], &clips, now, span)
-        })
+    let quiet = |said: String| words(said, 12., fonts::REGULAR, glass::ink(glass::TEXT_SECONDARY));
+    let mut header = row()
         .w_full()
-        .h_full();
-        el().key(format!("live/lanes-{id}"))
-            .w_full()
-            .h(lanes_height - LANE_GAP)
-            .clip_rounded(0.0)
-            .child(lanes)
-            .child(labels)
-    });
-
-    let in_mix = share > 0.;
-    let badge = el()
-        .size(22.0, 22.0)
-        .radius(4.0)
+        .h(HEADER_HEIGHT)
+        .px(14.0)
+        .gap(10.0)
         .items_center()
-        .justify_center()
-        .fill(if in_mix {
-            mix_amber()
-        } else {
-            glass::ink(0.12)
-        })
-        .child(words(
-            if virtual_deck {
-                "V".to_string()
-            } else {
-                deck.id.to_string()
-            },
-            12.,
-            fonts::SEMIBOLD,
-            if in_mix {
-                rgb(0x141414)
-            } else {
-                ladder::foreground()
-            },
-        ));
-    let word = state_word(deck);
-    let mut meta = row().mt(6.0).gap(10.0);
-    if let Some(tempo) = &tempo {
-        meta = meta.child(words(
-            tempo.clone(),
-            12.,
-            fonts::REGULAR,
-            glass::ink(glass::TEXT_SECONDARY),
-        ));
+        .child(number(id, share))
+        .child(
+            row()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(8.0)
+                .items_center()
+                .child(title_text(title).shrink())
+                .child(
+                    words(
+                        deck.artist.clone(),
+                        12.,
+                        fonts::REGULAR,
+                        glass::ink(glass::TEXT_TERTIARY),
+                    )
+                    .truncate()
+                    .min_w(0.0)
+                    // The title keeps its words for as long as there is an
+                    // artist to shorten.
+                    .shrink_by(1000.0),
+                ),
+        )
+        .children(controls);
+    if deck.bpm > 0. {
+        header = header.child(quiet(format!("{:.1} BPM", deck.bpm)));
+    }
+    let failed = match lit_by(deck) {
+        LitBy::Said(said) => {
+            header = header.child(quiet(said));
+            None
+        }
+        LitBy::Failed(why) => Some(
+            words(why, 12., fonts::REGULAR, ladder::status_warn())
+                .wrap()
+                .pl(TITLE_LEFT)
+                .pr(14.0)
+                .pb(10.0),
+        ),
+    };
+    if !virtual_deck {
+        header = header.child(mix(deck, share));
     }
     if duration.is_some() {
-        meta = meta.child(
-            words(left, 12., fonts::REGULAR, glass::ink(glass::TEXT_SECONDARY))
-                .live_text(&remaining),
-        );
-    }
-    meta = meta.child(words(
-        word,
-        12.,
-        fonts::REGULAR,
-        match word {
-            "Paused" => rgb(0xF5C04A),
-            "Cued" => glass::ink(glass::TEXT_TERTIARY),
-            _ => ladder::foreground(),
-        },
-    ));
-    let mut top = col()
-        .child(
-            row().gap(8.0).items_start().child(badge).child(
-                col()
-                    .min_w(0.0)
-                    .shrink()
-                    .child(title_text(title.clone()))
-                    .child(
-                        words(
-                            if deck.artist.is_empty() {
-                                status.clone()
-                            } else {
-                                deck.artist.clone()
-                            },
-                            12.,
-                            fonts::REGULAR,
-                            glass::ink(glass::TEXT_TERTIARY),
-                        )
-                        .truncate(),
-                    ),
+        header = header.child(
+            row().min_w(TIME_WIDTH).justify_end().child(
+                text(left)
+                    .font(even(12., fonts::MEDIUM))
+                    .color(ladder::foreground())
+                    .live_text(&remaining),
             ),
-        )
-        .child(meta);
-    if let Some(controls) = controls {
-        top = top.child(el().mt(12.0).child(controls));
-    }
-    let left = col()
-        .w(LEFT_WIDTH)
-        .min_w(0.0)
-        .justify_between()
-        .gap(8.0)
-        .child(top);
-    let mut middle = col()
-        .grow(1.0)
-        .shrink()
-        .min_w(0.0)
-        .justify_end()
-        .gap(4.0)
-        .child(progress)
-        .child(waves);
-    if let Some(lanes) = lane_strip {
-        middle = middle.child(lanes);
-    }
-
-    let (lit_by, ready, warn) = source(deck);
-    let percent = (share * 100.).round() as u32;
-    let right = col()
-        .w(RIGHT_WIDTH)
-        .justify_between()
-        .gap(8.0)
-        .child(
-            col()
-                .child(words(
-                    "In the mix",
-                    11.5,
-                    fonts::REGULAR,
-                    glass::ink(glass::TEXT_TERTIARY),
-                ))
-                .child(words(
-                    format!("{percent}%"),
-                    22.,
-                    fonts::SEMIBOLD,
-                    if in_mix {
-                        ladder::foreground()
-                    } else {
-                        glass::ink(glass::TEXT_TERTIARY)
-                    },
-                ))
-                .child(
-                    row()
-                        .mt(4.0)
-                        .h(4.0)
-                        .radius(2.0)
-                        .fill(glass::ink(0.10))
-                        .child(
-                            el().h_full()
-                                .w_frac(share as f32)
-                                .radius(2.0)
-                                .fill(mix_amber()),
-                        ),
-                )
-                .agent_node(Role::Text, format!("{name} in the mix {percent}%")),
-        )
-        .child(
-            col()
-                .child(words(lit_by, 12., fonts::MEDIUM, ladder::foreground()))
-                .child(words(
-                    ready,
-                    11.5,
-                    fonts::REGULAR,
-                    if warn {
-                        ladder::status_warn()
-                    } else {
-                        glass::ink(glass::TEXT_TERTIARY)
-                    },
-                )),
         );
+    }
 
-    row()
-        .key(format!("live/deck-{}", deck.id))
-        .hover_group()
+    col()
+        .key(format!("live/deck-{id}"))
         .w_full()
-        .gap(14.0)
-        .px(14.0)
-        .py(12.0)
-        .border_b(1.0, glass::hairline(0.10))
-        .child(left)
-        .child(middle)
-        .child(right)
+        .child(header)
+        .children(failed)
+        .child(col().w_full().gap(2.0).child(waves).children(light))
+        .child(progress)
         .agent_node(Role::Card, card_label(deck, view.beats.as_deref()))
+}
+
+/// The time left holds its place as its digits change.
+const TIME_WIDTH: f32 = 36.;
+
+fn even(size: f32, weight: f32) -> rune::TextStyle {
+    fonts::sans(size, weight).features("'tnum' 1")
+}
+
+/// A deck's number, lit while it is heard.
+fn number(id: u8, share: f64) -> El {
+    words(
+        id.to_string(),
+        13.,
+        fonts::SEMIBOLD,
+        if share > 0. {
+            mix_amber()
+        } else {
+            glass::ink(glass::TEXT_TERTIARY)
+        },
+    )
+    .w(NUMBER_WIDTH)
+}
+
+/// The deck's share of what is heard, or why it has none.
+fn mix(deck: &PerformDeck, share: f64) -> El {
+    let percent = (share * 100.).round() as u32;
+    let said = if deck.playing {
+        format!("{percent}%")
+    } else {
+        state_word(deck).to_owned()
+    };
+    text(said)
+        .font(even(12., fonts::MEDIUM))
+        .color(if share > 0. {
+            mix_amber()
+        } else {
+            glass::ink(glass::TEXT_TERTIARY)
+        })
+        .help("In the mix")
+        .agent_node(
+            Role::Text,
+            format!("Deck {} in the mix {percent}%", deck.id),
+        )
+}
+
+/// Nothing is loaded.
+pub fn empty(deck: &PerformDeck) -> bool {
+    deck.title.is_empty() && matches!(deck.track, DeckMatch::Unknown)
 }
 
 pub fn empty_strip(id: u8) -> El {
     row()
         .w_full()
+        .h(HEADER_HEIGHT)
         .items_center()
-        .gap(8.0)
+        .gap(10.0)
         .px(14.0)
-        .py(10.0)
         .border_b(1.0, glass::hairline(0.10))
-        .child(
-            el().size(22.0, 22.0)
-                .radius(4.0)
-                .items_center()
-                .justify_center()
-                .fill(glass::ink(0.08))
-                .child(words(
-                    id.to_string(),
-                    12.,
-                    fonts::SEMIBOLD,
-                    glass::ink(glass::TEXT_TERTIARY),
-                )),
-        )
+        .child(number(id, 0.))
         .child(words(
             "No track loaded",
-            14.,
+            13.,
             fonts::REGULAR,
             glass::ink(glass::TEXT_TERTIARY),
         ))
         .agent_node(Role::Card, format!("Deck {id}: No track loaded"))
-}
-
-fn paint_clips(
-    mut shape: Shape,
-    [width, height]: [f32; 2],
-    clips: &[ClipSpan],
-    now: f64,
-    span: f64,
-) -> Shape {
-    let left_time = now - span * PLAYHEAD;
-    let x = |time: f64| ((time - left_time) / span) as f32 * width;
-    for clip in clips.iter().filter(|clip| clip.row < MAX_LANES) {
-        let (from, to) = (x(clip.start).max(0.), x(clip.end).min(width));
-        // A hair apart from its neighbours, as the board draws them.
-        let to = to - 1.;
-        if to <= from {
-            continue;
-        }
-        let top = clip.row as f32 * (LANE_HEIGHT + LANE_GAP);
-        let (h, s) = hue_saturation(clip.color);
-        shape = shape.rounded_rect(
-            [from, top, to - from, LANE_HEIGHT],
-            2.0,
-            luma_ui::color::hsla(h, s * 0.55, 0.22, 1.),
-        );
-    }
-    let playhead = width * PLAYHEAD as f32;
-    shape = paint_played(shape, height, playhead);
-    paint_head(shape, height, playhead)
-}
-
-/// HSL hue and saturation, 0..1, of `color` in sRGB.
-fn hue_saturation(color: Color) -> (f32, f32) {
-    let [r, g, b, _] = luma_ui::color::to_srgb(color);
-    let (max, min) = (r.max(g).max(b), r.min(g).min(b));
-    let (l, d) = ((max + min) / 2., max - min);
-    if d <= f32::EPSILON {
-        return (0., 0.);
-    }
-    let s = d / (1. - (2. * l - 1.).abs());
-    let h = if max == r {
-        ((g - b) / d).rem_euclid(6.)
-    } else if max == g {
-        (b - r) / d + 2.
-    } else {
-        (r - g) / d + 4.
-    };
-    (h / 6., s)
-}
-
-fn clip_labels(clips: &[ClipSpan], now: f64, span: f64, width: f32) -> El {
-    let left_time = now - span * PLAYHEAD;
-    let x = |time: f64| ((time - left_time) / span) as f32 * width;
-    let mut layer = el().absolute(0.0, 0.0).w(width).h_full();
-    for clip in clips.iter().filter(|clip| clip.row < MAX_LANES) {
-        let (from, to) = (x(clip.start).max(0.), x(clip.end) - 1.);
-        if to - from <= 18. {
-            continue;
-        }
-        let (h, s) = hue_saturation(clip.color);
-        let top = clip.row as f32 * (LANE_HEIGHT + LANE_GAP);
-        layer = layer.child(
-            el().absolute(from, top)
-                .size(to - from, LANE_HEIGHT)
-                .clip_rounded(2.0)
-                .pl(4.0)
-                .child(
-                    words(
-                        clip.label.to_string(),
-                        10.,
-                        fonts::REGULAR,
-                        luma_ui::color::hsla(h, s.min(0.9), 0.86, 1.),
-                    )
-                    .truncate(),
-                ),
-        );
-    }
-    layer
 }
 
 fn title_text(title: String) -> El {
@@ -779,7 +617,7 @@ fn zoom_pinch(
     }
 }
 
-fn well(content: El) -> El {
+pub fn well(content: El) -> El {
     el().w_full()
         .clip_rounded(0.0)
         .fill(ladder::card())
@@ -941,7 +779,7 @@ fn paint_detail(
     paint_head(shape, height, playhead)
 }
 
-fn paint_played(shape: Shape, height: f32, x: f32) -> Shape {
+pub fn paint_played(shape: Shape, height: f32, x: f32) -> Shape {
     shape.rect(
         [0., 0., x.max(0.), height],
         rgb(0x141414).opacity(PLAYED_DIM),
@@ -955,7 +793,7 @@ fn paint_tick(shape: Shape, height: f32, x: f32, is_bar: bool) -> Shape {
     )
 }
 
-fn paint_head(shape: Shape, height: f32, x: f32) -> Shape {
+pub fn paint_head(shape: Shape, height: f32, x: f32) -> Shape {
     shape.rect([x - 1., 0., 2., height], Color::WHITE)
 }
 
@@ -1176,6 +1014,7 @@ mod tests {
             track,
             audio,
             light: LightStatus::Off,
+            picture: None,
             volume: 1.,
         }
     }
